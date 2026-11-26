@@ -1913,6 +1913,60 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
 
 [[package]]
+name = "polonius-gpu"
+version = "0.1.0"
+dependencies = [
+ "cq-datalog",
+ "cq-datalog-canonical",
+ "cq-gpu-datalog",
+ "cq-gpu-runtime",
+ "cq-gpu-sequence",
+ "cq-gpu-sequence-runtime",
+ "cq-sequence-rewrites",
+ "cq-storage",
+ "cuda-core",
+ "cuda-device",
+ "cuda-host",
+ "gpu-datalog-runtime",
+ "mini-linq",
+ "polonius-mini",
+ "polonius-plans",
+ "polonius-shared",
+]
+
+[[package]]
+name = "polonius-mini"
+version = "0.1.0"
+dependencies = [
+ "cq-datalog",
+ "cq-storage",
+ "mini-linq",
+ "polonius-plans",
+ "polonius-shared",
+]
+
+[[package]]
+name = "polonius-plans"
+version = "0.1.0"
+dependencies = [
+ "cq-lang-datalog-round",
+ "cq-lang-vo",
+ "cq-planning",
+ "cq-stage",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "polonius-shared"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+ "sha2",
+]
+
+[[package]]
 name = "prettyplease"
 version = "0.2.37"
 source = "registry+https://github.com/rust-lang/crates.io-index"

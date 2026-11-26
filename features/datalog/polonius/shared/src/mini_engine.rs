@@ -1,0 +1,152 @@
+//! Rules N1-N9, I1-I16, L1-L10 and P1-P5 of `polonius_naive.dl`, rule for
+//! rule and with its body atom order. Soufflé's `.plan 1:(2,1)` on N3 is a
+//! physical plan only and is not carried over; the selected pipeline plans.
+
+/// Instantiate the corrected Naive program with the selected compiler pipeline.
+#[macro_export]
+macro_rules! polonius_engine {
+    ($name:ident, pipeline { $($pipeline:tt)* }) => {
+pub fn $name(facts: $crate::Facts) -> $crate::Results {
+    let (
+        ancestor_path,
+        path_moved_at,
+        path_assigned_at,
+        path_accessed_at,
+        path_begins_with_var,
+        path_maybe_initialized_on_exit,
+        path_maybe_uninitialized_on_exit,
+        var_maybe_partly_initialized_on_exit,
+        move_error,
+        var_maybe_partly_initialized_on_entry,
+        var_live_on_entry,
+        var_drop_live_on_entry,
+        origin_live_on_entry,
+        cfg_node,
+        placeholder_origin,
+        known_contains,
+        known_placeholder_subset,
+        subset,
+        origin_contains_loan_on_entry,
+        loan_live_at,
+        errors,
+        subset_error,
+    ) = cq_datalog::datalog! {
+        pipeline { $($pipeline)* }
+        struct Polonius;
+        relation cfg_edge(p: u32, q: u32) = (facts.cfg_edge);
+        relation subset_base(a: u32, b: u32, p: u32) = (facts.subset_base);
+        relation loan_issued_at(o: u32, l: u32, p: u32) = (facts.loan_issued_at);
+        relation universal_region(o: u32) = (facts.universal_region);
+        relation placeholder(o: u32, l: u32) = (facts.placeholder);
+        relation known_placeholder_subset_input(a: u32, b: u32) = (facts.known_placeholder_subset_input);
+        relation loan_killed_at(l: u32, p: u32) = (facts.loan_killed_at);
+        relation loan_invalidated_at(p: u32, l: u32) = (facts.loan_invalidated_at);
+        relation var_used_at(v: u32, p: u32) = (facts.var_used_at);
+        relation var_defined_at(v: u32, p: u32) = (facts.var_defined_at);
+        relation var_dropped_at(v: u32, p: u32) = (facts.var_dropped_at);
+        relation use_of_var_derefs_origin(v: u32, o: u32) = (facts.use_of_var_derefs_origin);
+        relation drop_of_var_derefs_origin(v: u32, o: u32) = (facts.drop_of_var_derefs_origin);
+        relation child_path(c: u32, a: u32) = (facts.child_path);
+        relation path_is_var(x: u32, v: u32) = (facts.path_is_var);
+        relation path_moved_at_base(x: u32, p: u32) = (facts.path_moved_at_base);
+        relation path_assigned_at_base(x: u32, p: u32) = (facts.path_assigned_at_base);
+        relation path_accessed_at_base(x: u32, p: u32) = (facts.path_accessed_at_base);
+        relation ancestor_path(a: u32, c: u32);
+        relation path_moved_at(x: u32, p: u32);
+        relation path_assigned_at(x: u32, p: u32);
+        relation path_accessed_at(x: u32, p: u32);
+        relation path_begins_with_var(x: u32, v: u32);
+        relation path_maybe_initialized_on_exit(x: u32, p: u32);
+        relation path_maybe_uninitialized_on_exit(x: u32, p: u32);
+        relation var_maybe_partly_initialized_on_exit(v: u32, p: u32);
+        relation move_error(x: u32, p: u32);
+        relation var_maybe_partly_initialized_on_entry(v: u32, p: u32);
+        relation var_live_on_entry(v: u32, p: u32);
+        relation var_drop_live_on_entry(v: u32, p: u32);
+        relation origin_live_on_entry(o: u32, p: u32);
+        relation cfg_node(p: u32);
+        relation placeholder_origin(o: u32);
+        relation known_contains(o: u32, l: u32);
+        relation known_placeholder_subset(a: u32, b: u32);
+        relation subset(a: u32, b: u32, p: u32);
+        relation origin_contains_loan_on_entry(o: u32, l: u32, p: u32);
+        relation loan_live_at(l: u32, p: u32);
+        relation errors(l: u32, p: u32);
+        relation subset_error(a: u32, b: u32, p: u32);
+        output ancestor_path, path_moved_at, path_assigned_at, path_accessed_at, path_begins_with_var,
+            path_maybe_initialized_on_exit, path_maybe_uninitialized_on_exit, var_maybe_partly_initialized_on_exit,
+            move_error, var_maybe_partly_initialized_on_entry, var_live_on_entry, var_drop_live_on_entry,
+            origin_live_on_entry, cfg_node, placeholder_origin, known_contains, known_placeholder_subset,
+            subset, origin_contains_loan_on_entry, loan_live_at, errors, subset_error;
+        // initialization.rs
+        I1: ancestor_path(a,c) :- child_path(c,a);
+        I2: ancestor_path(g,c) :- ancestor_path(a,c), child_path(a,g);
+        I3: path_moved_at(x,p) :- path_moved_at_base(x,p);
+        I4: path_assigned_at(x,p) :- path_assigned_at_base(x,p);
+        I5: path_accessed_at(x,p) :- path_accessed_at_base(x,p);
+        I6: path_begins_with_var(x,v) :- path_is_var(x,v);
+        I7: path_moved_at(c,p) :- path_moved_at(a,p), ancestor_path(a,c);
+        I8: path_assigned_at(c,p) :- path_assigned_at(a,p), ancestor_path(a,c);
+        I9: path_accessed_at(c,p) :- path_accessed_at(a,p), ancestor_path(a,c);
+        I10: path_begins_with_var(c,v) :- path_begins_with_var(a,v), ancestor_path(a,c);
+        I11: path_maybe_initialized_on_exit(x,p) :- path_assigned_at(x,p);
+        I12: path_maybe_uninitialized_on_exit(x,p) :- path_moved_at(x,p);
+        I13: path_maybe_initialized_on_exit(x,q) :- path_maybe_initialized_on_exit(x,p), cfg_edge(p,q), !path_moved_at(x,q);
+        I14: path_maybe_uninitialized_on_exit(x,q) :- path_maybe_uninitialized_on_exit(x,p), cfg_edge(p,q), !path_assigned_at(x,q);
+        I15: var_maybe_partly_initialized_on_exit(v,p) :- path_maybe_initialized_on_exit(x,p), path_begins_with_var(x,v);
+        I16: move_error(x,q) :- path_maybe_uninitialized_on_exit(x,p), cfg_edge(p,q), path_accessed_at(x,q);
+        // liveness.rs + output/mod.rs
+        L1: var_maybe_partly_initialized_on_entry(v,q) :- var_maybe_partly_initialized_on_exit(v,p), cfg_edge(p,q);
+        L2: var_live_on_entry(v,p) :- var_used_at(v,p);
+        L3: var_live_on_entry(v,p) :- var_live_on_entry(v,q), cfg_edge(p,q), !var_defined_at(v,p);
+        L4: var_drop_live_on_entry(v,p) :- var_dropped_at(v,p), var_maybe_partly_initialized_on_entry(v,p);
+        L5: var_drop_live_on_entry(v,p) :- var_drop_live_on_entry(v,q), cfg_edge(p,q), !var_defined_at(v,p), var_maybe_partly_initialized_on_exit(v,p);
+        L6: origin_live_on_entry(o,p) :- var_live_on_entry(v,p), use_of_var_derefs_origin(v,o);
+        L7: origin_live_on_entry(o,p) :- var_drop_live_on_entry(v,p), drop_of_var_derefs_origin(v,o);
+        L8: cfg_node(p) :- cfg_edge(p,_);
+        L9: cfg_node(p) :- cfg_edge(_,p);
+        L10: origin_live_on_entry(o,p) :- cfg_node(p), universal_region(o);
+        // output/mod.rs
+        P1: placeholder_origin(o) :- universal_region(o);
+        P4: known_contains(o,l) :- placeholder(o,l);
+        P5: known_contains(b,l) :- known_contains(a,l), known_placeholder_subset_input(a,b);
+        P2: known_placeholder_subset(a,b) :- known_placeholder_subset_input(a,b);
+        P3: known_placeholder_subset(a,c) :- known_placeholder_subset(a,b), known_placeholder_subset_input(b,c);
+        // naive.rs; self pairs are filtered at insertion (the engine's retain on subset.recent)
+        N1: subset(a,b,p) :- subset_base(a,b,p), where a != b;
+        N2: subset(a,c,p) :- subset(a,b,p), subset(b,c,p), where a != c;
+        N3: subset(a,b,q) :- subset(a,b,p), cfg_edge(p,q), origin_live_on_entry(a,q), origin_live_on_entry(b,q);
+        N4: origin_contains_loan_on_entry(o,l,p) :- loan_issued_at(o,l,p);
+        N5: origin_contains_loan_on_entry(b,l,p) :- origin_contains_loan_on_entry(a,l,p), subset(a,b,p);
+        N6: origin_contains_loan_on_entry(o,l,q) :- origin_contains_loan_on_entry(o,l,p), cfg_edge(p,q), !loan_killed_at(l,p), origin_live_on_entry(o,q);
+        N7: loan_live_at(l,p) :- origin_contains_loan_on_entry(o,l,p), origin_live_on_entry(o,p);
+        N8: errors(l,p) :- loan_live_at(l,p), loan_invalidated_at(p,l);
+        N9: subset_error(a,b,p) :- subset(a,b,p), placeholder_origin(a), placeholder_origin(b), !known_placeholder_subset(a,b), where a != b;
+    };
+    $crate::Results {
+        ancestor_path: ancestor_path.collect(),
+        path_moved_at: path_moved_at.collect(),
+        path_assigned_at: path_assigned_at.collect(),
+        path_accessed_at: path_accessed_at.collect(),
+        path_begins_with_var: path_begins_with_var.collect(),
+        path_maybe_initialized_on_exit: path_maybe_initialized_on_exit.collect(),
+        path_maybe_uninitialized_on_exit: path_maybe_uninitialized_on_exit.collect(),
+        var_maybe_partly_initialized_on_exit: var_maybe_partly_initialized_on_exit.collect(),
+        move_error: move_error.collect(),
+        var_maybe_partly_initialized_on_entry: var_maybe_partly_initialized_on_entry.collect(),
+        var_live_on_entry: var_live_on_entry.collect(),
+        var_drop_live_on_entry: var_drop_live_on_entry.collect(),
+        origin_live_on_entry: origin_live_on_entry.collect(),
+        cfg_node: cfg_node.collect(),
+        placeholder_origin: placeholder_origin.collect(),
+        known_contains: known_contains.collect(),
+        known_placeholder_subset: known_placeholder_subset.collect(),
+        subset: subset.collect(),
+        origin_contains_loan_on_entry: origin_contains_loan_on_entry.collect(),
+        loan_live_at: loan_live_at.collect(),
+        errors: errors.collect(),
+        subset_error: subset_error.collect(),
+    }
+}
+    };
+}

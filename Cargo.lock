@@ -2469,6 +2469,38 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 
 [[package]]
+name = "polonius-mini"
+version = "0.1.0"
+dependencies = [
+ "cq-datalog",
+ "cq-storage",
+ "mini-linq",
+ "polonius-plans",
+ "polonius-shared",
+]
+
+[[package]]
+name = "polonius-plans"
+version = "0.1.0"
+dependencies = [
+ "cq-lang-datalog-round",
+ "cq-lang-vo",
+ "cq-planning",
+ "cq-stage",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "polonius-shared"
+version = "0.1.0"
+dependencies = [
+ "rayon",
+ "sha2",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
