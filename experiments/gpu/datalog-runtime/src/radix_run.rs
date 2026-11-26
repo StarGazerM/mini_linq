@@ -738,6 +738,43 @@ pub struct HostRadixRun<W, O, H> {
     pub items: H,
 }
 
+/// Previous nonempty admission's (candidate, distinct-before-subtraction)
+/// counts, published together; a simultaneous read may use an older hint.
+#[derive(Default)]
+struct AdmissionHistory(AtomicU64);
+
+impl AdmissionHistory {
+    fn record(&self, candidates: usize, distinct: usize) {
+        if candidates != 0 {
+            let clamp = |n: usize| n.min(u32::MAX as usize) as u64;
+            self.0.store(clamp(candidates) << 32 | clamp(distinct), Ordering::Relaxed);
+        }
+    }
+
+    fn slots(&self, candidates: usize) -> Option<u32> {
+        const MAX_DISTINCT: usize = 1 << 21;
+        // Stay with sort for small admissions and bags outside u32 index space.
+        if !((1 << 18)..=u32::MAX as usize).contains(&candidates) {
+            return None;
+        }
+        static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+            std::env::var_os("GPU_DATALOG_HASH_ADMIT").as_deref() != Some(std::ffi::OsStr::new("0"))
+        );
+        if !*ENABLED { return None; }
+        let history = self.0.load(Ordering::Relaxed);
+        let prev = (history >> 32) as usize;
+        let unique = history as u32 as usize;
+        // A cold or sharply growing bag has no comparable history. Only try
+        // very large bags; a bad guess stops GPU work at half table capacity.
+        if candidates >= 1 << 26 && candidates >= prev.saturating_mul(16) {
+            return Some((2 * MAX_DISTINCT) as u32);
+        }
+        if unique == 0 || prev < 8 * unique || unique > MAX_DISTINCT { return None; }
+        let capacity = unique.saturating_mul(2).min(candidates / 4).clamp(1, MAX_DISTINCT);
+        Some((2 * capacity.next_power_of_two()) as u32)
+    }
+}
+
 /// Formal rule GPU-RadixRun:
 /// A stable lane radix permutation groups packed-key occurrences into distinct
 /// keys, `O` offsets and gathered item columns; an exact radix-prefix directory
@@ -757,6 +794,7 @@ pub struct DeviceRadixRun<W: Word, O: OffsetWord, C: DeviceItemColumns> {
     /// unit offsets and disjoint complete keys across all accepted runs.
     full_key_set: bool,
     pair_cache: crate::pair_bitmap::Cache,
+    admission: AdmissionHistory,
     /// Caller-recorded sort window; native occurrence builders default to the full word.
     active_bits: u32,
     /// The current publication's descriptors, uploaded once on first read and
@@ -785,6 +823,7 @@ impl<W: Word, O: OffsetWord, C: DeviceItemColumns> DeviceRadixRun<W, O, C> {
             packed: None,
             full_key_set: false,
             pair_cache: Default::default(),
+            admission: AdmissionHistory::default(),
             active_bits: W::BITS,
             published: Mutex::new(None),
             order,
@@ -1325,10 +1364,9 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
 
     /// [`Self::fresh`] over one publication's candidate batches, packed in
     /// `packing`'s relation order; `order` permutes each row into this set's
-    /// column order first. A sort portion within one batch borrows that native
-    /// range on this stream; only discontiguous or cross-stream portions need
-    /// gathering. Each portion is then permuted as requested, sorted, and
-    /// deduplicated against earlier portions before merging into the result.
+    /// column order. Duplicate-heavy wide bags can be hashed in their native
+    /// order, then only the distinct keys are permuted and sorted. The sort
+    /// path gathers and deduplicates one bounded portion at a time.
     /// # Safety
     /// As [`Self::fresh`], for every batch and for the permuted rows.
     pub unsafe fn fresh_batches(
@@ -1352,6 +1390,50 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
             return Err("set admission requires a full-key set constructor".into());
         }
         debug_assert_ne!(portion, 0);
+        // Single-lane keys already have a cheap direct radix sort. Do not
+        // even scan their batch metadata to collect unused policy history.
+        let unique = if W::BITS > 64 {
+            let candidates = batches.iter().map(|b| b.len()).sum();
+            let slots = self.admission.slots(candidates);
+            let unique = unsafe { self.unique_portions(packing, batches, order, portion, slots)? };
+            self.admission.record(candidates, unique.len());
+            unique
+        } else {
+            unsafe { self.unique_portions(packing, batches, order, portion, None)? }
+        };
+        if W::BITS == 64 {
+            self.pair_cache.consider(|| self.len(), unique.len(), packing, order.map(|(columns, _)| columns));
+        }
+        self.uncommitted(unique)
+    }
+
+    unsafe fn unique_portions(
+        &self, packing: &Packing, batches: &[crate::CandidateBatch],
+        order: Option<(&[usize], u32)>, portion: usize, slots: Option<u32>,
+    ) -> Result<runs::SortedBatch<W>> {
+        if let Some(slots) = slots {
+            let attempt = (|| {
+                let rows = crate::arena::gather_ranges::<W>(self.pool.clone(), packing,
+                    batches.iter().map(|batch| (batch, 0, batch.len())), true)?;
+                self.set_ops().hash_unique(&rows, slots)
+            })();
+            match attempt {
+                Ok(Some((rows, n))) => {
+                    let distinct = match order {
+                        Some((order, threads)) => packing.permute_device(&rows, n, order, threads)?,
+                        None => rows,
+                    };
+                    // Full-key claims are exact and a column permutation is injective.
+                    return unsafe { self.sort_known_unique(&distinct, n) };
+                }
+                Ok(None) => {}
+                // Device-columns reports allocator exhaustion with this public
+                // diagnostic. Other failures (e.g. invalid packing) are errors.
+                Err(e) if e.to_string().starts_with("CQ_GPU_VRAM_EXCEEDED:") => {}
+                Err(e) => return Err(e),
+            }
+            crate::stats::trace_step(&self.pool, "hash/fallback", batches.iter().map(|b| b.len()).sum(), size_of::<W>());
+        }
         // Walk the bag one portion at a time without allocating a host list of
         // pieces. `first` is the first unconsumed row of the leading batch.
         let mut batches = batches;
@@ -1404,11 +1486,7 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
             }
             first = partial_end;
         }
-        let unique = unique.expect("at least one piece");
-        if W::BITS == 64 {
-            self.pair_cache.consider(|| self.len(), unique.len(), packing, order.map(|(columns, _)| columns));
-        }
-        self.uncommitted(unique)
+        Ok(unique.expect("at least one piece"))
     }
 
     /// Sort and deduplicate complete keys without changing committed state.
@@ -2686,6 +2764,7 @@ impl<K, W: Word + 'static, O: OffsetWord> RadixLayout<K, (), W, O, ()> {
             packed: None,
             full_key_set: true,
             pair_cache: Default::default(),
+            admission: AdmissionHistory::default(),
             active_bits: snapshot.active_bits,
             published: Mutex::new(None),
             kernels: ItemKernels {
@@ -4095,6 +4174,49 @@ mod set_representation_tests {
                 assert_eq!(fresh.buffer().to_host()?, pack(stored, &expected)?);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn hash_admission_matches_sort_or_replays_entire_bag() -> Result<()> {
+        let pool = Pool::new(0, 0, 0)?;
+        let packing = Packing::with_columns(&[crate::Column::U64; 3])?;
+        let state = DeviceRadixRun::<[u64; 3], u32, ()>::new_set(pool.clone(), PARAMS, 192)?;
+        let mut arena = crate::CandidateArena::new(pool.clone());
+        // The two middle lanes below cancel the low-lane difference in the
+        // FNV fold. Identical bucket AND fingerprint must not erase either key.
+        let basis = 0xcbf29ce484222325u64;
+        let middle = basis.wrapping_mul(0x100000001b3) ^ (basis ^ 1).wrapping_mul(0x100000001b3);
+        let mut keys = vec![[0, 0, 0], [0, middle, 1], [1, 0, 0], [0, 0, 1], [u64::MAX; 3]];
+        let mut rng = 73u64;
+        let mut random = || {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; rng
+        };
+        keys.extend((0..512).map(|_| [random(), random(), random()]));
+        let mut batches = Vec::new();
+        for _ in 0..2 {
+            let mut words = keys.clone();
+            words.extend((0..12000).map(|_| keys[random() as usize % keys.len()]));
+            let lease = arena.reserve(packing.clone(), words.len())?;
+            unsafe {
+                lease.buffer().write_async(words.as_flattened())?;
+                batches.push(lease.finish(words.len(), vec![])?);
+            }
+        }
+        let order = Some((&[2usize, 0, 1][..], 256));
+        let portion = 8192;
+        let oracle = unsafe { state.unique_portions(&packing, &batches, order, portion, None)? };
+        assert_eq!(oracle.len(), keys.len());
+        let expected = oracle.buffer().to_host()?;
+        for slots in [2048, 8] {
+            let got = unsafe { state.unique_portions(&packing, &batches, order, portion, Some(slots))? };
+            assert_eq!(got.buffer().to_host()?, expected);
+        }
+        let rows = crate::concatenate_batches::<[u64; 3]>(pool, &packing, &batches)?;
+        assert!(state.set_ops().hash_unique(&rows, 8)?.is_none());
+        assert!(state.set_ops().hash_unique(&rows, 2048)?.is_some());
+        let empty = unsafe { state.unique_portions(&packing, &[], order, portion, Some(2))? };
+        assert!(empty.is_empty());
         Ok(())
     }
 

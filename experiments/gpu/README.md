@@ -733,8 +733,43 @@ canonical layout, appends it to every full layout, builds NEW from it and
 moves NEW to the delta; outputs read the canonical layout once. All programs on one thread share
 `gpu_datalog_runtime::thread_pool()` (device 0), so the runtime's thread-local
 caches never pin a finished program's pool.
-Candidate batches are released after admission. Admission sorts one portion at
-a time, reading contiguous input directly and permuting it if required.
+Admission normally sorts one portion at a time, reading contiguous input
+directly and permuting it if required. For wide words (>64 bits), a set
+remembers the previous nonempty bag's candidate and distinct counts **before**
+subtracting committed keys. Bags below 262,144 rows always sort. At 8× or
+greater previous duplication and at most 2,097,152 previous distinct rows,
+admission can hash the whole bag first. Its distinct capacity is the next
+power of two covering twice the previous distinct count, limited before
+rounding to one quarter of the current rows and at most 2,097,152. A cold bag
+or a ≥16× jump in candidates can try that maximum at ≥67,108,864 rows.
+Bags exceeding 32-bit row indices always sort; `GPU_DATALOG_HASH_ADMIT=0`
+disables hash admission.
+
+Each 64-bit table slot holds a fingerprint and a one-based index into the
+immutable bag; only **full packed-key equality** identifies a duplicate.
+The table has two slots per distinct output position. If either output
+capacity or the 128-probe budget is exhausted, no partial result survives:
+admission sorts the retained batches instead. On success only the distinct
+rows are permuted and sorted, then committed keys are subtracted as usual.
+Candidate batches are released after admission.
+
+The layout comparison on RTX 6000 Ada used three-lane keys and
+`next_power_of_two(2 * distinct)` slots. Median of three interleaved CUDA
+event samples after warmup, including clear, insert/count and extraction,
+excluding the subsequent sort (milliseconds):
+
+| Candidates / distinct | Order | Index + fingerprint | Inline key |
+|---|---|---:|---:|
+| 300M / 1.4M | clustered | 9.24 | 9.33 |
+| 300M / 1.4M | scattered | 31.95 | 26.93 |
+| 25M / 21M | clustered | 12.92 | 14.35 |
+| 25M / 21M | scattered | 13.43 | 14.28 |
+
+Inline won the scattered, high-duplication case, but used 32 rather than
+8 bytes per slot. The index layout needs neither a busy state nor a
+second key publication: readers can inspect the immutable representative
+immediately after the slot CAS.
+
 Under GPU-HeadCursor, eligible rules writing the same head share one buffer,
 a cursor and a sticky failure flag. Heads publishing together validate in
 one readback. A short head replays before any of those publications. For a
@@ -912,8 +947,8 @@ Set `GPU_DATALOG_PROFILE=1` for a wall-clock breakdown of the fixpoint, printed
 as `gpu_datalog_profile` records at its end: seconds, entries and rows per
 (stratum, phase, relation, step). Phases are `holes` (per rule version as
 `Label@delta#hole`), `admit`, `orders` and `publish`; steps
-are the admission and publication operations (`sort/portion-unique`,
-`subtract`, `merge`, ...). Every boundary synchronizes the stream, so a
+are the admission and publication operations (`hash/unique`, `hash/fallback`,
+`sort/portion-unique`, `subtract`, `merge`, ...). Every boundary synchronizes the stream, so a
 profiled run is slower than an unprofiled one and is not a timing sample.
 
 #### Relational heads (2026-10-31)

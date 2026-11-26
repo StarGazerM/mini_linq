@@ -127,6 +127,43 @@ pub(crate) struct SetOps<'a> {
     pub active_bits: u32,
 }
 impl SetOps<'_> {
+    /// The slot publishes an index into immutable input, not a partly written
+    /// key. Zero denotes an empty *index*, leaving the whole key domain legal.
+    /// None means the caller must sort the original bag, not the output prefix.
+    pub(crate) fn hash_unique<W: Word>(
+        &self, input: &Buffer<W>, slots: u32,
+    ) -> Result<Option<(Buffer<W>, usize)>> {
+        let rows = u32::try_from(input.len())?;
+        debug_assert!(slots >= 2 && slots.is_power_of_two());
+        let capacity = (slots / 2).min(rows);
+        crate::stats::trace_step(self.pool, "hash/unique", input.len(), size_of::<W>());
+        // SAFETY: winning claims write every counted output exactly once.
+        let output = unsafe { Buffer::uninitialized(self.pool.clone(), capacity as usize)? };
+        if rows == 0 {
+            return Ok(Some((output, 0)));
+        }
+        let table = Buffer::zeroed(self.pool.clone(), slots as usize)?;
+        let status = Buffer::<u32>::zeroed(self.pool.clone(), 2)?;
+        let threads = self.params.block_threads;
+        let initial = self.module.prepare_hash_insert::<W>(LaunchConfig1D::new(1, threads, 0))?;
+        let grid = cq_gpu_runtime::launch_grid_for_kernel(
+            initial.function(), (rows as usize).div_ceil(threads as usize), threads, 0,
+        )?;
+        self.module.hash_insert::<W>(
+            self.pool.stream(), &self.module.prepare_hash_insert::<W>(LaunchConfig1D::new(grid, threads, 0))?,
+            input.ptr(), rows, table.ptr(), slots - 1, output.ptr(), capacity, status.ptr(),
+        )?;
+        let mut result = [0u32; 2];
+        // SAFETY: both initialized status words and the stack target live through sync.
+        unsafe {
+            cuda_core::simt::memory::memcpy_dtoh_async(
+                result.as_mut_ptr(), status.cu_deviceptr(), size_of::<[u32; 2]>(), self.pool.stream().cu_stream(),
+            )?;
+        }
+        crate::record_readback();
+        self.pool.stream().synchronize()?;
+        Ok((result[1] == 0).then_some((output, result[0] as usize)))
+    }
     /// Formal rule DL-SortKnownUnique: certified injective full-key permutations
     /// skip unique compaction and count readback, but never skip sorting.
     pub(crate) fn sort<W: Word>(&self, input: &Buffer<W>, rows: usize, known_unique: bool) -> Result<SortedBatch<W>> {
@@ -806,10 +843,86 @@ pub(crate) unsafe fn corank<W: Word>(
     lo
 }
 
+// FNV fold on complete lanes, then avalanche before splitting bucket/fingerprint.
+#[inline(always)]
+fn row_hash<W: Word>(key: &W) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    let mut lane = 0;
+    while lane < W::BITS / 64 {
+        h = (h ^ key.lane(lane)).wrapping_mul(0x100000001b3);
+        lane += 1;
+    }
+    h = (h ^ (h >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    h = (h ^ (h >> 27)).wrapping_mul(0x94d049bb133111eb);
+    h ^ (h >> 31)
+}
+
 #[cuda_host::cuda_module]
 pub(crate) mod run_kernels {
     use crate::{runs::RunView, Word};
     use cuda_device::{kernel, launch_bounds, launch_contract, thread};
+
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(domain = 1, block = (256, 1, 1))]
+    pub fn hash_insert<W: Word>(
+        input: *const W, rows: u32, table: *mut u64, mask: u32,
+        output: *mut W, capacity: u32, status: *mut u32,
+    ) {
+        use cuda_device::{atomic::{AtomicOrdering::Relaxed, DeviceAtomicU32, DeviceAtomicU64}, warp};
+        let lane = warp::lane_id();
+        let stride = thread::gridDim_x() as usize * 256;
+        let mut start = thread::index_1d().get() as usize - lane as usize;
+        let failed = unsafe { DeviceAtomicU32::from_ptr(status.add(1)) };
+        while start < rows as usize {
+            // Bail out of a mispredicted admission as soon as another warp
+            // exhausts the table. All lanes must still agree on the ballot.
+            if warp::ballot_sync(u32::MAX, lane == 0 && failed.load(Relaxed) != 0) != 0 {
+                break;
+            }
+            let row = start + lane as usize;
+            let mut won = false;
+            let mut key = W::zero();
+            if row < rows as usize {
+                key = unsafe { *input.add(row) };
+                let hash = super::row_hash(&key);
+                let tag = hash & 0xffff_ffff_0000_0000;
+                let entry = tag | (row as u64 + 1);
+                let mut i = hash as u32;
+                let mut probes = 0;
+                loop {
+                    let slot = unsafe { DeviceAtomicU64::from_ptr(table.add((i & mask) as usize)) };
+                    let mut other = slot.load(Relaxed);
+                    if other == 0 {
+                        match slot.compare_exchange(0, entry, Relaxed, Relaxed) {
+                            Ok(_) => { won = true; break; }
+                            Err(observed) => other = observed,
+                        }
+                    }
+                    if other >> 32 == tag >> 32 {
+                        let representative = unsafe { &*input.add((other as u32 - 1) as usize) };
+                        if key.compare(representative).is_eq() { break; }
+                    }
+                    probes += 1;
+                    if probes == 128 { failed.store(1, Relaxed); break; }
+                    i = i.wrapping_add(1);
+                }
+            }
+            let winners = warp::ballot_sync(u32::MAX, won);
+            if winners != 0 {
+                let base = if lane == 0 {
+                    unsafe { DeviceAtomicU32::from_ptr(status) }.fetch_add(winners.count_ones(), Relaxed)
+                } else { 0 };
+                let base = warp::shuffle_u64_sync(u32::MAX, base as u64, 0) as u32;
+                if won {
+                    let pos = base + (winners & warp::lanemask_lt()).count_ones();
+                    if pos < capacity { unsafe { *output.add(pos as usize) = key; } }
+                    else { failed.store(1, Relaxed); }
+                }
+            }
+            start += stride;
+        }
+    }
 
     /// Each thread finds one merge-path diagonal, then merges a bounded tile.
     /// Tiles partition the output, so rows need neither atomics nor scratch.

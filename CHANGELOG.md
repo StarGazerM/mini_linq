@@ -13,6 +13,24 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
 
 ## Unreleased
 
+- GPU Datalog admission hashes duplicate-heavy wide candidate bags before
+  permutation and radix sort. A slot identifies an immutable representative
+  row, never a tuple by fingerprint alone. A failed attempt sorts the
+  original bag. This is a runtime decision; generated rules are unchanged.
+  - RTX 6000 Ada, ddisasm cvc5: fixpoint **0.547 and 0.551 s** (previous
+    unprofiled 1.449 s). Peak fixpoint pool allocation fell from 29.46 to
+    10.06 GB. All 11 complete output tuple sets matched the CPU reference.
+  - One profile: `StackDefUseDefUsed` hashed 769,206,308 candidates in four
+    admissions (29.0 ms), producing 3,092,594 keys **before** subtracting
+    committed keys. Its remaining ordinary sorts took 3.6 ms (previously
+    844.8 ms for all candidates). Head permutation fell from 54.8 to 0.6 ms.
+  - z3 fixpoint 0.997 s (single run); all 11 counts matched the reference.
+  - DOOP before → after (one fixpoint sample each): scala 2.860 → 2.852 s,
+    jython 2.633 → 2.621 s. Both builds matched the reference tuple and
+    count digests on both datasets and all 26 xalan output sets.
+  - Layout microbenchmark, commands and raw logs:
+    `/data/design-notes/ddisasm-port/hash-admit/`.
+
 - GPU Datalog validates grouped heads and replay-safe non-head holes at one
   publication cut. Each readback covers the active head cursors and private
   result headers; head-only retries do not download private headers. Each
