@@ -888,6 +888,39 @@ Default mode compares all 11 output tuple sets (not just cardinalities).
 comparison but still reports output counts. Set `GPU_DATALOG_PROFILE=1` on a
 separate GPU-only run for per-hole attribution; use unprofiled runs for timing.
 
+**EDB setup attribution (RTX 6000 Ada, z3).** `GPU_DATALOG_PROFILE=1`
+fences the stream at each boundary and charges wall time to the *previous*
+boundary. Previously, the next relation's host packing and upload were
+charged to the preceding `append`; the reported 4.38 s was not append time.
+These are separate profiled runs of the old and typed packers, using the
+same boundaries on all 28 EDBs (126,925,665 input rows):
+
+| Setup wall seconds, one profile each | Before | After |
+|---|---:|---:|
+| State initialization and host input expressions | 0.010 | 0.011 |
+| Host row packing | 3.165 | 0.678 |
+| Staged H2D upload (allocation, host copy and completed transfer) | 0.590 | 0.628 |
+| Canonical admission, including permutation and sort/unique | 0.063 | 0.063 |
+| Secondary orders: permutation and known-unique sort | 0.008 | 0.008 |
+| Full-layout publication and temporary-buffer teardown | 0.085 | 0.090 |
+| **Profiled setup total** | **3.921** | **1.479** |
+
+`ScalarTuple::pack_row` uses the checked storage types in declaration order.
+Their widths, sign biases and lane positions are compile-time constants,
+including the u32 representation of a symbol codec. It does not build an
+`i128` field array or check a dynamic schema for each row. Full-row
+sort/unique is unchanged (0.060 s in each profile); duplicate raw
+bindings still cannot reach a CQ hole. Packing the host word vector and
+transferring it through pinned staging are now the largest setup costs.
+CSV parsing and ddisasm's identity encoding are outside this phase.
+
+Unprofiled z3 setup was **3.858 → 1.572 s** in one before/after pair
+and **4.166 → 1.435 s** in one reverse-order pair (numbers shown old →
+new). All 11 counts matched the reference on every run. These are setup
+measurements, not an end-to-end speedup: the separate output phase ranged
+from 0.39 to 2.66 s across the four runs. Logs and the locked runner:
+`/data/design-notes/ddisasm-port/setup/`.
+
 ### DOOP points-to benchmark
 
 `doop-gpu` instantiates `doop_shared::doop_engine!` with the GPU pipeline above.

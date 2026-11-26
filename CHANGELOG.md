@@ -13,6 +13,19 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
 
 ## Unreleased
 
+- GPU Datalog packs EDB rows from their checked scalar tuple schema instead
+  of range-checking an `i128` array against runtime fields for every row.
+  Set admission and fixpoint execution are unchanged.
+  - RTX 6000 Ada, unprofiled z3 setup: **3.858 → 1.572 s** in one pair;
+    **4.166 → 1.435 s** in a reverse-order pair (both shown old → new).
+    Separate synchronized profiles put packing at **3.165 → 0.678 s** and
+    staged H2D at 0.590 → 0.628 s; the old `append` bucket included both.
+    See the [setup breakdown](experiments/gpu/README.md#ddisasm-dataflow-benchmark).
+  - z3 matched all 11 reference counts; cvc5 and DOOP xalan matched all
+    11 and 26 complete output sets respectively. DOOP scala matched both
+    reference digests; one pair: setup 0.254 → 0.088 s, fixpoint
+    2.847 → 2.907 s. Raw runs: `/data/design-notes/ddisasm-port/setup/`.
+
 - GPU Datalog admission hashes duplicate-heavy wide candidate bags before
   permutation and radix sort. A slot identifies an immutable representative
   row, never a tuple by fingerprint alone. A failed attempt sorts the

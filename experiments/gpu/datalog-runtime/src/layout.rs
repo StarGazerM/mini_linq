@@ -1,5 +1,5 @@
 //! Scalar schemas and packed field metadata for typed radix layouts.
-use crate::Column;
+use crate::{Column, Word};
 use cuda_core::DeviceCopy;
 
 /// A most-significant-first packed column. Signed values use sign-bit bias.
@@ -20,7 +20,7 @@ mod sealed {
 
 /// Native scalar domains accepted by a device layout.
 pub trait Scalar: sealed::Scalar + 'static {
-    type Logical;
+    type Logical: 'static;
     /// Preserve the scalar's storage bits in the runtime's signed numeric lane.
     fn encode(value: &Self::Logical) -> i64;
     // DECODE ?: Scalar inverse lacks a caller-level opaque-read/publication requirement.
@@ -121,22 +121,57 @@ impl Scalar for cq_load::Date {
 /// Each tuple supports up to sixteen columns; key and value schemas concatenate.
 pub trait ScalarTuple: sealed::Tuple + 'static {
     const COLUMNS: &'static [Column];
+    type Row<'a>;
+
+    /// Pack a borrowed logical row in declaration order (DL-DevicePacking).
+    /// The sealed scalars already encode into their declared native domains;
+    /// no per-row arity, width, or range check is needed.
+    fn pack_row<W: Word>(row: Self::Row<'_>) -> W;
 }
 impl sealed::Tuple for () {}
 impl ScalarTuple for () {
     const COLUMNS: &'static [Column] = &[];
+    type Row<'a> = ();
+
+    fn pack_row<W: Word>((): ()) -> W {
+        W::zero()
+    }
 }
+#[inline(always)]
+fn insert_scalar<S: Scalar, W: Word>(word: &mut W, shift: &mut u32, value: &S::Logical) {
+    let bits = S::COLUMN.bits();
+    *shift -= bits;
+    // For signed native values subtracting the minimum flips the sign bit
+    // within the field. Wrapping also preserves the full-width u64 domain.
+    let ordinal = (S::encode(value) as u64).wrapping_sub(S::MIN as u64);
+    word.insert(*shift, bits, ordinal);
+}
+
 macro_rules! tuples {
-    ($first:ident $(, $rest:ident)*) => {
+    ($first:ident:$head:ident $(, $rest:ident:$tail:ident)*) => {
         impl<$first: Scalar, $($rest: Scalar),*> sealed::Tuple for ($first, $($rest,)*) {}
         impl<$first: Scalar, $($rest: Scalar),*> ScalarTuple for ($first, $($rest,)*) {
             const COLUMNS: &'static [Column] = &[$first::COLUMN, $($rest::COLUMN),*];
+            type Row<'a> = (&'a $first::Logical, $(&'a $rest::Logical,)*);
+
+            #[inline]
+            fn pack_row<W: Word>(($head, $($tail,)*): Self::Row<'_>) -> W {
+                let mut shift = const {
+                    let bits = $first::COLUMN.bits() $(+ $rest::COLUMN.bits())*;
+                    assert!(bits <= W::BITS, "packing exceeds the selected word width");
+                    bits
+                };
+                let mut word = W::zero();
+                insert_scalar::<$first, W>(&mut word, &mut shift, $head);
+                $(insert_scalar::<$rest, W>(&mut word, &mut shift, $tail);)*
+                word
+            }
         }
-        tuples!($($rest),*);
+        tuples!($($rest:$tail),*);
     };
     () => {};
 }
-tuples!(A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P);
+tuples!(A:a, B:b, C:c, D:d, E:e, F:f, G:g, H:h, I:i, J:j, K:k, L:l, M:m, N:n, O:o, P:p);
 
 
 #[cfg(test)]
@@ -153,6 +188,24 @@ mod tests {
         assert_eq!(encode_scalar(&i64::MIN), i64::MIN);
         assert_eq!(encode_scalar(&true), 1);
         assert_eq!(encode_scalar(&false), 0);
+    }
+
+    #[test]
+    fn typed_edb_rows_match_checked_integer_packing() {
+        assert_eq!(<()>::pack_row::<u64>(()), 0);
+        type Wide = (bool, i16, u64, i64, u8);
+        let packing = Packing::with_columns(Wide::COLUMNS).unwrap();
+        for (flag, signed, unsigned, long, byte) in [
+            (true, i16::MIN, u64::MAX, i64::MIN, u8::MAX),
+            (false, i16::MAX, 0, i64::MAX, 0),
+            (true, -1, 0xcdef_fedc_0123_3210, -7, 0x61),
+        ] {
+            let values = [flag as i128, signed as i128, unsigned as i128, long as i128, byte as i128];
+            assert_eq!(
+                Wide::pack_row::<[u64; 3]>((&flag, &signed, &unsigned, &long, &byte)),
+                packing.pack::<[u64; 3]>(&values).unwrap()
+            );
+        }
     }
 
     #[test]

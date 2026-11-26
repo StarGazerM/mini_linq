@@ -887,16 +887,10 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             continue;
         };
         let expression = &value.expression;
-        let packing = local("packing", index);
-        let word = &device.relations[index].word;
-        let fields = relation.declaration.columns.iter().enumerate().map(|(column, declared)| {
-            let field = syn::Index::from(column);
-            let ty = &declared.ty;
-            match symbols.codec(declared.logical_type_id) {
-                Some(codec) => quote!(<#codec as ::gpu_datalog_runtime::SymbolCodec<#ty>>::code(row.#field) as i128),
-                None => quote!(*row.#field as i128),
-            }
-        });
+        let name = relation.declaration.name.to_string();
+        let record = &device.relations[index];
+        let word = &record.word;
+        let columns = record.input.columns.iter().map(|column| &column.storage);
         let upload = format_ident!("__cq_gpu_upload");
         let fresh = local("fresh", index);
         let admit = admission(program, context, index, &upload, &fresh);
@@ -912,13 +906,19 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
         let runner = program_runner();
         initialize.push(quote!(
             #runner(#[inline] || -> ::gpu_datalog_runtime::Result<()> {
+                __cq_gpu_edb_phase("edb/input", #name);
                 let host = &(#expression);
+                __cq_gpu_edb_phase("edb/pack", #name);
                 let words = ::cq_storage::rows::Rows::rows(host)
-                    .map(|row| #packing.pack::<#word>(&[#(#fields),*]))
-                    .collect::<::gpu_datalog_runtime::Result<::std::vec::Vec<_>>>()?;
+                    .map(<(#(#columns,)*) as ::gpu_datalog_runtime::ScalarTuple>::pack_row::<#word>)
+                    .collect::<::std::vec::Vec<_>>();
+                __cq_gpu_edb_phase("edb/upload", #name);
                 let #upload = ::gpu_datalog_runtime::Buffer::from_host_async(__cq_gpu_pool.clone(), &words)?;
+                __cq_gpu_edb_phase("edb/admit", #name);
                 #admit
+                __cq_gpu_edb_phase("edb/orders", #name);
                 #orders
+                __cq_gpu_edb_phase("edb/publish", #name);
                 #publish
                 Ok(())
             })?;
@@ -1061,6 +1061,12 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
         (|| -> ::gpu_datalog_runtime::Result<_> {
             let __cq_gpu_pool = ::gpu_datalog_runtime::thread_pool()?;
             ::gpu_datalog_runtime::phases::start();
+            let __cq_gpu_edb_phase = |phase: &'static str, relation: &str| {
+                if ::gpu_datalog_runtime::profiling() {
+                    ::gpu_datalog_runtime::profile_enter(&__cq_gpu_pool, 0, phase, relation);
+                }
+            };
+            __cq_gpu_edb_phase("setup", "");
             let __cq_gpu_trace_rounds = ::std::env::var_os("GPU_DATALOG_TRACE_ROUNDS").is_some();
             let __cq_gpu_trace_memory = ::std::env::var_os("GPU_DATALOG_TRACE_MEMORY").is_some();
             ::gpu_datalog_runtime::reset_work_counters();

@@ -666,7 +666,9 @@ fn symbols_cross_only_host_boundaries_and_keep_logical_types() {
         .unwrap()
         .to_token_stream()
         .to_string();
-    assert_eq!(source.matches(":: code").count(), 2);
+    let symbol = quote!(::gpu_datalog_runtime::Symbol<String, TextCodec>);
+    let encode = quote!(<(#symbol, #symbol,) as ::gpu_datalog_runtime::ScalarTuple>::pack_row);
+    assert_eq!(source.matches(&encode.to_string()).count(), 1);
     assert_eq!(source.matches(":: decode").count(), 2);
     assert!(source.contains("Symbol < String , TextCodec >"));
     assert!(source.contains("as :: gpu_datalog_runtime :: Scalar > :: COLUMN"));
