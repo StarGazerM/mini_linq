@@ -2472,11 +2472,34 @@ checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
 name = "polonius-mini"
 version = "0.1.0"
 dependencies = [
+ "cq-cost",
  "cq-datalog",
+ "cq-evidence",
+ "cq-load",
+ "cq-storage",
+ "cq-syntax",
+ "mini-linq",
+ "polonius-plans",
+ "polonius-shared",
+ "quote",
+ "serde_json",
+ "sha2",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "polonius-mini-par"
+version = "0.1.0"
+dependencies = [
+ "cq-datalog",
+ "cq-datalog-parallel",
+ "cq-datalog-parallel-runtime",
+ "cq-datalog-schedule",
  "cq-storage",
  "mini-linq",
  "polonius-plans",
  "polonius-shared",
+ "rayon",
 ]
 
 [[package]]

@@ -3,12 +3,13 @@
 //! tuples (the batched-crate format of `design-notes/polonius/data/batch.cpp`).
 //! Rows are deduplicated: every Datalog input is a set.
 //!
-//! The batched format is only loaded here, not given a body guard. The
-//! disconnected rule `origin_live_on_entry(o,p) :- cfg_node(p), universal_region(o)`
-//! crosses bodies in a flat batch, so evaluating a batched crate with this
-//! program is not the union of its per-body results.
+//! The disconnected rule `origin_live_on_entry(o,p) :- cfg_node(p), universal_region(o)`
+//! crosses bodies in a flat batch, so the program guards it with
+//! `point_body(p,b), origin_body(o,b)` ([`Bodies`]): read from the batched
+//! `point_body.u32le`/`origin_body.u32le`, or synthesized as one body for a
+//! single-body directory.
 
-use crate::Facts;
+use crate::{Bodies, Facts, normalize};
 use std::path::Path;
 
 impl Facts {
@@ -21,6 +22,28 @@ impl Facts {
         } else {
             Err(format!("{}: neither cfg_edge.facts nor cfg_edge.u32le", directory.display()))
         }
+    }
+}
+
+impl Bodies {
+    /// The batched `(id, body)` maps, or for a single body every `cfg_edge`
+    /// point and every `universal_region` origin in body 0 (the only ids the
+    /// guarded L10 reads).
+    pub fn load(directory: &Path, facts: &Facts) -> Result<Self, String> {
+        let mut bodies = if directory.join("point_body.u32le").exists() {
+            let pairs = |file: &str| -> Result<Vec<(u32, u32)>, String> {
+                Ok(read_u32le(&directory.join(file), 2)?.chunks_exact(2).map(|pair| (pair[0], pair[1])).collect())
+            };
+            Self { point_body: pairs("point_body.u32le")?, origin_body: pairs("origin_body.u32le")? }
+        } else {
+            Self {
+                point_body: facts.cfg_edge.iter().flat_map(|&(p, q)| [(p, 0), (q, 0)]).collect(),
+                origin_body: facts.universal_region.iter().map(|&(o,)| (o, 0)).collect(),
+            }
+        };
+        normalize(&mut bodies.point_body);
+        normalize(&mut bodies.origin_body);
+        Ok(bodies)
     }
 }
 

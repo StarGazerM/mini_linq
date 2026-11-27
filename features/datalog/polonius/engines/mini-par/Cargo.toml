@@ -1,0 +1,21 @@
+[package]
+name = "polonius-mini-par"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85.1"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+phase-timing = ["cq-datalog/phase-timing", "cq-datalog-parallel/phase-timing"]
+
+[dependencies]
+polonius-shared = { path = "../../shared" }
+polonius-plans = { path = "../../plans" }
+cq-datalog = { path = "../../../facade/cq-datalog" }
+cq-datalog-schedule = { path = "../../../passes/schedule" }
+cq-datalog-parallel = { path = "../../../../datalog-parallel" }
+cq-datalog-parallel-runtime = { path = "../../../../datalog-parallel/runtime" }
+mini-linq = { path = "../../../../../facade/mini-linq" }
+cq-storage = { path = "../../../../../runtime/cq-storage" }
+rayon = "1"

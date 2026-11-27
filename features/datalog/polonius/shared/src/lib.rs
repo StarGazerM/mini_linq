@@ -140,6 +140,13 @@ pub fn check_digests(actual: &[RelationDigest], expected: &[RelationDigest]) -> 
     if errors.is_empty() { Ok(expected.len()) } else { Err(errors.join("\n")) }
 }
 
+/// The body guard's `(id, body)` maps (see [`loader`]).
+#[derive(Clone, Default)]
+pub struct Bodies {
+    pub point_body: Vec<(u32, u32)>,
+    pub origin_body: Vec<(u32, u32)>,
+}
+
 macro_rules! relations {
     (
         inputs { $($input:ident : $input_row:ty = $file:literal),+ $(,)? }

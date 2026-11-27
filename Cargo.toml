@@ -69,6 +69,7 @@ members = [
     "features/datalog/doop/srd-engines/mini-par",
     "features/datalog/polonius/shared",
     "features/datalog/polonius/engines/mini",
+    "features/datalog/polonius/engines/mini-par",
     "features/datalog/polonius/plans",
     "features/datalog/facade/configuration",
     "features/datalog/facade/cq-datalog",

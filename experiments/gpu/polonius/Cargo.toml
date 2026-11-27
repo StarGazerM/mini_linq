@@ -9,6 +9,7 @@ polonius-shared = { path = "../../../features/datalog/polonius/shared" }
 polonius-mini = { path = "../../../features/datalog/polonius/engines/mini" }
 cq-datalog = { path = "../../../features/datalog/facade/cq-datalog" }
 cq-datalog-canonical = { path = "../../../features/datalog/passes/canonical" }
+cq-datalog-schedule = { path = "../../../features/datalog/passes/schedule" }
 mini-linq = { path = "../../../facade/mini-linq" }
 cq-storage = { path = "../../../runtime/cq-storage" }
 cq-gpu-datalog = { path = "../datalog/facade" }

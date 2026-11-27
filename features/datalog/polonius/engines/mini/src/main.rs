@@ -1,43 +1,43 @@
-//! `polonius-mini DATA [--driver written|delta-first] [--digests REFERENCE.tsv] [--write-digests OUT.tsv]`
+//! `polonius-mini DATA [--variant guarded|ordered|linear] [--driver written|delta-first|planned-<dataset>]
+//!  [--digests REFERENCE.tsv] [--write-digests OUT.tsv]`
 //!
-//! Evaluates the corrected Naive program on one body directory and checks
-//! every IDB relation against a reference digest file.
-use polonius_shared::{Facts, check_digests, read_digests, write_digests};
+//! Evaluates one program variant on a body directory (`<rel>.facts`) or a
+//! batched DB (`<rel>.u32le`) and checks every IDB relation against a
+//! reference digest file.
+use polonius_shared::{Bodies, Facts, check_digests, read_digests, write_digests};
 use std::{path::PathBuf, time::Instant};
+
+const USAGE: &str = "usage: polonius-mini DATA [--variant guarded|ordered|linear] [--driver written|delta-first|planned-<dataset>] [--digests REFERENCE.tsv] [--write-digests OUT.tsv]";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
-    let directory = PathBuf::from(
-        args.next().ok_or(
-            "usage: polonius-mini DATA [--driver written|delta-first] [--digests REFERENCE.tsv] [--write-digests OUT.tsv]",
-        )?,
-    );
+    let directory = PathBuf::from(args.next().ok_or(USAGE)?);
     let mut reference = None;
     let mut output = None;
-    let mut delta_first = false;
+    let mut variant = String::from("guarded");
+    let mut driver = String::from("delta-first");
     while let Some(arg) = args.next() {
-        if arg == "--digests" {
-            reference = Some(PathBuf::from(args.next().ok_or("missing --digests path")?));
-        } else if arg == "--write-digests" {
-            output = Some(PathBuf::from(args.next().ok_or("missing --write-digests path")?));
-        } else if arg == "--driver" {
-            delta_first = match args.next().ok_or("missing --driver value")?.to_str() {
-                Some("written") => false,
-                Some("delta-first") => true,
-                other => return Err(format!("unknown driver {other:?}").into()),
-            };
-        } else {
-            return Err(format!("unknown argument {arg:?}").into());
+        let mut value = || args.next().ok_or_else(|| format!("missing value for {arg:?}"));
+        match arg.to_str() {
+            Some("--digests") => reference = Some(PathBuf::from(value()?)),
+            Some("--write-digests") => output = Some(PathBuf::from(value()?)),
+            Some("--variant") => variant = value()?.to_string_lossy().into_owned(),
+            Some("--driver") => driver = value()?.to_string_lossy().into_owned(),
+            _ => return Err(format!("unknown argument {arg:?}\n{USAGE}").into()),
         }
     }
+    let run = polonius_mini::select(&variant, &driver)
+        .ok_or_else(|| format!("unknown variant/driver {variant}/{driver}; known: {:?}", polonius_mini::RUNS))?;
     let start = Instant::now();
     let facts = Facts::load(&directory)?;
+    let bodies = Bodies::load(&directory, &facts)?;
     println!("dataset\t{}", directory.display());
     println!("load_seconds\t{:.6}", start.elapsed().as_secs_f64());
     println!("edb_rows\t{}", facts.rows());
-    println!("driver\t{}", if delta_first { "delta-first" } else { "written" });
+    println!("variant\t{variant}");
+    println!("driver\t{driver}");
     let start = Instant::now();
-    let mut results = if delta_first { polonius_mini::run_delta_first(facts) } else { polonius_mini::run(facts) };
+    let mut results = run(facts, bodies);
     let elapsed = start.elapsed();
     println!("mini_evaluation_seconds\t{:.6}", elapsed.as_secs_f64());
     println!("vm_hwm_kib\t{}", vm_hwm_kib());

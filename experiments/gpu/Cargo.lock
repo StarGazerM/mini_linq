@@ -334,6 +334,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cq-datalog-schedule"
+version = "0.0.0"
+dependencies = [
+ "cq-lang-datalog-round",
+ "cq-lang-datalog-storage",
+ "cq-stage",
+ "proc-macro2",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "cq-datalog-storage"
 version = "0.0.0"
 dependencies = [
@@ -1918,6 +1929,7 @@ version = "0.1.0"
 dependencies = [
  "cq-datalog",
  "cq-datalog-canonical",
+ "cq-datalog-schedule",
  "cq-gpu-datalog",
  "cq-gpu-runtime",
  "cq-gpu-sequence",
