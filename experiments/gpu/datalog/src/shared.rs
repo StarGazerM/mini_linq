@@ -64,6 +64,7 @@ fn body(program: &Program, component: usize, rule: &RuleHole, symbols: &Symbols)
             match rule.scan.as_ref()?.source {
                 InputSource::Delta(r) => (ctx.relations[r].delta_host.as_ref()?, r, true, &device.relations[r].word),
                 InputSource::Layout(l) => (&ctx.layouts[l].host, ctx.layouts[l].relation, false, &device.layouts[l].word),
+                InputSource::DeltaLayout(l) => (&ctx.delta_layouts[l].host, ctx.delta_layouts[l].relation, true, &device.delta_layouts[l].word),
             }
         } else if let Some(l) = ctx.delta_layouts.iter().position(|l| l.name == atom.relation) {
             (&ctx.delta_layouts[l].host,ctx.delta_layouts[l].relation,true,&device.delta_layouts[l].word)

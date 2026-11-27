@@ -131,6 +131,14 @@ pub(crate) fn check(program: &Program, analysis: &Analysis) -> syn::Result<()> {
                             atom,
                             "read relation or column permutation differs from its layout",
                         )?;
+                        if position == 0 && variant.factor {
+                            ensure(
+                                is_delta && layout.key == 0
+                                    && Some(&read.columns) == crate::incremental::factored_root(variant).as_ref(),
+                                atom,
+                                "a factored delta root reads its unkeyed J ++ P delta layout",
+                            )?;
+                        }
                         for &column in &layout.columns[..layout.key] {
                             let arg = &atom.args[column];
                             let available = match rust::variable(arg) {

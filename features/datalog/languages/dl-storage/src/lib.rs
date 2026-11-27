@@ -356,6 +356,24 @@ record!(Policy {
 });
 
 pub use incremental::Analysis;
+/// An occurrence's physical columns and key length, and whether it is a
+/// DL-FactorRoot read: a factored delta root scans an unkeyed delta layout in
+/// its J ++ P order, so each J group is contiguous.
+pub fn read_columns(
+    variant: &incremental::Variant,
+    position: usize,
+    atom: &cq_syntax::Atom,
+    bound: &BTreeSet<String>,
+) -> (Vec<usize>, usize, bool) {
+    if position == 0
+        && variant.factor
+        && let Some(columns) = incremental::factored_root(variant)
+    {
+        return (columns, 0, true);
+    }
+    let (columns, key) = key_columns(atom, bound);
+    (columns, key, false)
+}
 /// Choose the default written-order occurrence bindings and default `hash_set`
 /// Fx negation key sets; contracts do not call this.
 pub fn read_plan(
@@ -388,8 +406,8 @@ pub fn read_plan(
                     } else {
                         &atom.relation
                     };
-                    let (columns, key) = key_columns(atom, &bound);
-                    let (kind, index) = if is_delta && position == 0 && key == 0 {
+                    let (columns, key, factored) = read_columns(variant, position, atom, &bound);
+                    let (kind, index) = if is_delta && position == 0 && key == 0 && !factored {
                         (
                             syn::parse_quote!(direct),
                             analysis.positions[&symbol_name(relation)],

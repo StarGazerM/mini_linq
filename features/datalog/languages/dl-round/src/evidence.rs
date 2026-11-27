@@ -29,6 +29,12 @@ pub fn for_hole(
                     })?;
                     (layout.relation, EvidenceView::Full)
                 }
+                InputSource::DeltaLayout(index) => {
+                    let layout = context.delta_layouts.get(index).ok_or_else(|| {
+                        syn::Error::new_spanned(declaration, "evidence scan references a missing delta layout")
+                    })?;
+                    (layout.relation, EvidenceView::Delta)
+                }
             });
         }
         if origin.is_none() {

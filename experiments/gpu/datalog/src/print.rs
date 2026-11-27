@@ -601,6 +601,10 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                     let layout = &context.layouts[layout];
                     format!("{}{:?}", relation_name(layout.relation), layout.columns)
                 }
+                InputSource::DeltaLayout(layout) => {
+                    let layout = &context.delta_layouts[layout];
+                    format!("delta {}{:?}", relation_name(layout.relation), layout.columns)
+                }
             });
             let label = version_label(program, rule.variant, rule.head);
             let observer = hooks.observe.get(&label);
@@ -626,6 +630,7 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                 let ty = match scan.source {
                     InputSource::Delta(relation) => &context.relations[relation].providers.delta.ty,
                     InputSource::Layout(layout) => &context.layouts[layout].provider.ty,
+                    InputSource::DeltaLayout(layout) => &context.delta_layouts[layout].provider.ty,
                 };
                 scans.insert(rule.hole, (&scan.binding, ty));
             }
@@ -1230,6 +1235,7 @@ fn phase(
                         .as_ref()
                         .expect("checked delta"),
                     InputSource::Layout(i) => &context.layouts[i].host,
+                    InputSource::DeltaLayout(i) => &context.delta_layouts[i].host,
                 };
                 quote!(let #binding = &#source;)
             });

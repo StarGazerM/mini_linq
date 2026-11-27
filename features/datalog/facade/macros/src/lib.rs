@@ -8,6 +8,7 @@ mod kw {
     syn::custom_keyword!(pipeline);
     syn::custom_keyword!(arguments);
     syn::custom_keyword!(hoist_invariants);
+    syn::custom_keyword!(factor_roots);
     syn::custom_keyword!(driver);
     syn::custom_keyword!(plan);
     syn::custom_keyword!(context);
@@ -94,6 +95,8 @@ fn invariant_arguments(input: ParseStream<'_>) -> syn::Result<bool> {
 
 struct IncrementalArguments {
     hoist: bool,
+    /// DL-FactorRoot: record every key-factored delta root (`factor_roots;`).
+    factor: bool,
     driver: cq_datalog_incremental::DriverPolicy,
     plans: Vec<cq_datalog_incremental::RulePlan>,
 }
@@ -101,6 +104,7 @@ struct IncrementalArguments {
 
 fn incremental_arguments(input: ParseStream<'_>) -> syn::Result<IncrementalArguments> {
     let mut hoist = false;
+    let mut factor = false;
     let mut driver = None;
     let mut plans = Vec::new();
     while !input.is_empty() {
@@ -110,6 +114,12 @@ fn incremental_arguments(input: ParseStream<'_>) -> syn::Result<IncrementalArgum
                 return Err(input.error("duplicate hoist_invariants"));
             }
             hoist = true;
+        } else if input.peek(kw::factor_roots) {
+            input.parse::<kw::factor_roots>()?;
+            if factor {
+                return Err(input.error("duplicate factor_roots"));
+            }
+            factor = true;
         } else if input.peek(kw::driver) {
             input.parse::<kw::driver>()?;
             let argument;
@@ -138,13 +148,14 @@ fn incremental_arguments(input: ParseStream<'_>) -> syn::Result<IncrementalArgum
             plans.push(argument.parse::<cq_datalog_incremental::RulePlan>()?);
         } else {
             return Err(
-                input.error("expected hoist_invariants;, driver(delta_first); or plan(..);")
+                input.error("expected hoist_invariants;, factor_roots;, driver(delta_first); or plan(..);")
             );
         }
         input.parse::<Token![;]>()?;
     }
     Ok(IncrementalArguments {
         hoist,
+        factor,
         driver: driver.unwrap_or_default(),
         plans,
     })
@@ -185,20 +196,24 @@ pub fn incremental(input: TokenStream) -> TokenStream {
             use syn::parse::Parser;
             let arguments = incremental_arguments.parse2(args)?;
             let hoist = arguments.hoist || cfg!(feature = "hoist-invariants");
-            if hoist && source.source.invariants.is_empty() {
+            let mut program = if hoist && source.source.invariants.is_empty() {
                 let source = cq_datalog_stratify::invariants::compile(source)?;
                 cq_datalog_incremental::compile_with_advice(
                     &source,
                     arguments.driver,
                     &arguments.plans,
-                )
+                )?
             } else {
                 cq_datalog_incremental::compile_with_advice(
                     source,
                     arguments.driver,
                     &arguments.plans,
-                )
+                )?
+            };
+            if arguments.factor {
+                cq_lang_datalog_incremental::factor_roots(&mut program);
             }
+            Ok(program)
         },
     )
     .into()

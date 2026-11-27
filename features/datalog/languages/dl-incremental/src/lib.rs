@@ -60,6 +60,7 @@ pub mod kw {
     syn::custom_keyword!(admit);
     syn::custom_keyword!(at);
     syn::custom_keyword!(level);
+    syn::custom_keyword!(factor);
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
@@ -84,7 +85,63 @@ pub struct Variant {
     pub smallest: Vec<Vec<usize>>,
     /// Authored admission placement advice for this version (FK-Known in Fork).
     pub known: Option<Known>,
+    /// Formal rule DL-FactorRoot: the delta root is read grouped by its key
+    /// columns (`factored_root`); recorded only where that split exists.
+    pub factor: bool,
     pub query: Query,
+}
+
+/// Formal rule DL-FactorRoot: a delta variant whose first read is its changing
+/// occurrence splits that read's columns into J, whose arguments anything else
+/// in the query constrains or reads, then P, distinct bare variables read only
+/// as whole head arguments. Every row of a J group reaches the same suffix, so
+/// the suffix may run once per group and the head take each row's P. Returns
+/// the columns J ++ P (each in column order), or `None` unless both are nonempty.
+pub fn factored_root(variant: &Variant) -> Option<Vec<usize>> {
+    let delta = variant.delta?;
+    if variant.order.first() != Some(&delta) || variant.query.group.is_some() {
+        return None;
+    }
+    let Some(BodyItem::Positive { atom }) = variant.query.body.first() else {
+        return None;
+    };
+    fn count(tokens: TokenStream, counts: &mut BTreeMap<String, usize>) {
+        for token in tokens {
+            match token {
+                proc_macro2::TokenTree::Ident(id) => *counts.entry(symbol_name(&id)).or_default() += 1,
+                proc_macro2::TokenTree::Group(group) => count(group.stream(), counts),
+                _ => {}
+            }
+        }
+    }
+    let mut counts = BTreeMap::new();
+    count(variant.query.to_token_stream(), &mut counts);
+    let mut head = BTreeMap::<String, usize>::new();
+    for argument in variant.query.head.args.iter() {
+        if let Some(id) = cq_syntax::rust::variable(argument) {
+            *head.entry(symbol_name(id)).or_default() += 1;
+        }
+    }
+    let (mut keys, mut payload) = (Vec::new(), Vec::new());
+    for (column, argument) in atom.args.iter().enumerate() {
+        let head_only = cq_syntax::rust::variable(argument).is_some_and(|id| {
+            let name = symbol_name(id);
+            let reads = head.get(&name).copied().unwrap_or(0);
+            reads > 0 && counts.get(&name) == Some(&(reads + 1))
+        });
+        if head_only { payload.push(column) } else { keys.push(column) }
+    }
+    (!keys.is_empty() && !payload.is_empty()).then(|| {
+        keys.extend(payload);
+        keys
+    })
+}
+
+/// Record DL-FactorRoot on every delta variant that admits it.
+pub fn factor_roots(program: &mut Program) {
+    for variant in &mut program.variants {
+        variant.factor = factored_root(variant).is_some();
+    }
 }
 
 /// Authored ADM-InPlan advice: `known(admit)` pins admission-time discharge of
@@ -261,6 +318,10 @@ impl Parse for Program {
             } else {
                 None
             };
+            let factor = body.peek(kw::factor);
+            if factor {
+                body.parse::<kw::factor>()?;
+            }
             let query;
             syn::braced!(query in body);
             variants.push(Variant {
@@ -271,6 +332,7 @@ impl Parse for Program {
                 steps,
                 smallest,
                 known,
+                factor,
                 query: query.parse()?,
             });
             if !query.is_empty() {
@@ -314,7 +376,8 @@ impl ToTokens for Program {
                 quote!(smallest(#(#site),*))
             });
             let known = v.known.map(|known| quote!(known(#known)));
-            quote!(variant #rule #kind order [#(#order),*] #authored #steps #(#smallest)* #known { #query })
+            let factor = v.factor.then(|| quote!(factor));
+            quote!(variant #rule #kind order [#(#order),*] #authored #steps #(#smallest)* #known #factor { #query })
         });
         let deltas = deltas.iter().map(|d| {
             let Delta { relation, name } = d;
@@ -405,6 +468,11 @@ fn check_variants(program: &Program, analysis: &Analysis) -> syn::Result<()> {
                 "known(at(level k)) names no positive read of the rule",
             )?;
         }
+        ensure(
+            !v.factor || factored_root(v).is_some(),
+            &v.query,
+            "factor names a variant without a key-factored delta root",
+        )?;
         ensure(
             v.query.body.len() == order.len(),
             &v.query,
