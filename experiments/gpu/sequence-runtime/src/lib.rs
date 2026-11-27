@@ -1537,11 +1537,8 @@ fn key_bits(domain: usize) -> u32 {
         usize::BITS - (domain - 1).leading_zeros()
     }
 }
-/// Released scratch buffers, reused by exact length in release order. At most
-/// [`TEMPORARY_BUFFERS`] are retained: a long fixpoint whose row counts change
-/// every round would otherwise keep one buffer per distinct length until the
-/// query scope ends (suspected cause of the full ddisasm run's 32 GB of
-/// unattributed pool growth; not yet verified by a rerun).
+/// Reuse released scratch buffers of matching length. Evicting the oldest
+/// release bounds the number of idle buffers when row counts change each round.
 struct TemporaryCache<T: DeviceCopy> {
     buffers: Vec<DeviceBuffer<T>>,
     pool: Arc<Pool>,
