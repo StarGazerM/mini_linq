@@ -128,6 +128,36 @@ mod union_project_kernels {
     use super::*;
     use cuda_device::{kernel, launch_bounds, launch_contract};
 
+    /// A bound, not a selectivity estimate. Any run-local equal-prefix
+    /// interval of length > 2*pitch contains two consecutive sample anchors.
+    /// Measure such intervals exactly; shorter intervals need no lookup.
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(domain=1,block=(256,1,1))]
+    pub fn up_fanout_bound<W: Copy + Word>(v: RadixLayoutView<W, u64>, pitch: usize, peak: *mut u32) {
+        unsafe {
+            let (id, stride) = up_thread();
+            let mut bound = 0;
+            let mut r = 0;
+            while r < v.keys.run_count {
+                let desc = run(v.keys, r);
+                let n = desc.keys_len as usize;
+                let mut i = id * pitch;
+                while i + pitch < n {
+                    let f = decode_key(v, r, i as u64, 0);
+                    if f == decode_key(v, r, (i + pitch) as u64, 0) {
+                        let (low, high, _) = encode_prefix(v, [f].as_ptr(), 1);
+                        let (a, b) = interval(desc, low, high);
+                        bound = bound.max((b - a) as u32);
+                    }
+                    i += stride * pitch;
+                }
+                r += 1;
+            }
+            up_warp_max(bound, peak);
+        }
+    }
+
     /// Bound the dense lookup directory by the actual first-column code range.
     #[kernel]
     #[launch_bounds(256)]
@@ -356,8 +386,11 @@ mod union_project_kernels {
         p: Projection,
         edge: *mut u64,
         maxima: *mut u32,
+        pilot: *const u64,
+        threshold: u64,
     ) {
         unsafe {
+            if !pilot.is_null() && *pilot < threshold { return; }
             let (id, stride) = up_thread();
             let (mut first, mut mg, mut mf) = (0usize, 0u32, 0u32);
             let mut r = 0;
@@ -415,6 +448,7 @@ mod union_project_kernels {
         v: RadixLayoutView<W, u64>,
         sources: *const u32,
         n: usize,
+        actual: *const u32,
         map: *mut u32,
         spans: *mut u64,
         offset: *mut u64,
@@ -422,6 +456,7 @@ mod union_project_kernels {
         maxword: *mut u32,
     ) {
         unsafe {
+            let n = if actual.is_null() { n } else { (*actual as usize).min(n) };
             let (mut i, stride) = up_thread();
             let mut peak = 0;
             while i < n {
@@ -661,8 +696,16 @@ mod union_project_kernels {
         groups: usize,
         words: usize,
         bits: *mut u32,
+        shape: *const u32,
     ) {
         unsafe {
+            // Speculative whole matrix: both consumers reject the same shape
+            // before touching the matrix or cursor. Ordinary stripes use null.
+            let (groups, words) = if shape.is_null() { (groups, words) } else {
+                let (g, w) = (*shape as usize, *shape.add(1) as usize);
+                if g * w > groups * words { return; }
+                (g, w)
+            };
             let (id, stride) = up_thread();
             let mut i = id / 32;
             while i < n {
@@ -890,8 +933,14 @@ mod union_project_kernels {
         count: *mut u64,
         out: *mut u64,
         capacity: u64,
+        shape: *const u32,
     ) {
         unsafe {
+            let (n, words) = if shape.is_null() { (n, words) } else {
+                let (g, w) = (*shape as usize, *shape.add(1) as usize);
+                if g * w > n { return; }
+                (g * w, w)
+            };
             let (id, stride) = up_thread();
             let lane = warp::lane_id();
             let mut w = id - lane as usize;
@@ -934,10 +983,27 @@ mod union_project_kernels {
 thread_local! {
     static MODULE: std::cell::RefCell<Option<(std::sync::Arc<cuda_core::CudaContext>, union_project_kernels::LoadedModule)>> =
         const { std::cell::RefCell::new(None) };
+    static FANOUT: std::cell::RefCell<[(u64, u32, u64); 32]> =
+        const { std::cell::RefCell::new([(0, 0, 0); 32]) };
+}
+
+pub enum Outcome { Fallback, Detached(CandidateBatch), Private }
+
+// A u64 cursor may occupy the first two words of a private (8-word)
+// EpochCut header only when a proven bound makes its high word zero.
+// The failure word at +2 also belongs exclusively to this writer. A
+// shared Sequence head is NEVER a private slot, even with one writer.
+fn private_cursor(arena: &CandidateArena, bound: u64) -> crate::Result<Option<*mut u64>> {
+    let Some(dst) = arena.private_result().filter(|_| bound <= u32::MAX as u64) else { return Ok(None) };
+    if !(dst as usize).is_multiple_of(8) { return Err("unaligned private UnionProject cursor".into()); }
+    unsafe {
+        cuda_core::simt::memory::memset_d8_async(dst as u64, 0, 4*size_of::<u32>(), arena.pool().stream().cu_stream())?;
+    }
+    Ok(Some(dst.cast()))
 }
 
 /// Execute a checked UnionProject over two binary key-only layouts. Returns
-/// None before publication if the dense-ID scratch would exceed its budget;
+/// Fallback before publication if the dense-ID scratch would exceed its budget;
 /// the ordinary generated enumeration remains valid on the same snapshots.
 /// Both layouts carry full rows, with the RHS witness in physical column zero.
 #[allow(clippy::too_many_arguments)]
@@ -947,7 +1013,7 @@ pub fn execute<KD: ScalarTuple, WD: Word + 'static, KR: ScalarTuple, WR: Word + 
     rhs: &RadixLayout<KR, (), WR, u64, ()>,
     witness_second: bool,
     group_first: bool,
-) -> crate::Result<Option<CandidateBatch>> {
+) -> crate::Result<Outcome> {
     use cuda_core::LaunchConfig1D;
     let pool = arena.pool().clone();
     let stream = pool.stream();
@@ -957,7 +1023,7 @@ pub fn execute<KD: ScalarTuple, WD: Word + 'static, KR: ScalarTuple, WR: Word + 
         return Err("UnionProject requires two binary layouts".into());
     };
     let (witness, group) = if witness_second { (d1, d0) } else { (d0, d1) };
-    if [witness, group, member].iter().any(|col| col.bits() > 32) { return Ok(None); }
+    if [witness, group, member].iter().any(|col| col.bits() > 32) { return Ok(Outcome::Fallback); }
     if witness != via {
         return Err("UnionProject coordinate ABI differs from its plan".into());
     }
@@ -972,19 +1038,35 @@ pub fn execute<KD: ScalarTuple, WD: Word + 'static, KR: ScalarTuple, WR: Word + 
     };
     let owners = || vec![delta.owner(), rhs.owner()];
     let n = delta.len();
-    if n > u32::MAX as usize || rhs.len() > u32::MAX as usize { return Ok(None); }
+    if n > u32::MAX as usize || rhs.len() > u32::MAX as usize { return Ok(Outcome::Fallback); }
     let crossover = 2_000_000 + 4 * n as u64;
     let append_raw = arena.has_head_target();
+    let host2 = crate::device_counts();
+    let id = rhs.snapshot_id();
+    let fanout_slot = id as usize % 32;
+    let shift = if host2 { rhs.packing().widths().nth(1).unwrap() } else { 0 };
+    let fields = (rhs.packing().bits() << 6) | shift;
+    let known = if host2 { FANOUT.with(|cache| {
+        let (seen, packing, bound) = cache.borrow()[fanout_slot];
+        (seen == id && packing == fields && bound != 0).then_some(bound)
+    }) } else { None };
+    let mut raw_bound = n as u64 * known.unwrap_or(rhs.len() as u64);
+    if host2 {
+        let group_bits = delta.packing().widths().nth(usize::from(!witness_second)).unwrap();
+        let per_rhs = ((1u64 << shift) * rhs.run_count() as u64).min(rhs.len() as u64);
+        let per_delta = ((1u64 << group_bits) * delta.run_count() as u64).min(n as u64);
+        raw_bound = raw_bound.min(n as u64 * per_rhs).min(rhs.len() as u64 * per_delta);
+    }
     // A set of binary rows contributes at most one pair per input pair.
     // If even that bound cannot select union, leave the native append kernel
     // on its asynchronous cursor without a pilot or per-hole count readback.
-    if append_raw && n as u64 * (rhs.len() as u64) < crossover {
-        return Ok(None);
+    if append_raw && raw_bound < crossover {
+        return Ok(Outcome::Fallback);
     }
     let empty = |arena: &mut CandidateArena| -> crate::Result<_> {
         let lease = arena.reserve(pack.clone(), 0)?;
         arena.record_count(0);
-        unsafe { lease.finish(0, owners()).map(Some) }
+        unsafe { lease.finish(0, owners()).map(Outcome::Detached) }
     };
     if n == 0 || rhs.len() == 0 {
         return empty(arena);
@@ -1020,27 +1102,65 @@ pub fn execute<KD: ScalarTuple, WD: Word + 'static, KR: ScalarTuple, WR: Word + 
         // sources. Systematic sampling also skips construction of that index
         // on misses. The complete emitter always validates its count.
         let sample=n.min(1024);
-        let estimate=if n<256 {0} else {
-            let count=Buffer::<u64>::zeroed(pool.clone(),1)?;
+        let need_directory = witness_second && n >= 65536 && rhs.len() <= n;
+        let mut directory_extent = None;
+        let mut staged_edges = None;
+        let skip_pilot = host2 && (raw_bound < crossover || (!append_raw && n <= sample));
+        let estimate=if n<256 || skip_pilot {0} else {
+            let count=Buffer::<u64>::zeroed(pool.clone(),if host2 {4} else {1})?;
             m.up_direct(stream,&m.prepare_up_direct::<WD,WR>(cfg(sample))?,dv,rv,p,n,sample,count.ptr(),std::ptr::null_mut(),0,std::ptr::null(),0,0)?;
-            (u128::from(read64(&count)?)*n as u128/sample as u128) as u64
+            let sum = if host2 {
+                let pitch = rhs.len().div_ceil(2048);
+                if known.is_none() {
+                    m.up_fanout_bound(stream, &m.prepare_up_fanout_bound::<WR>(cfg(rhs.len().div_ceil(pitch)))?,
+                        rv, pitch, unsafe { count.ptr().add(1).cast() })?;
+                }
+                if need_directory && !append_raw {
+                    m.up_limits(stream, &m.prepare_up_limits::<WR>(cfg(1))?, rv, unsafe { count.ptr().add(2) })?;
+                }
+                // Materialize at most 8 MiB speculatively; a failed pilot
+                // leaves edges unwritten and no consumer ever reads them.
+                let edge = if n <= 1 << 20 {
+                    let edge = u64s(n)?;
+                    let threshold = (u128::from(crossover) * sample as u128).div_ceil(n as u128) as u64;
+                    m.up_delta(stream, &m.prepare_up_delta::<WD>(cfg(n))?, dv, p, edge.ptr(),
+                        unsafe { count.ptr().add(3).cast() }, count.ptr(), threshold)?;
+                    Some(edge)
+                } else { None };
+                let _trace = cq_gpu_runtime::nvtx::range(c"host2/read/union-pilot-and-extents");
+                let h = count.to_host()?;
+                crate::record_readback();
+                if known.is_none() {
+                    let max_run = h[1].max(2 * pitch as u64);
+                    let bound = (rhs.len() as u64).min(max_run * rhs.run_count() as u64);
+                    FANOUT.with(|cache| cache.borrow_mut()[fanout_slot] = (id, fields, bound));
+                }
+                if need_directory && !append_raw { directory_extent = Some(h[2]); }
+                if u128::from(h[0]) * n as u128 >= u128::from(crossover) * sample as u128 {
+                    staged_edges = edge.map(|e| (e, h[3] as u32, (h[3] >> 32) as u32));
+                }
+                h[0]
+            } else { read64(&count)? };
+            (u128::from(sum)*n as u128/sample as u128) as u64
         };
         // Same rule for both orientations/datasets. The fixed cost buys the
         // word index; the linear term avoids it on large, mostly missing
         // deltas. See the paired per-round cost table in join-lab/DESIGN.md.
         if estimate < crossover {
             if append_raw {
-                return Ok(None);
+                return Ok(Outcome::Fallback);
             }
             let mut cap=arena.capacity_hint(&pack).max(if n<256{n}else{0});
             // Amortize a run-local prefix directory when the driver is large
             // relative to the lookup and not ordered by the probe prefix.
             let mut directory=None;
             let(mut low, mut width)=(0,0);
-            if witness_second && n>=65536 && rhs.len()<=n {
-                let extent=u64s(1)?;
-                m.up_limits(stream,&m.prepare_up_limits::<WR>(cfg(1))?,rv,extent.ptr())?;
-                let value=read64(&extent)?;
+            if need_directory {
+                let value = if let Some(value) = directory_extent { value } else {
+                    let extent=u64s(1)?;
+                    m.up_limits(stream,&m.prepare_up_limits::<WR>(cfg(1))?,rv,extent.ptr())?;
+                    read64(&extent)?
+                };
                 low=value as u32;
                 width=(value>>32) as usize+1-low as usize;
                 low ^= u32::from(via.is_signed()) << 31;
@@ -1051,63 +1171,105 @@ pub fn execute<KD: ScalarTuple, WD: Word + 'static, KR: ScalarTuple, WR: Word + 
                     directory=Some(dir);
                 }
             }
+            let mut validated = None;
             loop {
                 let lease=arena.reserve(pack.clone(),cap)?;
-                let count=Buffer::<u64>::zeroed(pool.clone(),1)?;
+                let deferred = if host2 { private_cursor(arena, raw_bound)? } else { None };
+                let count = if deferred.is_some() { None } else { Some(Buffer::<u64>::zeroed(pool.clone(),1)?) };
+                let cursor = deferred.unwrap_or_else(|| count.as_ref().unwrap().ptr());
                 if !witness_second && (n<65536 || estimate>32*n as u64) {
-                    m.up_scatter(stream,&m.prepare_up_scatter::<WD,WR>(cfg(n*32))?,dv,rv,p,count.ptr(),lease.buffer().ptr(),lease.capacity() as u64)?;
+                    m.up_scatter(stream,&m.prepare_up_scatter::<WD,WR>(cfg(n*32))?,dv,rv,p,cursor,lease.buffer().ptr(),lease.capacity() as u64)?;
                 } else {
-                    m.up_direct(stream,&m.prepare_up_direct::<WD,WR>(cfg(n))?,dv,rv,p,n,n,count.ptr(),lease.buffer().ptr(),lease.capacity() as u64,directory.as_ref().map_or(std::ptr::null(),|buf|buf.ptr()),low,width)?;
+                    m.up_direct(stream,&m.prepare_up_direct::<WD,WR>(cfg(n))?,dv,rv,p,n,n,cursor,lease.buffer().ptr(),lease.capacity() as u64,directory.as_ref().map_or(std::ptr::null(),|buf|buf.ptr()),low,width)?;
                 }
-                let rows=usize::try_from(read64(&count)?)?;
+                if deferred.is_some() {
+                    unsafe { arena.park_private(lease, owners())? };
+                    return Ok(Outcome::Private);
+                }
+                let rows = if let Some(rows) = validated { rows } else { usize::try_from(read64(count.as_ref().unwrap())?)? };
+                if host2 && skip_pilot && rows as u64 >= crossover { break; }
                 if rows>u32::MAX as usize{break;}
                 if rows<=lease.capacity(){
                     arena.record_count(rows);
                     if crate::trace_kernels() {
                         eprintln!("gpu_union_project\tmethod=raw\tdriver={n}\testimate={estimate}\tcandidates={rows}");
                     }
-                    return unsafe{lease.finish(rows,owners()).map(Some)};
+                    return unsafe{lease.finish(rows,owners()).map(Outcome::Detached)};
                 }
                 // With skewed input the sample can miss a hot range. Once
                 // the exact count is available, don't grow a duplicate bag
                 // just to throw it away at admission.
                 if rows as u64>=crossover {break;}
                 cap=rows;
+                if host2 { validated = Some(rows); }
             }
         }
-        let edges = u64s(n)?;
-        let maxima = zero(2)?;
-        m.up_delta(stream, &m.prepare_up_delta::<WD>(cfg(n))?, dv, p, edges.ptr(), maxima.ptr())?;
-        let max = read(&maxima)?;
-        let nf = max[0] as usize + 1;
-        let ng = max[1] as usize + 1;
+        let (edges, mf, mg) = if let Some(staged) = staged_edges { staged } else {
+            let edges = u64s(n)?;
+            let maxima = zero(2)?;
+            m.up_delta(stream, &m.prepare_up_delta::<WD>(cfg(n))?, dv, p, edges.ptr(), maxima.ptr(), std::ptr::null(), 0)?;
+            let max = read(&maxima)?;
+            (edges, max[0], max[1])
+        };
+        let nf = mf as usize + 1;
+        let ng = mg as usize + 1;
         const MAX_WORDS: usize = 1 << 26; // 256 MiB per dense scratch array
         const MAX_JOBS: usize = MAX_WORDS / 2; // one u64 per possible reference
-        if nf > MAX_WORDS || ng > MAX_WORDS { return Ok(None); }
+        if nf > MAX_WORDS || ng > MAX_WORDS { return Ok(Outcome::Fallback); }
         let fmap = zero(nf)?;
         let src = u32s(n.min(nf))?;
-        let nsrc = zero(1)?;
-        m.up_sources(stream, &m.prepare_up_sources(cfg(n))?, edges.ptr(), n, fmap.ptr(), src.ptr(), nsrc.ptr())?;
-
-        let sources = read(&nsrc)?[0] as usize;
-        let segments = sources * rhs.run_count();
-        let spans = u64s(2 * segments)?;
-        let off = u64s(sources)?;
-        let total = Buffer::<u64>::zeroed(pool.clone(), 1)?;
-        let maxword = zero(1)?;
-        m.up_ranges(stream, &m.prepare_up_ranges::<WR>(cfg(sources))?, rv, src.ptr(), sources,
-                    fmap.ptr(), spans.ptr(), off.ptr(), total.ptr(), maxword.ptr())?;
+        // Pack child count, actual sources and largest occupied word into
+        // one record. Dense scratch still respects HEAD's existing budgets.
+        let ctl = if host2 { Some(Buffer::<u64>::zeroed(pool.clone(), 2)?) } else { None };
+        let nsrc = if host2 { None } else { Some(zero(1)?) };
+        let source_count = ctl.as_ref().map_or_else(|| nsrc.as_ref().unwrap().ptr(),
+            |ctl| unsafe { ctl.ptr().add(1).cast::<u32>() });
+        m.up_sources(stream, &m.prepare_up_sources(cfg(n))?, edges.ptr(), n, fmap.ptr(), src.ptr(), source_count)?;
+        let max_sources = n.min(nf);
+        let bounded = host2 && max_sources.saturating_mul(rhs.run_count()) <= 1 << 19;
+        let source_cap = if bounded { max_sources } else if let Some(nsrc) = &nsrc {
+            read(nsrc)?[0] as usize
+        } else {
+            let _trace = cq_gpu_runtime::nvtx::range(c"host2/read/union-source-count");
+            let h = ctl.as_ref().unwrap().to_host()?;
+            crate::record_readback();
+            h[1] as u32 as usize
+        };
+        let span_cap = source_cap.checked_mul(rhs.run_count()).and_then(|s| s.checked_mul(2))
+            .ok_or("UnionProject span capacity overflow")?;
+        let spans = u64s(span_cap)?;
+        let off = u64s(source_cap)?;
+        let total = if host2 { None } else { Some(Buffer::<u64>::zeroed(pool.clone(), 1)?) };
+        let maxword = if host2 { None } else { Some(zero(1)?) };
+        let (total_ptr, peak_ptr) = if let Some(ctl) = &ctl {
+            (ctl.ptr(), unsafe { source_count.add(1) })
+        } else { (total.as_ref().unwrap().ptr(), maxword.as_ref().unwrap().ptr()) };
+        m.up_ranges(stream, &m.prepare_up_ranges::<WR>(cfg(source_cap))?, rv, src.ptr(), source_cap,
+                    if bounded { source_count } else { std::ptr::null() },
+                    fmap.ptr(), spans.ptr(), off.ptr(), total_ptr, peak_ptr)?;
         let gmap = zero(ng)?;
         m.up_live_edges(stream, &m.prepare_up_live_edges(cfg(n))?, edges.ptr(), n, fmap.ptr(), gmap.ptr())?;
-        let children = read64(&total)? as usize;
+        let (sources, children, peak) = if let Some(ctl) = &ctl {
+            let _trace = cq_gpu_runtime::nvtx::range(c"host2/read/union-child-word-source-counts");
+            let h = ctl.to_host()?;
+            crate::record_readback();
+            let sources = h[1] as u32 as usize;
+            if sources > source_cap || h[0] > rhs.len() as u64 {
+                return Err("UnionProject range count exceeded input bound".into());
+            }
+            (sources, h[0] as usize, Some((h[1] >> 32) as u32))
+        } else {
+            (source_cap, read64(total.as_ref().unwrap())? as usize, None)
+        };
+        let segments = sources * rhs.run_count();
         if children == 0 {
             return empty(arena);
         }
 
         // A fragment covers at least one physical child; the range reservation
         // sized by physical children is therefore sufficient across all runs.
-        let nw = read(&maxword)?[0] as usize + 1;
-        if nw > MAX_WORDS { return Ok(None); }
+        let nw = if let Some(peak) = peak { peak } else { read(maxword.as_ref().unwrap())?[0] } as usize + 1;
+        if nw > MAX_WORDS { return Ok(Outcome::Fallback); }
         let frag = u64s(children)?;
         let length = zero(sources)?;
         let wmap = zero(nw)?;
@@ -1118,15 +1280,65 @@ pub fn execute<KD: ScalarTuple, WD: Word + 'static, KR: ScalarTuple, WR: Word + 
         let fragment_cfg = LaunchConfig1D::new(span_blocks as u32, 128, 0);
         m.up_fragments(stream, &m.prepare_up_fragments::<WR>(fragment_cfg)?, rv, spans.ptr(), segments,
                        off.ptr(), length.ptr(), frag.ptr(), wmap.ptr())?;
-        let nc = zero(2)?;
+        let final_ctl = if host2 { Some(Buffer::<u64>::zeroed(pool.clone(), 2)?) } else { None };
+        let nc = if host2 { None } else { Some(zero(2)?) };
+        let shape = final_ctl.as_ref().map_or_else(|| nc.as_ref().unwrap().ptr(),
+            |ctl| unsafe { ctl.ptr().add(1).cast::<u32>() });
         let gdecode = u32s(n.min(ng))?;
         let wdecode = u32s(nw)?;
-        m.up_rank(stream, &m.prepare_up_rank(cfg(ng))?, gmap.ptr(), ng, gdecode.ptr(), nc.ptr())?;
-        m.up_rank(stream, &m.prepare_up_rank(cfg(nw))?, wmap.ptr(), nw, wdecode.ptr(), unsafe { nc.ptr().add(1) })?;
+        m.up_rank(stream, &m.prepare_up_rank(cfg(ng))?, gmap.ptr(), ng, gdecode.ptr(), shape)?;
+        m.up_rank(stream, &m.prepare_up_rank(cfg(nw))?, wmap.ptr(), nw, wdecode.ptr(), unsafe { shape.add(1) })?;
         m.up_remap_fragments(stream, &m.prepare_up_remap_fragments(cfg(sources * 32))?, off.ptr(), length.ptr(),
                              sources, frag.ptr(), wmap.ptr())?;
-        let nc = read(&nc)?;
-        let (groups, words) = (nc[0] as usize, nc[1] as usize);
+        let (groups, words) = if let Some(ctl) = &final_ctl {
+            let max_cells = n.min(ng).saturating_mul(children.min(nw));
+            let cells = max_cells.min(arena.previous_count().max(n.min(children)).clamp(1024, 1 << 22));
+            if estimate < 50_000_000 {
+                let bits = zero(cells)?;
+                let cap = arena.capacity_hint(&pack).min(32 * cells).min(1 << 20);
+                let lease = arena.reserve(pack.clone(), cap)?;
+                let upper = n.min(ng) as u64 * (children.min(32 * nw) as u64);
+                let deferred = if cells == max_cells { private_cursor(arena, upper)? } else { None };
+                let cursor = deferred.unwrap_or(ctl.ptr());
+                m.up_union(stream, &m.prepare_up_union(cfg(n * 32))?, edges.ptr(), n, gmap.ptr(),
+                    off.ptr(), length.ptr(), frag.ptr(), 0, 1, cells, bits.ptr(), shape)?;
+                m.up_publish(stream, &m.prepare_up_publish(cfg(cells))?, bits.ptr(), cells, cells,
+                    gdecode.ptr(), wdecode.ptr(), p, cursor, lease.buffer().ptr(), lease.capacity() as u64, shape)?;
+                if deferred.is_some() {
+                    unsafe { arena.park_private(lease, owners())? };
+                    return Ok(Outcome::Private);
+                }
+                let _trace = cq_gpu_runtime::nvtx::range(c"host2/read/union-stripe-status");
+                let h = ctl.to_host()?;
+                crate::record_readback();
+                let (g, w) = (h[1] as u32 as usize, (h[1] >> 32) as usize);
+                if g == 0 || w == 0 { return Err("UnionProject nonempty ranges have empty compact dimensions".into()); }
+                if g * w <= cells {
+                    let rows = usize::try_from(h[0])?;
+                    if rows > u32::MAX as usize { return Err("UnionProject candidate count exceeds arena limit".into()); }
+                    let lease = if rows <= lease.capacity() { lease } else {
+                        drop(lease);
+                        let lease = arena.reserve(pack.clone(), rows)?;
+                        let cursor = Buffer::<u64>::zeroed(pool.clone(), 1)?;
+                        m.up_publish(stream, &m.prepare_up_publish(cfg(g*w))?, bits.ptr(), g*w, w,
+                            gdecode.ptr(), wdecode.ptr(), p, cursor.ptr(), lease.buffer().ptr(),
+                            lease.capacity() as u64, std::ptr::null())?;
+                        lease
+                    };
+                    arena.record_count(rows);
+                    return unsafe { lease.finish(rows, owners()).map(Outcome::Detached) };
+                }
+                (g, w)
+            } else {
+                let _trace = cq_gpu_runtime::nvtx::range(c"host2/read/union-compact-dimensions");
+                let h = ctl.to_host()?;
+                crate::record_readback();
+                (h[1] as u32 as usize, (h[1] >> 32) as usize)
+            }
+        } else {
+            let nc = read(nc.as_ref().unwrap())?;
+            (nc[0] as usize, nc[1] as usize)
+        };
         debug_assert!(groups > 0 && words > 0);
 
         // Interning pays for a second matrix (group × source) to eliminate
@@ -1192,7 +1404,7 @@ pub fn execute<KD: ScalarTuple, WD: Word + 'static, KR: ScalarTuple, WR: Word + 
                     if crate::trace_kernels() {
                         eprintln!("gpu_union_project\tmethod=interned\tdriver={n}\tsources={sources}\tgroups={groups}\trepresentatives={reps}\tcandidates={rows}");
                     }
-                    return unsafe { lease.finish(rows, owners()).map(Some) };
+                    return unsafe { lease.finish(rows, owners()).map(Outcome::Detached) };
                 }
             }
         }
@@ -1213,7 +1425,10 @@ pub fn execute<KD: ScalarTuple, WD: Word + 'static, KR: ScalarTuple, WR: Word + 
         let mut populated = false;
         loop {
             let lease = arena.reserve(pack.clone(), cap)?;
-            let rows = Buffer::<u64>::zeroed(pool.clone(), 1)?;
+            let bound = groups as u64 * children.min(32 * words) as u64;
+            let deferred = if host2 { private_cursor(arena, bound)? } else { None };
+            let rows = if deferred.is_none() { Some(Buffer::<u64>::zeroed(pool.clone(), 1)?) } else { None };
+            let cursor = deferred.unwrap_or_else(|| rows.as_ref().unwrap().ptr());
             for first in (0..groups).step_by(stripe) {
                 let gs = stripe.min(groups - first);
                 let size = gs * words;
@@ -1226,14 +1441,18 @@ pub fn execute<KD: ScalarTuple, WD: Word + 'static, KR: ScalarTuple, WR: Word + 
                                             frag.ptr(), words, bits.ptr())?;
                     } else {
                         m.up_union(stream, &m.prepare_up_union(cfg(n * 32))?, edges.ptr(), n, gmap.ptr(),
-                                   off.ptr(), length.ptr(), frag.ptr(), first, gs, words, bits.ptr())?;
+                                   off.ptr(), length.ptr(), frag.ptr(), first, gs, words, bits.ptr(), std::ptr::null())?;
                     }
                 }
                 m.up_publish(stream, &m.prepare_up_publish(cfg(size))?, bits.ptr(), size, words,
-                             unsafe { gdecode.ptr().add(first) }, wdecode.ptr(), p, rows.ptr(),
-                             lease.buffer().ptr(), lease.capacity() as u64)?;
+                             unsafe { gdecode.ptr().add(first) }, wdecode.ptr(), p, cursor,
+                             lease.buffer().ptr(), lease.capacity() as u64, std::ptr::null())?;
             }
-            let found = read64(&rows)? as usize;
+            if deferred.is_some() {
+                unsafe { arena.park_private(lease, owners())? };
+                return Ok(Outcome::Private);
+            }
+            let found = if host2 && populated { cap } else { read64(rows.as_ref().unwrap())? as usize };
             if found > u32::MAX as usize {
                 return Err("UnionProject candidate count exceeds arena limit".into());
             }
@@ -1242,7 +1461,7 @@ pub fn execute<KD: ScalarTuple, WD: Word + 'static, KR: ScalarTuple, WR: Word + 
                 if crate::trace_kernels() {
                     eprintln!("gpu_union_project\tmethod=striped\tdriver={n}\tsources={sources}\tgroups={groups}\tcandidates={found}");
                 }
-                return unsafe { lease.finish(found, owners()).map(Some) };
+                return unsafe { lease.finish(found, owners()).map(Outcome::Detached) };
             }
             cap = found;
             populated = true;
@@ -1299,7 +1518,7 @@ mod kernel_tests {
         let m = unsafe { union_project_kernels::load(pool.context())? };
         let stream = pool.stream();
         m.up_ranges(stream, &m.prepare_up_ranges::<u64>(LaunchConfig1D::new(1, 256, 0))?,
-            view, sources.ptr(), n, fmap.ptr(), spans.ptr(), offsets.ptr(), total.ptr(), maxword.ptr())?;
+            view, sources.ptr(), n, std::ptr::null(), fmap.ptr(), spans.ptr(), offsets.ptr(), total.ptr(), maxword.ptr())?;
         let lengths = Buffer::<u32>::zeroed(pool.clone(), n)?;
         let fragments = Buffer::<u64>::zeroed(pool.clone(), rhs.len())?;
         let words = usize::from(*parents.iter().flatten().flatten().max().unwrap()) / 32 + 1;
@@ -1398,7 +1617,7 @@ mod kernel_tests {
                 jobs.ptr(), count.ptr(), offsets.ptr(), lengths.ptr(), fragments.ptr(), WORDS, compact.ptr())?;
             m.up_union(stream, &m.prepare_up_union(cfg(256, 256))?,
                 edges.ptr(), n, gmap.ptr(), offsets.ptr(), lengths.ptr(), fragments.ptr(),
-                first, gs, WORDS, fallback.ptr())?;
+                first, gs, WORDS, fallback.ptr(), std::ptr::null())?;
             let stripe = &expected[first * WORDS..(first + gs) * WORDS];
             assert_eq!(compact.to_host()?.as_slice(), stripe, "compact stripe {first}");
             assert_eq!(fallback.to_host()?.as_slice(), stripe, "fallback stripe {first}");

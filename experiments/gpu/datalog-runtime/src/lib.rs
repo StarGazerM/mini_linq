@@ -39,6 +39,16 @@ pub use stats::{
 };
 pub type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
 
+/// `GPU_DATALOG_DEVICE_COUNTS`: round sizing stays on device where the driver
+/// can avoid a blocking read: grouped publication-cut admission counts,
+/// RoundShared witness/projection cursors validated in the EpochCut read, and
+/// UnionProject pilot/extent/source/shape counts packed into single records.
+pub fn device_counts() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("GPU_DATALOG_DEVICE_COUNTS").is_some());
+    *ON
+}
+
 /// Host-side bijection between logical symbols and their device integer codes.
 ///
 /// Codes must be stable for an execution, preserve equality, and decode back to

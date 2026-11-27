@@ -62,10 +62,17 @@ pub struct EpochCut {
     words: Arc<Buffer<u32>>,
     slots: Box<[Slot]>,
     private_enabled: bool,
+    shared_start: usize,
 }
 
 impl EpochCut {
     pub fn new(pool: Arc<Pool>, members: &[EpochMember]) -> Result<Self> {
+        Self::with_shared(pool, members, 0)
+    }
+
+    /// Append optional RoundShared u64 counters *after* HEAD's unchanged
+    /// head/private layout. Unused counters never enlarge an ordinary read.
+    pub fn with_shared(pool: Arc<Pool>, members: &[EpochMember], shared: usize) -> Result<Self> {
         use EpochMember::*;
         // Per-hole diagnostics require immediate counts, even for private writers.
         let private_enabled = std::env::var_os("GPU_DATALOG_TRACE_MEMORY").is_none()
@@ -85,7 +92,10 @@ impl EpochCut {
             };
             Ok(Slot { member, start, active: Cell::new(false) })
         }).collect::<Result<_>>()?;
-        Ok(Self { words: Arc::new(Buffer::zeroed(pool, tail)?), slots, private_enabled })
+        let shared_start = tail;
+        let shared = if private_enabled && crate::device_counts() { shared } else { 0 };
+        let words = shared.checked_mul(2).and_then(|n| tail.checked_add(n)).ok_or("shared metadata too large")?;
+        Ok(Self { words: Arc::new(Buffer::zeroed(pool, words)?), slots, private_enabled, shared_start })
     }
 
     fn begin(&self, pool: &Arc<Pool>, index: usize, kind: EpochMember) -> Result<usize> {
@@ -99,6 +109,30 @@ impl EpochCut {
     pub fn active(&self, index: usize) -> bool { self.slots[index].active.get() }
     pub fn complete(&self, index: usize) { self.slots[index].active.set(false); }
 
+    pub fn shared_enabled(&self) -> bool { self.shared_start < self.words.len() }
+
+    pub(crate) fn shared_cursor(&self, index: usize, pool: &Arc<Pool>) -> Result<*mut u64> {
+        if !Arc::ptr_eq(self.words.pool(), pool) || index >= (self.words.len() - self.shared_start) / 2 {
+            return Err("invalid RoundShared cursor pool or slot".into());
+        }
+        Ok(self.words.ptr().wrapping_add(self.shared_start + 2 * index).cast())
+    }
+
+    /// Read all active writers and shared counters at a single stream cut.
+    /// Reset only the latter: a HEAD head retry still owns its original pair.
+    pub fn read_shared(&self) -> Result<Vec<u32>> {
+        let words = self.words.to_host()?;
+        crate::record_readback();
+        unsafe {
+            cuda_core::simt::memory::memset_d8_async(
+                self.words.ptr().add(self.shared_start) as u64, 0,
+                (words.len() - self.shared_start) * size_of::<u32>(), self.words.pool().stream().cu_stream(),
+            )?;
+        }
+        Ok(words)
+    }
+
+    pub fn shared_records<'a>(&self, words: &'a [u32]) -> &'a [u32] { &words[self.shared_start..] }
     /// Exactly one blocking download when at least one member still needs validation.
     pub fn read(&self) -> Result<Vec<u32>> {
         let end = self.slots.iter().filter(|s| s.active.get()).map(|s| {
