@@ -58,6 +58,7 @@ members = [
     "features/datalog-parallel/runtime",
     "features/datalog-parallel/test-passes",
     "features/datalog/ddisasm",
+    "features/datalog/ddisasm-full",
     "features/datalog/doop",
     "features/datalog/doop/engines/ascent",
     "features/datalog/doop/engines/mini",

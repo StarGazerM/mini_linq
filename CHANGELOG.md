@@ -25,6 +25,21 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
     **1,337.7 → 765.6 ms**; cvc5 611.3 → 596.8; lean4 447.9 → 421.6;
     z3 1,158.4 → 1,054.6 ms.
     Evidence: `/data/design-notes/ddisasm-port/hoist/`.
+- New `datalog-ddisasm-full` crate: `translate.py` mechanically translates
+  the pinned Soufflé ddisasm extraction (156 ordinary clauses, 99 inputs,
+  37 outputs, one 39-relation SCC) into a checked-in `datalog!` program,
+  with a loader (string interning, `stack_var` flattening, host memory
+  image for the byte functors) and a Soufflé-format writer. `range`
+  (DL:697) becomes an equality-only recursive walk; `value_reg`
+  subsumption is dropped by decision. `ddisasm-full-gpu` instantiates the
+  same program with the GPU pipeline.
+  - cvc5, parallel CPU (12 rayon threads, `driver(delta_first)`): **37/37
+    outputs equal Soufflé** (36 exact tuple sets; `value_reg` same 975,967
+    keys and per-key minimum Steps, 976,049 insert-only rows). Evaluation
+    **402.3 s** median of 3 (366.4–402.4 s) under foreign machine load (noisy).
+  - GPU: compiles; cvc5 stops at EDB setup because 18 input columns and
+    both memory-image values exceed the radix 32-bit key limit.
+  - Evidence: `/data/design-notes/ddisasm-port/fullport.md`.
 
 - GPU Datalog packs EDB rows from their checked scalar tuple schema instead
   of range-checking an `i128` array against runtime fields for every row.
