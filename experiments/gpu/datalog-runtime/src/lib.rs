@@ -9,6 +9,7 @@
 //! [`RadixLayout`] is its typed relational view over one immutable publication.
 pub mod arena;
 pub mod capture;
+pub mod interval;
 pub mod layout;
 pub mod pack;
 mod pair_bitmap;
