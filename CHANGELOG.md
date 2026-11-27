@@ -13,6 +13,19 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
 
 ## Unreleased
 
+- Datalog `hoist_invariants` now factors each filtered frozen atom of a
+  recursive rule into its own once-computed helper. The filter is a closed
+  selection constant or a locally bound frozen negation, so a rule may carry
+  several certificates. Frozen joins are still never materialized. Arguments
+  that name rule variables are joins, not selections, and are no longer moved.
+  DL-Source independently checks the multi-helper certificates.
+  - `ddisasm-gpu` opts in. coqidetop's address hole (R16) no longer rebuilds
+    three filtered semijoin providers in each of its 552 rounds; it now only
+    probes. Native fixpoint medians (3 runs, baseline → hoisted): coqidetop
+    **1,337.7 → 765.6 ms**; cvc5 611.3 → 596.8; lean4 447.9 → 421.6;
+    z3 1,158.4 → 1,054.6 ms.
+    Evidence: `/data/design-notes/ddisasm-port/hoist/`.
+
 - GPU Datalog packs EDB rows from their checked scalar tuple schema instead
   of range-checking an `i128` array against runtime fields for every row.
   Set admission and fixpoint execution are unchanged.

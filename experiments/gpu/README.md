@@ -921,6 +921,26 @@ measurements, not an end-to-end speedup: the separate output phase ranged
 from 0.39 to 2.66 s across the four runs. Logs and the locked runner:
 `/data/design-notes/ddisasm-port/setup/`.
 
+**Loop-invariant selections (coqidetop address SCC).** `ddisasm-gpu` selects
+`incremental(driver(delta_first); hoist_invariants;)`. The shared
+`stratify::invariants` pass moves each filtered frozen atom of a recursive
+rule into a helper relation in an earlier stratum, with a checked DL-Source
+certificate. A filter is a closed selection constant such as `meta.load`, or a
+locally bound frozen negation. Frozen joins stay in the rule, so each helper
+holds at most as many rows as its input. In R16 (`DefUsedForAddress` through stack
+memory), the `ArchMemoryAccess(meta.load, …, meta.none, …)` and
+`(meta.store, …)` selections become persistent device relations. Previously, the
+hole re-stored and re-indexed three filtered semijoin providers (`r3/r4/r8`)
+in each of coqidetop's 552 address rounds. It now consists only of probes into
+the four maintained layouts (`flatten lookup` ×4, no `store` lets). The same
+opt-in also factors the register SCC's `RegDefUseUsedInBlock` / `!RegDefUseDefinedInBlock`
+filter (rule 8). Native `--gpu-only` fixpoint, 3 runs each, baseline/hoisted
+medians: coqidetop **1,337.7 → 765.6 ms**, cvc5 611.3 → 596.8, lean4
+447.9 → 421.6, z3 1,158.4 → 1,054.6 ms. coqidetop, cvc5 and lean4 matched all 11
+complete CPU output sets. Logs, runners and nsys round ledgers are in
+`/data/design-notes/ddisasm-port/hoist/` (coqidetop address SCC: median 105 → 19
+kernels per round).
+
 ### DOOP points-to benchmark
 
 `doop-gpu` instantiates `doop_shared::doop_engine!` with the GPU pipeline above.
