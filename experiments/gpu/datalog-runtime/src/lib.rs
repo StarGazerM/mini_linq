@@ -31,7 +31,7 @@ pub use radix_run::{
     RadixLayout, RadixLayoutView, RadixMatch, RadixMatches, RadixRunParams, RadixSnapshot,
     SourceItemColumns, SourceLane,
 };
-pub use runs::SortedBatch;
+pub use runs::{PendingAdmission, SortedBatch};
 pub use stats::{
     readback_count, record_readback, release_at_stratum_boundary, reset_work_counters,
     profile_enter, profile_report, profiling, trace_kernels, trace_memory, trace_work,
