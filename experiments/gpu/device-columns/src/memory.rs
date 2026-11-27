@@ -33,6 +33,9 @@ const DIRECT_BYTES: usize = 64 << 20;
 pub struct TieredMemoryResource {
     pool: PoolMemoryResource<CudaMemoryResource>,
     direct: CudaAsyncMemoryResource,
+    // Optional fixed large-block arena. Its single address range remains
+    // reserved until pool teardown; misses still use the ordinary async tier.
+    large: Option<(PoolMemoryResource<CudaAsyncMemoryResource>, std::ops::Range<u64>)>,
     /// Requested bytes live in both tiers, and their high-water mark.
     current: AtomicUsize,
     peak: AtomicUsize,
@@ -54,9 +57,21 @@ impl TieredMemoryResource {
             )
             .result()?;
         }
+        let gib = std::env::var("GPU_DATALOG_ARENA_GIB").ok().map(|s| s.parse::<usize>()).transpose()?.unwrap_or(0);
+        let bytes = gib.checked_mul(1 << 30).ok_or("large arena size overflow")?;
+        let large = if bytes != 0 {
+            let resource = PoolMemoryResource::new(CudaAsyncMemoryResource::new(context.clone()), bytes, bytes)?;
+            let stream = context.default_stream();
+            // Lease the only upstream chunk once to identify its address interval.
+            let whole = resource.allocate(Layout::from_size_align(bytes, 256)?, &stream)?;
+            let start = whole.cu_deviceptr();
+            unsafe { resource.deallocate(whole, &stream)? };
+            Some((resource, start..start + bytes as u64))
+        } else { None };
         Ok(Self {
             pool: PoolMemoryResource::new(CudaMemoryResource::new(context.clone()), initial, maximum)
                 .map_err(allocation_error)?,
+            large,
             direct: CudaAsyncMemoryResource::new(context),
             current: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
@@ -83,6 +98,17 @@ unsafe impl DeviceAllocator for TieredMemoryResource {
     }
     fn allocate(&self, layout: Layout, stream: &CudaStream) -> std::result::Result<DeviceBlock, MemoryError> {
         let block = if layout.size() >= DIRECT_BYTES {
+            if let Some((resource, _)) = &self.large {
+                match resource.allocate(layout, stream) {
+                    Ok(block) => {
+                        let current = self.current.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
+                        self.peak.fetch_max(current, Ordering::Relaxed);
+                        return Ok(block);
+                    }
+                    Err(MemoryError::AllocationLimitExceeded { .. }) => (), // no contiguous span fits
+                    Err(e) => return Err(e),
+                }
+            }
             let block = self.direct.allocate(layout, stream)?;
             self.direct_bytes.fetch_add(layout.size(), Ordering::Relaxed);
             block
@@ -97,6 +123,12 @@ unsafe impl DeviceAllocator for TieredMemoryResource {
         let bytes = block.size();
         self.current.fetch_sub(bytes, Ordering::Relaxed);
         if bytes >= DIRECT_BYTES {
+            if let Some((arena, range)) = &self.large {
+                if range.contains(&block.cu_deviceptr()) {
+                    // SAFETY: no other tier can allocate inside this reserved arena.
+                    return unsafe { arena.deallocate(block, stream) };
+                }
+            }
             self.direct_bytes.fetch_sub(bytes, Ordering::Relaxed);
             // SAFETY: a block of this size came from the direct tier.
             unsafe { self.direct.deallocate(block, stream) }
@@ -198,11 +230,12 @@ impl Pool {
     pub fn memory_stats(&self) -> PoolMemoryStats {
         let tiers = self.memory.upstream();
         let stats = tiers.pool.stats();
+        let large = tiers.large.as_ref().map(|(pool, _)| pool.stats()).unwrap_or_default();
         PoolMemoryStats {
             current_bytes: tiers.current.load(Ordering::Relaxed),
             peak_bytes: tiers.peak.load(Ordering::Relaxed),
-            reserved_bytes: stats.pool_size + tiers.direct_bytes.load(Ordering::Relaxed),
-            cached_bytes: stats.free_bytes,
+            reserved_bytes: stats.pool_size + large.pool_size + tiers.direct_bytes.load(Ordering::Relaxed),
+            cached_bytes: stats.free_bytes + large.free_bytes,
         }
     }
     /// Return wholly unused pool chunks and the driver pool's idle large
