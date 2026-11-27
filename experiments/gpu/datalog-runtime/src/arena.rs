@@ -303,6 +303,12 @@ impl CandidateArena {
         Ok(batch)
     }
 
+    /// The printer proved every producer empty, without opening a head attempt.
+    /// Preserve the capacity feedback of `finish_head(0)` for the next round.
+    pub fn skip_empty_head(&mut self, phase: usize) {
+        self.head_hints[phase] = 0;
+    }
+
     /// Diagnostic only: read one cumulative cursor, never candidate rows.
     pub fn trace_head_count(&self) -> Result<usize> {
         let head = self.head.as_ref().ok_or("no active candidate head")?;
@@ -351,6 +357,13 @@ impl CandidateArena {
         let hole = self.hole;
         let counts = &mut self.hole(hole).previous_counts[hole];
         counts.record(rows);
+    }
+    /// An exact zero needs no lease, and no hint entry if this hole is new.
+    /// Keep its high-water mark just as `record_count(0)` would.
+    pub fn skip_empty_hole(&mut self, hole: usize) {
+        if let Some(counts) = self.previous_counts.get_mut(hole) {
+            counts.last = 0;
+        }
     }
     /// GPU-ResidentMeta: at least `words` resident metadata words, zero on
     /// entry. Each dispatch that uses them must leave every word zero again in
