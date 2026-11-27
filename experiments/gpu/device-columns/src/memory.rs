@@ -145,6 +145,8 @@ pub struct Pool {
     stream: Arc<CudaStream>,
     context: Arc<CudaContext>,
     uploads: Mutex<UploadStaging>,
+    zeros: Mutex<Option<(Arc<ZeroSlab>, usize)>>,
+    batch_zeros: bool,
     // Cache the largest idle staging buffer across lanes. A download leases
     // it exclusively, without holding a pool lock across user scalar codecs.
     downloads: Arc<Mutex<Option<PinnedHostBuffer<u64>>>>,
@@ -160,6 +162,8 @@ impl Pool {
             stream,
             context,
             uploads: Mutex::new(UploadStaging::default()),
+            zeros: Mutex::new(None),
+            batch_zeros: std::env::var_os("GPU_DATALOG_BATCH_ZEROS").is_some(),
             downloads: Arc::new(Mutex::new(None)),
         }))
     }
@@ -173,6 +177,8 @@ impl Pool {
             stream: self.context.new_stream()?,
             context: self.context.clone(),
             uploads: Mutex::new(UploadStaging::default()),
+            zeros: Mutex::new(None),
+            batch_zeros: self.batch_zeros,
             downloads: self.downloads.clone(),
         }))
     }
@@ -330,6 +336,55 @@ impl UploadChunk {
     }
 }
 
+/// `GPU_DATALOG_SYNC_READBACK`: small metadata reads on the legacy default
+/// stream use one synchronous `cuMemcpyDtoH` (it orders prior default-stream
+/// work and returns with the destination initialized) instead of an async copy
+/// plus a stream synchronization. Explicit streams keep async copy + sync.
+pub fn sync_readback() -> bool {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var_os("GPU_DATALOG_SYNC_READBACK").is_some());
+    *ON
+}
+
+// One stream-ordered memset initializes 256 disjoint, CUDA-aligned control
+// records. The chunk does not own the Pool (which caches its current chunk).
+// When all its slots retire, the chunk is recyclable on the same stream.
+struct ZeroSlab {
+    block: Option<DeviceBlock>,
+    memory: Arc<MemoryResource>,
+    stream: Arc<CudaStream>,
+}
+impl Drop for ZeroSlab {
+    fn drop(&mut self) {
+        let block = self.block.take().unwrap();
+        if let Err(MemoryError::Driver(e)) = unsafe { self.memory.deallocate(block, &self.stream) } {
+            self.stream.context().record_err::<()>(Err(e));
+        }
+    }
+}
+impl Pool {
+    fn zero_slot(&self) -> Result<(Arc<ZeroSlab>, u64)> {
+        const BYTES: usize = 64 * 1024;
+        let mut cache = self.zeros.lock().map_err(|_| "control slab lock poisoned")?;
+        if cache.as_ref().is_none_or(|(_, next)| *next == BYTES) {
+            let slab = match cache.take() {
+                Some((slab, _)) if Arc::strong_count(&slab) == 1 => slab,
+                _ => {
+                    let block = self.memory.allocate(Layout::from_size_align(BYTES, 256)?, self.stream()).map_err(allocation_error)?;
+                    Arc::new(ZeroSlab { block: Some(block), memory: self.memory.clone(), stream: self.stream.clone() })
+                }
+            };
+            let base = slab.block.as_ref().unwrap().cu_deviceptr();
+            unsafe { cuda_core::simt::memory::memset_d8_async(base, 0, BYTES, self.stream().cu_stream())? };
+            *cache = Some((slab, 0));
+        }
+        let (slab, next) = cache.as_mut().unwrap();
+        let ptr = slab.block.as_ref().unwrap().cu_deviceptr() + *next as u64;
+        *next += 256;
+        Ok((slab.clone(), ptr))
+    }
+}
+
 /// An owned device allocation retaining its allocator, context and stream.
 /// Deallocation is ordered on that stream; there is no host-runtime lifetime.
 /// An immutable range may retain an allocation through its owner instead of
@@ -352,6 +407,11 @@ enum Storage<T: DeviceCopy> {
 }
 impl<T: DeviceCopy> Buffer<T> {
     pub fn zeroed(pool: Arc<Pool>, len: usize) -> Result<Self> {
+        if pool.batch_zeros && len != 0 && size_of::<T>() != 0 && len <= 256 / size_of::<T>() && align_of::<T>() <= 256 {
+            let (owner, ptr) = pool.zero_slot()?;
+            let allocation_bytes = owner.block.as_ref().unwrap().size();
+            return Ok(Self { pool, len, storage: Storage::Cast { owner, ptr, allocation_bytes }, marker: PhantomData });
+        }
         let buffer = unsafe { Self::uninitialized(pool, len)? };
         if buffer.bytes() != 0 {
             unsafe {
@@ -575,15 +635,19 @@ impl<T: DeviceCopy> Buffer<T> {
         }
         let mut values = Vec::<T>::with_capacity(len);
         if len != 0 {
-            unsafe {
-                cuda_core::simt::memory::memcpy_dtoh_async(
-                    values.as_mut_ptr(),
-                    self.cu_deviceptr(),
-                    len * std::mem::size_of::<T>(),
-                    self.pool.stream().cu_stream(),
-                )?;
+            let bytes = len * std::mem::size_of::<T>();
+            let stream = self.pool.stream().cu_stream();
+            if stream.is_null() && bytes <= 64 && sync_readback() {
+                // A synchronous D2H already orders legacy default-stream work
+                // and returns with the pageable destination initialized.
+                self.pool.context().bind_to_thread()?;
+                unsafe { cuda_core::sys::cuMemcpyDtoH_v2(values.as_mut_ptr().cast(), self.cu_deviceptr(), bytes).result()? };
+            } else {
+                unsafe {
+                    cuda_core::simt::memory::memcpy_dtoh_async(values.as_mut_ptr(), self.cu_deviceptr(), bytes, stream)?;
+                }
+                self.pool.stream().synchronize()?;
             }
-            self.pool.stream().synchronize()?;
             // The completed transfer initialized exactly this prefix.
             unsafe {
                 values.set_len(len);
