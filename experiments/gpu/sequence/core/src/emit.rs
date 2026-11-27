@@ -1544,9 +1544,21 @@ struct ShareSites {
 }
 
 impl ShareSites {
+    /// Words of one pool: the published count and a pad, `slots` batch
+    /// counts, then the `u64` prefix (`slots + 1` entries).
+    fn pool_words(&self) -> usize {
+        2 + self.slots * 4
+    }
+
+    /// Descriptor pools: a frontier alternates two, one offered into by the
+    /// running pass and one resumed from (GPU-FrontierResume, bulk-synchronous).
+    fn pools(&self) -> usize {
+        if self.frontier { 2 } else { 1 }
+    }
+
     /// Pool words after the dispatch's own metadata words.
     fn words(&self, meta_words: usize) -> usize {
-        self.headers + 2 + self.slots * 4 - meta_words
+        self.headers + self.pool_words() * self.pools() - meta_words
     }
 }
 
@@ -2034,12 +2046,17 @@ impl Kernel<'_, '_> {
                         let copied = (!share.frontier).then(|| quote! {
                             if __tid == 0 { ::cq_gpu_sequence_runtime::share::copied(__meta.add(#headers), __resume_slot); }
                         });
+                        // GPU-FrontierResume, bulk-synchronous: a fresh visit (not
+                        // the resumed site itself) offers into the running pass's
+                        // pool whenever a later pass exists; the next launch
+                        // splits the pool statically. No block polls.
                         let (should_offer, acquire, publish, after_publish) = if share.frontier {
-                            (quote!(__cq_frontier_pass == 0 && __share_next == 1 && __share_last - __share_next >= #min_chunks),
-                             quote!(::cq_gpu_sequence_runtime::share::frontier_slot(__meta.add(#headers), #slots)),
+                            (quote!(!__share_here && __share_next == 1 && __share_last - __share_next >= #min_chunks
+                                    && __cq_frontier_pass + 1 < __cq_frontier_passes),
+                             quote!(::cq_gpu_sequence_runtime::share::frontier_slot(__cq_offer_pool, #slots)),
                              quote! {
                                  *__share_body.add(3) = __share_next;
-                                 *__meta.add(#headers + 2 + __share_slot as usize) = __share_last - __share_next;
+                                 *__cq_offer_pool.add(2 + __share_slot as usize) = __share_last - __share_next;
                              }, quote!(break;))
                         } else {
                             (quote!(__share_last - __share_next > #min_chunks && (__share_next - __share_first) % 8 == 0),
@@ -2061,7 +2078,7 @@ impl Kernel<'_, '_> {
                             let __share_here = __resume == #site;
                             let __share_pass = __resume != u32::MAX && __resume > #site;
                             let __children = if __share_here {
-                                let __share_body = __cq_share.add(__resume_slot as usize * __cq_share_stride);
+                                let __share_body = __cq_resume_share.add(__resume_slot as usize * __cq_share_stride);
                                 #(#load_parents)*
                                 *#begins.add(__tid) = *__share_body.add(#begins_word + __tid);
                                 *#offsets.add(__tid) = *__share_body.add(#offsets_word + __tid);
@@ -2101,7 +2118,7 @@ impl Kernel<'_, '_> {
                                         __share_slot = *__claim_slot;
                                         ::cuda_device::thread::sync_threads();
                                         if __share_slot < u32::MAX - 1 {
-                                            let __share_body = __cq_share.add(__share_slot as usize * __cq_share_stride);
+                                            let __share_body = __cq_offer_share.add(__share_slot as usize * __cq_share_stride);
                                             #(#store_parents)*
                                             *__share_body.add(#begins_word + __tid) = *#begins.add(__tid);
                                             *__share_body.add(#offsets_word + __tid) = *#offsets.add(__tid);
@@ -2176,7 +2193,7 @@ impl Kernel<'_, '_> {
                     let range = match shared_site {
                         Some(site) => quote! {
                             if __resume == #site {
-                                let __share_run = *__cq_share.add(__resume_slot as usize * __cq_share_stride + 1);
+                                let __share_run = *__cq_resume_share.add(__resume_slot as usize * __cq_share_stride + 1);
                                 __share_run..__share_run + 1
                             } else if __resume != u32::MAX && __resume > #site {
                                 0..1
@@ -3780,9 +3797,28 @@ fn translate_with_metadata(
                     arguments.push(abi_argument(id.clone(), quote!(#id.ptr() as *const u32)));
                 }
                 root_select = Some((test, domain.clone(), enabled.clone(), count.clone()));
+                // A frontier's pass 0 may stripe selected slots over its root
+                // tiles in warp-sized chunks (`__cq_root_stripe`): logical
+                // position `p` of tile `t` reads chunk `(p % T) / 32` of the
+                // tile-major order transposed over all tiles. Padding past the
+                // selected count is dead. Without the stripe the map is identity.
+                let stripe = frontier.then(|| {
+                    let tile = format_ident!("__cq_tile_{chain_index}");
+                    quote! {
+                        let __position = if __cq_root_stripe != 0 && #tile >= 32 {
+                            let __rows = (#tile as u64).div_ceil(32) * 32;
+                            let __tiles = (#domain as u64).div_ceil(__rows);
+                            let __in = __position % __rows;
+                            ((__in / 32) * __tiles + __position / __rows) * 32 + __in % 32
+                        } else { __position };
+                    }
+                });
                 quote! {
-                    let __position = *__cq_select.add(__position as usize) as u64;
-                    #source
+                    #stripe
+                    if __position < #domain as u64 {
+                        let __position = *__cq_select.add(__position as usize) as u64;
+                        #source
+                    } else { __live = false; }
                 }
             } else {
                 source
@@ -3840,8 +3876,15 @@ fn translate_with_metadata(
                 parameters.push(abi_parameter(format_ident!("__cq_share"), syn::parse_quote!(*mut u32)));
                 arguments.push(abi_argument(format_ident!("__cq_share"), quote!(__cq_share)));
                 if frontier {
-                    parameters.push(abi_parameter(format_ident!("__cq_frontier_pass"), syn::parse_quote!(u32)));
-                    arguments.push(abi_argument(format_ident!("__cq_frontier_pass"), quote!(__cq_frontier_pass)));
+                    for name in ["__cq_frontier_pass", "__cq_frontier_passes"] {
+                        let id = format_ident!("{name}");
+                        parameters.push(abi_parameter(id.clone(), syn::parse_quote!(u32)));
+                        arguments.push(abi_argument(id.clone(), quote!(#id)));
+                    }
+                    if root_select.is_some() {
+                        parameters.push(abi_parameter(format_ident!("__cq_root_stripe"), syn::parse_quote!(u32)));
+                        arguments.push(abi_argument(format_ident!("__cq_root_stripe"), quote!(__cq_root_stripe)));
+                    }
                 }
                 generator.share = Some(ShareSites {
                     busy,
@@ -3884,36 +3927,45 @@ fn translate_with_metadata(
             // cursor words avoid cross-branch reset races in multi-block launches.
             let cursor = 4 + chain_index;
             let root_loop = if let Some(sites) = share.as_ref().filter(|s| s.frontier) {
-                let (headers, slots) = (sites.headers, sites.slots);
+                let slots = sites.slots;
+                // Pass 0 assigns root tiles statically (block b takes tiles
+                // b, b + blocks, ...): no shared ticket. Later passes split the
+                // resumed pool's prefix-summed batches statically per block.
+                let rows = if root_select.is_some() {
+                    quote!(if __cq_root_stripe != 0 && #tile >= 32 { (#tile as u64).div_ceil(32) * 32 } else { #tile as u64 })
+                } else {
+                    quote!(#tile as u64)
+                };
+                let striped = if root_select.is_some() { quote!(__cq_root_stripe != 0 && #tile >= 32) } else { quote!(false) };
                 quote! {
-                    let __pool = __meta.add(#headers);
-                    let __prefix = __pool.add(2 + #slots).cast::<u64>();
-                    let __n = if __cq_frontier_pass != 0 { *__pool } else { 0 };
+                    let __prefix = __cq_resume_pool.add(2 + #slots).cast::<u64>();
+                    let __n = if __cq_frontier_pass != 0 { *__cq_resume_pool } else { 0 };
                     let __total = if __cq_frontier_pass != 0 { *__prefix.add(__n as usize) } else { 0u64 };
                     let __bid = ::cuda_device::thread::blockIdx_x() as u64;
                     let __q = __total / __blocks as u64;
                     let __r = __total % __blocks as u64;
                     let mut __work = __q * __bid + __bid.min(__r);
                     let __stop = __work + __q + ((__bid < __r) as u64);
+                    let __root_rows: u64 = #rows;
+                    let __root_striped: bool = #striped;
+                    let mut __root_tile = __bid;
                     loop {
                         let __partition_begin;
                         let __partition_end;
                         if __cq_frontier_pass == 0 {
-                            if __tid == 0 {
-                                *__tile_slot = ::cuda_device::atomic::DeviceAtomicU32::from_ptr(__meta.add(#cursor))
-                                    .fetch_add(1, ::cuda_device::atomic::AtomicOrdering::Relaxed);
-                            }
-                            ::cuda_device::thread::sync_threads();
-                            let __tile = *__tile_slot as u64;
-                            ::cuda_device::thread::sync_threads();
-                            __partition_begin = __tile * #tile as u64;
+                            __partition_begin = __root_tile * __root_rows;
                             if __partition_begin >= #domain as u64 { break; }
-                            __partition_end = (__partition_begin + #tile as u64).min(#domain as u64);
+                            __partition_end = if __root_striped {
+                                __partition_begin + __root_rows
+                            } else {
+                                (__partition_begin + __root_rows).min(#domain as u64)
+                            };
+                            __root_tile += __blocks as u64;
                             __resume = u32::MAX;
                         } else {
                             if __work == __stop { break; }
                             __resume_slot = ::cq_gpu_sequence_runtime::share::frontier_owner(__prefix, __n, __work);
-                            let __body = __cq_share.add(__resume_slot as usize * __cq_share_stride);
+                            let __body = __cq_resume_share.add(__resume_slot as usize * __cq_share_stride);
                             __resume = *__body;
                             let __base = *__prefix.add(__resume_slot as usize);
                             let __end = (*__prefix.add(__resume_slot as usize + 1)).min(__stop);
@@ -4135,18 +4187,24 @@ fn translate_with_metadata(
                 }
             };
             let plan = dispatch_share.as_ref().filter(|s| s.frontier).map(|s| {
-                let (headers, slots) = (s.headers, s.slots);
+                let slots = s.slots;
+                // A pass with a later pass: clamp the offered count (offers
+                // reserve by fetch_add and may overshoot), prefix-sum its batch
+                // counts for the next launch's static split, and empty the
+                // pool this pass resumed from: the next pass offers into it.
                 quote! {
-                    if __cq_frontier_pass == 0 {
+                    if __cq_frontier_pass + 1 < __cq_frontier_passes {
                         if __tid == 0 {
-                            let __pool = __meta.add(#headers);
-                            let __prefix = __pool.add(2 + #slots).cast::<u64>();
+                            let __n = (*__cq_offer_pool).min(#slots as u32);
+                            *__cq_offer_pool = __n;
+                            let __prefix = __cq_offer_pool.add(2 + #slots).cast::<u64>();
                             *__prefix = 0;
                             let mut __i = 0usize;
-                            while __i < *__pool as usize {
-                                *__prefix.add(__i + 1) = *__prefix.add(__i) + *__pool.add(2 + __i) as u64;
+                            while __i < __n as usize {
+                                *__prefix.add(__i + 1) = *__prefix.add(__i) + *__cq_offer_pool.add(2 + __i) as u64;
                                 __i += 1;
                             }
+                            *__cq_resume_pool = 0;
                             ::cuda_device::atomic::DeviceAtomicU32::from_ptr(__meta_result.add(#finished))
                                 .store(0, ::cuda_device::atomic::AtomicOrdering::Relaxed);
                         }
@@ -4248,6 +4306,24 @@ fn translate_with_metadata(
         // path; the stolen slot and batch range are read there).
         let share_prologue = dispatch_share.as_ref().map(|share| {
             let stride = share.stride;
+            // GPU-FrontierResume: pass `p` offers into pool `p % 2` and
+            // resumes pool `(p + 1) % 2`; each pool has its own body region.
+            let pools = if share.frontier {
+                let (headers, pool_words, bodies) = (share.headers, share.pool_words(), share.slots * stride);
+                quote! {
+                    let __cq_offer_index = (__cq_frontier_pass & 1) as usize;
+                    let __cq_resume_index = 1 - __cq_offer_index;
+                    let __cq_offer_pool = __meta.add(#headers + __cq_offer_index * #pool_words);
+                    let __cq_resume_pool = __meta.add(#headers + __cq_resume_index * #pool_words);
+                    let __cq_offer_share = __cq_share.add(__cq_offer_index * #bodies);
+                    let __cq_resume_share = __cq_share.add(__cq_resume_index * #bodies);
+                }
+            } else {
+                quote! {
+                    let __cq_offer_share = __cq_share;
+                    let __cq_resume_share = __cq_share;
+                }
+            };
             quote! {
                 let __claim_slot=__shared.add(44).cast::<u32>();
                 let __cq_share_stride: usize = #stride;
@@ -4255,6 +4331,7 @@ fn translate_with_metadata(
                 let mut __resume_slot=0u32;
                 let mut __resume_first=0u32;
                 let mut __resume_last=0u32;
+                #pools
             }
         });
         let prologue = quote! {
@@ -4277,9 +4354,14 @@ fn translate_with_metadata(
             } else {
                 quote!(if __cq_enabled_0 { __cq_domain_0 } else { 0 })
             };
+            // A frontier's resume passes split descriptors, not roots, over
+            // the whole launched grid.
+            let frontier_resume = if frontier { quote!(__cq_frontier_pass != 0) } else { quote!(false) };
             quote! {
                 let __roots: u32 = #roots;
-                let __blocks = __blocks.min(if __roots == 0 { 1 } else { __roots.saturating_add(32) });
+                let __blocks = if #frontier_resume { __blocks } else {
+                    __blocks.min(if __roots == 0 { 1 } else { __roots.saturating_add(32) })
+                };
                 if ::cuda_device::thread::blockIdx_x() >= __blocks { return; }
             }
         });
@@ -4487,7 +4569,7 @@ fn translate_with_metadata(
                     // GPU-ExpansionShare: every resident block may resume a
                     // published batch, so the grid stays at the resident capacity.
                     Some(share) => {
-                        let words = share.slots * share.stride;
+                        let words = share.slots * share.stride * share.pools();
                         quote! {
                             #(#tiles)*
                             let __cq_share=::cq_gpu_sequence_runtime::share::bodies(&__cq_pool,#words)?;
@@ -4638,6 +4720,7 @@ fn translate_with_metadata(
                     let __cq_probe = #probe?;
                     let __cq_grid=::cq_gpu_runtime::launch_grid_for_kernel(
                         __cq_probe.function(), #parts, 256, #shared_u32)?;
+                    let __cq_grid=::cq_gpu_sequence_runtime::share::knob("CQ_GRID_CAP", stringify!(#module_name), __cq_grid).clamp(1, __cq_grid);
                     #spread
                     let __cq_prepared = #prepare?;
                 }
@@ -4650,6 +4733,8 @@ fn translate_with_metadata(
                 quote! {
                     let __cq_prepared = #cached?;
                     let __cq_grid=(#parts).max(1).min(__cq_prepared.resident_blocks() as usize) as u32;
+                    // Per-rule launch grid (measured choice), never above residency.
+                    let __cq_grid=::cq_gpu_sequence_runtime::share::knob("CQ_GRID_CAP", stringify!(#module_name), __cq_grid).clamp(1, __cq_grid);
                     #spread
                 }
             }
@@ -4783,7 +4868,33 @@ fn translate_with_metadata(
         // completion changes: the round validates grouped heads after all
         // their holes launch; ordinary stores complete the attempt here.
         let dispatch_calls = if frontier {
-            quote! { for __cq_frontier_pass in 0u32..2 { #dispatch_call?; } }
+            // GPU-FrontierResume: pass 0 runs roots; every later pass resumes
+            // the descriptors the previous pass offered (static split).
+            let stripe = root_select.is_some().then(|| quote! {
+                let __cq_root_stripe: u32 = ::cq_gpu_sequence_runtime::share::knob("CQ_ROOT_STRIPE", stringify!(#module_name), 0);
+            });
+            // Diagnostics only (`CQ_FRONTIER_TRACE`, synchronizing): the
+            // descriptors each non-final pass offered and their batch total.
+            let trace = dispatch_share.as_ref().filter(|_| resident).map(|share| {
+                let (headers, pool_words, slots, stride) = (share.headers, share.pool_words(), share.slots, share.stride);
+                let words = RESIDENT_HEADER + share.headers + pool_words * 2;
+                quote! {
+                    if __cq_frontier_trace && __cq_frontier_pass + 1 < __cq_frontier_passes {
+                        let __w = __cq_resident.to_host_prefix(#words)?;
+                        let __at = #RESIDENT_HEADER + #headers + (__cq_frontier_pass as usize & 1) * #pool_words;
+                        let __n = __w[__at] as usize;
+                        let __batches: u64 = (0..__n).map(|i| __w[__at + 2 + i] as u64).sum();
+                        ::std::eprintln!("cq_frontier\tmodule={}\tpass={}\tdescriptors={}\tbatches={}\tslots={}\tdescriptor_bytes={}\tgrid={}",
+                            stringify!(#module_name), __cq_frontier_pass, __n, __batches, #slots, __n * #stride * 4, __cq_grid);
+                    }
+                }
+            });
+            quote! {
+                let __cq_frontier_passes: u32 = ::cq_gpu_sequence_runtime::share::knob("CQ_FRONTIER_PASSES", stringify!(#module_name), 2).max(2);
+                let __cq_frontier_trace = ::cq_gpu_sequence_runtime::share::knob("CQ_FRONTIER_TRACE", stringify!(#module_name), 0) != 0;
+                #stripe
+                for __cq_frontier_pass in 0u32..__cq_frontier_passes { #dispatch_call?; #trace }
+            }
         } else {
             quote! { #dispatch_call?; }
         };

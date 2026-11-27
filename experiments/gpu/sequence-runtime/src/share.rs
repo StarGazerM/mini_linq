@@ -229,20 +229,16 @@ pub unsafe fn wanted(hungry: *mut u32, headers: *mut u32) -> bool {
     hungry != 0 && hungry > unsafe { published(headers) }.load(AtomicOrdering::Relaxed)
 }
 
-/// Reserve one immutable continuation for a later launch. Saturation leaves
-/// the remaining work with the caller. `used` starts at zero for the pair.
+/// Reserve one immutable continuation for a later launch: one `fetch_add` on
+/// the pool's own count word (nothing else is packed in it). Saturation leaves
+/// the remaining work with the caller; the count may overshoot `slots` by the
+/// number of failed offers, so the pass's last block clamps it before reading.
+/// `used` starts at zero for the pass.
 #[device]
 #[inline(always)]
 pub unsafe fn frontier_slot(used: *mut u32, slots: u32) -> u32 {
-    let used = unsafe { DeviceAtomicU32::from_ptr(used) };
-    let mut old = used.load(AtomicOrdering::Relaxed);
-    while old < slots {
-        match used.compare_exchange(old, old + 1, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed) {
-            Ok(_) => return old,
-            Err(actual) => old = actual,
-        }
-    }
-    u32::MAX - 1
+    let old = unsafe { DeviceAtomicU32::from_ptr(used) }.fetch_add(1, AtomicOrdering::Relaxed);
+    if old < slots { old } else { u32::MAX - 1 }
 }
 
 /// Return the descriptor containing weighted batch `work`; only called for
@@ -285,4 +281,31 @@ pub fn bodies(pool: &Arc<Pool>, words: usize) -> Result<*mut u32> {
 
 fn release_query_cache() {
     BODIES.with(|cache| cache.borrow_mut().take());
+}
+
+thread_local! {
+    static KNOBS: RefCell<std::collections::HashMap<(&'static str, &'static str), Option<u32>>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+/// Launch-shape setting of one dispatch module from the environment variable
+/// `name`: a comma list of `module_substring:value` entries and at most one
+/// bare `value` for every other module. Absent or unmatched: `default`.
+/// Parsed once per (name, module) per thread.
+pub fn knob(name: &'static str, module: &'static str, default: u32) -> u32 {
+    KNOBS.with(|knobs| {
+        *knobs.borrow_mut().entry((name, module)).or_insert_with(|| {
+            let value = std::env::var(name).ok()?;
+            let mut fallback = None;
+            for entry in value.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+                match entry.split_once(':') {
+                    Some((key, v)) if module.contains(key) => return v.parse().ok(),
+                    Some(_) => {}
+                    None => fallback = entry.parse().ok(),
+                }
+            }
+            fallback
+        })
+    })
+    .unwrap_or(default)
 }
