@@ -1609,3 +1609,25 @@ fn release<T: TemporaryElement>(stream: &CudaStream, buffer: DeviceBuffer<T>) ->
         Ok(())
     })
 }
+
+#[cfg(test)]
+mod temporary_cache_tests {
+    use super::*;
+
+    #[test]
+    fn changing_lengths_do_not_retain_every_round() -> Result<()> {
+        let pool = Pool::new(0, 1 << 20, 8 << 20)?;
+        let scope = QueryScope::new();
+        let end = TEMPORARY_BUFFERS * 3;
+        for len in 1..=end {
+            let buffer = temporary::<u32>(&pool, len)?;
+            release(pool.stream(), buffer)?;
+        }
+        // Check actual live allocator bytes, not reserved chunks or cache metadata.
+        let retained: usize = (end + 1 - TEMPORARY_BUFFERS..=end).sum();
+        assert_eq!(pool.memory_stats().current_bytes, retained * size_of::<u32>());
+        drop(scope);
+        assert_eq!(pool.memory_stats().current_bytes, 0);
+        Ok(())
+    }
+}
