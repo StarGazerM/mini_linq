@@ -309,7 +309,7 @@ mod interval_kernels {
 
     #[kernel]
     #[launch_bounds(256)]
-    #[launch_contract(domain = 1, block = (256, 1, 1))]
+    #[launch_contract(domain = 1, block = (256, 1, 1), dynamic_shared_range = (4096, 4096))]
     pub fn coalesce_tiles<W: Word>(rows: *const W, n: u64, shape: IntervalShape, tile_head: *mut u32, tile_max: *mut u32) {
         let flags = DynamicSharedArray::<u32>::get();
         let values = unsafe { flags.add(256) };
@@ -354,7 +354,7 @@ mod interval_kernels {
     /// number of coalesced-group starts.
     #[kernel]
     #[launch_bounds(256)]
-    #[launch_contract(domain = 1, block = (256, 1, 1))]
+    #[launch_contract(domain = 1, block = (256, 1, 1), dynamic_shared_range = (4096, 4096))]
     pub fn coalesce_flags<W: Word>(
         rows: *const W, n: u64, shape: IntervalShape, carry: *const u32, runmax: *mut u32, tile_starts: *mut u32,
     ) {
@@ -441,7 +441,7 @@ mod interval_kernels {
     /// Group starts write their row; each group's last row writes its `hi`.
     #[kernel]
     #[launch_bounds(256)]
-    #[launch_contract(domain = 1, block = (256, 1, 1))]
+    #[launch_contract(domain = 1, block = (256, 1, 1), dynamic_shared_range = (4096, 4096))]
     pub fn coalesce_write<W: Word>(
         rows: *const W, n: u64, shape: IntervalShape, runmax: *const u32, offsets: *const u64,
         output: *mut W, his: *mut u32,
@@ -587,7 +587,7 @@ mod interval_kernels {
     /// Per 1024-item tile sum.
     #[kernel]
     #[launch_bounds(256)]
-    #[launch_contract(domain = 1, block = (256, 1, 1))]
+    #[launch_contract(domain = 1, block = (256, 1, 1), dynamic_shared_range = (8, 8))]
     pub fn scan_tiles(counts: *const u32, items: u64, sums: *mut u64) {
         let shared = DynamicSharedArray::<u64>::get();
         let tid = thread::threadIdx_x();
@@ -622,7 +622,7 @@ mod interval_kernels {
     /// One block: tile sums become exclusive tile offsets; `total` gets the sum.
     #[kernel]
     #[launch_bounds(256)]
-    #[launch_contract(domain = 1, block = (256, 1, 1))]
+    #[launch_contract(domain = 1, block = (256, 1, 1), dynamic_shared_range = (2048, 2048))]
     pub fn scan_top(sums: *mut u64, tiles: u64, total: *mut u64) {
         let shared = DynamicSharedArray::<u64>::get();
         let tid = thread::threadIdx_x();
@@ -648,7 +648,7 @@ mod interval_kernels {
     /// Exclusive offsets of every item: tile offset plus in-tile prefix.
     #[kernel]
     #[launch_bounds(256)]
-    #[launch_contract(domain = 1, block = (256, 1, 1))]
+    #[launch_contract(domain = 1, block = (256, 1, 1), dynamic_shared_range = (2048, 2048))]
     pub fn scan_apply(counts: *const u32, items: u64, sums: *const u64, offsets: *mut u64) {
         let shared = DynamicSharedArray::<u64>::get();
         let tid = thread::threadIdx_x();

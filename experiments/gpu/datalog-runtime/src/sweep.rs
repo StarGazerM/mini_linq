@@ -486,7 +486,7 @@ mod sweep_kernels {
     /// Fresh cells per (key, 1024-point chunk), points in code order.
     #[kernel]
     #[launch_bounds(256)]
-    #[launch_contract(domain = 1, block = (256, 1, 1))]
+    #[launch_contract(domain = 1, block = (256, 1, 1), dynamic_shared_range = (4, 4))]
     pub fn emit_count(
         reached: *const u32, seeds: *const u32, order: *const u32, points: u32, keys: u32,
         words: u32, chunks: u32, counts: *mut u32,
@@ -525,7 +525,7 @@ mod sweep_kernels {
     /// Write each fresh cell's packed word at its ordered position.
     #[kernel]
     #[launch_bounds(256)]
-    #[launch_contract(domain = 1, block = (256, 1, 1))]
+    #[launch_contract(domain = 1, block = (256, 1, 1), dynamic_shared_range = (64, 64))]
     pub fn emit_write(
         reached: *const u32, seeds: *const u32, order: *const u32, points: u32, keys: u32,
         words: u32, chunks: u32, starts: *const u64, key_words: *const u64,
