@@ -228,11 +228,17 @@ pub(crate) fn lower(group: &RoundShared, heads: &std::collections::BTreeSet<usiz
         let packing = format_ident!("__cq_gpu_packing_{}",sink.owner);
         // SAFETY: the emitted suffix's only store is `write` above, using
         // this packing, either at the witness position or a bounded reservation.
-        let project = quote! { unsafe { ::gpu_datalog_runtime::shared_prefix::project(__cq_gpu_arena, &#packing, #bindings.len, #direct, |out,cap,cursor| {
-            #instance.#proj(__cq_gpu_pool.stream(), &#instance.#project_prepare #words (::gpu_datalog_runtime::shared_prefix::grid(#bindings.len))?,
-                #(#inputs,)* #bindings.ptr(), #bindings.len, out, cap, cursor)?;
-            Ok(())
-        })? } };
+        // The kernel runs on the arena's stream, which orders the lease, its
+        // cursor and every later reuse; with writer lanes that is a split lane,
+        // not the owner stream (`__cq_gpu_pool`).
+        let project = quote! { {
+            let __cq_sink_stream = __cq_gpu_arena.pool().stream().clone();
+            unsafe { ::gpu_datalog_runtime::shared_prefix::project(__cq_gpu_arena, &#packing, #bindings.len, #direct, |out,cap,cursor| {
+                #instance.#proj(&__cq_sink_stream, &#instance.#project_prepare #words (::gpu_datalog_runtime::shared_prefix::grid(#bindings.len))?,
+                    #(#inputs,)* #bindings.ptr(), #bindings.len, out, cap, cursor)?;
+                Ok(())
+            })? }
+        } };
         branches.insert(sink.hole,if heads.contains(&sink.hole) {quote!(Some(#project))} else {project});
     }
     let root = &group.prefix[0].host;

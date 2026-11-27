@@ -971,9 +971,20 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             quote!(::cq_gpu_sequence_runtime::__codegen::#partition::run)
         };
         let (stratum_runner, seed_runner, step_runner) = (runner(0), runner(1), runner(2));
-        let (seed_groups, seed) = phase(program, &full_states, index, round::schedule::SEED, &holes, &shared_epochs, &private, &gates)?;
+        // Only EpochCut writers can be forked: their output is consumed after
+        // the joined cut. Other writers of the same head stay on the owner.
+        let mut lanes = BTreeMap::new();
+        if option_env!("CQ_GPU_WRITER_LANES") == Some("4") && !stratum.steps.is_empty() {
+            for &i in &stratum.members {
+                if stratum.seeds.iter().chain(&stratum.steps).any(|rule| rule.head == i
+                    && (crate::bindings::head_argument(&program.holes[rule.hole]) || private.contains(&rule.hole))) {
+                    lanes.insert(i, lanes.len() % 4);
+                }
+            }
+        }
+        let (seed_groups, seed) = phase(program, &full_states, index, round::schedule::SEED, &holes, &shared_epochs, &private, &gates, &lanes)?;
         let seed = quote!(#seed_runner(#[inline] || -> ::gpu_datalog_runtime::Result<()> { #seed Ok(()) })?;);
-        let (step_groups, step) = phase(program, &full_states, index, round::schedule::STEP, &holes, &shared_epochs, &private, &gates)?;
+        let (step_groups, step) = phase(program, &full_states, index, round::schedule::STEP, &holes, &shared_epochs, &private, &gates, &lanes)?;
         let step = quote!(#step_runner(#[inline] || -> ::gpu_datalog_runtime::Result<()> { #step Ok(()) })?;);
         let lengths = stratum
             .termination
@@ -999,10 +1010,24 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
         // Trim between strata, but leave the final stratum's free pages in
         // the pool for output materialization and eventual pool teardown.
         let trim = (index + 1 < context.strata.len()).then(|| quote!(__cq_gpu_pool.release_unused()?;));
+        let lane_count = lanes.len().min(4);
+        let lane_setup = (lane_count != 0).then(|| quote!(
+            let __cq_gpu_lanes = ::gpu_datalog_runtime::Lanes::new(&__cq_gpu_pool, #lane_count)?;
+        ));
         let arenas = stratum.members.iter().map(|&i| {
             let arena = local("arena", i);
             let (ty, init) = (&device.relations[i].arena, &device.relations[i].arena_init);
-            quote!(let mut #arena: #ty = #init;)
+            match lanes.get(&i) {
+                Some(&k) => {
+                    let owner = local("arena_owner", i);
+                    quote!(
+                        let mut #arena: #ty = { let __cq_gpu_pool = __cq_gpu_lanes.pool(#k); #init };
+                        #[allow(unused_mut, unused_variables)]
+                        let mut #owner: #ty = #init;
+                    )
+                }
+                None => quote!(let mut #arena: #ty = #init;),
+            }
         });
         let released = memory_snapshot(
             context,
@@ -1013,6 +1038,7 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
         );
         strata.push(quote!({
             #stratum_runner(#[inline] || -> ::gpu_datalog_runtime::Result<()> {
+                #lane_setup
                 #(#arenas)*
                 #(#keys)*
                 #seed_groups #step_groups
@@ -1140,7 +1166,7 @@ fn required_inputs(program: &Program) -> Vec<BTreeMap<(bool, usize), &Ident>> {
 fn head_attempts(
     group: &Ident, members: &BTreeMap<Member, usize>, head_live: &BTreeMap<usize, Vec<Ident>>, phase: &str,
     functions: &[TokenStream], launches: &[TokenStream], replays: &[TokenStream],
-    publish: &[TokenStream],
+    publish: &[TokenStream], lanes_used: bool,
 ) -> TokenStream {
     let phase_index = usize::from(phase == round::schedule::STEP);
     let mut begin = TokenStream::new();
@@ -1200,15 +1226,21 @@ fn head_attempts(
             }
         }
     }).collect::<TokenStream>();
+    let fork = lanes_used.then(|| quote!(__cq_gpu_lanes.fork()?;));
+    let join = lanes_used.then(|| quote!(__cq_gpu_lanes.join()?;));
     quote!({
+        #fork
         #begin #(#functions)* #(#launches)*
         loop {
+            #join
             let __cq_gpu_words = #group.read()?;
             let mut retry = false;
             #validate
             if !retry { break; }
+            #fork
             #(#replays)*
         }
+        #join
         #(#publish)*
     })
 }
@@ -1222,6 +1254,7 @@ fn phase(
     shared: &BTreeMap<(usize,&str,usize),(TokenStream,TokenStream)>,
     private: &BTreeSet<usize>,
     gates: &[Option<TokenStream>],
+    lanes: &BTreeMap<usize, usize>,
 ) -> syn::Result<(TokenStream, TokenStream)> {
     let context = &program.context;
     let device = device(program);
@@ -1260,7 +1293,13 @@ fn phase(
             let rule = &rules[rule_index];
             let candidates = local("candidates", rule.head);
             let head = crate::bindings::head_argument(&program.holes[rule.hole]);
-            let arena = local("arena", rule.head);
+            let member = head || private.contains(&rule.hole);
+            let lane = if member { lanes.get(&rule.head).copied() } else { None };
+            let arena = if !member && lanes.contains_key(&rule.head) {
+                local("arena_owner", rule.head)
+            } else {
+                local("arena", rule.head)
+            };
             let invocation = &holes[rule.hole];
             let hole = rule.hole;
             let live = local("enabled", hole);
@@ -1402,7 +1441,7 @@ fn phase(
                 let previous = local("previous", rule.head);
                 let call = quote!(#function(&mut #arena, &mut #candidates, &mut #previous)?;);
                 replays.push(quote!(if #group.active(#slot) { #call }));
-                launches.push(call);
+                launches.push((lane, call));
             } else if private.contains(&hole) {
                 let slot = members.len();
                 members.insert(Member::Private { ordinal: slot, hole, relation: rule.head }, slot);
@@ -1414,18 +1453,22 @@ fn phase(
                         Ok(#launch)
                     };
                 });
-                launches.push(quote! {
+                launches.push((lane, quote! {
                     #arena.begin_private(&#group, #slot)?;
                     let mut #batch = #function(&mut #arena)?;
                     #arena.end_private(&#group, #slot);
-                });
+                }));
                 publish.push(quote!(if #live { #candidates.push(#batch.expect("epoch validated private writer")); }));
             } else {
                 let batch = local("result", hole);
-                launches.push(quote!(let #batch = #launch;));
+                launches.push((lane, quote!(let #batch = #launch;)));
                 publish.push(quote!(if let Some(batch) = #batch { #candidates.push(batch); }));
             }
         }
+        // Keep order within each lane and submit the owner's blocking writers last.
+        let lanes_used = launches.iter().any(|(lane, _)| lane.is_some());
+        if lanes_used { launches.sort_by_key(|(lane, _)| lane.unwrap_or(usize::MAX)); }
+        let launches: Vec<_> = launches.into_iter().map(|(_, launch)| launch).collect();
         steps.extend(checks);
         if members.is_empty() {
             steps.push(quote!({ #shared_prepare #(#launches)* #(#publish)* }));
@@ -1436,7 +1479,7 @@ fn phase(
                 slots[slot] = quote!(::gpu_datalog_runtime::EpochMember::#kind);
             }
             groups.extend(quote!(let #group = ::gpu_datalog_runtime::EpochCut::new(__cq_gpu_pool.clone(), &[#(#slots),*])?;));
-            let attempts = head_attempts(&group, &members, &head_live, phase, &functions, &launches, &replays, &publish);
+            let attempts = head_attempts(&group, &members, &head_live, phase, &functions, &launches, &replays, &publish, lanes_used);
             steps.push(quote!({ #shared_prepare #attempts }));
         }
         for transaction in epoch.publications {

@@ -21,7 +21,7 @@ mod runs;
 pub mod shared_prefix;
 mod stats;
 pub mod union_project;
-pub use arena::{concatenate_batches, CandidateArena, CandidateBatch, CandidateLease, EpochCut, EpochMember};
+pub use arena::{concatenate_batches, CandidateArena, CandidateBatch, CandidateLease, EpochCut, EpochMember, Lanes};
 pub use gpu_device_columns::{Buffer, Pool};
 pub use layout::{encode_scalar, PackedField, Scalar, ScalarTuple};
 pub use pack::{Column, PackedRow, Packing, Word};

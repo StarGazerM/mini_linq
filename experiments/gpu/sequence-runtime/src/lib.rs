@@ -250,8 +250,8 @@ impl Drop for QueryScope {
             release();
         }
         RADIX_WORKSPACES.with(|cache| cache.borrow_mut().clear());
-        TEMP_U32.with(|cache| cache.borrow_mut().take());
-        TEMP_U64.with(|cache| cache.borrow_mut().take());
+        TEMP_U32.with(|cache| cache.borrow_mut().clear());
+        TEMP_U64.with(|cache| cache.borrow_mut().clear());
         gpu_datalog_runtime::radix_run::release_set_scratch();
         BUILD_MODULE.with(|cache| cache.borrow_mut().take());
         gpu_device_columns::release_cached_kernels();
@@ -1099,9 +1099,8 @@ fn with_radix_workspace(
 ) -> Result<()> {
     RADIX_WORKSPACES.with(|cache| {
         let mut cache = cache.borrow_mut();
-        cache.retain(|scratch| Arc::ptr_eq(&scratch.pool, pool));
         let index = match cache.iter().position(|scratch| {
-            scratch.rows >= rows && scratch.wide_keys == wide_keys
+            Arc::ptr_eq(&scratch.pool, pool) && scratch.rows >= rows && scratch.wide_keys == wide_keys
         }) {
             Some(index) => {
                 let scratch = cache.remove(index);
@@ -1109,7 +1108,19 @@ fn with_radix_workspace(
                 cache.len() - 1
             }
             None => {
-                cache.retain(|scratch| scratch.wide_keys != wide_keys);
+                // On a new pool only, evict the oldest pool if all eight
+                // entries are occupied. Each pool has at most two widths.
+                // The hot (reused workspace) path needs no temporary Vec.
+                if cache.len() >= POOL_CACHE_ENTRIES && !cache.iter().any(|s| Arc::ptr_eq(&s.pool, pool)) {
+                    let pools = cache.iter().enumerate().filter(|(i, s)|
+                        !cache[..*i].iter().any(|p| Arc::ptr_eq(&p.pool, &s.pool))
+                    ).count();
+                    if pools >= POOL_CACHE_ENTRIES {
+                        let oldest = Arc::as_ptr(&cache[0].pool);
+                        cache.retain(|s| Arc::as_ptr(&s.pool) != oldest);
+                    }
+                }
+                cache.retain(|scratch| !Arc::ptr_eq(&scratch.pool, pool) || scratch.wide_keys != wide_keys);
                 pool.context().bind_to_thread()?;
                 // SAFETY: workspace drops before its retained stable-address pool.
                 let retained: &'static Pool = unsafe { &*Arc::as_ptr(pool) };
@@ -1541,37 +1552,45 @@ struct TemporaryCache<T: DeviceCopy> {
     buffers: Vec<DeviceBuffer<T>>,
     pool: Arc<Pool>,
 }
+// One entry per execution pool (the owner and each split lane), so writers
+// alternating between lanes neither drop nor rebuild each other's scratch.
 thread_local! {
-    static TEMP_U32: RefCell<Option<TemporaryCache<u32>>> = const { RefCell::new(None) };
-    static TEMP_U64: RefCell<Option<TemporaryCache<u64>>> = const { RefCell::new(None) };
+    static TEMP_U32: RefCell<Vec<TemporaryCache<u32>>> = const { RefCell::new(Vec::new()) };
+    static TEMP_U64: RefCell<Vec<TemporaryCache<u64>>> = const { RefCell::new(Vec::new()) };
 }
+/// Most execution pools retained per thread by a per-pool scratch cache.
+pub(crate) const POOL_CACHE_ENTRIES: usize = 8;
 trait TemporaryElement: DeviceCopy + 'static {
-    fn cache() -> &'static std::thread::LocalKey<RefCell<Option<TemporaryCache<Self>>>>;
+    fn cache() -> &'static std::thread::LocalKey<RefCell<Vec<TemporaryCache<Self>>>>;
 }
 impl TemporaryElement for u32 {
-    fn cache() -> &'static std::thread::LocalKey<RefCell<Option<TemporaryCache<Self>>>> {
+    fn cache() -> &'static std::thread::LocalKey<RefCell<Vec<TemporaryCache<Self>>>> {
         &TEMP_U32
     }
 }
 impl TemporaryElement for u64 {
-    fn cache() -> &'static std::thread::LocalKey<RefCell<Option<TemporaryCache<Self>>>> {
+    fn cache() -> &'static std::thread::LocalKey<RefCell<Vec<TemporaryCache<Self>>>> {
         &TEMP_U64
     }
 }
 fn temporary<T: TemporaryElement>(pool: &Arc<Pool>, len: usize) -> Result<DeviceBuffer<T>> {
     T::cache().with(|cache| {
         let mut cache = cache.borrow_mut();
-        if cache
-            .as_ref()
-            .is_none_or(|cache| !Arc::ptr_eq(&cache.pool, pool))
-        {
-            *cache = Some(TemporaryCache {
-                pool: pool.clone(),
-                buffers: Vec::new(),
-            });
-            pool.context().bind_to_thread()?;
-        }
-        let buffers = &mut cache.as_mut().unwrap().buffers;
+        let index = match cache.iter().position(|cache| Arc::ptr_eq(&cache.pool, pool)) {
+            Some(index) => index,
+            None => {
+                if cache.len() >= POOL_CACHE_ENTRIES {
+                    cache.remove(0);
+                }
+                cache.push(TemporaryCache {
+                    pool: pool.clone(),
+                    buffers: Vec::new(),
+                });
+                pool.context().bind_to_thread()?;
+                cache.len() - 1
+            }
+        };
+        let buffers = &mut cache[index].buffers;
         if let Some(index) = buffers.iter().position(|buffer| buffer.len() == len) {
             return Ok(buffers.swap_remove(index));
         }
@@ -1587,13 +1606,12 @@ fn pointer<T: DeviceCopy>(buffer: &DeviceBuffer<T>) -> *mut T {
 fn release<T: TemporaryElement>(stream: &CudaStream, buffer: DeviceBuffer<T>) -> Result<()> {
     T::cache().with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some(cache) = cache.as_mut() {
-            if cache.pool.stream().cu_stream() == stream.cu_stream()
+        if let Some(cache) = cache.iter_mut().find(|cache| {
+            cache.pool.stream().cu_stream() == stream.cu_stream()
                 && Arc::ptr_eq(cache.pool.context(), stream.context())
-            {
-                cache.buffers.push(buffer);
-                return Ok(());
-            }
+        }) {
+            cache.buffers.push(buffer);
+            return Ok(());
         }
         drop(buffer);
         Ok(())

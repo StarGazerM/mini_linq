@@ -4,11 +4,12 @@ use cuda_core::PreparedLaunch;
 use std::{cell::RefCell, sync::Arc};
 
 thread_local! {
-    static SCAN_CACHE: RefCell<Option<ScanCache>> = const { RefCell::new(None) };
+    // One entry per execution pool (owner and split lanes), most recent last.
+    static SCAN_CACHE: RefCell<Vec<ScanCache>> = const { RefCell::new(Vec::new()) };
 }
 
 fn release_query_cache() {
-    SCAN_CACHE.with(|cache| cache.borrow_mut().take());
+    SCAN_CACHE.with(|cache| cache.borrow_mut().clear());
 }
 
 // RCCL exposes borrowing programs and owning, stream-borrowing workspaces,
@@ -130,14 +131,17 @@ pub fn scan(
     pool.context().bind_to_thread()?;
     SCAN_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if cache
-            .as_ref()
-            .is_none_or(|cached| !Arc::ptr_eq(&cached.pool, pool))
-        {
-            drop(cache.take());
-            *cache = Some(ScanCache::new(pool)?);
-        }
-        let cached = cache.as_mut().unwrap();
+        let index = match cache.iter().position(|cached| Arc::ptr_eq(&cached.pool, pool)) {
+            Some(index) => index,
+            None => {
+                if cache.len() >= crate::POOL_CACHE_ENTRIES {
+                    cache.remove(0);
+                }
+                cache.push(ScanCache::new(pool)?);
+                cache.len() - 1
+            }
+        };
+        let cached = &mut cache[index];
         cached.prepare(count, geometry)?;
         scan_cached(cached, offsets, count, meta, bytes)
     })

@@ -5043,6 +5043,13 @@ fn translate_with_metadata(
     let arena_setup = arena
         .zip(arena_packing.as_ref())
         .map(|(expression, packing)| packing.setup(expression));
+    // A hole with an arena runs entirely on its arena's stream, including the
+    // input setup (views, range workspaces, uploads) that precedes the arena
+    // binding: on a split lane, owner-stream setup would be unordered with it.
+    let execution_pool = match arena.as_ref() {
+        Some(expression) => quote!(::core::option::Option::Some((#expression).pool().clone())),
+        None => quote!(::core::option::Option::None::<::std::sync::Arc<::gpu_datalog_runtime::Pool>>),
+    };
     let empty = arena
         .zip(arena_packing.as_ref())
         .map(|(expression, packing)| if head_terminal {
@@ -5099,6 +5106,7 @@ fn translate_with_metadata(
         }
         #(#program_helpers)*
         ::cq_gpu_sequence_runtime::__codegen::#partition::run(#[inline] || -> ::cq_gpu_sequence_runtime::Result<_> {
+            let __cq_execution_pool = #execution_pool;
             #query_setup
             #(#support_before)*
             #setup

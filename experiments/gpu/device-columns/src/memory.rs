@@ -31,7 +31,18 @@ const DIRECT_BYTES: usize = 64 << 20;
 /// pool that scratch draws from; nothing larger than the threshold is ever
 /// carved from a shared chunk.
 pub struct TieredMemoryResource {
-    pool: PoolMemoryResource<CudaMemoryResource>,
+    /// This stream's small-block free list: the owner's, or a split lane's.
+    pool: Arc<PoolMemoryResource<CudaMemoryResource>>,
+    group: Arc<AllocationGroup>,
+}
+/// State shared by the owner stream and every split lane: the large tier and
+/// one exact live/peak counter. Split lanes keep their own small-block free
+/// lists, because RCCL orders reuse of a block freed by another stream after
+/// that stream's *latest* recorded free, a false dependency between lanes.
+struct AllocationGroup {
+    owner: Arc<PoolMemoryResource<CudaMemoryResource>>,
+    lanes: Mutex<Vec<(Arc<CudaStream>, Arc<PoolMemoryResource<CudaMemoryResource>>)>>,
+    maximum: usize,
     direct: CudaAsyncMemoryResource,
     /// Requested bytes live in both tiers, and their high-water mark.
     current: AtomicUsize,
@@ -54,13 +65,19 @@ impl TieredMemoryResource {
             )
             .result()?;
         }
+        let owner = Arc::new(PoolMemoryResource::new(CudaMemoryResource::new(context.clone()), initial, maximum)
+            .map_err(allocation_error)?);
         Ok(Self {
-            pool: PoolMemoryResource::new(CudaMemoryResource::new(context.clone()), initial, maximum)
-                .map_err(allocation_error)?,
-            direct: CudaAsyncMemoryResource::new(context),
-            current: AtomicUsize::new(0),
-            peak: AtomicUsize::new(0),
-            direct_bytes: AtomicUsize::new(0),
+            pool: owner.clone(),
+            group: Arc::new(AllocationGroup {
+                owner,
+                lanes: Mutex::new(Vec::new()),
+                maximum,
+                direct: CudaAsyncMemoryResource::new(context),
+                current: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
+                direct_bytes: AtomicUsize::new(0),
+            }),
         })
     }
 }
@@ -82,26 +99,30 @@ unsafe impl DeviceAllocator for TieredMemoryResource {
         self.pool.context()
     }
     fn allocate(&self, layout: Layout, stream: &CudaStream) -> std::result::Result<DeviceBlock, MemoryError> {
+        let group = &self.group;
         let block = if layout.size() >= DIRECT_BYTES {
-            let block = self.direct.allocate(layout, stream)?;
-            self.direct_bytes.fetch_add(layout.size(), Ordering::Relaxed);
+            let block = group.direct.allocate(layout, stream)?;
+            group.direct_bytes.fetch_add(layout.size(), Ordering::Relaxed);
             block
         } else {
             self.pool.allocate(layout, stream)?
         };
-        let current = self.current.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
-        self.peak.fetch_max(current, Ordering::Relaxed);
+        let current = group.current.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
+        group.peak.fetch_max(current, Ordering::Relaxed);
         Ok(block)
     }
     unsafe fn deallocate(&self, block: DeviceBlock, stream: &CudaStream) -> std::result::Result<(), MemoryError> {
+        let group = &self.group;
         let bytes = block.size();
-        self.current.fetch_sub(bytes, Ordering::Relaxed);
+        group.current.fetch_sub(bytes, Ordering::Relaxed);
         if bytes >= DIRECT_BYTES {
-            self.direct_bytes.fetch_sub(bytes, Ordering::Relaxed);
+            group.direct_bytes.fetch_sub(bytes, Ordering::Relaxed);
             // SAFETY: a block of this size came from the direct tier.
-            unsafe { self.direct.deallocate(block, stream) }
+            unsafe { group.direct.deallocate(block, stream) }
         } else {
-            // SAFETY: a block below the threshold came from the pool.
+            // SAFETY: a block below the threshold came from this resource's
+            // free list: each allocation is released by the resource (pool)
+            // that allocated it, never by a sibling lane's.
             unsafe { self.pool.deallocate(block, stream) }
         }
     }
@@ -176,10 +197,37 @@ impl Pool {
             downloads: self.downloads.clone(),
         }))
     }
-    /// Whether two pools allocate from the same memory resource and context,
-    /// so buffers of one may be read and freed under the other's ordering.
+    /// Split lane `index`: a pool on its own non-blocking stream with its own
+    /// small-block free list, sharing the large tier and the exact live/peak
+    /// counters. Lanes are created once per program pool and reused. A
+    /// configured maximum keeps the shared list rather than granting each lane
+    /// a second budget.
+    pub fn split_lane(&self, index: usize) -> Result<Arc<Self>> {
+        let group = &self.memory.upstream().group;
+        if group.maximum != 0 { return self.lane(); }
+        let (stream, small) = {
+            let mut lanes = group.lanes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            while lanes.len() <= index {
+                let stream = self.context.new_stream()?;
+                let pool = PoolMemoryResource::new(CudaMemoryResource::new(self.context.clone()), 0, 0)
+                    .map_err(allocation_error)?;
+                lanes.push((stream, Arc::new(pool)));
+            }
+            lanes[index].clone()
+        };
+        Ok(Arc::new(Self {
+            memory: Arc::new(StatisticsMemoryResource::new(TieredMemoryResource { pool: small, group: group.clone() })),
+            stream,
+            context: self.context.clone(),
+            uploads: Mutex::new(UploadStaging::default()),
+            downloads: self.downloads.clone(),
+        }))
+    }
+    /// Whether two pools share one allocation group and context, so buffers
+    /// of one may be read under the other's explicit event ordering. Each
+    /// allocation is still released by the resource that allocated it.
     pub fn shares_memory(&self, other: &Pool) -> bool {
-        Arc::ptr_eq(&self.memory, &other.memory)
+        Arc::ptr_eq(&self.memory.upstream().group, &other.memory.upstream().group)
     }
     pub fn resource(&self) -> &MemoryResource {
         &self.memory
@@ -190,13 +238,19 @@ impl Pool {
     /// stream dependency is recorded, even if its last device use is pending.
     /// Unlike the statistics adaptor's nested counters, these are pool-wide.
     pub fn memory_stats(&self) -> PoolMemoryStats {
-        let tiers = self.memory.upstream();
-        let stats = tiers.pool.stats();
+        let group = &self.memory.upstream().group;
+        let mut reserved = group.direct_bytes.load(Ordering::Relaxed);
+        let mut cached = 0;
+        let lanes = group.lanes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for stats in std::iter::once(group.owner.stats()).chain(lanes.iter().map(|(_, pool)| pool.stats())) {
+            reserved += stats.pool_size;
+            cached += stats.free_bytes;
+        }
         PoolMemoryStats {
-            current_bytes: tiers.current.load(Ordering::Relaxed),
-            peak_bytes: tiers.peak.load(Ordering::Relaxed),
-            reserved_bytes: stats.pool_size + tiers.direct_bytes.load(Ordering::Relaxed),
-            cached_bytes: stats.free_bytes,
+            current_bytes: group.current.load(Ordering::Relaxed),
+            peak_bytes: group.peak.load(Ordering::Relaxed),
+            reserved_bytes: reserved,
+            cached_bytes: cached,
         }
     }
     /// Return wholly unused pool chunks and the driver pool's idle large
@@ -207,12 +261,13 @@ impl Pool {
     /// Partly live chunks remain reserved; the synchronous CUDA upstream may
     /// block while freeing a chunk, so this is not a hot-path operation.
     pub fn release_unused(&self) -> Result<usize> {
-        let released = self
-            .memory
-            .upstream()
-            .pool
-            .release_unused(self.stream())
-            .map_err(allocation_error)?;
+        let group = &self.memory.upstream().group;
+        let mut released = group.owner.release_unused(self.stream()).map_err(allocation_error)?;
+        let lanes = group.lanes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (stream, pool) in lanes.iter() {
+            released += pool.release_unused(stream).map_err(allocation_error)?;
+        }
+        drop(lanes);
         // SAFETY: trimming only returns memory no live allocation maps.
         unsafe { cuda_core::sys::cuMemPoolTrimTo(driver_pool(&self.context)?, 0).result()? };
         Ok(released)
