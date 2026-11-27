@@ -846,3 +846,40 @@ for VPT_LoadArray, but after the orders that class is 0.12 + 0.06 s on scala
   jython), VPT_Assign@1 (0.64 s jython).
 - Per-launch fixed cost of survivor dispatches (~100 µs median across 400+
   rounds per version).
+
+## Rounds 6–9 (2026-11-26/27): what was explored, its status, and where it lives
+
+Research only; nothing below is merged except where stated. Full reports live
+outside the repository in `/data/design-notes/join-lab/` (not under version
+control): start with `HANDOFF.md`, then `knowledge/README.md` (digests of every
+earlier dev log) and `round9/SYNTHESIS.md`. Cross-workload view and mechanism
+owners: `/data/design-notes/exchange/` (`SYNTHESIS.md`, `COORDINATION.md`,
+`doop-joins-lessons.md`). Ada RTX 6000, sm_89, production grid unless stated.
+
+Rule adopted for all later work: an idea counts as refuted only after its
+assumption chain is checked (each operation it assumes, the step that provides
+it, that step's measured cost, whether it held). Most earlier rejections were
+losses of a supporting step: WCOJ/key-first orders were run without a set
+intersection operator or a distinct-key read; Bloom/SIP was added on top of
+RootSelect, rebuilt per call and never placed by the planner; the dense VPT
+directory was rebuilt per call.
+
+|idea|status|numbers (S/J/So/K ms unless noted)|branch / report|
+|---|---|---|---|
+|content-ID dedup on #131+#132 (growable)|measured, unmerged|−89.8 / −410.1 / −1008.5 / −145.1 fixpoint; more D2H, Kotlin +60 MB|`lab/r6-DenseKernel`, round6/Finisher.md|
+|writer lanes ×4 + sink kernel on the arena stream|measured, unmerged|−166 / −89 / −165 / −113|`lab/r6-TaskParallel`, round6/TaskParallel.md|
+|RoundShared first-range split|measured, unmerged|−35.3 / −35.7 / −53.0 / −11.6|`lab/r7-lbdesign`, round7/|
+|empty-input skip|measured, unmerged|−27.7 / −9.3 / −80.4 / +5.4|`lab/r6-tailcritical`, round6/|
+|always delta-first #132, subtract k16/merge/MLP, early committed filter, multi-round graph loop, background merge|refuted with mechanism|round6/Ledger.md|`lab/r6-subtract`|
+|level-wise GJ with runtime smaller-side intersection, theory order (#123)|measured on replay|1.75 ms (trie) / 2.12 ms (k16) vs native 6.82 ms; same order without intersection 10.34 ms|`r9/intersect-kernel`, round9/IntersectKernel.md|
+|existential projection / one-witness semijoin tail (#132)|measured on replay|Jython /105: 42,616,697 → 185,204 rows, 2.06 vs native 4.23 ms; loses when bag/set is small|same|
+|edge-only child offsets on sealed runs|measured (replay + merge build)|peak 2.9–5.4 MB per fixpoint; 7–28 µs per admission merge; compact merge ~20× k16 on #132 enumeration|`r9/trieindex`, round9/TrieIndex.md|
+|full leveled trie; CSS separator side index|rejected on measured cost|trie 3.5–6.3 GB; CSS 4–8× slower on real query tapes|same|
+|fanout tiers / global tiles for wide tails|measured on replay; production emitter not default|Kotlin #128 tail 4,418 → 73 µs replay; generated mixed emitter Jython +124.7 ms median (LoadField launches 36% dearer, spills)|`round9/kernel-tiers`, round9/KernelTiers.md|
+|lookup/expansion census|measured|71–81% of range collectives are empty block scans; Scala first levels 612 M probes for 13.5 M distinct keys|`r9/lookupcensus`, round9/LookupCensus.md|
+|full RPT (schedule + build + reduce + consuming join); #126 tile rebalance on R186; gj-key #125; gj-exist #131|untested (commands in the reports)|—|round9/*.md|
+
+Merged in this branch: ddisasm's hash admission, typed EDB packing and opt-in
+invariant hoisting (`integ/mechanisms` @ 4e253661). DOOP gate: xalan 26/26,
+four digests, fixpoint within ±0.6% over 4 interleaved pairs, setup phase
+120–320 ms faster (`/data/design-notes/join-lab/integ/GATE.md`).
