@@ -73,9 +73,11 @@ macro_rules! engine {
             };
             terminals = [::cq_gpu_sequence::translate_arena => batch];
             round = [::cq_gpu_datalog::bind_round(binding = 5, head_cursor $($legacy)*)];
+            // VPT_LoadField@3 (#132) leaves the polled expansion pool for
+            // bulk-synchronous frontier passes (R10WideTail).
             print = ::cq_gpu_datalog::print_rounds(
                 frontier("VPT_Cast@0", "VPT_Cast@4", "AIPT_Store@2", "AIPT_Store@3",
-                         "VPT_LoadArray@2", "VPT_LoadField@2") $($hooks)*
+                         "VPT_LoadArray@2", "VPT_LoadField@2", "VPT_LoadField@3") $($hooks)*
             );
         });
     };
