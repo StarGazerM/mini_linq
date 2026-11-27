@@ -1268,6 +1268,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "datalog-ddisasm-full"
+version = "0.1.0"
+dependencies = [
+ "cq-datalog",
+ "cq-storage",
+ "mini-linq",
+]
+
+[[package]]
+name = "ddisasm-full-gpu"
+version = "0.1.0"
+dependencies = [
+ "cq-datalog",
+ "cq-datalog-canonical",
+ "cq-gpu-datalog",
+ "cq-gpu-runtime",
+ "cq-gpu-sequence",
+ "cq-gpu-sequence-runtime",
+ "cq-sequence-rewrites",
+ "cq-storage",
+ "cuda-core",
+ "cuda-device",
+ "cuda-host",
+ "datalog-ddisasm-full",
+ "gpu-datalog-runtime",
+ "mini-linq",
+]
+
+[[package]]
 name = "ddisasm-gpu"
 version = "0.1.0"
 dependencies = [

@@ -1672,6 +1672,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "datalog-ddisasm-full"
+version = "0.1.0"
+dependencies = [
+ "cq-datalog",
+ "cq-datalog-parallel",
+ "cq-datalog-parallel-runtime",
+ "cq-storage",
+ "mini-linq",
+ "rayon",
+]
+
+[[package]]
 name = "datalog-doop"
 version = "0.1.0"
 dependencies = [
