@@ -4329,6 +4329,11 @@ mod set_representation_tests {
                 let (_single, count_one) = second.resolve_in(&snapshot)?;
                 assert_eq!(crate::readback_count(), reads + 1);
                 assert_eq!((fresh.buffer().to_host()?, count, count_one), (fused_rows, unique, 1));
+                let empty = crate::AdmissionCounts::new(pool.clone(), 1)?.observe()?;
+                assert_eq!(crate::readback_count(), reads + 1);
+                let mut other = crate::AdmissionCounts::new(pool.clone(), 1)?;
+                let ticket = unsafe { state.try_fresh_small_in(&rows, 1, &mut other)? }.unwrap();
+                assert!(ticket.resolve_in(&empty).is_err());
             }
             Ok(())
         };

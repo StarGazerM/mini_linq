@@ -14,28 +14,28 @@ pub(crate) struct RunView<W: Word> {
 // SAFETY: this C-layout descriptor contains only a device pointer and length.
 unsafe impl<W: Word> DeviceCopy for RunView<W> {}
 
-
 /// Count storage for at most eight independent, same-stream small admissions.
 /// Observing consumes the group: its slots can never alias a later epoch.
 pub struct AdmissionCounts {
-    words: Arc<Native<u64>>,
+    pool: Arc<Pool>,
+    slots: usize,
+    words: Option<Arc<Native<u64>>>,
     used: usize,
 }
 pub struct AdmissionSnapshot {
-    owner: Arc<Native<u64>>,
+    owner: Option<Arc<Native<u64>>>,
     pairs: [[u64; 2]; 8],
 }
 impl AdmissionCounts {
     pub fn new(pool: Arc<Pool>, slots: usize) -> Result<Self> {
         if !(1..=8).contains(&slots) { return Err("admission group requires 1..=8 slots".into()); }
-        // Each submitted block writes both words before its slot is observed.
-        Ok(Self { words: Arc::new(unsafe { Native::uninit(&pool, 2 * slots)? }), used: 0 })
+        Ok(Self { pool, slots, words: None, used: 0 })
     }
     pub fn observe(self) -> Result<AdmissionSnapshot> {
         let mut pairs = [[0_u64; 2]; 8];
         if self.used != 0 {
-            read_words(&self.words._pool, self.words.get().cu_deviceptr(),
-                &mut pairs.as_flattened_mut()[..2 * self.used])?;
+            let words = self.words.as_ref().expect("a submitted slot has backing storage");
+            read_words(&self.pool, words.get().cu_deviceptr(), &mut pairs.as_flattened_mut()[..2 * self.used])?;
         }
         Ok(AdmissionSnapshot { owner: self.words, pairs })
     }
@@ -82,7 +82,9 @@ impl<W: Word> PendingAdmission<W> {
         let CountTicket::Group(owner, slot) = &self.counts else {
             return Err("standalone admission has no group ticket".into());
         };
-        if !Arc::ptr_eq(owner, &snapshot.owner) { return Err("wrong admission count group".into()); }
+        if !snapshot.owner.as_ref().is_some_and(|group| Arc::ptr_eq(owner, group)) {
+            return Err("wrong admission count group".into());
+        }
         let pair = snapshot.pairs[*slot];
         self.finish(pair)
     }
@@ -458,14 +460,20 @@ impl SetOps<'_> {
 
     pub(crate) fn pending_small<W: Word>(
         &self, input: &Buffer<W>, rows: usize, accepted: &[RunView<W>],
-        group: Option<&mut AdmissionCounts>,
+        mut group: Option<&mut AdmissionCounts>,
     ) -> Result<PendingAdmission<W>> {
         self.check_sort_input(input, rows)?;
-        let counts = match group.as_ref() {
+        let counts = match group.as_deref_mut() {
             Some(group) => {
-                if !Arc::ptr_eq(self.pool, &group.words._pool) { return Err("admission group stream differs".into()); }
-                if 2 * group.used == group.words.get().len() { return Err("admission count group full".into()); }
-                CountTicket::Group(group.words.clone(), group.used)
+                if !Arc::ptr_eq(self.pool, &group.pool) { return Err("admission group stream differs".into()); }
+                if group.used == group.slots { return Err("admission count group full".into()); }
+                // Empty rounds need neither count storage nor a readback.
+                // Each submitted block writes both words before observation.
+                let words = match &mut group.words {
+                    Some(words) => words,
+                    slot @ None => slot.insert(Arc::new(unsafe { Native::uninit(self.pool, 2 * group.slots)? })),
+                };
+                CountTicket::Group(words.clone(), group.used)
             }
             None => CountTicket::Single(unsafe { Native::uninit(self.pool, 2)? }),
         };
