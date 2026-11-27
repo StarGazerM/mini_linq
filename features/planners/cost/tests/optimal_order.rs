@@ -602,6 +602,25 @@ fn advice_from_measured_degrees_does_not_depend_on_the_written_body_order() {
     assert!(changed > 0, "no reversed body was reordered");
 }
 
+/// N8: either atom binds both variables. Comparing variable names alone
+/// would suppress the change even when the smaller root is occurrence 1.
+#[test]
+fn same_variables_do_not_suppress_a_new_root_occurrence() {
+    let program = Program { inputs: vec![("Live", 2), ("Invalid", 2)], derived: vec![("Error", 2)], rules: vec![
+        rule(atom("Error", &[Var("p"), Var("l")]), &[atom("Live", &[Var("p"), Var("l")]), atom("Invalid", &[Var("p"), Var("l")])]),
+    ] };
+    let inputs = BTreeMap::from([
+        ("Live", (0..100).map(|p| vec![p, 0]).collect::<Rows>()),
+        ("Invalid", [(0, 0), (1, 0)].map(|(p, l)| vec![p, l]).into_iter().collect::<Rows>()),
+    ]);
+    let base = profiled(&program, &inputs);
+    let evidence = with_degrees(&planned(&program, &base), base, &program.semi_naive(&inputs));
+    let report = cost::analyze(&planned(&program, &evidence), &evidence, "cpu").unwrap();
+    let [hole] = report.holes.as_slice() else { panic!("one seed hole expected") };
+    assert_eq!(hole.decision, cost::Decision::Changed, "{}", hole.reason);
+    assert_eq!(hole.candidates[hole.selected].plan.order, [1, 0]);
+}
+
 /// The decision of the one steady variant of a program over its inputs.
 fn steady_decision(program: &Program, inputs: &Database) -> cost::variables::Decided {
     let history = program.semi_naive(inputs);
