@@ -3,6 +3,7 @@ pub mod bindings;
 pub mod print;
 mod shared;
 pub mod storage;
+mod sweep;
 mod union_project;
 
 #[cfg(test)]

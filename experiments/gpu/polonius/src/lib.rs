@@ -11,6 +11,7 @@ macro_rules! gpu_variant {
         incremental { $($incremental:tt)* },
         schedule [ $($schedule:tt)* ],
         bind { $($bind:tt)* }
+        $(, print { $($print:tt)* })?
     ) => {
         polonius_shared::polonius_engine!($name, $variant, pipeline {
             incremental = ::cq_datalog::passes::incremental($($incremental)*);
@@ -26,7 +27,7 @@ macro_rules! gpu_variant {
             };
             terminals = [::cq_gpu_sequence::translate_arena => batch];
             round = [$($schedule)* ::cq_gpu_datalog::bind_round($($bind)*), ::polonius_plans::record($tag)];
-            print = ::cq_gpu_datalog::print_rounds;
+            print = ::cq_gpu_datalog::print_rounds$(($($print)*))?;
         });
     };
 }
@@ -67,6 +68,12 @@ gpu_variant!(run_linear_planned, linear, gpu_linear_planned,
 gpu_variant!(run_guarded_per_hole, guarded, gpu_guarded_per_hole,
     incremental { driver(delta_first); }, schedule [::cq_datalog_schedule::schedule(per_hole),], bind { binding = 5, head_cursor });
 
+// Mechanism E: the same M1 pipeline, with every linear-recursion stratum
+// (I2, I13, I14, L3, L5, P3, P5 by shape) evaluated as one per-key sweep.
+gpu_variant!(run_guarded_sweep, guarded, gpu_guarded_sweep,
+    incremental { driver(delta_first); }, schedule [], bind { binding = 5, head_cursor },
+    print { recursion(sweep) });
+
 pub type Run = fn(polonius_shared::Facts, polonius_shared::Bodies) -> polonius_shared::Results;
 
 /// GPU program name, CPU `polonius-mini` variant with the same rules.
@@ -75,6 +82,7 @@ pub const VARIANTS: &[(&str, Run, &str)] = &[
     ("ordered", run_ordered, "ordered"),
     ("linear", run_linear, "linear"),
     ("guarded-legacy", run_guarded_legacy, "guarded"),
+    ("guarded-sweep", run_guarded_sweep, "guarded"),
     ("guarded-per-hole", run_guarded_per_hole, "guarded"),
     ("guarded-planned", run_guarded_planned, "guarded"),
     ("linear-planned", run_linear_planned, "linear"),

@@ -21,6 +21,7 @@ pub mod radix_run;
 mod runs;
 pub mod shared_prefix;
 mod stats;
+pub mod sweep;
 pub mod union_project;
 pub use arena::{concatenate_batches, CandidateArena, CandidateBatch, CandidateLease, EpochCut, EpochMember};
 pub use gpu_device_columns::{Buffer, Pool};

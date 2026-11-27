@@ -465,6 +465,8 @@ pub struct HoleHooks {
     /// Returns `Result<impl FnOnce(usize) -> Result<()>>`; the completion
     /// callback receives the raw candidate count before admission.
     pub observe: BTreeMap<String, syn::Path>,
+    /// `recursion(sweep)`: run linear-recursion strata as per-key sweeps.
+    pub sweep: bool,
 }
 
 /// `rule@delta` of a rule version: its rule label (or head relation) and the
@@ -984,6 +986,25 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             "while_nonempty" => quote!(while #condition { #step }),
             "loop_until_empty" => quote!(loop { if !(#condition) { break; } #step }),
             _ => unreachable!("checked loop"),
+        };
+        // Translation choice: a linear-recursion stratum runs as one per-key
+        // sweep closure; the runtime may decline, and then the rounds run.
+        let rounds = match hooks.sweep.then(|| crate::sweep::plan(program, index)).flatten() {
+            Some((relation, call)) => {
+                let fresh = local("fresh", relation);
+                let orders = admitted_orders(program, relation, &fresh);
+                let layouts = context.layouts.iter().enumerate()
+                    .filter(|(_, layout)| layout.relation == relation).map(|(j, _)| j).collect::<Vec<_>>();
+                let publish = full_layouts(program, &full_states, context, relation, &layouts)?;
+                quote!(
+                    #call
+                    match __cq_gpu_sweep {
+                        Some(#fresh) => if !#fresh.is_empty() { #orders #publish },
+                        None => { #rounds }
+                    }
+                )
+            }
+            None => rounds,
         };
         // Trim between strata, but leave the final stratum's free pages in
         // the pool for output materialization and eventual pool teardown.
