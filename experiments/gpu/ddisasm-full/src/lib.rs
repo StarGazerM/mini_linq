@@ -1,12 +1,13 @@
 //! The full ddisasm extraction (`datalog_ddisasm_full`) instantiated with the
-//! same GPU pipeline as the 23-rule `ddisasm-gpu` benchmark. Columns keep their
-//! logical CPU types (`u32` symbols, `u64` unsigned, `i64` number); no codec
-//! or u32 narrowing is applied yet (see `arith.md`).
+//! same GPU pipeline as the 23-rule `ddisasm-gpu` benchmark. Numeric columns
+//! hold W31B word codes (`cq_word`); generated device callables decode, look
+//! up and intern through the captured [`gpu_datalog_runtime::word::DeviceWords`]
+//! handle of the evaluation's resident dictionary.
 #![recursion_limit = "4096"]
 #![allow(non_snake_case, unused_variables)]
 
 pub mod engine {
-    datalog_ddisasm_full::ddisasm_full_engine!(evaluate, pipeline {
+    datalog_ddisasm_full::ddisasm_full_engine!(evaluate, ::gpu_datalog_runtime::word::DeviceWords, pipeline {
         incremental = ::cq_datalog::passes::incremental(driver(delta_first););
         storage_rewrites = [::cq_datalog_canonical::canonical(ordered), ::cq_gpu_datalog::device_storage];
         cq = pipeline {

@@ -8,8 +8,19 @@ other syntax is rejected. Decisions (recorded in the crate README section of
 * Logical types: symbol family -> interned `u32`; unsigned family -> `u64`;
   `number` -> `i64`; the record `stack_var=[register,number]` is flattened into
   two columns everywhere (atoms, negations, heads, I/O).
-* `as(e,T)` is a typed bit reinterpretation (`as u64`/`as i64`), identity
-  within one base type; arithmetic wraps (Souffle 64-bit domain).
+* Stored columns hold W31B word codes (`cq_word`): `u32` for unsigned, `i32`
+  for number. Loaded `Facts` are logical and `encode` maps them through the
+  static dictionary; `Results` are coded and `write` decodes them.
+* `as(e,T)` is a typed bit reinterpretation, identity on codes and within one
+  base type on words; arithmetic decodes its operands (`words.dec_*`) and
+  wraps in the Souffle 64-bit domain.
+* Per site (arith.md §3): a computed value keying a positive atom is encoded
+  with `words.lookup_*` (an absent word matches nothing: the lane drops); a
+  stored computed value with `words.intern_*` unless the body already matched
+  the same expression (its matched code is reused); filters compare decoded
+  words. Literals must lie in the code window. Ordered `where` predicates
+  compare codes only when neither column can hold a dynamic code (fixpoint
+  over stores and copies); otherwise they compare decoded words.
 * `@functor_data_{valid,unsigned,signed}(ea,w)` become one join per distinct
   `(ea,w)` on the host memory image `r_mem(ea,width,unsigned,signed)`; every
   value read must be guarded by `valid(...)=1` on the same arguments.
@@ -37,8 +48,21 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 DEFAULT_SOURCE = Path("/data/design-notes/ddisasm-port/full/ddisasm-ascent/ddisasm.dl")
 
-RUST = {"symbol": "u32", "unsigned": "u64", "number": "i64"}
+RUST = {"symbol": "u32", "unsigned": "u64", "number": "i64"}   # logical words
 SUFFIX = {"unsigned": "u64", "number": "i64"}
+CODE = {"symbol": "u32", "unsigned": "u32", "number": "i32"}   # stored codes
+WORD = {"unsigned": "u", "number": "n"}                         # `words.dec_u`, ...
+WINDOW = (1 << 31) - (1 << 20)                                  # cq_word::POSITIVE
+MEM_KINDS = ["unsigned", "unsigned", "unsigned", "number"]      # r_mem(ea, width, u, s)
+
+
+def code_literal(value: int, kind: str, line: int) -> str:
+    """Code of an in-window literal (its low 32 bits)."""
+    if kind == "unsigned" and value < 0:
+        fail(line, "negative unsigned literal")
+    if not -WINDOW <= value < WINDOW:
+        fail(line, f"literal {value} outside the word-code window")
+    return f"{value}{CODE[kind]}"
 
 
 class TranslateError(Exception):
@@ -459,6 +483,12 @@ class Lowering:
         self.types: dict[str, str] = {}      # var -> kind (symbol|unsigned|number)
         self.value_vars: set[str] = set()    # let/for bound (owned values)
         self.atom_vars: set[str] = set()     # bound by positive atoms (references)
+        self.logical_lets: set[str] = set()  # numeric lets holding a decoded word
+        self.var_columns: dict[str, list] = {}  # var -> positive atom columns (rel, index)
+        self.matched: dict[tuple, str] = {}  # (expr, kind) -> code let keying a positive atom
+        self.copies: dict[str, object] = {}  # code let -> copied code expression
+        self.head_dynamic: list[bool] = []   # per flattened head column
+        self.codec = {"lookups": 0, "interns": 0, "matched_stores": 0, "decoded_compares": 0}
         self.counter = 0
 
     def err(self, message):
@@ -552,11 +582,16 @@ class Lowering:
         self.err(f"cannot type {show(e)}")
 
     def rust(self, e, kind, head=False):
-        """Rust expression text of logical kind `kind`. Body `if`/`let`
-        expressions see every query variable by reference; a head sees
-        `let`-bound variables as owned values."""
+        """Rust expression text of the logical (decoded) word of kind `kind`.
+        Expressions (bodies and heads) see every query variable, `let`
+        bindings included, by reference. Numeric code
+        variables are decoded with `words.dec_*`."""
         if isinstance(e, Var):
-            return f"v_{e.name}" if head and e.name in self.value_vars else f"(*v_{e.name})"
+            ref = f"(*v_{e.name})"
+            var_kind = self.types[e.name]
+            if var_kind == "symbol" or e.name in self.logical_lets:
+                return ref
+            return f"words.dec_{WORD[var_kind]}({ref})"
         if isinstance(e, Num):
             if kind == "unsigned" and e.value < 0:
                 self.err("negative unsigned literal")
@@ -576,6 +611,51 @@ class Lowering:
         if isinstance(e, Call) and e.name == "max":
             return f"{self.rust(e.args[0], kind, head)}.max({self.rust(e.args[1], kind, head)})"
         self.err(f"cannot emit {show(e)}")
+
+    def code_expr(self, e, kind, head=False):
+        """Code text of `e` when it needs no arithmetic (a code variable,
+        casts of one, or an in-window literal); casts are the identity on
+        codes up to the `i32`/`u32` view. None otherwise."""
+        if isinstance(e, Var):
+            if e.name in self.logical_lets:
+                return None
+            return f"(*v_{e.name})"
+        if isinstance(e, Num):
+            return f"({code_literal(e.value, kind, self.c.line)})"
+        if isinstance(e, Str):
+            return f"consts.{self.gen.intern(e.value)}"
+        if isinstance(e, Cast):
+            target = self.prog.base[e.type]
+            src = target if isinstance(e.expr, Num) else self.infer(e.expr)
+            inner = self.code_expr(e.expr, src, head)
+            if inner is None or src == target:
+                return inner
+            return f"({inner} as {CODE[target]})"
+        return None
+
+    def encoded(self, e, kind, store, head=False):
+        """Code text of `e`: a code copy when possible, else the decoded word
+        encoded for a match (`lookup`) or a store (`intern`)."""
+        text = self.code_expr(e, kind, head)
+        if text is not None:
+            return text
+        if kind == "symbol":
+            self.err(f"computed symbol {show(e)}")
+        self.codec["interns" if store else "lookups"] += 1
+        op = "intern" if store else "lookup"
+        return f"words.{op}_{WORD[kind]}({self.rust(e, kind, head)})"
+
+    def var_dynamic(self, name) -> bool:
+        """Can this code variable hold a dynamic dictionary code? A variable
+        equals every positive atom column binding it, so it is dynamic only
+        when all of them are; a copy let follows its source."""
+        columns = self.var_columns.get(name)
+        if columns:
+            return all(col in self.gen.dynamic for col in columns)
+        source = self.copies.get(name)
+        if source is not None:
+            return any(self.var_dynamic(v) for v in vars_of(source))
+        return True
 
     # -- main
     def lower(self) -> tuple[str, dict]:
@@ -732,30 +812,44 @@ class Lowering:
         remaining_filters = list(filters)
         remaining_neg = list(negatives)
         key_temps = {}
+        # Variables that key a positive atom (relation or memory image): a
+        # computed binding of one is a match, so it is encoded by lookup.
+        keyed = {x.name for _, fa in positives for x, _ in fa if isinstance(x, Var)}
+        for entry in mem_atoms:
+            keyed |= {p.name for p in (entry["ea"], entry["w"]) if isinstance(p, Var)}
 
-        def arg_text(x, kind, for_atom=True):
+        def note_column(name, rel, index):
+            self.var_columns.setdefault(name, []).append((rel, index))
+
+        def arg_text(x, kind, positive):
             if isinstance(x, Wild):
                 return "_"
             if isinstance(x, Var):
+                if x.name in self.logical_lets:
+                    return temp(x, kind, positive)
                 return f"v_{x.name}"
             if isinstance(x, (Num, Str)):
-                return self.rust(x, kind)
+                return self.code_expr(x, kind)
             self.err(f"non-variable atom argument {show(x)} must be bound first")
 
         def emit_atom(name, args, negated=False):
             text = ("!" if negated else "") + f"r_{name}(" + ", ".join(args) + ")"
             items.append(text)
 
-        def temp(x, k):
-            """One `let` per distinct computed key, shared by every atom using it."""
-            if (show(x), k) not in key_temps:
+        def temp(x, k, positive):
+            """One code `let` per distinct computed key, shared by every atom
+            using it. Keys are matches: absent words look up as MISSING."""
+            key = (show(x), k)
+            if key not in key_temps:
                 t = self.fresh("t")
-                items.append(f"let v_{t}: {RUST[k]} = {self.rust(x, k)}")
+                items.append(f"let v_{t}: {CODE[k]} = {self.encoded(x, k, store=False)}")
                 self.value_vars.add(t)
                 self.types[t] = k
                 bound.add(t)
-                key_temps[(show(x), k)] = t
-            return f"v_{key_temps[(show(x), k)]}"
+                key_temps[key] = t
+            if positive:
+                self.matched[key] = key_temps[key]
+            return f"v_{key_temps[key]}"
 
         def flush():
             progress = True
@@ -768,8 +862,17 @@ class Lowering:
                         k = self.types[v]
                         if v in bound:
                             remaining_filters.append(Cmp("=", Var(v), e))
+                        elif k == "symbol" or v in keyed or self.code_expr(e, k) is not None:
+                            if self.code_expr(e, k) is not None:
+                                self.copies[v] = e
+                            else:
+                                self.matched[(show(e), k)] = v
+                            items.append(f"let v_{v}: {CODE[k]} = {self.encoded(e, k, store=False)}")
+                            self.value_vars.add(v)
+                            bound.add(v)
                         else:
                             items.append(f"let v_{v}: {RUST[k]} = {self.rust(e, k)}")
+                            self.logical_lets.add(v)
                             self.value_vars.add(v)
                             bound.add(v)
                         progress = True
@@ -777,14 +880,16 @@ class Lowering:
                     if (vars_of(entry["ea"]) | vars_of(entry["w"])) <= bound:
                         mem_atoms.remove(entry)
                         args = []
-                        for part, kind in ((entry["ea"], "unsigned"), (entry["w"], "unsigned")):
+                        for index, (part, kind) in enumerate(((entry["ea"], "unsigned"), (entry["w"], "unsigned"))):
                             if isinstance(part, (Var, Num)):
-                                args.append(arg_text(part, kind))
+                                args.append(arg_text(part, kind, True))
                             else:
-                                args.append(temp(part, kind))
-                        for slot in ("u", "s"):
+                                args.append(temp(part, kind, True))
+                            note_column(args[-1][2:], "mem", index)
+                        for slot, index in (("u", 2), ("s", 3)):
                             if entry[slot]:
                                 bound.add(entry[slot])
+                                note_column(entry[slot], "mem", index)
                         args.append(f"v_{entry['u']}" if entry["u"] else "_")
                         args.append(f"v_{entry['s']}" if entry["s"] else "_")
                         emit_atom("mem", args)
@@ -802,9 +907,9 @@ class Lowering:
                         args = []
                         for x, k in fa:
                             if isinstance(x, (Var, Wild, Num, Str)):
-                                args.append(arg_text(x, k))
+                                args.append(arg_text(x, k, False))
                             else:
-                                args.append(temp(x, k))
+                                args.append(temp(x, k, False))
                         emit_atom(a.name, args, negated=True)
                         progress = True
 
@@ -817,11 +922,13 @@ class Lowering:
             todo.remove(pick)
             a, fa = pick
             args = []
-            for x, k in fa:
+            for index, (x, k) in enumerate(fa):
                 if isinstance(x, (Var, Wild, Num, Str)):
-                    args.append(arg_text(x, k))
+                    args.append(arg_text(x, k, True))
                 else:
                     self.err(f"computed positive-atom argument {show(x)}")
+                if isinstance(x, Var):
+                    note_column(args[-1][2:], a.name, index)
             emit_atom(a.name, args)
             for x, _ in fa:
                 if isinstance(x, Var) and x.name not in bound:
@@ -854,13 +961,25 @@ class Lowering:
                 if v not in bound:
                     self.err(f"head variable {v} unbound")
             self.infer(x, k)
-            text = self.rust(x, k, head=True)
-            if isinstance(x, Var) and x.name not in self.value_vars:
-                text = f"*v_{x.name}"
+            # Stores: copy codes; reuse a body match of the same expression;
+            # otherwise intern the computed word (a possibly new dynamic code).
+            text = self.code_expr(x, k, head=True)
+            if text is not None:
+                dynamic = any(self.var_dynamic(v) for v in vars_of(x))
+                if isinstance(x, Var) and x.name not in self.value_vars:
+                    text = f"*v_{x.name}"
+            elif (show(x), k) in self.matched:
+                t = self.matched[(show(x), k)]
+                text, dynamic = f"*v_{t}", self.var_dynamic(t)
+                self.codec["matched_stores"] += 1
+            else:
+                text, dynamic = self.encoded(x, k, store=True, head=True), True
+            self.head_dynamic.append(dynamic and k != "symbol")
             head_args.append(text)
         label = f"L{c.line:04d}_{head.name}{c.tag}"
         rule = f"{label}: r_{head.name}({', '.join(head_args)}) :- {', '.join(self.prefix_order(items))};"
-        info = {"label": label, "line": c.line, "head": head.name, "memory_reads": len(mem)}
+        info = {"label": label, "line": c.line, "head": head.name, "memory_reads": len(mem),
+                "codec": dict(self.codec)}
         return rule, info
 
     @staticmethod
@@ -894,18 +1013,27 @@ class Lowering:
         rk = None if isinstance(f.right, Num) else self.infer(f.right, lk)
         k = lk or rk or "number"
         simple = lambda x: (isinstance(x, Var) and x.name in self.atom_vars) or isinstance(x, (Num, Str))
-        if simple(f.left) and simple(f.right) and not (isinstance(f.left, (Num, Str)) and isinstance(f.right, (Num, Str))):
+        ordered = op in ("<", "<=", ">", ">=")
+        # Code order equals word order except for same-side band pairs holding
+        # a dynamic code; such column pairs compare decoded words. A window
+        # literal is ordered correctly against every code, dynamic or not.
+        dynamic_pair = ordered and all(isinstance(x, Var) for x in (f.left, f.right)) and \
+            any(self.var_dynamic(x.name) for x in (f.left, f.right))
+        if simple(f.left) and simple(f.right) and not (isinstance(f.left, (Num, Str)) and isinstance(f.right, (Num, Str))) \
+                and not dynamic_pair:
             def w(x):
                 if isinstance(x, Var):
                     return f"v_{x.name}"
                 if isinstance(x, Num):  # relational terms take unparenthesized literals
-                    return f"{x.value}{SUFFIX[k]}"
+                    return code_literal(x.value, k, self.c.line)
                 return self.rust(x, k)
             left, right = f.left, f.right
             if not isinstance(left, Var):  # relational predicates take the variable first
                 left, right = right, left
                 op = {"<": ">", "<=": ">=", ">": "<", ">=": "<="}.get(op, op)
             return f"where {w(left)} {op} {w(right)}"
+        if dynamic_pair and simple(f.left) and simple(f.right):
+            self.codec["decoded_compares"] += 1
         return f"if {self.rust(f.left, k)} {op} {self.rust(f.right, k)}"
 
 
@@ -917,6 +1045,8 @@ class Generator:
         self.consts: dict[str, str] = {}
         # Backend probes only: clause lines omitted from a non-checked-in build.
         self.exclude = exclude
+        # IDB columns `(relation, flattened index)` that may hold dynamic codes.
+        self.dynamic: set[tuple] = set()
 
     def intern(self, s: str) -> str:
         name = const_name(s)
@@ -1037,14 +1167,25 @@ class Generator:
                 raise TranslateError(f"{name}: facts mixed with rules")
         idb = [r for r in p.decls if r in heads]
         mixed = [r for r in idb if r in p.inputs]
+        # Lower to a fixpoint of the dynamic-capable columns: a head column is
+        # dynamic when some clause interns into it or copies a dynamic code.
+        while True:
+            rules, infos, found = [], [], set()
+            for c in p.clauses:
+                if c.line in self.exclude:
+                    continue
+                if c.head.name in heads and c.body and c.subsumes is None:
+                    lowering = Lowering(self, c)
+                    rule, info = lowering.lower()
+                    rules.append(rule)
+                    infos.append(info)
+                    found |= {(c.head.name, i) for i, d in enumerate(lowering.head_dynamic) if d}
+            if found <= self.dynamic:
+                break
+            self.dynamic |= found
         for c in p.clauses:
             if c.line in self.exclude:
                 dropped.append({"line": c.line, "kind": "PROBE EXCLUSION", "head": c.head.name})
-                continue
-            if c.head.name in heads and c.body and c.subsumes is None:
-                rule, info = Lowering(self, c).lower()
-                rules.append(rule)
-                infos.append(info)
         for r in mixed:
             line = p.input_line[r]
             args = [f"v_c{i}" for i in range(len(self.typer.flat(r)))]
@@ -1063,11 +1204,16 @@ class Generator:
             "inputs": {r: p.inputs[r] for r in p.inputs}, "outputs": p.outputs,
             "printsize_extra": [r for r in p.printsize if r not in p.outputs],
             "mixed": mixed, "source_facts": sorted(facts),
+            "codec": {
+                "dynamic_columns": sorted(f"{r}.{self.typer.flat(r)[i][0]}" for r, i in self.dynamic),
+                "totals": {key: sum(info.get("codec", {}).get(key, 0) for info in infos)
+                           for key in ("lookups", "interns", "matched_stores", "decoded_compares")},
+            },
         }
 
-    def tuple_type(self, rel):
+    def tuple_type(self, rel, types=RUST):
         cols = self.typer.flat(rel)
-        return "(" + "".join(RUST[k] + ", " for _, k in cols) + ")"
+        return "(" + "".join(types[k] + ", " for _, k in cols) + ")"
 
     def emit(self, rules, infos, dropped, facts, idb, mixed, returned) -> str:
         p, T = self.prog, self.typer
@@ -1125,13 +1271,40 @@ class Generator:
             w(f"    facts.r_{r} = crate::read_facts(&dir.join({json.dumps(fname)}), {len(p.decls[r])}, |row| Ok({self.parse_expr(r)}), interner)?;")
         w("    Ok(())")
         w("}")
+        # codec boundary
+        coded_inputs = list(p.inputs) + list(facts)
+        w("/// Inputs as stored word codes (`cq_word`): `u32` unsigned, `i32` number.")
+        w("#[derive(Clone, Debug, Default)]")
+        w("pub struct Coded {")
+        for r in coded_inputs:
+            w(f"    pub r_{r}: Vec<{self.tuple_type(r, CODE)}>,")
+        w("    pub r_mem: Vec<(u32, u32, u32, i32)>,")
+        w("}")
+        w("")
+        w("/// Every numeric input word (the static dictionary domain).")
+        w("pub fn input_words(facts: &Facts, mut add: impl FnMut(u64)) {")
+        for r in coded_inputs:
+            adds = self.row_words(self.kinds(r))
+            if adds:
+                w(f"    for r in &facts.r_{r} {{ {adds} }}")
+        w(f"    for r in &facts.r_mem {{ {self.row_words(MEM_KINDS)} }}")
+        w("}")
+        w("")
+        w("/// Encode loaded inputs; `words` must hold every `input_words` word.")
+        w("pub fn encode(facts: Facts, words: &::cq_word::Dictionary) -> Coded {")
+        w("    Coded {")
+        for r in coded_inputs:
+            w(f"        r_{r}: facts.r_{r}.into_iter().map(|r| {self.row_codes(self.kinds(r))}).collect(),")
+        w(f"        r_mem: facts.r_mem.into_iter().map(|r| {self.row_codes(MEM_KINDS)}).collect(),")
+        w("    }")
+        w("}")
         w("")
         # results
-        w("/// Every `.output` plus `.printsize`-only derived relations, flattened.")
+        w("/// Every `.output` plus `.printsize`-only derived relations, flattened, as word codes.")
         w("#[derive(Clone, Debug, Default)]")
         w("pub struct Results {")
         for r in returned:
-            w(f"    pub r_{r}: Vec<{self.tuple_type(r)}>,")
+            w(f"    pub r_{r}: Vec<{self.tuple_type(r, CODE)}>,")
         w("}")
         w("")
         w(f"pub const OUTPUTS: [&str; {len(p.outputs)}] = [{', '.join(json.dumps(r) for r in p.outputs)}];")
@@ -1141,8 +1314,8 @@ class Generator:
         w("    pub fn counts(&self) -> Vec<(&'static str, usize)> {")
         w("        vec![" + ", ".join(f"({json.dumps(r)}, self.r_{r}.len())" for r in returned) + "]")
         w("    }")
-        w("    /// Write each `.output` as Souffle TSV (`NAME.csv`) into `dir`.")
-        w("    pub fn write(&self, dir: &std::path::Path, interner: &crate::Interner) -> crate::Result<()> {")
+        w("    /// Write each `.output` as Souffle TSV (`NAME.csv`) into `dir`, decoding words.")
+        w("    pub fn write(&self, dir: &std::path::Path, interner: &crate::Interner, words: &::cq_word::Dictionary) -> crate::Result<()> {")
         for r in p.outputs:
             w(f"        crate::write_rows(&dir.join(\"{r}.csv\"), &self.r_{r}, |out, row| {self.write_expr(r)})?;")
         w("        Ok(())")
@@ -1153,9 +1326,9 @@ class Generator:
         w("/// Instantiate the full program with the selected compiler pipeline.")
         w("#[macro_export]")
         w("macro_rules! ddisasm_full_engine {")
-        w("    ($name:ident, pipeline { $($pipeline:tt)* }) => {")
+        w("    ($name:ident, $words:ty, pipeline { $($pipeline:tt)* }) => {")
         w("#[allow(non_snake_case, unused_variables, clippy::all)]")
-        w("pub fn $name(facts: $crate::Facts, consts: $crate::Consts) -> $crate::Results {")
+        w("pub fn $name(facts: $crate::Coded, consts: $crate::Consts, words: $words) -> $crate::Results {")
         w(f"    let ({', '.join('r_' + r for r in returned)},) = ::cq_datalog::datalog! {{")
         w("        pipeline { $($pipeline)* }")
         w("        struct DdisasmFull;")
@@ -1164,7 +1337,7 @@ class Generator:
             w(f"        relation {src}({self.cols(r)}) = (facts.r_{r});")
         for r in facts:
             w(f"        relation r_{r}({self.cols(r)}) = (facts.r_{r});")
-        w("        relation r_mem(ea: u64, width: u64, unsigned: u64, signed: i64) = (facts.r_mem);")
+        w("        relation r_mem(ea: u32, width: u32, unsigned: u32, signed: i32) = (facts.r_mem);")
         for r in idb:
             w(f"        relation r_{r}({self.cols(r)});")
         w(f"        output {', '.join('r_' + r for r in returned)};")
@@ -1181,7 +1354,20 @@ class Generator:
         return "\n".join(o) + "\n"
 
     def cols(self, rel):
-        return ", ".join(f"c{i}: {RUST[k]}" for i, (_, k) in enumerate(self.typer.flat(rel)))
+        return ", ".join(f"c{i}: {CODE[k]}" for i, (_, k) in enumerate(self.typer.flat(rel)))
+
+    def kinds(self, rel):
+        return [k for _, k in self.typer.flat(rel)]
+
+    @staticmethod
+    def row_words(kinds):
+        return " ".join(f"add(r.{j}{' as u64' if k == 'number' else ''});"
+                        for j, k in enumerate(kinds) if k != "symbol")
+
+    @staticmethod
+    def row_codes(kinds):
+        parts = [f"r.{j}" if k == "symbol" else f"crate::code_{WORD[k]}(words, r.{j})" for j, k in enumerate(kinds)]
+        return "(" + "".join(x + ", " for x in parts) + ")"
 
     def parse_expr(self, rel):
         parts = []
@@ -1200,11 +1386,12 @@ class Generator:
             k = self.prog.base[t]
             if k == "record":
                 fmt.append("[{}, {}]")
-                args += [f"interner.name(row.{j})", f"row.{j + 1}"]
+                args += [f"interner.name(row.{j})", f"words.dec_n(row.{j + 1})"]
                 j += 2
             else:
                 fmt.append("{}")
-                args.append(f"interner.name(row.{j})" if k == "symbol" else f"row.{j}")
+                args.append({"symbol": f"interner.name(row.{j})", "unsigned": f"words.dec_u(row.{j})",
+                             "number": f"words.dec_n(row.{j})"}[k])
                 j += 1
         sep = "\\t"
         return f"writeln!(out, \"{sep.join(fmt)}\", {', '.join(args)})"

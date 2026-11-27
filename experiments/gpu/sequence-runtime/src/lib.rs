@@ -1537,10 +1537,16 @@ fn key_bits(domain: usize) -> u32 {
         usize::BITS - (domain - 1).leading_zeros()
     }
 }
+/// Released scratch buffers, reused by exact length in release order. At most
+/// [`TEMPORARY_BUFFERS`] are retained: a long fixpoint whose row counts change
+/// every round would otherwise keep one buffer per distinct length until the
+/// query scope ends (suspected cause of the full ddisasm run's 32 GB of
+/// unattributed pool growth; not yet verified by a rerun).
 struct TemporaryCache<T: DeviceCopy> {
     buffers: Vec<DeviceBuffer<T>>,
     pool: Arc<Pool>,
 }
+const TEMPORARY_BUFFERS: usize = 16;
 thread_local! {
     static TEMP_U32: RefCell<Option<TemporaryCache<u32>>> = const { RefCell::new(None) };
     static TEMP_U64: RefCell<Option<TemporaryCache<u64>>> = const { RefCell::new(None) };
@@ -1573,7 +1579,7 @@ fn temporary<T: TemporaryElement>(pool: &Arc<Pool>, len: usize) -> Result<Device
         }
         let buffers = &mut cache.as_mut().unwrap().buffers;
         if let Some(index) = buffers.iter().position(|buffer| buffer.len() == len) {
-            return Ok(buffers.swap_remove(index));
+            return Ok(buffers.remove(index));
         }
         // SAFETY: all private callers retain this pool until returned scratch
         // drops or is returned to this cache. Published SelectedRows retains it.
@@ -1592,6 +1598,10 @@ fn release<T: TemporaryElement>(stream: &CudaStream, buffer: DeviceBuffer<T>) ->
                 && Arc::ptr_eq(cache.pool.context(), stream.context())
             {
                 cache.buffers.push(buffer);
+                if cache.buffers.len() > TEMPORARY_BUFFERS {
+                    // Stream-ordered free of the least recently released buffer.
+                    drop(cache.buffers.remove(0));
+                }
                 return Ok(());
             }
         }

@@ -23,6 +23,7 @@ hole-timing = ["cq-datalog-parallel?/hole-timing"]
 cq-datalog.workspace = true
 mini-linq.workspace = true
 cq-storage.workspace = true
+cq-word.workspace = true
 cq-datalog-parallel = { path = "../../datalog-parallel", optional = true }
 cq-datalog-parallel-runtime = { path = "../../datalog-parallel/runtime", optional = true }
 rayon = { version = "1", optional = true }

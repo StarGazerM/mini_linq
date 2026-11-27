@@ -4,7 +4,10 @@
 //! `src/generated.rs` is produced by `translate.py` from the pinned source;
 //! do not edit it by hand. Logical values: symbols are interned `u32`
 //! identities, `unsigned`/`address` are `u64`, `number` is `i64`, and the
-//! `stack_var` record is two columns. Byte-reading functors are joins on the
+//! `stack_var` record is two columns. Stored columns hold W31B word codes
+//! (`cq_word`, `u32`/`i32`): [`encode_inputs`] ranks every out-of-window input
+//! word into the static dictionary, rules decode/lookup/intern explicitly, and
+//! [`Results::write`] decodes. Byte-reading functors are joins on the
 //! host memory image `mem(ea,width,unsigned,signed)`; `range` (DL:697) is an
 //! equality-only recursive walk (`translate.py` `expand_ranges`). `value_reg` subsumption is dropped, so
 //! that relation keeps every Steps value (user decision; compare keys and
@@ -15,6 +18,7 @@
 mod generated;
 pub use generated::*;
 
+pub use cq_word;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::Path;
@@ -141,19 +145,41 @@ pub fn load(facts_dir: &Path, memory: &Path, interner: &mut Interner) -> Result<
     Ok(facts)
 }
 
+/// Build the static word dictionary of `facts` and encode them.
+pub fn encode_inputs(facts: Facts) -> Result<(Coded, cq_word::Dictionary)> {
+    let mut outside = Vec::new();
+    input_words(&facts, |word| {
+        if cq_word::window(word).is_none() {
+            outside.push(word);
+        }
+    });
+    let words = cq_word::Dictionary::new(outside)?;
+    Ok((encode(facts, &words), words))
+}
+
+/// Static input code of `word` (every input word is in the dictionary).
+pub fn code_u(words: &cq_word::Dictionary, word: u64) -> u32 {
+    words.code(word).expect("input word missing from the static dictionary")
+}
+
+/// Signed view of [`code_u`].
+pub fn code_n(words: &cq_word::Dictionary, word: i64) -> i32 {
+    code_u(words, word as u64) as i32
+}
+
 // `driver(delta_first)`: each semi-naive version leads with its delta inside
 // the contiguous positive prefix (translate.py keeps atoms first).
 // `phase-timing` prints per-round candidates/fresh rows to stderr.
 pub mod engine {
     #[cfg(all(feature = "par", not(feature = "phase-timing")))]
-    crate::ddisasm_full_engine!(run_par, pipeline {
+    crate::ddisasm_full_engine!(run_par, &::cq_word::Dictionary, pipeline {
         incremental = ::cq_datalog::passes::incremental(driver(delta_first););
         storage_rewrites = [::cq_datalog_parallel::shard_storage(layouts(sharded))];
         round = [::cq_datalog_parallel::partition(threshold = 64)];
         print = ::cq_datalog_parallel::print_rounds;
     });
     #[cfg(all(feature = "par", feature = "phase-timing"))]
-    crate::ddisasm_full_engine!(run_par, pipeline {
+    crate::ddisasm_full_engine!(run_par, &::cq_word::Dictionary, pipeline {
         incremental = ::cq_datalog::passes::incremental(driver(delta_first););
         storage_rewrites = [::cq_datalog_parallel::shard_storage(layouts(sharded))];
         fork = ::cq_datalog::passes::fork(timing = phases;);
@@ -161,7 +187,7 @@ pub mod engine {
         print = ::cq_datalog_parallel::print_rounds;
     });
     #[cfg(feature = "seq")]
-    crate::ddisasm_full_engine!(run_seq, pipeline {
+    crate::ddisasm_full_engine!(run_seq, &::cq_word::Dictionary, pipeline {
         incremental = ::cq_datalog::passes::incremental(driver(delta_first););
     });
 }
@@ -191,5 +217,21 @@ mod tests {
         let names: Vec<_> = rows.iter().map(|r| (r.0, interner.name(r.1), r.2, interner.name(r.3))).collect();
         assert_eq!(names, [(1, "RBP", 3, "RAX"), (5, "RSP", -8, "NONE")]);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn inputs_encode_through_the_static_dictionary_and_decode_back() {
+        let extremes = [(0, 1, u64::MAX, i64::MIN), (8, 8, 1 << 40, -(1 << 40)), (9, 4, 7, -7)];
+        let facts = Facts { r_mem: extremes.to_vec(), r_arch_move_reg_imm: vec![(3, 0, i64::MAX, 1)], ..Facts::default() };
+        let (coded, words) = encode_inputs(facts).unwrap();
+        assert_eq!(words.static_words(), [2, 2]);
+        let decoded: Vec<_> = coded
+            .r_mem
+            .iter()
+            .map(|r| (words.dec_u(r.0), words.dec_u(r.1), words.dec_u(r.2), words.dec_n(r.3)))
+            .collect();
+        assert_eq!(decoded, extremes);
+        assert_eq!(coded.r_mem[2], (9, 4, 7, -7));
+        assert_eq!(words.dec_n(coded.r_arch_move_reg_imm[0].2), i64::MAX);
     }
 }

@@ -945,9 +945,15 @@ kernels per round).
 `features/datalog/ddisasm-full/translate.py` mechanically translates the
 pinned 1,523-line Soufflé `ddisasm.dl` (156 ordinary clauses, 99 inputs,
 37 outputs) into one `datalog!` program; the generated
-`src/generated.rs` is checked in. Columns keep logical types: interned
-`u32` symbols, `u64` unsigned/address, `i64` number, and each `stack_var`
-record as two columns. Byte-reading functors are joins on a host memory
+`src/generated.rs` is checked in. Logical types are interned `u32`
+symbols, `u64` unsigned/address, `i64` number, and each `stack_var`
+record as two columns; stored columns hold W31B word codes (`cq-word`,
+`u32`/`i32`): low 32 bits inside the window, ranked or interned dictionary
+codes in two bands next to 2³¹. To the engine these are identity columns;
+generated Rust decodes (`words.dec_*`), matches computed keys by
+`words.lookup_*` (absent words match nothing) and stores computed values by
+`words.intern_*` through the captured `gpu_datalog_runtime::word::DeviceWords`
+handle. Byte-reading functors are joins on a host memory
 image `mem(ea,width,unsigned,signed)` (`full/mem/<dataset>/mem.facts`),
 `range` (DL:697) is an equality-only recursive walk (no `for`), and the
 `value_reg` subsumption is dropped (insert-only; Steps minima still match).
@@ -960,11 +966,14 @@ cargo oxide build --arch sm_89 --materialize-cubin -- --release -p ddisasm-full-
 "$CARGO_TARGET_DIR/release/ddisasm-full-gpu" FACTS_DIR MEM_FACTS [--out DIR]
 ```
 
-It compiles, but cvc5 stops at EDB setup: radix key fields must fit
-32 bits (`datalog-runtime/src/radix_run.rs`, `check_schema`), and 18 input
-columns plus both `mem` value columns exceed that on cvc5. A surface `for`
-would also fail decomposition (`GPU-Representation`, `sequence/core/src/domains.rs`).
-Evidence: `/data/design-notes/ddisasm-port/fullport.md`.
+Prototype status: inputs load and the fixpoint runs on the device, but cvc5
+ran out of pool memory at round 887 (34.5 GB live, about 2 GB attributed to
+relations). The suspected cause, the unbounded exact-length temporary cache in
+`sequence-runtime`, is now capped at 16 buffers, untested. The CPU engines
+with codes match Soufflé on all 37 outputs. A surface `for` would still fail
+decomposition (`GPU-Representation`, `sequence/core/src/domains.rs`).
+Evidence: `/data/design-notes/ddisasm-port/fullport.md`,
+`/data/design-notes/ddisasm-port/codec/codec.md`.
 
 ### DOOP points-to benchmark
 

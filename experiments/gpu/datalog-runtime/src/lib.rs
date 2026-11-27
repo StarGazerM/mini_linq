@@ -21,6 +21,7 @@ mod runs;
 pub mod shared_prefix;
 mod stats;
 pub mod union_project;
+pub mod word;
 pub use arena::{concatenate_batches, CandidateArena, CandidateBatch, CandidateLease, EpochCut, EpochMember};
 pub use gpu_device_columns::{Buffer, Pool};
 pub use layout::{encode_scalar, PackedField, Scalar, ScalarTuple};
@@ -44,6 +45,10 @@ pub type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
 /// Codes must be stable for an execution, preserve equality, and decode back to
 /// the original logical value. Device kernels never receive `T` or invoke this
 /// codec: uploads and captured constants call `code`, downloads call `decode`.
+/// Numeric 64-bit words use the other codec, [`word`] (`cq_word` W31B): the
+/// program's columns hold the `u32`/`i32` codes themselves (an identity
+/// representation to the engine), and device callables decode, look up and
+/// intern explicitly through a captured [`word::DeviceWords`] handle.
 pub trait SymbolCodec<T> {
     fn code(value: &T) -> u32;
     // DECODE P: datalog print output reconstruction invokes this inverse for final host answer rows.

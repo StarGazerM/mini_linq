@@ -1,8 +1,8 @@
 //! `ddisasm-full FACTS_DIR MEM_FACTS [--out DIR] [--engine par|seq]`
 //!
-//! Loads the 99 Souffle `.facts` inputs and the memory image, evaluates the
-//! full extraction on the CPU and writes the 37 outputs as Souffle TSV.
-//! Thread count for `par`: `RAYON_NUM_THREADS`.
+//! Loads the 99 Souffle `.facts` inputs and the memory image, encodes them as
+//! word codes, evaluates the full extraction on the CPU and writes the 37
+//! outputs as Souffle TSV. Thread count for `par`: `RAYON_NUM_THREADS`.
 use datalog_ddisasm_full as full;
 use std::{path::PathBuf, time::Instant};
 
@@ -23,27 +23,34 @@ fn main() -> full::Result<()> {
     let consts = full::Consts::new(&mut interner);
     let start = Instant::now();
     let facts = full::load(&facts_dir, &memory, &mut interner)?;
-    println!("load_seconds\t{:.3}", start.elapsed().as_secs_f64());
     println!("symbols\t{}", interner.len());
     println!("mem_rows\t{}", facts.r_mem.len());
     println!("reg_jump_rows\t{}", facts.r_reg_jump.len());
+    let (coded, words) = full::encode_inputs(facts)?;
+    println!("load_seconds\t{:.3}", start.elapsed().as_secs_f64());
+    println!("static_words\t{:?}", words.static_words());
     let start = Instant::now();
     let results = match engine.as_str() {
         #[cfg(feature = "par")]
-        "par" => full::engine::run_par(facts, consts),
+        "par" => full::engine::run_par(coded, consts, &words),
         #[cfg(feature = "seq")]
-        "seq" => full::engine::run_seq(facts, consts),
+        "seq" => full::engine::run_seq(coded, consts, &words),
         other => return Err(format!("engine {other} not compiled in").into()),
     };
     println!("engine\t{engine}");
     println!("evaluation_seconds\t{:.3}", start.elapsed().as_secs_f64());
+    words.check()?;
+    println!("dynamic_words\t{:?}", words.dynamic_words());
+    for (name, count) in full::cq_word::EVENT_NAMES.iter().zip(words.events()) {
+        println!("word_{name}\t{count}");
+    }
     for (name, count) in results.counts() {
         println!("count\t{name}\t{count}");
     }
     if let Some(dir) = out {
         let start = Instant::now();
         std::fs::create_dir_all(&dir)?;
-        results.write(&dir, &interner)?;
+        results.write(&dir, &interner, &words)?;
         println!("write_seconds\t{:.3}", start.elapsed().as_secs_f64());
     }
     Ok(())
