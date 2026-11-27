@@ -1389,13 +1389,29 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
     pub unsafe fn try_fresh_small(
         &self, input: &Buffer<W>, rows: usize,
     ) -> Result<Option<runs::PendingAdmission<W>>> {
+        unsafe { self.fresh_small_impl(input, rows, None) }
+    }
+
+    /// As [`Self::try_fresh_small`], writing into the next slot of `group`
+    /// only if a block is submitted. The group must belong to this pool.
+    /// # Safety
+    /// Same as [`Self::try_fresh_small`].
+    pub unsafe fn try_fresh_small_in(
+        &self, input: &Buffer<W>, rows: usize, group: &mut runs::AdmissionCounts,
+    ) -> Result<Option<runs::PendingAdmission<W>>> {
+        unsafe { self.fresh_small_impl(input, rows, Some(group)) }
+    }
+
+    unsafe fn fresh_small_impl(
+        &self, input: &Buffer<W>, rows: usize, group: Option<&mut runs::AdmissionCounts>,
+    ) -> Result<Option<runs::PendingAdmission<W>>> {
         if !self.full_key_set {
             return Err("set admission requires a full-key set constructor".into());
         }
         if !runs::small_admission_fits::<W>(rows) || !self.plain_subtraction() {
             return Ok(None);
         }
-        self.set_ops().pending_small(input, rows, &self.accepted_views()).map(Some)
+        self.set_ops().pending_small(input, rows, &self.accepted_views(), group).map(Some)
     }
 
     /// [`Self::fresh`] over one publication's candidate batches, packed in

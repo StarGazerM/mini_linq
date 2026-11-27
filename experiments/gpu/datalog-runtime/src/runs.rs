@@ -15,11 +15,50 @@ pub(crate) struct RunView<W: Word> {
 unsafe impl<W: Word> DeviceCopy for RunView<W> {}
 
 
+/// Count storage for at most eight independent, same-stream small admissions.
+/// Observing consumes the group: its slots can never alias a later epoch.
+pub struct AdmissionCounts {
+    words: Arc<Native<u64>>,
+    used: usize,
+}
+pub struct AdmissionSnapshot {
+    owner: Arc<Native<u64>>,
+    pairs: [[u64; 2]; 8],
+}
+impl AdmissionCounts {
+    pub fn new(pool: Arc<Pool>, slots: usize) -> Result<Self> {
+        if !(1..=8).contains(&slots) { return Err("admission group requires 1..=8 slots".into()); }
+        // Each submitted block writes both words before its slot is observed.
+        Ok(Self { words: Arc::new(unsafe { Native::uninit(&pool, 2 * slots)? }), used: 0 })
+    }
+    pub fn observe(self) -> Result<AdmissionSnapshot> {
+        let mut pairs = [[0_u64; 2]; 8];
+        if self.used != 0 {
+            read_words(&self.words._pool, self.words.get().cu_deviceptr(),
+                &mut pairs.as_flattened_mut()[..2 * self.used])?;
+        }
+        Ok(AdmissionSnapshot { owner: self.words, pairs })
+    }
+}
+
+enum CountTicket {
+    Single(Native<u64>),
+    Group(Arc<Native<u64>>, usize),
+}
+impl CountTicket {
+    fn ptr(&self) -> *mut u64 {
+        match self {
+            Self::Single(words) => words.get().cu_deviceptr() as *mut u64,
+            Self::Group(words, slot) => (words.get().cu_deviceptr() as *mut u64).wrapping_add(2 * slot),
+        }
+    }
+}
+
 /// A stream-ordered small admission whose logical length is still on device.
 /// Only the prefix ending at `counts_ptr()[0]` contains initialized keys.
 pub struct PendingAdmission<W: Word> {
     output: Buffer<W>,
-    counts: Native<u64>,
+    counts: CountTicket,
 }
 impl<W: Word> PendingAdmission<W> {
     /// Physical upper bound for launch sizing; not a logical row count.
@@ -27,15 +66,29 @@ impl<W: Word> PendingAdmission<W> {
 
     /// Device pointers valid while this owner is alive. Enqueue consumers on
     /// the producing stream; never dereference on the host.
-    pub fn counts_ptr(&self) -> *const u64 { self.counts.get().cu_deviceptr() as *const u64 }
+    pub fn counts_ptr(&self) -> *const u64 { self.counts.ptr().cast_const() }
     pub fn keys_ptr(&self) -> *const W { self.output.ptr().cast_const() }
 
     /// Cross the publication barrier once. Returns (fresh keys, distinct
     /// candidate count before subtraction).
     pub fn resolve(self) -> Result<(SortedBatch<W>, usize)> {
-        let [fresh, distinct] = read_counts(self.output.pool(), self.counts.get())?;
-        // SAFETY: small_fresh stably compacted the sorted absent prefix.
-        Ok((unsafe { SortedBatch::from_sorted(self.output, fresh)? }, distinct))
+        let mut pair = [0; 2];
+        read_words(self.output.pool(), self.counts.ptr() as u64, &mut pair)?;
+        self.finish(pair)
+    }
+
+    /// Resolve without a transfer, using the snapshot from this ticket's group.
+    pub fn resolve_in(self, snapshot: &AdmissionSnapshot) -> Result<(SortedBatch<W>, usize)> {
+        let CountTicket::Group(owner, slot) = &self.counts else {
+            return Err("standalone admission has no group ticket".into());
+        };
+        if !Arc::ptr_eq(owner, &snapshot.owner) { return Err("wrong admission count group".into()); }
+        let pair = snapshot.pairs[*slot];
+        self.finish(pair)
+    }
+    fn finish(self, [fresh, distinct]: [u64; 2]) -> Result<(SortedBatch<W>, usize)> {
+        // SAFETY: small_fresh wrote these counts and the sorted absent prefix.
+        Ok((unsafe { SortedBatch::from_sorted(self.output, fresh.try_into()?)? }, distinct.try_into()?))
     }
 }
 
@@ -275,7 +328,8 @@ impl SetOps<'_> {
         crate::stats::trace_step(self.pool, if known_unique { "sort/portion-known-unique" } else { "sort/portion-unique" }, rows, std::mem::size_of::<W>());
         if small_admission_fits::<W>(rows) {
             // A certified-unique input keeps every row; no count is needed.
-            let (output, counts) = self.small_fresh(input, rows, &[])?;
+            let counts = unsafe { Native::<u64>::uninit(self.pool, 2)? };
+            let output = self.small_fresh(input, rows, &[], counts.get().cu_deviceptr() as *mut u64)?;
             return Ok((output, (!known_unique).then_some(counts)));
         }
         // SAFETY: kernels initialize the returned prefix before publication.
@@ -387,7 +441,7 @@ impl SetOps<'_> {
         self.check_sort_input(input, rows)?;
         crate::stats::record_sort(crate::stats::SortKind::Canonical, rows, self.active_bits, W::BITS != 64);
         if small_admission_fits::<W>(rows) {
-            return self.pending_small(input, rows, accepted)?.resolve();
+            return self.pending_small(input, rows, accepted, None)?.resolve();
         }
         let (unique, distinct) = self.sort_portion_counted(input.ptr().cast_const(), rows, false)?;
         let distinct = distinct.ok_or("deduplicating sort reports no count")?;
@@ -404,9 +458,19 @@ impl SetOps<'_> {
 
     pub(crate) fn pending_small<W: Word>(
         &self, input: &Buffer<W>, rows: usize, accepted: &[RunView<W>],
+        group: Option<&mut AdmissionCounts>,
     ) -> Result<PendingAdmission<W>> {
         self.check_sort_input(input, rows)?;
-        let (output, counts) = self.small_fresh(input.ptr().cast_const(), rows, accepted)?;
+        let counts = match group.as_ref() {
+            Some(group) => {
+                if !Arc::ptr_eq(self.pool, &group.words._pool) { return Err("admission group stream differs".into()); }
+                if 2 * group.used == group.words.get().len() { return Err("admission count group full".into()); }
+                CountTicket::Group(group.words.clone(), group.used)
+            }
+            None => CountTicket::Single(unsafe { Native::uninit(self.pool, 2)? }),
+        };
+        let output = self.small_fresh(input.ptr().cast_const(), rows, accepted, counts.ptr())?;
+        if let Some(group) = group { group.used += 1; }
         Ok(PendingAdmission { output, counts })
     }
 
@@ -415,7 +479,8 @@ impl SetOps<'_> {
     /// are `[kept, distinct before subtraction]`.
     fn small_fresh<W: Word>(
         &self, input: *const W, rows: usize, accepted: &[RunView<W>],
-    ) -> Result<(Buffer<W>, Native<u64>)> {
+        counts: *mut u64,
+    ) -> Result<Buffer<W>> {
         if !small_admission_fits::<W>(rows) {
             return Err("small admission exceeds its block".into());
         }
@@ -432,7 +497,6 @@ impl SetOps<'_> {
         let size = small_block_keys(rows);
         // SAFETY: the block writes the kept prefix and both counts.
         let output = unsafe { Buffer::<W>::uninitialized(self.pool.clone(), rows)? };
-        let counts = unsafe { Native::<u64>::uninit(&self.pool, 2)? };
         let config = cuda_core::simt::LaunchConfig {
             grid_dim: (1, 1, 1),
             block_dim: (size.min(SMALL_BLOCK_THREADS) as u32, 1, 1),
@@ -451,10 +515,10 @@ impl SetOps<'_> {
                 descriptors.as_ref().map_or(std::ptr::null(), |views| views.ptr().cast_const()),
                 accepted.len() as u32,
                 output.ptr(),
-                counts.get().cu_deviceptr() as *mut u64,
+                counts,
             )?;
         }
-        Ok((output, counts))
+        Ok(output)
     }
     pub(crate) fn subtract<W: Word>(&self, unique: &SortedBatch<W>, accepted: &[RunView<W>]) -> Result<SortedBatch<W>> {
         let rows = unique.len();
@@ -895,22 +959,26 @@ pub(crate) fn read_counts<const N: usize>(pool: &Pool, buffer: &DeviceBuffer<u64
         return Err("count readback exceeds its buffer".into());
     }
     let mut counts = [0_u64; N];
-    // SAFETY: preceding work initialized N u64; stack storage survives synchronization.
+    read_words(pool, buffer.cu_deviceptr(), &mut counts)?;
+    let mut result = [0; N];
+    for (slot, count) in result.iter_mut().zip(counts) { *slot = usize::try_from(count)?; }
+    Ok(result)
+}
+
+fn read_words(pool: &Pool, src: u64, counts: &mut [u64]) -> Result<()> {
+    // SAFETY: callers pass initialized stream-local u64s; the destination
+    // remains borrowed until the same stream is synchronized.
     unsafe {
         cuda_core::simt::memory::memcpy_dtoh_async(
             counts.as_mut_ptr(),
-            buffer.cu_deviceptr(),
-            8 * N,
+            src,
+            std::mem::size_of_val(counts),
             pool.stream().cu_stream(),
         )?;
     }
     crate::record_readback();
     pool.stream().synchronize()?;
-    let mut result = [0; N];
-    for (slot, count) in result.iter_mut().zip(counts) {
-        *slot = usize::try_from(count)?;
-    }
-    Ok(result)
+    Ok(())
 }
 
 /// The stable sorting permutation of an initialized packed-word prefix.
