@@ -20,14 +20,15 @@ use cuda_core::{DeviceCopy, LaunchConfig1D};
 use std::sync::Arc;
 
 /// Field geometry of an interval packing: key = every field before `lo`.
+/// Only [`IntervalShape::of`] constructs one.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct IntervalShape {
-    pub key_shift: u32,
-    pub key_bits: u32,
-    pub lo_shift: u32,
-    pub hi_shift: u32,
-    pub bits: u32,
+    pub(crate) key_shift: u32,
+    pub(crate) key_bits: u32,
+    pub(crate) lo_shift: u32,
+    pub(crate) hi_shift: u32,
+    pub(crate) bits: u32,
 }
 // SAFETY: plain integers.
 unsafe impl DeviceCopy for IntervalShape {}
@@ -71,8 +72,15 @@ fn grid(items: usize) -> u32 {
     items.clamp(1, 142 * 64) as u32
 }
 
-/// P1: `rows` (initialized, sorted by word) → coalesced rows.
-pub fn coalesce<W: Word>(pool: &Arc<Pool>, shape: IntervalShape, rows: &Buffer<W>, n: usize) -> Result<SortedBatch<W>> {
+/// P1: the first `n` rows of `rows` → coalesced rows covering the same points.
+/// # Safety
+/// The first `n` rows are initialized in `shape`'s packing with `lo < hi`
+/// (rows with `lo >= hi` are not rejected; the output is then unspecified),
+/// sorted by word, ready on `pool`'s stream and immutable until this returns.
+pub unsafe fn coalesce<W: Word>(pool: &Arc<Pool>, shape: IntervalShape, rows: &Buffer<W>, n: usize) -> Result<SortedBatch<W>> {
+    if n > rows.len() || !pool.shares_memory(rows.pool()) {
+        return Err("interval rows exceed their buffer or belong to another pool".into());
+    }
     if n == 0 {
         return empty(pool);
     }
@@ -106,9 +114,14 @@ pub fn coalesce<W: Word>(pool: &Arc<Pool>, shape: IntervalShape, rows: &Buffer<W
     unsafe { SortedBatch::from_sorted(output, groups) }
 }
 
-/// P2 against borrowed runs: coalesced `candidates` minus the coverage of
-/// every coalesced run in `accepted`, applied one run at a time.
-pub(crate) fn difference_views<W: Word>(
+/// P2 against borrowed runs: `candidates` minus the coverage of every run in
+/// `accepted`, applied one run at a time. Rows with `lo >= hi` are not
+/// rejected; they cover nothing and their output is unspecified.
+/// # Safety
+/// Every row is `shape`'s packing with `lo < hi`, ready on `pool`'s stream and
+/// immutable until this returns. `candidates` is coalesced. Each accepted run
+/// is sorted and per key pairwise non-overlapping (touching rows are fine).
+pub(crate) unsafe fn difference_views<W: Word>(
     pool: &Arc<Pool>, shape: IntervalShape, candidates: SortedBatch<W>, accepted: &[RunView<W>],
 ) -> Result<SortedBatch<W>> {
     let module = module(pool)?;
@@ -140,26 +153,39 @@ pub(crate) fn difference_views<W: Word>(
     Ok(current)
 }
 
-/// P2: coalesced `candidates` minus the coverage of each coalesced `accepted` run.
-pub fn difference<W: Word>(
+/// P2: coalesced `candidates` minus the coverage of each `accepted` run.
+/// # Safety
+/// As [`difference_views`], for every batch.
+pub unsafe fn difference<W: Word>(
     pool: &Arc<Pool>, shape: IntervalShape, candidates: SortedBatch<W>, accepted: &[SortedBatch<W>],
 ) -> Result<SortedBatch<W>> {
+    if !accepted.iter().chain([&candidates]).all(|batch| pool.shares_memory(batch.buffer().pool())) {
+        return Err("interval batches belong to another pool".into());
+    }
     let views: Vec<_> = accepted.iter().map(SortedBatch::view).collect();
     difference_views(pool, shape, candidates, &views)
 }
 
 /// Interval-schema admission: sorted unique candidate rows → their coalesced
 /// coverage minus the coverage of every committed run. Committed runs must
-/// each be coalesced; their coverages need not be mutually coalesced.
-pub(crate) fn fresh<W: Word>(
+/// each be sorted and per key non-overlapping; they may touch each other.
+/// # Safety
+/// As [`coalesce`] for `sorted` and [`difference_views`] for `committed`.
+pub(crate) unsafe fn fresh<W: Word>(
     pool: &Arc<Pool>, shape: IntervalShape, sorted: &SortedBatch<W>, committed: &[RunView<W>],
 ) -> Result<SortedBatch<W>> {
-    let coalesced = coalesce(pool, shape, sorted.buffer(), sorted.len())?;
-    difference_views(pool, shape, coalesced, committed)
+    // SAFETY: forwarded premises; coalesce's output is coalesced.
+    unsafe {
+        let coalesced = coalesce(pool, shape, sorted.buffer(), sorted.len())?;
+        difference_views(pool, shape, coalesced, committed)
+    }
 }
 
-/// Exclusive prefix sums of `items` u32 `counts` as u64 offsets, and the total.
-pub fn exclusive_scan(pool: &Arc<Pool>, counts: &Buffer<u32>, items: usize) -> Result<(Buffer<u64>, Buffer<u64>)> {
+/// Exclusive prefix sums of the first `items` u32 `counts` as u64 offsets, and the total.
+pub(crate) fn exclusive_scan(pool: &Arc<Pool>, counts: &Buffer<u32>, items: usize) -> Result<(Buffer<u64>, Buffer<u64>)> {
+    if items > counts.len() {
+        return Err("scan items exceed the count buffer".into());
+    }
     exclusive_scan_on(pool, &module(pool)?, counts, items)
 }
 

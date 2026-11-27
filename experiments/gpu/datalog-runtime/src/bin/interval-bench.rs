@@ -101,11 +101,13 @@ fn main() -> Result<()> {
         for rep in 0..reps {
             pool.stream().synchronize()?;
             let started = Instant::now();
-            let coalesced = interval::coalesce(&pool, shape, &input, host.len())?;
+            // SAFETY: host-sorted, well-formed rows uploaded synchronously on this pool.
+            let coalesced = unsafe { interval::coalesce(&pool, shape, &input, host.len())? };
             pool.stream().synchronize()?;
             coalesce_times.push(started.elapsed().as_secs_f64() * 1e6);
             let started = Instant::now();
-            let fresh = interval::difference(&pool, shape, coalesced.clone(), std::slice::from_ref(&accepted))?;
+            // SAFETY: both sides coalesced; the accepted run is host-coalesced.
+            let fresh = unsafe { interval::difference(&pool, shape, coalesced.clone(), std::slice::from_ref(&accepted))? };
             pool.stream().synchronize()?;
             difference_times.push(started.elapsed().as_secs_f64() * 1e6);
             if check && rep == 0 {
