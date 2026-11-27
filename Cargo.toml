@@ -33,6 +33,7 @@ members = [
     "passes/cq-physical-realization",
     "passes/cq-sequence-pull",
     "runtime/cq-storage",
+    "runtime/cq-word",
     "io/cq-load",
     "io/cq-io-macros",
     "runtime/cq-evidence",
@@ -279,6 +280,7 @@ cq-syntax = { path = "languages/cq-syntax", version = "0.1.0" }
 cq-lang-ix = { path = "languages/cq-lang-ix", version = "0.1.0", default-features = false }
 cq-lang-vo = { path = "languages/cq-lang-vo", version = "0.1.0", default-features = false }
 cq-storage = { path = "runtime/cq-storage", version = "0.1.0" }
+cq-word = { path = "runtime/cq-word", version = "0.1.0" }
 cq-load = { path = "io/cq-load", version = "0.1.0" }
 cq-io-macros = { path = "io/cq-io-macros", version = "0.1.0" }
 cq-evidence = { path = "runtime/cq-evidence", version = "0.1.0" }

@@ -1079,6 +1079,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cq-word"
+version = "0.1.0"
+
+[[package]]
 name = "cq-workload-authored"
 version = "0.1.0"
 dependencies = [
@@ -1273,6 +1277,7 @@ version = "0.1.0"
 dependencies = [
  "cq-datalog",
  "cq-storage",
+ "cq-word",
  "mini-linq",
 ]
 
@@ -1498,6 +1503,7 @@ dependencies = [
  "cq-gpu-runtime",
  "cq-load",
  "cq-storage",
+ "cq-word",
  "cuda-core",
  "cuda-device",
  "cuda-host",

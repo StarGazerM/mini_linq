@@ -1465,6 +1465,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cq-word"
+version = "0.1.0"
+
+[[package]]
 name = "cq-workload-authored"
 version = "0.1.0"
 dependencies = [
@@ -1679,6 +1683,7 @@ dependencies = [
  "cq-datalog-parallel",
  "cq-datalog-parallel-runtime",
  "cq-storage",
+ "cq-word",
  "mini-linq",
  "rayon",
 ]
