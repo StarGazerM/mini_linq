@@ -81,9 +81,13 @@
 //! and old rows still require global admission. Sequential execution has no
 //! such annotation or local dedup state.
 //!
-//! Opt into bounded frozen positive-plus-negation materialization with
+//! Opt into bounded frozen-filter materialization with
 //! `arguments { hoist_invariants; };` before the named pipeline or program.
-//! The checked transformation runs between Strata and Incremental, before
+//! Each frozen positive atom of a recursive rule that follows a changing
+//! occurrence and filters (a closed selection constant such as `meta.load`, or
+//! a locally bound frozen negation) becomes a helper computed once in an earlier
+//! stratum; frozen joins are never materialized, so each helper is bounded by its
+//! input. The checked transformation runs between Strata and Incremental, before
 //! semi-naive expansion. Direct `passes::incremental!` entries accept the same
 //! argument. The `hoist-invariants` Cargo feature enables this policy by default;
 //! ordinary CPU builds retain the unmodified scheduling policy.

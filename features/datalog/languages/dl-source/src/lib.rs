@@ -2,8 +2,9 @@
 //! Rust clauses are opaque, pure and total by premise. Relational `where`
 //! clauses use CQ predicates; parsing, printing and checking share its language.
 //! Optional `invariants { hoist N using Helper { original_rule; } }` after
-//! the rules records a bounded frozen filter and its independently checked
-//! erasure. Helpers preserve one positive input's bindings and cardinality.
+//! the rules records bounded frozen filters and their independently checked
+//! erasure. Each helper preserves one positive input's bindings and
+//! cardinality; a rule may carry one helper per frozen positive atom.
 //! A rule may carry an optional label, `Label: head :- body;`. Labels are
 //! names for advice only: they are unique, have no denotation, and rewrites
 //! that add rules leave the new rules unlabelled.

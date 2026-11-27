@@ -137,9 +137,10 @@ fn leaves_drivers_unfiltered_atoms_opaque_clauses_and_expanding_joins_alone() {
     for body in [
         "Reach(*x,*z) :- Edge(y,z), !Block(z), Reach(x,y);",
         "Reach(*x,*z) :- Reach(x,y), Edge(y,z);",
-        "Reach(*x,*z) :- Reach(x,y), Edge(y,z), Edge(z,w), !Block(w);",
         "Reach(*x,*z) :- Reach(x,y), Edge(y,z), where z > 0, !Block(z);",
         "Reach(*x,*z) :- Reach(x,y), Edge(y,z), !Block(x);",
+        // An argument naming a rule variable is a join, not a closed selection.
+        "Reach(*x,*z) :- Reach(x,y), Edge(y,*x + z);",
     ] {
         let mut p = source();
         p.rules[1] = syn::parse_str(body).unwrap();
@@ -153,6 +154,80 @@ fn leaves_drivers_unfiltered_atoms_opaque_clauses_and_expanding_joins_alone() {
             "{body}"
         );
     }
+}
+
+#[test]
+fn each_frozen_atom_gets_its_own_bounded_helper_without_join_materialization() {
+    let mut p = source();
+    p.rules[1] = syn::parse_quote! {
+        Reach(*x,*z) :- Reach(x,y), Edge(y,z), Edge(z,w), !Block(w);
+    };
+    let before = stratify::compile(&p).unwrap();
+    let after = invariants::compile(&before).unwrap();
+    assert_eq!(after.source.invariants.len(), 1);
+    let helper = after.source.rules.last().unwrap();
+    assert_eq!(helper.body.len(), 2);
+    assert!(matches!(&helper.body[0], BodyItem::Positive { atom } if atom.args.len() == 2));
+    assert!(matches!(&helper.body[1], BodyItem::Negation(_)));
+    invariants::check(&before, &after).unwrap();
+    seminaive::compile(&after).unwrap();
+}
+
+#[test]
+fn closed_selections_factor_every_frozen_atom_of_one_rule() {
+    let p: Program = syn::parse_quote! {
+        struct Selected;
+        relation Seed(x:i32,y:i32) = (seed);
+        relation Edge(kind:i32,x:i32,y:i32) = (edges);
+        relation Block(x:i32) = (blocked);
+        relation Reach(x:i32,y:i32);
+        output Reach;
+        Reach(x,y) :- Seed(x,y);
+        Reach(x,w) :- Reach(x,y), Edge(LOAD,y,z), Edge(STORE + 0,z,w), !Block(z), Edge(y,_,w);
+    };
+    let before = stratify::compile(&p).unwrap();
+    let after = invariants::compile(&before).unwrap();
+    // `LOAD` is a bare name, hence a variable: `Edge(LOAD,y,z)` joins on it.
+    // `STORE + 0` is closed; `_` alone projects and does not select.
+    assert_eq!(after.source.invariants.len(), 2);
+    assert!(after.source.invariants.iter().all(|entry| entry.rule == 1));
+    let parsed: cq_lang_datalog_strata::Program = syn::parse2(after.to_token_stream()).unwrap();
+    assert_eq!(parsed, after);
+    invariants::check(&before, &parsed).unwrap();
+    seminaive::compile(&parsed).unwrap();
+    assert_eq!(
+        cq_lang_datalog_strata::invariants::erase(&after).unwrap(),
+        before
+    );
+    // The negation is bound by the first factored atom, which must own it.
+    let first = &after.source.invariants[0].helper;
+    let definition = after
+        .source
+        .rules
+        .iter()
+        .find(|rule| rule.head.relation == *first)
+        .unwrap();
+    assert_eq!(definition.body.len(), 2);
+    let mut moved = after.clone();
+    let owner = moved
+        .source
+        .rules
+        .iter()
+        .position(|rule| rule.head.relation == *first)
+        .unwrap();
+    let negation = moved.source.rules[owner].body.pop().unwrap();
+    let second = after.source.invariants[1].helper.clone();
+    let other = moved
+        .source
+        .rules
+        .iter()
+        .position(|rule| rule.head.relation == second)
+        .unwrap();
+    moved.source.rules[other].body.push(negation.into_value());
+    assert!(contract::check(&moved).is_err());
+    let mut disagreeing = after.clone();
+    disagreeing.source.invariants[1].source.body.pop();
+    assert!(contract::check(&disagreeing).is_err());
 }
 
 #[test]
@@ -215,11 +290,14 @@ fn benchmark_program(text: &str) -> Program {
             _ => None,
         })
     }
+    // `ddisasm_engine!` abstracts the identity type as `$id`; the u32 and i64
+    // instances share these rules.
+    let text = text.replace("$id", "i64");
     find(text.parse().unwrap()).expect("benchmark must contain a Datalog invocation")
 }
 
 #[test]
-fn ddisasm_selects_only_the_recursive_register_filter() {
+fn ddisasm_selects_the_register_filter_and_address_selections() {
     let source = benchmark_program(include_str!("../../../ddisasm/src/mini_engine.rs"));
     let before = stratify::compile(&source).unwrap();
     let after = invariants::compile(&before).unwrap();
@@ -230,7 +308,7 @@ fn ddisasm_selects_only_the_recursive_register_filter() {
             .iter()
             .map(|h| h.rule)
             .collect::<Vec<_>>(),
-        [8]
+        [8, 15, 15]
     );
     invariants::check(&before, &after).unwrap();
     seminaive::compile(&after).unwrap();
