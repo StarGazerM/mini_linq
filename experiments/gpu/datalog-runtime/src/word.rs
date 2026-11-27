@@ -82,9 +82,11 @@ impl DeviceWords {
 impl Slots for DeviceWords {
     #[inline(always)]
     fn word(&self, side: Side, slot: u32) -> u64 {
-        // Slots change only from EMPTY to their final word, so a stale read
-        // is either correct or EMPTY, which the claim's CAS resolves.
-        unsafe { self.band(side).add(slot as usize).read() }
+        // Other lanes may be interning into this slot. The word itself is
+        // the complete publication, so relaxed device-scope access suffices.
+        use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU64};
+        unsafe { DeviceAtomicU64::from_ptr(self.band(side).add(slot as usize)) }
+            .load(AtomicOrdering::Relaxed)
     }
     #[inline(always)]
     fn claim(&self, side: Side, slot: u32, word: u64) -> u64 {
