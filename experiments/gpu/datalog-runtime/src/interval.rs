@@ -186,7 +186,7 @@ pub(crate) fn exclusive_scan(pool: &Arc<Pool>, counts: &Buffer<u32>, items: usiz
     if items > counts.len() {
         return Err("scan items exceed the count buffer".into());
     }
-    exclusive_scan_on(pool, &module(pool)?, counts, items)
+    exclusive_scan_on(pool, &*module(pool)?, counts, items)
 }
 
 fn exclusive_scan_on(
