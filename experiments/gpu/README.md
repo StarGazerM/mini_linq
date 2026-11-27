@@ -940,6 +940,7 @@ medians: coqidetop **1,337.7 → 765.6 ms**, cvc5 611.3 → 596.8, lean4
 complete CPU output sets. Logs, runners and nsys round ledgers are in
 `/data/design-notes/ddisasm-port/hoist/` (coqidetop address SCC: median 105 → 19
 kernels per round).
+
 #### Full extraction (`ddisasm-full-gpu`)
 
 `features/datalog/ddisasm-full/translate.py` mechanically translates the
@@ -966,14 +967,19 @@ cargo oxide build --arch sm_89 --materialize-cubin -- --release -p ddisasm-full-
 "$CARGO_TARGET_DIR/release/ddisasm-full-gpu" FACTS_DIR MEM_FACTS [--out DIR]
 ```
 
-Prototype status: inputs load and the fixpoint runs on the device, but cvc5
-ran out of pool memory at round 887 (34.5 GB live, about 2 GB attributed to
-relations). The suspected cause, the unbounded exact-length temporary cache in
-`sequence-runtime`, is now capped at 16 buffers, untested. The CPU engines
-with codes match Soufflé on all 37 outputs. A surface `for` would still fail
-decomposition (`GPU-Representation`, `sequence/core/src/domains.rs`).
-Evidence: `/data/design-notes/ddisasm-port/fullport.md`,
-`/data/design-notes/ddisasm-port/codec/codec.md`.
+On cvc5, the GPU completes one seed plus 1,058 steps. All 37 decoded
+outputs, including the nonminimal `value_reg` Steps, match the insert-only
+CPU port as complete tuple sets. The independent Soufflé oracle keeps one
+minimum Steps per key; `features/datalog/ddisasm-full/compare.py` applies
+that distinct comparison. Both ports insert 108 positive dictionary words
+beyond the statically ranked inputs.
+
+The Sequence runtime keeps at most 16 idle exact-length scratch buffers per
+element type on the active pool. Previously, changing relation sizes retained
+old scratch until query teardown. With memory diagnostics enabled, cvc5
+now peaks at 2.13 GB live rather than exhausting the device at step 887.
+Evidence: `/data/design-notes/round10/R10Ddisasm.md` (including native vs
+diagnostic execution), `/data/design-notes/ddisasm-port/codec/codec.md`.
 
 ### DOOP points-to benchmark
 

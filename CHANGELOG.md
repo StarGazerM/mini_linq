@@ -25,7 +25,7 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
     **1,337.7 → 765.6 ms**; cvc5 611.3 → 596.8; lean4 447.9 → 421.6;
     z3 1,158.4 → 1,054.6 ms.
     Evidence: `/data/design-notes/ddisasm-port/hoist/`.
-- **Prototype (not gated):** W31B word codec for 64-bit Datalog words. New
+- W31B word codec for 64-bit Datalog words. New
   host crate `cq-word` (window codes = low 32 bits, sign-sided exception
   bands, ranked static words, lock-free CAS interning where slot = code,
   `MISSING` for failed lookups, event counters) and
@@ -34,12 +34,15 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
   generator now stores `u32`/`i32` codes and chooses per site: code copy,
   `lookup` for matched keys, `intern` for stores (reusing body matches),
   decoded compares for ordered predicates on dynamic-capable columns.
-  - cvc5 CPU with codes: **37/37 outputs equal Soufflé**; 108 dynamic words.
-  - cvc5 GPU: inputs load and the fixpoint runs on the device to round 887,
-    then the pool runs out of memory (34.5 GB live, ~2 GB attributed to
-    relations). A bound on `sequence-runtime`'s temporary scratch cache
-    (suspected cause) is included but unbuilt and untested.
-  - Evidence: `/data/design-notes/ddisasm-port/codec/codec.md`.
+  - cvc5 GPU: **37/37 exact full tuple sets vs the CPU codec** over one seed
+    and 1,058 recursive steps; both engines insert 108 new positive words.
+    Against Soufflé, compare the minimum Steps for each `value_reg` key
+    (the port is insert-only); the other 36 outputs are exact as stored.
+  - Bound the Sequence exact-length scratch cache to 16 idle buffers per
+    element type and active pool. At the end of cvc5 step 887 the old GPU
+    run held 34.35 GB live; the rebased, capped run holds 1.59 GB and
+    completes with a 2.13 GB peak (`GPU_DATALOG_TRACE_MEMORY=1`, sm_89).
+    Evidence: `/data/design-notes/round10/R10Ddisasm.md`.
 - New `datalog-ddisasm-full` crate: `translate.py` mechanically translates
   the pinned Soufflé ddisasm extraction (156 ordinary clauses, 99 inputs,
   37 outputs, one 39-relation SCC) into a checked-in `datalog!` program,
