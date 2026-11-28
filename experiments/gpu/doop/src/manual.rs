@@ -397,7 +397,9 @@ where
     WV: Copy + Word + 'static,
 {
     use cuda_core::LaunchConfig1D;
-    assert_eq!(reads, &READS[..], "VPT_LoadArray@3 inputs differ from the hand-written kernel's");
+    // The printer binds inputs by the descriptions declared in lib.rs; this
+    // catches drift between that list and this function's parameter order.
+    assert_eq!(reads, &READS[..], "VPT_LoadArray@3: lib.rs manual(...) reads differ from this function's parameters");
     (|| -> gpu_datalog_runtime::Result<CandidateBatch> {
         let pool = arena.pool().clone();
         let stream = pool.stream();

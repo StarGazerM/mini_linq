@@ -26,8 +26,8 @@ impl gpu_datalog_runtime::SymbolCodec<doop_shared::IStr> for DoopSymbols {
 /// rule holes under the `manual-joins` feature.
 macro_rules! engine {
     () => { engine!(@emit [] []); };
-    ($kind:ident ($($label:literal => $path:path),+ $(,)?)) => {
-        engine!(@emit [, legacy($($label),+)] [, $kind($($label => $path),+)]);
+    ($kind:ident ($($label:literal => $path:path $([$($read:literal),* $(,)?])?),+ $(,)?)) => {
+        engine!(@emit [, legacy($($label),+)] [, $kind($($label => $path $([$($read),*])?),+)]);
     };
     (@emit [$($legacy:tt)*] [$($hooks:tt)*]) => {
         doop_shared::doop_engine!(run, pipeline {
@@ -84,9 +84,14 @@ macro_rules! engine {
 #[cfg(not(any(feature = "manual-joins", feature = "capture-joins")))]
 engine!();
 
+// The printer binds the hand-written hole's inputs by these descriptions, in
+// this order (its parameter order; `manual::READS`), not by layout numbering.
 #[cfg(all(feature = "manual-joins", not(feature = "capture-joins")))]
 engine!(manual(
-    "VPT_LoadArray@3" => crate::manual::vpt_load_array_delta_index
+    "VPT_LoadArray@3" => crate::manual::vpt_load_array_delta_index[
+        "delta arrayindexpointsto", "heapallocation_type[0, 1]", "supertypeof[0, 1]", "reachable[0]",
+        "componenttype[0, 1]", "var_type[0, 1]", "varpointsto[0, 1]", "loadarrayindex[0, 1, 2]"
+    ]
 ));
 
 // The offline oracle always comes from a generated kernel, even if both

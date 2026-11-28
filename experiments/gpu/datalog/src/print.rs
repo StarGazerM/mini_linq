@@ -459,14 +459,62 @@ pub struct HoleHooks {
     /// Requests GPU-FrontierResume from the generated terminal for each version.
     pub frontier: BTreeSet<String>,
     /// Replaces the generated hole. Receives the arena, read descriptions,
-    /// optional scan, and inputs in declaration order; returns a `CandidateBatch`.
-    pub manual: BTreeMap<String, syn::Path>,
+    /// optional scan, and inputs in the hook's declared order; returns a
+    /// `CandidateBatch`.
+    pub manual: BTreeMap<String, ManualHook>,
     /// Runs before the hole, with `(label, hole, iteration, reads, sources)`.
     /// Returns `Result<impl FnOnce(usize) -> Result<()>>`; the completion
     /// callback receives the raw candidate count before admission.
     pub observe: BTreeMap<String, syn::Path>,
     /// `recursion(sweep)`: run linear-recursion strata as per-key sweeps.
     pub sweep: bool,
+}
+
+/// A hand-written hole and the inputs it takes, in its parameter order, as
+/// read descriptions (`delta R`, `R[columns]`, `keys R`; the scan first when
+/// the hole has one). The printer binds each declared read to the hole's
+/// input with that description, never by layout-creation order, and rejects
+/// at expansion a missing, undeclared or ambiguous input: a plan change
+/// elsewhere that adds or drops a layout cannot rebind a hand-written kernel.
+#[derive(Clone, Debug)]
+pub struct ManualHook {
+    pub path: syn::Path,
+    pub reads: Vec<String>,
+}
+
+/// The hole's input hosts in the hook's declared order (after the scan), from
+/// its `(description, host)` inputs.
+fn bind_manual<'a>(
+    label: &str,
+    hook: &ManualHook,
+    scan: Option<&String>,
+    inputs: impl Iterator<Item = (&'a String, &'a Ident)>,
+) -> syn::Result<Vec<&'a Ident>> {
+    let fail = |message: String| syn::Error::new_spanned(&hook.path, format!("manual hook `{label}`: {message}"));
+    let mut available = BTreeMap::new();
+    for (read, host) in inputs {
+        if available.insert(read.as_str(), host).is_some() {
+            return Err(fail(format!("the hole reads `{read}` twice; descriptions do not identify its inputs")));
+        }
+    }
+    let declared = match scan {
+        Some(scan) => match hook.reads.split_first() {
+            Some((first, rest)) if first == scan => rest,
+            _ => return Err(fail(format!("the hole scans `{scan}`, which must be the first declared input; declared {:?}", hook.reads))),
+        },
+        None => &hook.reads[..],
+    };
+    let mut bound = Vec::with_capacity(declared.len());
+    for read in declared {
+        let host = available.remove(read.as_str()).ok_or_else(|| {
+            fail(format!("declared input `{read}` is not read by the hole; it reads {:?}", available.keys().collect::<Vec<_>>()))
+        })?;
+        bound.push(host);
+    }
+    if !available.is_empty() {
+        return Err(fail(format!("the hole also reads {:?}, which the hook does not declare", available.keys().collect::<Vec<_>>())));
+    }
+    Ok(bound)
 }
 
 /// `rule@delta` of a rule version: its rule label (or head relation) and the
@@ -621,8 +669,8 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             if let Some(path) = observer {
                 observed.insert(rule.hole, (path, label.clone(), scan.clone()));
             }
-            if let Some(path) = manual {
-                replaced.insert(rule.hole, (path, scan));
+            if let Some(hook) = manual {
+                replaced.insert(rule.hole, (hook, label.clone(), scan));
             }
             if let Some(scan) = &rule.scan {
                 let ty = match scan.source {
@@ -746,9 +794,16 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             None => (quote!(), quote!()),
         };
         let arguments: Vec<_> = parameters.iter().map(|(_, host, _)| quote!(&#host)).collect();
-        let invocation = if let Some((path, scan)) = replaced.get(&index) {
-            let described = scan.iter().cloned().chain(parameters.iter().map(|(_, host, _)| reads[&host.to_string()].clone()));
-            quote!(#path(&mut *__cq_gpu_arena, &[#(#described),*], #scan_argument #(#arguments,)*))
+        let invocation = if let Some((hook, label, scan)) = replaced.get(&index) {
+            let hosts = bind_manual(
+                label,
+                hook,
+                scan.as_ref(),
+                parameters.iter().map(|(_, host, _)| (&reads[&host.to_string()], host)),
+            )?;
+            let path = &hook.path;
+            let described = &hook.reads;
+            quote!(#path(&mut *__cq_gpu_arena, &[#(#described),*], #scan_argument #(&#hosts,)*))
         } else {
             let invocation = generate_set()?;
             let arena = &device.relations[owners[index]].arena;

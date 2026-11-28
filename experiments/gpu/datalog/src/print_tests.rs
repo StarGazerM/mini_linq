@@ -853,12 +853,15 @@ fn hooked_version_keeps_its_whole_head_legacy_without_disabling_other_heads_or_p
         let wrong = compile_with(&round, quote!(binding = #binding, head_cursor)).unwrap();
         for manual in [true, false] {
             let mut hook = print::HoleHooks::default();
-            let paths = if manual { &mut hook.manual } else { &mut hook.observe };
-            paths.insert("FirstA@seed".into(), syn::parse_quote!(my_hook));
+            if manual {
+                hook.manual.insert("FirstA@seed".into(), manual_hook(syn::parse_quote!(my_hook), &["E[0, 1]"]));
+            } else {
+                hook.observe.insert("FirstA@seed".into(), syn::parse_quote!(my_hook));
+            }
             assert!(print::compile_with(&wrong, &hook).unwrap_err().to_string().contains("requires a legacy batch"));
         }
     }
-    hooks.manual.insert("FirstA@seed".into(), syn::parse_quote!(first_manual));
+    hooks.manual.insert("FirstA@seed".into(), manual_hook(syn::parse_quote!(first_manual), &["E[0, 1]"]));
     hooks.observe.insert("FirstA@seed".into(), syn::parse_quote!(first_observer));
     let printed = print::compile_with(&bound, &hooks).unwrap();
     let source = printed.to_token_stream().to_string();
@@ -962,6 +965,90 @@ fn frontier_rejects_unknown_versions_and_manual_replacements() {
     assert!(print::compile_with(&bound, &hooks).unwrap_err().to_string().contains("`Typo@0` names no rule version"));
     hooks.frontier.clear();
     hooks.frontier.insert("FirstA@seed".into());
-    hooks.manual.insert("FirstA@seed".into(), syn::parse_quote!(replace));
+    hooks.manual.insert("FirstA@seed".into(), manual_hook(syn::parse_quote!(replace), &["E[0, 1]"]));
     assert!(print::compile_with(&bound, &hooks).unwrap_err().to_string().contains("`FirstA@seed` cannot be both manual and frontier"));
+}
+
+fn manual_hook(path: syn::Path, reads: &[&str]) -> print::ManualHook {
+    print::ManualHook { path, reads: reads.iter().map(|read| read.to_string()).collect() }
+}
+
+/// `FirstA: A(*x) :- E(x,y), F(y,z), G(z,x)` scans E[0, 1] and reads F[0, 1]
+/// (key y) and G[0, 1] (key z,x); `reverse` reverses storage layout creation order.
+fn hooked_three_way(reverse: bool) -> cq_lang_datalog_round::Program {
+    let mut host = cq_datalog_storage::compile(&syn::parse_quote! {
+        struct Hooked;
+        relation E(x:i32,y:i32) = (e);
+        relation F(y:i32,z:i32) = (f);
+        relation G(z:i32,x:i32) = (g);
+        relation A(x:i32);
+        output A;
+        FirstA: A(*x) :- E(x,y), F(y,z), G(z,x);
+        strata { component [A]; }
+        incremental { scheme seminaive_covering;
+            delta A = RecentA;
+            variant 0 seed { A(*x) :- E(x,y), F(y,z), G(z,x); }
+        }
+    })
+    .unwrap();
+    if reverse {
+        let count = host.layouts.len();
+        host.layouts.reverse();
+        for read in &mut host.reads {
+            if read.kind == "full" {
+                read.index = count - 1 - read.index;
+            }
+        }
+        for providers in &mut host.providers {
+            providers.canonical = count - 1 - providers.canonical;
+        }
+    }
+    let device = storage::compile(&host).unwrap();
+    let mut pipeline = cq_datalog_fork::default_pipeline();
+    pipeline.passes.last_mut().unwrap().path = syn::parse_quote!(::consumer::output);
+    let binding = pipeline.passes.len() - 1;
+    pipeline.passes.insert(binding, syn::parse_quote!(::consumer::inputs));
+    let round = cq_datalog_fork::compile_with(&device, quote! {
+        cq = #pipeline; lower = 2; terminals = [::consumer::output => batch];
+    })
+    .unwrap();
+    crate::bindings::compile_with(&round, quote!(binding = #binding)).unwrap()
+}
+
+#[test]
+fn manual_hooks_bind_declared_inputs_whatever_the_layout_creation_order() {
+    let declared = ["E[0, 1]", "G[0, 1]", "F[0, 1]"];
+    let mut positions = Vec::new();
+    for reverse in [false, true] {
+        let bound = hooked_three_way(reverse);
+        let host = |relation: &str| {
+            let (index, layout) = bound.context.layouts.iter().enumerate()
+                .find(|(_, layout)| bound.context.relations[layout.relation].declaration.name == relation
+                    && layout.columns == [0, 1] && layout.key == if relation == "F" { 1 } else { 2 })
+                .unwrap();
+            (index, layout.host.clone())
+        };
+        let ((f, f_host), (g, g_host)) = (host("F"), host("G"));
+        positions.push(f < g);
+        let mut hooks = print::HoleHooks::default();
+        hooks.manual.insert("FirstA@seed".into(), manual_hook(syn::parse_quote!(hand), &declared));
+        let source = print::compile_with(&bound, &hooks).unwrap().to_token_stream().to_string();
+        let call = source.split("hand (").nth(1).unwrap().split(')').next().unwrap();
+        // Declared order (G before F) in both layout orders, never creation order.
+        let (g_at, f_at) = (call.find(&format!("& {g_host}")).unwrap(), call.find(&format!("& {f_host}")).unwrap());
+        assert!(g_at < f_at, "{call}");
+        assert!(call.contains("\"E[0, 1]\" , \"G[0, 1]\" , \"F[0, 1]\""), "{call}");
+
+        for (reads, message) in [
+            (&["E[0, 1]", "G[0, 1]", "H[0, 1]"][..], "declared input `H[0, 1]` is not read by the hole"),
+            (&["E[0, 1]", "G[0, 1]"][..], "the hole also reads [\"F[0, 1]\"]"),
+            (&["G[0, 1]", "F[0, 1]"][..], "the hole scans `E[0, 1]`"),
+        ] {
+            hooks.manual.insert("FirstA@seed".into(), manual_hook(syn::parse_quote!(hand), reads));
+            let error = print::compile_with(&bound, &hooks).unwrap_err().to_string();
+            assert!(error.contains(message), "{error}");
+        }
+    }
+    // The reversal really swapped the two layouts' creation order.
+    assert_eq!(positions, [true, false]);
 }
