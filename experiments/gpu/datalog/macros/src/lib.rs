@@ -10,9 +10,10 @@ pub fn device_storage(input: TokenStream) -> TokenStream {
     .into()
 }
 
-/// `print_rounds(frontier("rule@delta", ...), manual("rule@delta" => path, ...), observe(...))`.
+/// `print_rounds(frontier("rule@delta", ...), manual("rule@delta" => path, ...), observe(...), recursion(sweep))`.
 /// Each section is optional. `frontier` selects the generated GPU frontier plan
 /// and cannot replace a manual version. Observers may accompany either.
+/// `recursion(sweep)` evaluates every linear-recursion stratum by per-key sweep.
 #[proc_macro]
 pub fn print_rounds(input: TokenStream) -> TokenStream {
     cq_stage::pass::<cq_lang_datalog_round::Program, syn::Expr>(input.into(), |source, args| {
@@ -27,8 +28,21 @@ fn hooks(args: proc_macro2::TokenStream) -> syn::Result<cq_gpu_datalog_core::pri
         let mut hooks = cq_gpu_datalog_core::print::HoleHooks::default();
         while !input.is_empty() {
             let name: syn::Ident = input.parse()?;
+            if name == "recursion" {
+                let content;
+                syn::parenthesized!(content in input);
+                let strategy: syn::Ident = content.parse()?;
+                if strategy != "sweep" || !content.is_empty() {
+                    return Err(syn::Error::new_spanned(strategy, "expected recursion(sweep)"));
+                }
+                hooks.sweep = true;
+                if !input.is_empty() {
+                    input.parse::<syn::Token![,]>()?;
+                }
+                continue;
+            }
             if name != "frontier" && name != "manual" && name != "observe" {
-                return Err(syn::Error::new_spanned(name, "expected frontier(...), manual(...) or observe(...)"));
+                return Err(syn::Error::new_spanned(name, "expected frontier(...), manual(...), observe(...) or recursion(sweep)"));
             }
             let content;
             syn::parenthesized!(content in input);
