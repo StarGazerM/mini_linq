@@ -3798,18 +3798,18 @@ fn translate_with_metadata(
                 }
                 root_select = Some((test, domain.clone(), enabled.clone(), count.clone()));
                 // A frontier's pass 0 may stripe selected slots over its root
-                // tiles in warp-sized chunks (`__cq_root_stripe`): logical
-                // position `p` of tile `t` reads chunk `(p % T) / 32` of the
-                // tile-major order transposed over all tiles. Padding past the
-                // selected count is dead. Without the stripe the map is identity.
+                // tiles in warp-sized chunks (`__cq_root_stripe`, tiles of at
+                // least 32 rows padded to a multiple of 32): row `i` of tile
+                // `t` (the block-uniform tile in `__tile_slot`) reads selected
+                // slot `((i / 32) * tiles + t) * 32 + i % 32`. Padding past the
+                // selected count is dead. No 64-bit division in the lane path.
                 let stripe = frontier.then(|| {
                     let tile = format_ident!("__cq_tile_{chain_index}");
                     quote! {
                         let __position = if __cq_root_stripe != 0 && #tile >= 32 {
-                            let __rows = (#tile as u64).div_ceil(32) * 32;
-                            let __tiles = (#domain as u64).div_ceil(__rows);
-                            let __in = __position % __rows;
-                            ((__in / 32) * __tiles + __position / __rows) * 32 + __in % 32
+                            let __in = (__position - __partition_begin) as u32;
+                            let __tiles = #domain.div_ceil(#tile.div_ceil(32) * 32);
+                            ((((__in >> 5) * __tiles + *__tile_slot) as u64) << 5) | (__in & 31) as u64
                         } else { __position };
                     }
                 });
@@ -3932,9 +3932,9 @@ fn translate_with_metadata(
                 // b, b + blocks, ...): no shared ticket. Later passes split the
                 // resumed pool's prefix-summed batches statically per block.
                 let rows = if root_select.is_some() {
-                    quote!(if __cq_root_stripe != 0 && #tile >= 32 { (#tile as u64).div_ceil(32) * 32 } else { #tile as u64 })
+                    quote!(if __cq_root_stripe != 0 && #tile >= 32 { #tile.div_ceil(32) * 32 } else { #tile })
                 } else {
-                    quote!(#tile as u64)
+                    quote!(#tile)
                 };
                 let striped = if root_select.is_some() { quote!(__cq_root_stripe != 0 && #tile >= 32) } else { quote!(false) };
                 quote! {
@@ -3946,21 +3946,22 @@ fn translate_with_metadata(
                     let __r = __total % __blocks as u64;
                     let mut __work = __q * __bid + __bid.min(__r);
                     let __stop = __work + __q + ((__bid < __r) as u64);
-                    let __root_rows: u64 = #rows;
-                    let __root_striped: bool = #striped;
-                    let mut __root_tile = __bid;
+                    // The block's current root tile lives in shared memory,
+                    // like the former ticket: nothing extra stays live below.
+                    if __tid == 0 { *__tile_slot = __bid as u32; }
+                    ::cuda_device::thread::sync_threads();
                     loop {
                         let __partition_begin;
                         let __partition_end;
                         if __cq_frontier_pass == 0 {
-                            __partition_begin = __root_tile * __root_rows;
+                            let __rows = (#rows) as u64;
+                            __partition_begin = *__tile_slot as u64 * __rows;
                             if __partition_begin >= #domain as u64 { break; }
-                            __partition_end = if __root_striped {
-                                __partition_begin + __root_rows
+                            __partition_end = if #striped {
+                                __partition_begin + __rows
                             } else {
-                                (__partition_begin + __root_rows).min(#domain as u64)
+                                (__partition_begin + __rows).min(#domain as u64)
                             };
-                            __root_tile += __blocks as u64;
                             __resume = u32::MAX;
                         } else {
                             if __work == __stop { break; }
@@ -3978,6 +3979,10 @@ fn translate_with_metadata(
                         #partition
                         if *__abort_slot != 0 { break '__cq_dispatch; }
                         ::cuda_device::thread::sync_threads();
+                        if __cq_frontier_pass == 0 {
+                            if __tid == 0 { *__tile_slot += __blocks; }
+                            ::cuda_device::thread::sync_threads();
+                        }
                     }
                 }
             } else if let Some(sites) = &share {
