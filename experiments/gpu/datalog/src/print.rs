@@ -724,11 +724,11 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                 }
             }))
         };
-        let generate_set = || -> syn::Result<syn::Expr> {
+        let generate_set = || -> syn::Result<TokenStream> {
             let invocation = generate()?;
             if !set_writers.contains(&index) { return Ok(invocation); }
             let word = &device.relations[owners[index]].word;
-            syn::parse2(quote!(__cq_gpu_arena.with_set_output::<#word, _>(|__cq_gpu_arena| #invocation)))
+            Ok(quote!(__cq_gpu_arena.with_set_output::<#word, _>(|__cq_gpu_arena| #invocation)))
         };
         if !standalone {
             if replaced.contains_key(&index) || observed.contains_key(&index) {
