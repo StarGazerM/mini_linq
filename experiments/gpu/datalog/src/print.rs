@@ -997,6 +997,16 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                     .filter(|(_, layout)| layout.relation == relation).map(|(j, _)| j).collect::<Vec<_>>();
                 let publish = full_layouts(program, &full_states, context, relation, &layouts)?;
                 quote!(
+                    {
+                        // Link-time registration (`sweep::linked`): only
+                        // executables containing a swept program preload the
+                        // sweep kernels at pool creation. The reference keeps
+                        // the entry in this program's linked object.
+                        #[used]
+                        #[unsafe(link_section = ".init_array")]
+                        static __CQ_GPU_SWEEP_LINKED: extern "C" fn() = ::gpu_datalog_runtime::sweep::linked;
+                        ::core::hint::black_box(&__CQ_GPU_SWEEP_LINKED);
+                    }
                     #call
                     match __cq_gpu_sweep {
                         Some(#fresh) => if !#fresh.is_empty() { #orders #publish },

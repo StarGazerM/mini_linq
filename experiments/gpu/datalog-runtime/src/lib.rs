@@ -64,7 +64,8 @@ thread_local! {
 /// every later program on this thread. The runtime's thread-local scratch and
 /// module caches retain their pool; one pool per program would keep each
 /// finished program's peak reservation alive in those caches. Creating it also
-/// loads the sweep closure's kernels (`sweep::preload`), a one-time cost.
+/// loads the sweep closure's kernels when the executable links a swept program
+/// (`sweep::preload`), a one-time cost.
 pub fn thread_pool() -> Result<std::sync::Arc<Pool>> {
     THREAD_POOL.with(|slot| {
         if let Some(pool) = slot.borrow().as_ref() {

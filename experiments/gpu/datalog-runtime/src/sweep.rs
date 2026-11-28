@@ -351,13 +351,28 @@ pub fn closure<K: 'static, W: Word + 'static>(
     Ok(Some(batch))
 }
 
+static LINKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Marks that the executable contains a program whose translation runs a
+/// stratum by sweep. Not called by hand: the compiler emits an `.init_array`
+/// entry pointing here for every swept stratum, so the flag is set before
+/// `main` exactly in executables that link such a program.
+#[doc(hidden)]
+pub extern "C" fn linked() {
+    LINKED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Loads the sweep kernels and the scan kernels they use into `pool`'s
-/// context. [`crate::thread_pool`] calls it once when it creates the pool, so
-/// the one-time module load is a pool-creation cost like context creation,
-/// not a cost of the first swept stratum (it dominated small bodies:
-/// mime_guess fixpoint 0.023 → 0.050 s with the load on first use).
+/// context when the executable links a swept program ([`linked`]).
+/// [`crate::thread_pool`] calls it once when it creates the pool, so the
+/// one-time module load is a pool-creation cost like context creation, not a
+/// cost of the first swept stratum (it dominated small bodies: mime_guess
+/// fixpoint 0.023 → 0.050 s with the load on first use), and executables
+/// without a swept program (DOOP, ddisasm) pay nothing.
 pub fn preload(pool: &Pool) -> Result<()> {
-    if std::env::var_os("GPU_DATALOG_SWEEP").as_deref() == Some(std::ffi::OsStr::new("0")) {
+    if !LINKED.load(std::sync::atomic::Ordering::Relaxed)
+        || std::env::var_os("GPU_DATALOG_SWEEP").as_deref() == Some(std::ffi::OsStr::new("0"))
+    {
         return Ok(());
     }
     let started = std::time::Instant::now();
