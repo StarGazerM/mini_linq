@@ -369,16 +369,6 @@ impl UploadChunk {
     }
 }
 
-/// `GPU_DATALOG_SYNC_READBACK`: small metadata reads on the legacy default
-/// stream use one synchronous `cuMemcpyDtoH` (it orders prior default-stream
-/// work and returns with the destination initialized) instead of an async copy
-/// plus a stream synchronization. Explicit streams keep async copy + sync.
-pub fn sync_readback() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var_os("GPU_DATALOG_SYNC_READBACK").is_some());
-    *ON
-}
-
 // One stream-ordered memset initializes 256 disjoint, CUDA-aligned control
 // records. The chunk does not own the Pool (which caches its current chunk).
 // When all its slots retire, the chunk is recyclable on the same stream.
@@ -668,19 +658,15 @@ impl<T: DeviceCopy> Buffer<T> {
         }
         let mut values = Vec::<T>::with_capacity(len);
         if len != 0 {
-            let bytes = len * std::mem::size_of::<T>();
-            let stream = self.pool.stream().cu_stream();
-            if stream.is_null() && bytes <= 64 && sync_readback() {
-                // A synchronous D2H already orders legacy default-stream work
-                // and returns with the pageable destination initialized.
-                self.pool.context().bind_to_thread()?;
-                unsafe { cuda_core::sys::cuMemcpyDtoH_v2(values.as_mut_ptr().cast(), self.cu_deviceptr(), bytes).result()? };
-            } else {
-                unsafe {
-                    cuda_core::simt::memory::memcpy_dtoh_async(values.as_mut_ptr(), self.cu_deviceptr(), bytes, stream)?;
-                }
-                self.pool.stream().synchronize()?;
+            unsafe {
+                cuda_core::simt::memory::memcpy_dtoh_async(
+                    values.as_mut_ptr(),
+                    self.cu_deviceptr(),
+                    len * std::mem::size_of::<T>(),
+                    self.pool.stream().cu_stream(),
+                )?;
             }
+            self.pool.stream().synchronize()?;
             // The completed transfer initialized exactly this prefix.
             unsafe {
                 values.set_len(len);

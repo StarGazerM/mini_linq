@@ -800,10 +800,10 @@ Switches still default off, read once per process:
 
 * `GPU_DATALOG_ARENA_GIB=<n>`: one fixed `n`-GiB pooled arena serves requests of
   ≥64 MiB; misses and fragmentation spill to the driver tier. 16 on the 48 GB Ada.
+  Off by default: the reservation is held for the whole process, so a workload
+  whose largest allocations exceed the remaining memory would run out.
 * `GPU_DATALOG_BATCH_ZEROS=1`: zeroed buffers of ≤256 B are slots of a 64 KiB slab
   zeroed by one memset (one memset per 256 control records, no per-record alloc).
-* `GPU_DATALOG_SYNC_READBACK=1`: small (≤64 B) default-stream metadata reads use one
-  synchronous D2H instead of async copy + stream synchronize.
 
 Symbol columns are declared with
 `device_storage(symbols(IStr => MyCodec))`, where
