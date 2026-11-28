@@ -22,6 +22,7 @@ const GROWTH_SLACK_BYTES: usize = 256 << 20;
 pub(crate) struct HoleCounts {
     last: usize,
     high: usize,
+    chunk_replay: bool,
 }
 impl HoleCounts {
     pub(crate) fn hint(&self, row_bytes: usize) -> usize {
@@ -122,6 +123,7 @@ struct PrivateAttempt {
     hole: usize,
     lease: CandidateLease,
     owners: Vec<Arc<dyn Any + Send + Sync>>,
+    set_output: bool,
 }
 
 struct HeadAttempt {
@@ -168,6 +170,7 @@ pub struct CandidateArena {
     mixed_head: [bool; 2],
     private_target: Option<(Arc<Buffer<u32>>, usize)>,
     private_attempts: VecDeque<PrivateAttempt>,
+    set_collector: Option<crate::radix_run::chunked_set::Collector>,
 }
 impl CandidateArena {
     pub fn new(pool: Arc<Pool>) -> Self {
@@ -181,6 +184,7 @@ impl CandidateArena {
             head_hints: [0; 2],
             mixed_head: [false; 2],
             private_target: None,
+            set_collector: None,
             private_attempts: VecDeque::new(),
         }
     }
@@ -202,7 +206,7 @@ impl CandidateArena {
     /// The writer targeted this slot and initialized the counted prefix if it fit.
     pub unsafe fn park_private(&mut self, lease: CandidateLease, owners: Vec<Arc<dyn Any + Send + Sync>>) -> Result<()> {
         self.private_target.take().ok_or("no active private candidate writer")?;
-        self.private_attempts.push_back(PrivateAttempt { hole: self.hole, lease, owners });
+        self.private_attempts.push_back(PrivateAttempt { hole: self.hole, lease, owners, set_output: self.set_collector.is_some() });
         Ok(())
     }
 
@@ -214,11 +218,41 @@ impl CandidateArena {
     /// # Safety
     /// Supply each parked writer's stream-completed record in launch order.
     pub unsafe fn finish_private(&mut self, (rows, failure): (usize, bool)) -> Result<Option<CandidateBatch>> {
-        if failure { return Err("Sequence device count or fold overflow".into()); }
-        let PrivateAttempt { hole, lease, owners } = self.private_attempts.pop_front().ok_or("no parked private writer")?;
+        let PrivateAttempt { hole, lease, owners, set_output } = self.private_attempts.pop_front().ok_or("no parked private writer")?;
+        if failure {
+            if !set_output { return Err("Sequence device count or fold overflow".into()); }
+            // Retry the unchanged snapshot at the immediate terminal. Its
+            // bounded ranges validate independently; irreducible failures
+            // still abort before the head is published.
+            self.hole(hole).previous_counts[hole].chunk_replay = true;
+            return Ok(None);
+        }
         self.hole(hole).record_count(rows);
         if rows > lease.capacity() { return Ok(None); }
         Ok(Some(unsafe { lease.finish(rows, owners)? }))
+    }
+    /// Scope permission to compact witness duplicates to exactly one Datalog
+    /// set writer. Raw callers, observers and later invocations retain bags.
+    pub fn with_set_output<W: Word, T>(&mut self, writer: impl FnOnce(&mut Self) -> T) -> T {
+        struct Scope<'a>(&'a mut CandidateArena, Option<crate::radix_run::chunked_set::Collector>);
+        impl Drop for Scope<'_> {
+            fn drop(&mut self) { self.0.set_collector = self.1; }
+        }
+        let old = self.set_collector.replace(crate::radix_run::chunked_set::collect::<W>);
+        let scope = Scope(self, old);
+        writer(scope.0)
+    }
+
+    /// Cold retry only. An observed failure is not evidence of an output
+    /// count: the chunk path must re-check all expansion and terminal scans.
+    pub fn chunk_collector(&mut self, packing: &Packing, rows: usize, failed: bool)
+        -> Option<crate::radix_run::chunked_set::Collector>
+    {
+        let collector = self.set_collector?;
+        let requested = self.previous_counts.get_mut(self.hole)
+            .is_some_and(|counts| std::mem::take(&mut counts.chunk_replay));
+        (failed || requested || rows > crate::radix_run::chunked_set::RAW_LIMIT / (packing.word_bits() / 8) as usize)
+            .then_some(collector)
     }
     pub fn pool(&self) -> &Arc<Pool> {
         &self.pool

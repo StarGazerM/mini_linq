@@ -20,6 +20,8 @@
 //! caller orders the read after publication (fork readiness) and consumers of
 //! the results after the read (join readiness), and retains the snapshot owner
 //! until every stream user has completed.
+#[path = "chunked_set.rs"]
+pub mod chunked_set;
 use crate::{
     layout::{PackedField, ScalarTuple},
     runs::{self, Native},

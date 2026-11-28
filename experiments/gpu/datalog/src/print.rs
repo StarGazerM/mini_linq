@@ -663,6 +663,9 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             !observes_witnesses && !non_replayable.contains(i) && !shared_sinks.contains_key(i)
                 && !crate::bindings::head_argument(h) && crate::bindings::replay_safe(&h.cq)
         }).collect();
+    let set_writers: BTreeSet<_> = context.strata.iter().flat_map(|s| s.seeds.iter().chain(&s.steps))
+        .map(|r| r.hole).filter(|i| !observes_witnesses && !non_replayable.contains(i)
+            && crate::bindings::replay_safe(&program.holes[*i].cq)).collect();
     // Each hole is a separate function item: rustc type-checks a closure with
     // its enclosing body, so closures would keep the whole program one query.
     // A hole whose query reads a local of the code around `datalog!` keeps the
@@ -743,6 +746,10 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
         } else {
             let invocation = generate()?;
             let arena = &device.relations[owners[index]].arena;
+            let invocation = if set_writers.contains(&index) {
+                let word = &device.relations[owners[index]].word;
+                quote!(__cq_gpu_arena.with_set_output::<#word, _>(|__cq_gpu_arena| #invocation))
+            } else { invocation.to_token_stream() };
             let declared = parameters.iter().map(|(parameter, _, ty)| quote!(#parameter: &#ty));
             let batch = quote!(::gpu_datalog_runtime::CandidateBatch);
             let result = if crate::bindings::head_argument(hole) || private.contains(&index) {
