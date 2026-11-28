@@ -752,6 +752,19 @@ fn multihead_round(second_a: syn::Expr) -> (cq_lang_datalog_round::Program, usiz
 }
 
 #[test]
+fn bounded_set_replay_accepts_relational_guards_but_not_captures() {
+    let (plan, _) = multihead_round(syn::parse_quote!(*y));
+    let mut cq = plan.holes[plan.context.strata[0].seeds[0].hole].cq.clone();
+    cq.query = syn::parse_quote!(Out(a,c,p) :- R(a,b,p), S(b,c,p), where a != c;);
+    assert!(!crate::bindings::replay_safe(&cq)); // preserve grouped-head eligibility
+    assert!(crate::bindings::set_replay_safe(&cq));
+    cq.query = syn::parse_quote!(Out(a,c,p) :- R(a,b,p), S(b,c,p), where a != captured;);
+    assert!(!crate::bindings::set_replay_safe(&cq));
+    cq.query = syn::parse_quote!(Out(side_effect(a),c,p) :- R(a,b,p), S(b,c,p), where a != c;);
+    assert!(!crate::bindings::set_replay_safe(&cq));
+}
+
+#[test]
 fn grouped_abi_is_explicit_checked_per_head_and_per_phase() {
     use crate::bindings::{check, compile_with, head_argument};
     let (round, binding) = multihead_round(syn::parse_quote!(*y));

@@ -185,6 +185,16 @@ pub(crate) fn epochs<'a>(
 /// call is safe to evaluate twice. Replay only ordinary relational expressions
 /// over the checked snapshot, not arbitrary Rust captures, calls or blocks.
 pub(crate) fn replay_safe(cq: &round::cq::Program) -> bool {
+    replay_safe_for(cq, false)
+}
+
+/// A bounded private lease can rerun a pure relational constraint inline.
+/// This does not grant ordinary grouped-head or private-cut eligibility.
+pub(crate) fn set_replay_safe(cq: &round::cq::Program) -> bool {
+    replay_safe_for(cq, true)
+}
+
+fn replay_safe_for(cq: &round::cq::Program, inline_guards: bool) -> bool {
     fn scalar(expr: &syn::Expr, bound: &BTreeSet<String>) -> bool {
         use syn::Expr;
         match expr {
@@ -205,7 +215,7 @@ pub(crate) fn replay_safe(cq: &round::cq::Program) -> bool {
         }
     }
     use round::cq::BodyItem;
-    if !cq.query.captures.items.is_empty() || crate::print::reads_environment(cq) {
+    if !cq.query.captures.items.is_empty() || (!inline_guards && crate::print::reads_environment(cq)) {
         return false;
     }
     let mut bound = BTreeSet::new();
@@ -218,6 +228,14 @@ pub(crate) fn replay_safe(cq: &round::cq::Program) -> bool {
                 bound.extend(atom.args.iter().filter_map(cq_syntax::rust::variable).map(cq_syntax::symbol_name));
             }
             BodyItem::Negation(n) if n.atom.args.iter().all(|arg| scalar(arg, &bound)) => {}
+            BodyItem::Constraint(c) if inline_guards && c.terms().into_iter().all(|term| {
+                use cq_syntax::constraint::Term;
+                match term {
+                    Term::Variable(v) => bound.contains(&cq_syntax::symbol_name(v)),
+                    Term::Literal(_) => true, // checked CQ relational literal
+                    Term::Closed(_) => false,
+                }
+            }) => {}
             BodyItem::Filter(f) if scalar(&f.condition, &bound) => {}
             _ => return false,
         }
