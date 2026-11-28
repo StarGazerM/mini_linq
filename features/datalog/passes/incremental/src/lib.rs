@@ -86,6 +86,7 @@ pub fn compile_with_advice(
                 smallest: authored.map_or_else(Vec::new, |plan| plan.smallest.clone()),
                 known: plan.and_then(|plan| plan.known),
                 factor: false,
+                fanback: false,
                 order,
             });
         }
@@ -116,6 +117,7 @@ pub fn compile_with_advice(
                 smallest: authored.map_or_else(Vec::new, |plan| plan.smallest.clone()),
                 known: plan.and_then(|plan| plan.known),
                 factor: false,
+                fanback: false,
                 query,
             });
         }

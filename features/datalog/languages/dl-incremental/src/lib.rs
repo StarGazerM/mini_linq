@@ -61,6 +61,7 @@ pub mod kw {
     syn::custom_keyword!(at);
     syn::custom_keyword!(level);
     syn::custom_keyword!(factor);
+    syn::custom_keyword!(fanback);
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
@@ -88,7 +89,34 @@ pub struct Variant {
     /// Formal rule DL-FactorRoot: the delta root is read grouped by its key
     /// columns (`factored_root`); recorded only where that split exists.
     pub factor: bool,
+    /// Formal rule DL-FanBack (`fan_back`): the body also holds a synthetic
+    /// re-read of the changing occurrence, whose order entry is the source body
+    /// length; the root keeps only J and the re-read restores P.
+    pub fanback: bool,
     pub query: Query,
+}
+
+impl Variant {
+    /// DL-FanBack: the synthetic re-read's order entry (the source body length).
+    pub fn fanback_occurrence(&self) -> Option<usize> {
+        self.fanback.then(|| self.order.len() - 1)
+    }
+    /// The source occurrence an order entry reads: the DL-FanBack re-read reads
+    /// the changing occurrence again.
+    pub fn source_occurrence(&self, entry: usize) -> usize {
+        match (self.fanback_occurrence(), self.delta) {
+            (Some(reread), Some(delta)) if reread == entry => delta,
+            _ => entry,
+        }
+    }
+    /// Whether the order entry reads the delta relation.
+    pub fn reads_delta(&self, entry: usize) -> bool {
+        self.delta.is_some() && self.delta == Some(self.source_occurrence(entry))
+    }
+}
+
+fn wildcard(argument: &syn::Expr) -> bool {
+    matches!(cq_syntax::rust::unparen(argument), syn::Expr::Infer(_))
 }
 
 /// Formal rule DL-FactorRoot: a delta variant whose first read is its changing
@@ -97,6 +125,7 @@ pub struct Variant {
 /// as whole head arguments. Every row of a J group reaches the same suffix, so
 /// the suffix may run once per group and the head take each row's P. Returns
 /// the columns J ++ P (each in column order), or `None` unless both are nonempty.
+/// A DL-FanBack root's P are its wildcard columns (the re-read reads them).
 pub fn factored_root(variant: &Variant) -> Option<Vec<usize>> {
     let delta = variant.delta?;
     if variant.order.first() != Some(&delta) || variant.query.group.is_some() {
@@ -105,6 +134,14 @@ pub fn factored_root(variant: &Variant) -> Option<Vec<usize>> {
     let Some(BodyItem::Positive { atom }) = variant.query.body.first() else {
         return None;
     };
+    if variant.fanback {
+        let (mut keys, payload): (Vec<_>, Vec<_>) =
+            (0..atom.args.len()).partition(|&column| !wildcard(&atom.args[column]));
+        return (!keys.is_empty() && !payload.is_empty()).then(|| {
+            keys.extend(payload);
+            keys
+        });
+    }
     fn count(tokens: TokenStream, counts: &mut BTreeMap<String, usize>) {
         for token in tokens {
             match token {
@@ -137,10 +174,108 @@ pub fn factored_root(variant: &Variant) -> Option<Vec<usize>> {
     })
 }
 
-/// Record DL-FactorRoot on every delta variant that admits it.
-pub fn factor_roots(program: &mut Program) {
+/// Formal rule DL-FanBack (distinct-key rule B): a delta variant with an
+/// unauthored delta-first order whose root columns split into J, the columns
+/// the next positive read joins on (plus constants and repeated variables),
+/// and P, its other distinct variables. The positive prefix splits into the
+/// J-closure (atoms reachable without any P-derived variable) and the rest.
+/// The rewritten body reads the root with P as wildcards (one J group per
+/// distinct key), then the J-closure, then a re-read of the changing occurrence
+/// keyed by J that restores P, then everything else in its original order.
+/// The order is pinned (authored) so no planner moves the re-read. Returns
+/// whether the variant was rewritten; it requires a nonempty J-closure and a
+/// P-reading positive atom after it.
+pub fn fan_back(variant: &mut Variant, source_length: usize) -> bool {
+    let Some(delta) = variant.delta else { return false };
+    if variant.fanback
+        || variant.authored
+        || variant.known.is_some()
+        || !variant.steps.is_empty()
+        || !variant.smallest.is_empty()
+        || variant.order.first() != Some(&delta)
+        || variant.query.group.is_some()
+    {
+        return false;
+    }
+    let body: Vec<BodyItem> = variant.query.body.iter().cloned().collect();
+    let Some(BodyItem::Positive { atom: root }) = body.first() else { return false };
+    let end = 1 + body[1..]
+        .iter()
+        .take_while(|item| matches!(item, BodyItem::Positive { .. }))
+        .count();
+    if end < 3 {
+        return false;
+    }
+    let BodyItem::Positive { atom: first } = &body[1] else { unreachable!("positive prefix") };
+    let joined: BTreeSet<String> = first.variables().map(symbol_name).collect();
+    let mut uses = BTreeMap::<String, usize>::new();
+    for argument in root.args.iter() {
+        if let Some(id) = cq_syntax::rust::variable(argument) {
+            *uses.entry(symbol_name(id)).or_default() += 1;
+        }
+    }
+    let mut payload = BTreeSet::new();
+    let mut keys = BTreeSet::new();
+    for argument in root.args.iter() {
+        match cq_syntax::rust::variable(argument).map(symbol_name) {
+            Some(name) if uses[&name] == 1 && !joined.contains(&name) => payload.insert(name),
+            Some(name) => keys.insert(name),
+            None => false,
+        };
+    }
+    if payload.is_empty() || payload.len() == root.args.len() {
+        return false;
+    }
+    let (mut tainted, mut bound) = (payload.clone(), keys);
+    let (mut closure, mut rest) = (Vec::new(), Vec::new());
+    for (position, item) in body.iter().enumerate().take(end).skip(1) {
+        let BodyItem::Positive { atom } = item else { unreachable!("positive prefix") };
+        let names: Vec<String> = atom.variables().map(symbol_name).collect();
+        if names.iter().any(|name| tainted.contains(name)) {
+            tainted.extend(names.into_iter().filter(|name| !bound.contains(name)));
+            rest.push(position);
+        } else {
+            bound.extend(names);
+            closure.push(position);
+        }
+    }
+    if closure.is_empty() || rest.is_empty() {
+        return false;
+    }
+    let mut reduced = root.clone();
+    for argument in reduced.args.iter_mut() {
+        if cq_syntax::rust::variable(argument).is_some_and(|id| payload.contains(&symbol_name(id))) {
+            *argument = syn::parse_quote!(_);
+        }
+    }
+    let reread = BodyItem::Positive { atom: root.clone() };
+    let mut items = vec![BodyItem::Positive { atom: reduced }];
+    let mut order = vec![delta];
+    items.extend(closure.iter().map(|&position| body[position].clone()));
+    order.extend(closure.iter().map(|&position| variant.order[position]));
+    items.push(reread);
+    order.push(source_length);
+    for position in rest.into_iter().chain(end..body.len()) {
+        items.push(body[position].clone());
+        order.push(variant.order[position]);
+    }
+    variant.query.body = items.into_iter().collect();
+    variant.order = order;
+    variant.authored = true;
+    variant.factor = true;
+    variant.fanback = true;
+    true
+}
+
+/// Record DL-FactorRoot on every delta variant that admits it; with
+/// `fan_back`, rewrite every other admissible delta variant by DL-FanBack.
+pub fn factor_roots(program: &mut Program, fan_back_roots: bool) {
     for variant in &mut program.variants {
         variant.factor = factored_root(variant).is_some();
+        if !variant.factor && fan_back_roots {
+            let length = program.strata.source.rules[variant.rule].body.len();
+            fan_back(variant, length);
+        }
     }
 }
 
@@ -322,6 +457,10 @@ impl Parse for Program {
             if factor {
                 body.parse::<kw::factor>()?;
             }
+            let fanback = factor && body.peek(kw::fanback);
+            if fanback {
+                body.parse::<kw::fanback>()?;
+            }
             let query;
             syn::braced!(query in body);
             variants.push(Variant {
@@ -333,6 +472,7 @@ impl Parse for Program {
                 smallest,
                 known,
                 factor,
+                fanback,
                 query: query.parse()?,
             });
             if !query.is_empty() {
@@ -377,6 +517,7 @@ impl ToTokens for Program {
             });
             let known = v.known.map(|known| quote!(known(#known)));
             let factor = v.factor.then(|| quote!(factor));
+            let factor = if v.fanback { quote!(#factor fanback) } else { quote!(#factor) };
             quote!(variant #rule #kind order [#(#order),*] #authored #steps #(#smallest)* #known #factor { #query })
         });
         let deltas = deltas.iter().map(|d| {
@@ -389,8 +530,10 @@ impl ToTokens for Program {
     }
 }
 /// Check the permutation; `QueryChecker` separately checks its body's dependencies.
-pub fn variant_order<'a>(query: &Query, order: &'a [usize]) -> syn::Result<&'a [usize]> {
-    let length = query.body.len();
+/// A DL-FanBack variant also orders its synthetic re-read (entry = body length).
+pub fn variant_order<'a>(query: &Query, variant: &'a Variant) -> syn::Result<&'a [usize]> {
+    let length = query.body.len() + usize::from(variant.fanback);
+    let order = &variant.order;
     ensure(
         order.len() == length
             && order.iter().copied().collect::<BTreeSet<_>>() == (0..length).collect(),
@@ -426,7 +569,7 @@ fn check_variants(program: &Program, analysis: &Analysis) -> syn::Result<()> {
         )?;
         // Check complete declared schemas and CQ scope independently of erasure.
         checker.check(&v.query)?;
-        let order = variant_order(&p.rules[v.rule], &v.order)?;
+        let order = variant_order(&p.rules[v.rule], v)?;
         // Formal rule DL-StepAdvice: advice is occurrence metadata, never a
         // replacement for the checked semi-naive cover or its erased query.
         ensure(
@@ -478,7 +621,35 @@ fn check_variants(program: &Program, analysis: &Analysis) -> syn::Result<()> {
             &v.query,
             "variant changed body coverage",
         )?;
+        // Formal rule DL-FanBack: drop the synthetic re-read, which must read
+        // the changing occurrence with its source arguments, after restoring
+        // them into the root, whose other arguments are those or wildcards.
         let mut erased = v.query.clone();
+        let mut order = order.to_vec();
+        if let Some(reread) = v.fanback_occurrence() {
+            ensure(
+                v.factor && v.authored && v.delta.is_some() && order.first() == v.delta.as_ref(),
+                &v.query,
+                "fanback requires an authored, factored delta-first variant",
+            )?;
+            let at = order.iter().position(|&entry| entry == reread).expect("checked order");
+            let mut body: Vec<_> = erased.body.into_iter().collect();
+            let (BodyItem::Positive { atom: restored }, Some(BodyItem::Positive { atom: root })) =
+                (body.remove(at), body.first_mut())
+            else {
+                return Err(syn::Error::new_spanned(&v.query, "fanback reads must be positive"));
+            };
+            ensure(
+                restored.relation == root.relation
+                    && restored.args.len() == root.args.len()
+                    && root.args.iter().zip(restored.args.iter()).all(|(a, b)| a == b || wildcard(a)),
+                &v.query,
+                "fanback re-read must restore its root's wildcard arguments",
+            )?;
+            root.args = restored.args;
+            erased.body = body.into_iter().collect();
+            order.remove(at);
+        }
         if let Some(i) = v.delta {
             let original = &p.rules[v.rule].body[i];
             let BodyItem::Positive { atom: original } = original else {

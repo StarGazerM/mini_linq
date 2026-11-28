@@ -1527,16 +1527,19 @@ struct Kernel<'c, 'p> {
 
 /// GPU-FactorRoot (D1, distinct-key level-wise execution): a root source whose
 /// physical field order begins with every root column the chain reads (J) and
-/// ends with columns only the output reads (P). Root lanes live only on the
-/// first row of each J group; the group's row interval travels packed
-/// `(begin << 32) | end` in the first P slot, so the suffix runs once per group
-/// and the terminal writes the product of each leaf row with the group's rows.
+/// ends with columns nothing but the output reads (P). Root lanes live only on
+/// the first row of each J group. With an output-read P (product mode) the
+/// group's row interval travels packed `(begin << 32) | end` in the first P
+/// slot, so the suffix runs once per group and the terminal writes the product
+/// of each leaf row with the group's rows. With no P column read at all
+/// (distinct mode, `group == None`, DL-FanBack roots) the root is the distinct
+/// J projection under the set terminal and the ordinary terminal writes.
 #[derive(Clone)]
 struct FactorRoot {
     source: String,
     keys: BTreeSet<usize>,
     payload: BTreeSet<usize>,
-    group: usize,
+    group: Option<usize>,
 }
 
 /// GPU-FactorRoot is opt-in at build time (`CQ_FACTOR_ROOTS`), like the
@@ -1718,12 +1721,12 @@ impl Kernel<'_, '_> {
                 };
             }
             let write = gathered.rewrite(self.output_write()?)?;
-            if let Some(factor) = self.factor.clone() {
+            if let Some(factor) = self.factor.clone().filter(|factor| factor.group.is_some()) {
                 // GPU-FactorRoot: a leaf row stands for every row of its root
                 // group; it reserves their count and writes one row per group
                 // row, reading only P from the sorted root. Past capacity it
                 // skips the products, so a short attempt costs O(leaf rows).
-                let group = factor.group;
+                let group = factor.group.expect("product mode");
                 self.sink = Some(quote! {
                     __found[__item] = __live;
                     if __live {
@@ -1904,8 +1907,10 @@ impl Kernel<'_, '_> {
 
     /// GPU-FactorRoot eligibility, structural and per chain: a sorted run
     /// source whose physical fields `0..|J|` are exactly the root columns any
-    /// operation reads, at least one other root column only the output reads,
-    /// and a plain gathered terminal (no sink, virtual range, store or fold).
+    /// operation reads and at least one other root column nothing but the
+    /// output reads, with no store, fold or canonicalization (the terminal is
+    /// a set). Product mode also needs a plain gathered terminal (no sink or
+    /// virtual range); distinct mode keeps the ordinary terminal.
     fn factor_root(&self, operations: &[Operation], source: &str) -> syn::Result<Option<FactorRoot>> {
         if !factor_roots_enabled() || self.sink.is_some() || self.virtual_range.is_some() {
             return Ok(None);
@@ -1939,15 +1944,13 @@ impl Kernel<'_, '_> {
         let keys: BTreeSet<usize> = ordered[..split].iter().map(|&(slot, _)| slot).collect();
         let payload: BTreeSet<usize> = ordered[split..].iter().map(|&(slot, _)| slot).collect();
         let output = self.output_slots()?;
-        if keys.is_empty()
-            || payload.is_empty()
-            || payload.iter().any(|slot| reads.contains(slot) || !output.contains(slot))
-        {
+        if keys.is_empty() || payload.is_empty() || payload.iter().any(|slot| reads.contains(slot)) {
             return Ok(None);
         }
+        let product = payload.iter().any(|slot| output.contains(slot));
         Ok(Some(FactorRoot {
             source: source.to_owned(),
-            group: ordered[split].0,
+            group: product.then(|| ordered[split].0),
             keys,
             payload,
         }))
@@ -1978,7 +1981,13 @@ impl Kernel<'_, '_> {
         let previous = self.factor_same(factor, quote!(__position - 1))?;
         let probe = self.factor_same(factor, quote!(__fk_probe))?;
         let middle = self.factor_same(factor, quote!(__fk_middle))?;
-        let group = factor.group;
+        let Some(group) = factor.group else {
+            // Distinct mode: leader rows only.
+            return Ok(quote! {
+                #load
+                if __position != 0 && #previous { __live = false; }
+            });
+        };
         Ok(quote! {
             #load
             if __position != 0 && #previous {
@@ -2522,7 +2531,7 @@ impl Kernel<'_, '_> {
         if let Some(sink) = &self.sink {
             return Ok(sink.clone());
         }
-        if self.factor.is_some() {
+        if self.factor.as_ref().is_some_and(|factor| factor.group.is_some()) {
             return Err(error("GPU-FactorRoot: a factored root's product needs the gathered terminal"));
         }
         let write = self.output_write()?;

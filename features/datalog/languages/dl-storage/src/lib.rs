@@ -358,7 +358,9 @@ record!(Policy {
 pub use incremental::Analysis;
 /// An occurrence's physical columns and key length, and whether it is a
 /// DL-FactorRoot read: a factored delta root scans an unkeyed delta layout in
-/// its J ++ P order, so each J group is contiguous.
+/// its J ++ P order, so each J group is contiguous. When J ++ P is the
+/// declaration order the direct delta already is that order (no layout; hand
+/// kernels bound to the direct delta keep their input).
 pub fn read_columns(
     variant: &incremental::Variant,
     position: usize,
@@ -369,7 +371,8 @@ pub fn read_columns(
         && variant.factor
         && let Some(columns) = incremental::factored_root(variant)
     {
-        return (columns, 0, true);
+        let direct = columns.iter().copied().eq(0..columns.len());
+        return (columns, 0, !direct);
     }
     let (columns, key) = key_columns(atom, bound);
     (columns, key, false)
@@ -388,13 +391,13 @@ pub fn read_plan(
         let component = analysis.component[head].expect("checked IDB component");
         let order = incremental::variant_order(
             &program.incremental.strata.source.rules[variant.rule],
-            &variant.order,
+            variant,
         )?;
         for (position, item) in variant.query.body.iter().enumerate() {
             match item {
                 BodyItem::Positive { atom } => {
-                    let source_position = order[position];
-                    let is_delta = variant.delta == Some(source_position);
+                    let source_position = variant.source_occurrence(order[position]);
+                    let is_delta = variant.reads_delta(order[position]);
                     let relation = if is_delta {
                         let BodyItem::Positive { atom } = &program.incremental.strata.source.rules
                             [variant.rule]

@@ -91,15 +91,16 @@ pub(crate) fn check(program: &Program, analysis: &Analysis) -> syn::Result<()> {
         let head = analysis.positions[&symbol_name(&query.head.relation)];
         let component = analysis.component[head].expect("checked IDB component");
         let mut bound = BTreeSet::new();
-        let order = crate::incremental::variant_order(query, &variant.order)?;
+        let order = crate::incremental::variant_order(query, variant)?;
         for (position, &source_position) in order.iter().enumerate() {
-            let item = &query.body[source_position];
+            // DL-FanBack's re-read reads the changing occurrence again.
+            let item = &query.body[variant.source_occurrence(source_position)];
             match item {
                 BodyItem::Positive { atom } => {
                     let read = reads.remove(&(variant_index, position)).ok_or_else(|| {
                         syn::Error::new_spanned(atom, "storage omitted a read binding")
                     })?;
-                    let is_delta = variant.delta == Some(source_position);
+                    let is_delta = variant.reads_delta(source_position);
                     if read.kind == "direct" {
                         ensure(
                             is_delta
