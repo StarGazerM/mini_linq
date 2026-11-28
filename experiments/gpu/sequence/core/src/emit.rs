@@ -3879,6 +3879,13 @@ fn translate_with_metadata(
                         parameters.push(abi_parameter(id.clone(), syn::parse_quote!(u32)));
                         arguments.push(abi_argument(id.clone(), quote!(#id)));
                     }
+                    // Pool headers and bodies of this pass, chosen by the host
+                    // per launch: parameters, so no pointer stays live in the nest.
+                    for name in ["__cq_offer_pool", "__cq_resume_pool", "__cq_offer_share", "__cq_resume_share"] {
+                        let id = format_ident!("{name}");
+                        parameters.push(abi_parameter(id.clone(), syn::parse_quote!(*mut u32)));
+                        arguments.push(abi_argument(id.clone(), quote!(#id)));
+                    }
                     if root_select.is_some() {
                         parameters.push(abi_parameter(format_ident!("__cq_root_stripe"), syn::parse_quote!(u32)));
                         arguments.push(abi_argument(format_ident!("__cq_root_stripe"), quote!(__cq_root_stripe)));
@@ -4317,23 +4324,12 @@ fn translate_with_metadata(
         let share_prologue = dispatch_share.as_ref().map(|share| {
             let stride = share.stride;
             // GPU-FrontierResume: pass `p` offers into pool `p % 2` and
-            // resumes pool `(p + 1) % 2`; each pool has its own body region.
-            let pools = if share.frontier {
-                let (headers, pool_words, bodies) = (share.headers, share.pool_words(), share.slots * stride);
-                quote! {
-                    let __cq_offer_index = (__cq_frontier_pass & 1) as usize;
-                    let __cq_resume_index = 1 - __cq_offer_index;
-                    let __cq_offer_pool = __meta.add(#headers + __cq_offer_index * #pool_words);
-                    let __cq_resume_pool = __meta.add(#headers + __cq_resume_index * #pool_words);
-                    let __cq_offer_share = __cq_share.add(__cq_offer_index * #bodies);
-                    let __cq_resume_share = __cq_share.add(__cq_resume_index * #bodies);
-                }
-            } else {
-                quote! {
-                    let __cq_offer_share = __cq_share;
-                    let __cq_resume_share = __cq_share;
-                }
-            };
+            // resumes pool `(p + 1) % 2`; the host passes both pools' header
+            // and body pointers per launch. An online pool has one of each.
+            let pools = (!share.frontier).then(|| quote! {
+                let __cq_offer_share = __cq_share;
+                let __cq_resume_share = __cq_share;
+            });
             quote! {
                 let __claim_slot=__shared.add(44).cast::<u32>();
                 let __cq_share_stride: usize = #stride;
@@ -4878,6 +4874,8 @@ fn translate_with_metadata(
         // completion changes: the round validates grouped heads after all
         // their holes launch; ordinary stores complete the attempt here.
         let dispatch_calls = if frontier {
+            let pools = dispatch_share.as_ref().expect("a frontier dispatch has a pool");
+            let (pool_headers, pool_words, pool_bodies) = (pools.headers, pools.pool_words(), pools.slots * pools.stride);
             // GPU-FrontierResume: pass 0 runs roots; every later pass resumes
             // the descriptors the previous pass offered (static split).
             let stripe = root_select.is_some().then(|| quote! {
@@ -4903,7 +4901,16 @@ fn translate_with_metadata(
                 let __cq_frontier_passes: u32 = ::cq_gpu_sequence_runtime::share::knob("CQ_FRONTIER_PASSES", stringify!(#module_name), 2).max(2);
                 let __cq_frontier_trace = ::cq_gpu_sequence_runtime::share::knob("CQ_FRONTIER_TRACE", stringify!(#module_name), 0) != 0;
                 #stripe
-                for __cq_frontier_pass in 0u32..__cq_frontier_passes { #dispatch_call?; #trace }
+                for __cq_frontier_pass in 0u32..__cq_frontier_passes {
+                    let __cq_meta_words = __cq_resident.ptr().wrapping_add(#RESIDENT_HEADER + #pool_headers);
+                    let __cq_odd = (__cq_frontier_pass & 1) as usize;
+                    let __cq_offer_pool = __cq_meta_words.wrapping_add(__cq_odd * #pool_words);
+                    let __cq_resume_pool = __cq_meta_words.wrapping_add((1 - __cq_odd) * #pool_words);
+                    let __cq_offer_share = __cq_share.wrapping_add(__cq_odd * #pool_bodies);
+                    let __cq_resume_share = __cq_share.wrapping_add((1 - __cq_odd) * #pool_bodies);
+                    #dispatch_call?;
+                    #trace
+                }
             }
         } else {
             quote! { #dispatch_call?; }
