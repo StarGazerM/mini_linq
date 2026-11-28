@@ -665,7 +665,7 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
         }).collect();
     let set_writers: BTreeSet<_> = context.strata.iter().flat_map(|s| s.seeds.iter().chain(&s.steps))
         .map(|r| r.hole).filter(|i| !observes_witnesses && !non_replayable.contains(i)
-            && crate::bindings::replay_safe(&program.holes[*i].cq)).collect();
+            && crate::bindings::set_replay_safe(&program.holes[*i].cq)).collect();
     // Each hole is a separate function item: rustc type-checks a closure with
     // its enclosing body, so closures would keep the whole program one query.
     // A hole whose query reads a local of the code around `datalog!` keeps the
@@ -726,11 +726,17 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                 }
             }))
         };
+        let generate_set = || -> syn::Result<syn::Expr> {
+            let invocation = generate()?;
+            if !set_writers.contains(&index) { return Ok(invocation); }
+            let word = &device.relations[owners[index]].word;
+            syn::parse2(quote!(__cq_gpu_arena.with_set_output::<#word, _>(|__cq_gpu_arena| #invocation)))
+        };
         if !standalone {
             if replaced.contains_key(&index) || observed.contains_key(&index) {
                 return Err(syn::Error::new(proc_macro2::Span::call_site(), "hole hooks require a standalone hole (no local variables)"));
             }
-            return generate();
+            return generate_set();
         }
         let function = format_ident!("__cq_gpu_hole_{}", index);
         let (scan_parameter, scan_argument) = match scans.get(&index) {
@@ -744,12 +750,8 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             let described = scan.iter().cloned().chain(parameters.iter().map(|(_, host, _)| reads[&host.to_string()].clone()));
             quote!(#path(&mut *__cq_gpu_arena, &[#(#described),*], #scan_argument #(#arguments,)*))
         } else {
-            let invocation = generate()?;
+            let invocation = generate_set()?;
             let arena = &device.relations[owners[index]].arena;
-            let invocation = if set_writers.contains(&index) {
-                let word = &device.relations[owners[index]].word;
-                quote!(__cq_gpu_arena.with_set_output::<#word, _>(|__cq_gpu_arena| #invocation))
-            } else { invocation.to_token_stream() };
             let declared = parameters.iter().map(|(parameter, _, ty)| quote!(#parameter: &#ty));
             let batch = quote!(::gpu_datalog_runtime::CandidateBatch);
             let result = if crate::bindings::head_argument(hole) || private.contains(&index) {
