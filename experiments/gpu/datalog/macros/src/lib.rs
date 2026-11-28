@@ -10,9 +10,12 @@ pub fn device_storage(input: TokenStream) -> TokenStream {
     .into()
 }
 
-/// `print_rounds(frontier("rule@delta", ...), manual("rule@delta" => path, ...), observe(...))`.
+/// `print_rounds(frontier("rule@delta", ...), manual("rule@delta" => path["read", ...], ...), observe("rule@delta" => path, ...))`.
 /// Each section is optional. `frontier` selects the generated GPU frontier plan
-/// and cannot replace a manual version. Observers may accompany either.
+/// and cannot replace a manual version. Observers may accompany either. A
+/// manual hook lists the hole inputs it takes, in its parameter order, as read
+/// descriptions (`delta R`, `R[columns]`, `keys R`; the scan first): the printer
+/// binds them by description and rejects a missing or undeclared input.
 #[proc_macro]
 pub fn print_rounds(input: TokenStream) -> TokenStream {
     cq_stage::pass::<cq_lang_datalog_round::Program, syn::Expr>(input.into(), |source, args| {
@@ -39,9 +42,19 @@ fn hooks(args: proc_macro2::TokenStream) -> syn::Result<cq_gpu_datalog_core::pri
                     !hooks.frontier.insert(key)
                 } else {
                     content.parse::<syn::Token![=>]>()?;
-                    let path = content.parse()?;
-                    let entries = if name == "manual" { &mut hooks.manual } else { &mut hooks.observe };
-                    entries.insert(key, path).is_some()
+                    let path: syn::Path = content.parse()?;
+                    if name == "manual" {
+                        let list;
+                        syn::bracketed!(list in content);
+                        let reads = syn::punctuated::Punctuated::<syn::LitStr, syn::Token![,]>::parse_terminated(&list)?
+                            .iter()
+                            .map(syn::LitStr::value)
+                            .collect();
+                        let hook = cq_gpu_datalog_core::print::ManualHook { path, reads };
+                        hooks.manual.insert(key, hook).is_some()
+                    } else {
+                        hooks.observe.insert(key, path).is_some()
+                    }
                 };
                 if duplicate {
                     let message = format!("duplicate {name} label `{}`", label.value());
@@ -98,5 +111,12 @@ mod tests {
     fn rejects_duplicate_frontier_labels_across_sections() {
         let error = hooks(r#"frontier("A@0"), frontier("A@0")"#.parse().unwrap()).err().unwrap();
         assert!(error.to_string().contains("duplicate frontier label `A@0`"));
+    }
+
+    #[test]
+    fn manual_hooks_declare_their_inputs_in_parameter_order() {
+        let parsed = hooks(r#"manual("A@0" => my::hole["delta A", "E[1, 0]"])"#.parse().unwrap()).unwrap();
+        assert_eq!(parsed.manual["A@0"].reads, ["delta A", "E[1, 0]"]);
+        assert!(hooks(r#"manual("A@0" => my::hole)"#.parse().unwrap()).is_err());
     }
 }
