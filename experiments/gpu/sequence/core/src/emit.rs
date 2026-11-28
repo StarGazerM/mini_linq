@@ -3492,6 +3492,9 @@ fn translate_with_metadata(
             .as_ref()
             .ok_or_else(|| error("GPU dispatch lacks checked launch refinement"))?;
         let head = execution.synchronization == [cq_lang_sequence::gpu::Synchronization::HeadCursor];
+        let chunkable = !head && final_output && arena.is_some() && !expansion_counters
+            && virtual_range.is_none() && matches!(record.storage, PublicationStorage::PackedKeys(_))
+            && !chains.iter().flat_map(|c| &c.operations).any(|op| matches!(op, Operation::Fold(_)));
         // Formal rule GPU-FrontierResume: the checked record selects both
         // launches of one arena attempt; neither launch chooses a schedule.
         let frontier = matches!(execution.share, Share::Frontier { .. });
@@ -3787,6 +3790,9 @@ fn translate_with_metadata(
             } else {
                 source
             };
+            let source = if chunkable {
+                quote! { let __position = __position + __cq_chunk_first as u64; #source }
+            } else { source };
             generator.strips = execution.chains[chain_index]
                 .strips
                 .iter()
@@ -4075,10 +4081,14 @@ fn translate_with_metadata(
                 }
                 _ => quote!(),
             };
+            let chunk_domain = chunkable.then(|| quote! {
+                let #domain = #domain.min(__cq_chunk_last).saturating_sub(__cq_chunk_first);
+            });
             bodies.push(quote! {
                 if #enabled {
                     #count_shadow
                     #select_shadow
+                    #chunk_domain
                     let __partial_base = #chain_index * __blocks as usize;
                     #outside_declare
                     #root_loop
@@ -4297,11 +4307,12 @@ fn translate_with_metadata(
         // 7.21 s (7.03 without sharing), scala 11.88 -> 10.76 s; four blocks
         // (64 registers) spilled more and was slower on both programs.
         let bounds = if dispatch_share.is_some() { quote!(#[launch_bounds(256, 3)]) } else { quote!(#[launch_bounds(256)]) };
-        let dispatch_abi = CheckedKernel::lower(&kernel_name, quote! {
+        let attributes = quote! {
             #[kernel]
             #bounds
             #[launch_contract(domain=1,block=(256,1,1),dynamic_shared_range=(#shared_u32,#shared_u32))]
-        }, dispatch_parameters, uses, quote! {
+        };
+        let dispatch_body = quote! {
                 unsafe {
                     #share_cohort
                     #private_cursor
@@ -4311,7 +4322,28 @@ fn translate_with_metadata(
                     '__cq_dispatch: { #(#bodies)* }
                     #resident_epilogue
                 }
-        }, &compiler.rows, launch, shared_u32)?;
+        };
+        // The ordinary entry sees constants: no window parameter, branch or
+        // extra dynamic state on the common path. Prepare the range entry
+        // only after a validated shortfall; it uses the same join body.
+        let chunk_abi = if chunkable {
+            let mut parameters = dispatch_parameters.clone();
+            let mut uses = uses.clone();
+            for name in ["__cq_chunk_first", "__cq_chunk_last"] {
+                parameters.push(abi_parameter(format_ident!("{name}"), syn::parse_quote!(u32)));
+                uses.insert(name.to_owned());
+            }
+            let abi = CheckedKernel::lower(&format_ident!("{kernel_name}_chunk"), attributes.clone(),
+                parameters, uses, dispatch_body.clone(), &compiler.rows, Launch::InvocationOccupancy, shared_u32)?;
+            kernels.push(abi.definition());
+            Some(abi)
+        } else { None };
+        let whole_domain = chunkable.then(|| quote! {
+            let __cq_chunk_first = 0u32;
+            let __cq_chunk_last = u32::MAX;
+        });
+        let dispatch_abi = CheckedKernel::lower(&kernel_name, attributes, dispatch_parameters, uses,
+            quote!({ #whole_domain #dispatch_body }), &compiler.rows, launch, shared_u32)?;
         kernels.push(dispatch_abi.definition());
         // GPU-RootSelect: the select kernel (one warp-aggregated append per
         // warp of kept root positions) and its launch before the dispatch.
@@ -4758,14 +4790,46 @@ fn translate_with_metadata(
                     &__cq_expansions.to_host()?, __cq_required as u64);
             }
         });
-        let dispatch_call = dispatch_abi.call(quote!(__cq_pool.stream()), quote!(&__cq_prepared),
-            quote!(__cq_grid), [arguments, pointers, vec![
+        let dispatch_arguments = [arguments, pointers, vec![
                 abi_argument(format_ident!("__output_keys"), key_pointer),
                 abi_argument(format_ident!("__capacity"), quote!(__cq_capacity as u32)),
             ], meta_pointers, vec![
                 abi_argument(format_ident!("__partials"), partials_pointer),
                 abi_argument(format_ident!("__blocks"), quote!(__cq_grid)),
-            ]].concat())?;
+            ]].concat();
+        let chunk_call = if let Some(abi) = chunk_abi {
+            let mut args = dispatch_arguments.clone();
+            let first = format_ident!("__cq_chunk_first");
+            let last = format_ident!("__cq_chunk_last");
+            args.push(abi_argument(first, quote!(__cq_range.start)));
+            args.push(abi_argument(last, quote!(__cq_range.end)));
+            // A cold launch always reads its own result, never an epoch slot.
+            for (name, arg) in &mut args {
+                if name == "__meta_result" { *arg = quote!(__cq_resident.ptr()); }
+            }
+            let prepare = abi.prepare(quote!(::cuda_core::LaunchConfig1D::new(__cq_grid, 256, #shared_u32)));
+            let call = abi.call(quote!(__cq_pool.stream()), quote!(&__cq_chunk_prepared), quote!(__cq_grid), args)?;
+            let call = if frontier { quote!(for __cq_frontier_pass in 0u32..2 { #call?; }) } else { quote!(#call?;) };
+            let domains = (0..chains.len()).map(|i| format_ident!("__cq_domain_{i}"));
+            let done = if private { quote!(Some(batch)) } else { quote!(batch) };
+            Some(quote! {
+                let __cq_chunk_prepared = #prepare?;
+                let (lease, rows) = unsafe { __cq_collect(__cq_arena, &__cq_arena_packing, 0u32 #(.max(#domains))*,
+                    &mut |__cq_range, #output_keys| {
+                        let __cq_capacity = #output_keys.capacity();
+                        #meta_allocation
+                        #call
+                        #count_readback
+                        #record_readback
+                        Ok((__cq_counts[0], __cq_counts[2] != 0))
+                    })? };
+                __cq_arena.record_count(rows);
+                let batch = unsafe { lease.finish(rows, __cq_run_owners)? };
+                return Ok(#done);
+            })
+        } else { None };
+        let dispatch_call = dispatch_abi.call(quote!(__cq_pool.stream()), quote!(&__cq_prepared),
+            quote!(__cq_grid), dispatch_arguments)?;
         let record_flat = (!final_output
             && (virtual_range.is_some() || structure_analysis.retained.contains_key(dispatch_result))
             && matches!(&record.storage, PublicationStorage::FlatRows(_))).then(|| {
@@ -4807,9 +4871,23 @@ fn translate_with_metadata(
                 return Ok(::core::option::Option::None);
             }
         });
+        let chunk_retry = chunk_call.as_ref().map(|chunk| quote! {
+            if let Some(__cq_collect) = __cq_arena.chunk_collector(&__cq_arena_packing, __cq_capacity, __cq_failed) {
+                #chunk
+            }
+            if __cq_failed { return Err("Sequence device count or fold overflow".into()); }
+        });
+        let retry_failure = chunkable.then(|| quote! {
+            if __cq_counts[2] != 0 && !__cq_failed {
+                __cq_failed = true;
+                continue;
+            }
+        });
         let publication_launch = if head { attempt } else { quote! {
             let mut __cq_capacity=#initial;
+            let mut __cq_failed = false;
             let (#stores #output_keys,#store_meta,#store_length)=loop {
+                #chunk_retry
                 if __cq_capacity>u32::MAX as usize {return Err("Sequence output exceeds u32 positions".into());}
                 #allocations
                 #key_allocation
@@ -4818,6 +4896,7 @@ fn translate_with_metadata(
                 #defer_result
                 #count_readback
                 #record_readback
+                #retry_failure
                 if __cq_counts[2]!=0 {return Err("Sequence device count or fold overflow".into());}
                 let __cq_required=__cq_counts[0] as usize;
                 #trace_dispatch
