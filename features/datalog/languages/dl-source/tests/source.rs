@@ -1,6 +1,18 @@
 use cq_lang_datalog_source::{Program, contract};
 
 #[test]
+fn negation_keys_can_be_bound_by_preceding_rust_clauses_only() {
+    for binding in ["let y = x", "let y = *x + 1", "for y in 0..*x"] {
+        for (tail, safe) in [(format!("{binding}, !N(y)"), true), (format!("!N(y), {binding}"), false)] {
+            let program: Program = syn::parse_str(&format!(
+                "struct P; relation E(x:i32) = (e); relation N(x:i32) = (n); relation A(x:i32); output A; A(x) :- E(x), {tail};"
+            )).unwrap();
+            assert_eq!(contract::check(&program).is_ok(), safe, "{tail}");
+        }
+    }
+}
+
+#[test]
 fn source_interns_domains_once_and_preserves_recorded_identities() {
     use quote::ToTokens;
     let source: Program = syn::parse_quote! {
@@ -137,7 +149,7 @@ fn computed_acyclic_heads_and_safe_negative_wildcards_remain_supported() {
 }
 
 #[test]
-fn source_negation_does_not_introduce_bindings_or_accept_computed_keys() {
+fn source_negation_does_not_introduce_bindings_or_accept_row_expressions() {
     for body in [
         "E(x), !E(y)",
         "!E(x), E(x)",
@@ -145,7 +157,6 @@ fn source_negation_does_not_introduce_bindings_or_accept_computed_keys() {
         "E(x), !E(x + 1)",
         "E(x), !E(x,y)",
         "E(x), !Missing(x)",
-        "E(x), let y = x, !E(y)",
     ] {
         let source = format!(
             "struct P; relation E(x:i32) = (e); relation A(x:i32); output A; A(*x) :- {body};"

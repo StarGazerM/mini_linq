@@ -682,7 +682,7 @@ impl<'a> QueryChecker<'a> {
                             ensure(
                                 scope.contains(&symbol_name(id)),
                                 arg,
-                                "negation variable must be bound by a positive atom before the clause",
+                                "negation variable must be bound before the clause",
                             )?;
                         } else {
                             let free = rust::free_variables(arg);
@@ -698,6 +698,8 @@ impl<'a> QueryChecker<'a> {
                     };
                 }
                 BodyItem::Positive { atom } => scope.extend(atom.variables().map(symbol_name)),
+                BodyItem::Let(binding) => scope.extend(rust::bindings(&binding.pattern).iter().map(symbol_name)),
+                BodyItem::For(binding) => scope.extend(rust::bindings(&binding.pattern).iter().map(symbol_name)),
                 _ => {}
             }
         }
