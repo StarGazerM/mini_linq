@@ -4714,12 +4714,12 @@ fn translate_with_metadata(
             .find_map(|point| match point {
                 cq_lang_sequence::gpu::Synchronization::CountAndFailure => Some(if resident {
                     // GPU-ResidentMeta: the last block published the result words.
-                    quote!(let __cq_counts=__cq_resident.to_host_prefix(#RESIDENT_RESULT)?;)
+                    quote!(__cq_resident.to_host_prefix(#RESIDENT_RESULT)?)
                 } else if share_words.is_some() {
                     // GPU-ExpansionShare pool words stay on the device.
-                    quote!(let __cq_counts=#store_meta.to_host_prefix(#meta_words)?;)
+                    quote!(#store_meta.to_host_prefix(#meta_words)?)
                 } else {
-                    quote!(let __cq_counts=#store_meta.to_host()?;)
+                    quote!(#store_meta.to_host()?)
                 }),
                 cq_lang_sequence::gpu::Synchronization::HeadCursor => Some(quote!()),
                 cq_lang_sequence::gpu::Synchronization::RangeOffsets => None,
@@ -4819,9 +4819,9 @@ fn translate_with_metadata(
                         let __cq_capacity = #output_keys.capacity();
                         #meta_allocation
                         #call
-                        #count_readback
+                        let completed = #count_readback;
                         #record_readback
-                        Ok((__cq_counts[0], __cq_counts[2] != 0))
+                        Ok((completed[0], completed[2] != 0))
                     })? };
                 __cq_arena.record_count(rows);
                 let batch = unsafe { lease.finish(rows, __cq_run_owners)? };
@@ -4894,7 +4894,7 @@ fn translate_with_metadata(
                 #meta_allocation
                 #attempt
                 #defer_result
-                #count_readback
+                let __cq_counts = #count_readback;
                 #record_readback
                 #retry_failure
                 if __cq_counts[2]!=0 {return Err("Sequence device count or fold overflow".into());}
