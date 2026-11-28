@@ -2086,7 +2086,6 @@ dependencies = [
 [[package]]
 name = "rccl-memory"
 version = "0.1.0"
-source = "git+https://github.com/StarGazerM/rccl.git?rev=317e8bf11936af91533e5da16370b9eac7bb81a2#317e8bf11936af91533e5da16370b9eac7bb81a2"
 dependencies = [
  "cuda-core",
  "cuda-device",

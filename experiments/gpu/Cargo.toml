@@ -1,5 +1,7 @@
 [workspace]
 members = ["tiles", "compress", "compress-host", "h05-reference", "printer-runtime", "h05-compiled", "device-columns", "device-columns-oracle", "sequence", "sequence-runtime", "datalog-runtime", "datalog", "datalog/facade", "datalog/macros", "ddisasm", "ddisasm-full", "doop", "polonius", "srd-doop", "tpch", "fuzz", "join-lab"]
+# Vendored dependency patch, not a workspace crate.
+exclude = ["vendor"]
 resolver = "2"
 
 [workspace.package]
@@ -15,6 +17,11 @@ rccl-cub = { git = "https://github.com/StarGazerM/rccl.git", rev = "317e8bf11936
 rccl-thrust = { git = "https://github.com/StarGazerM/rccl.git", rev = "317e8bf11936af91533e5da16370b9eac7bb81a2" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# rccl-memory at 317e8bf plus deferred default-stream free events
+# (join-lab/xarch/XarchHeadHost-data/event-deferral.patch).
+[patch."https://github.com/StarGazerM/rccl.git"]
+rccl-memory = { path = "vendor/rccl-memory" }
 
 [profile.release]
 lto = false

@@ -33,6 +33,9 @@ const DIRECT_BYTES: usize = 64 << 20;
 pub struct TieredMemoryResource {
     pool: PoolMemoryResource<CudaMemoryResource>,
     direct: CudaAsyncMemoryResource,
+    // Optional fixed large-block arena. Its single address range remains
+    // reserved until pool teardown; misses still use the ordinary async tier.
+    large: Option<(PoolMemoryResource<CudaAsyncMemoryResource>, std::ops::Range<u64>)>,
     /// Requested bytes live in both tiers, and their high-water mark.
     current: AtomicUsize,
     peak: AtomicUsize,
@@ -54,9 +57,21 @@ impl TieredMemoryResource {
             )
             .result()?;
         }
+        let gib = std::env::var("GPU_DATALOG_ARENA_GIB").ok().map(|s| s.parse::<usize>()).transpose()?.unwrap_or(0);
+        let bytes = gib.checked_mul(1 << 30).ok_or("large arena size overflow")?;
+        let large = if bytes != 0 {
+            let resource = PoolMemoryResource::new(CudaAsyncMemoryResource::new(context.clone()), bytes, bytes)?;
+            let stream = context.default_stream();
+            // Lease the only upstream chunk once to identify its address interval.
+            let whole = resource.allocate(Layout::from_size_align(bytes, 256)?, &stream)?;
+            let start = whole.cu_deviceptr();
+            unsafe { resource.deallocate(whole, &stream)? };
+            Some((resource, start..start + bytes as u64))
+        } else { None };
         Ok(Self {
             pool: PoolMemoryResource::new(CudaMemoryResource::new(context.clone()), initial, maximum)
                 .map_err(allocation_error)?,
+            large,
             direct: CudaAsyncMemoryResource::new(context),
             current: AtomicUsize::new(0),
             peak: AtomicUsize::new(0),
@@ -83,6 +98,17 @@ unsafe impl DeviceAllocator for TieredMemoryResource {
     }
     fn allocate(&self, layout: Layout, stream: &CudaStream) -> std::result::Result<DeviceBlock, MemoryError> {
         let block = if layout.size() >= DIRECT_BYTES {
+            if let Some((resource, _)) = &self.large {
+                match resource.allocate(layout, stream) {
+                    Ok(block) => {
+                        let current = self.current.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
+                        self.peak.fetch_max(current, Ordering::Relaxed);
+                        return Ok(block);
+                    }
+                    Err(MemoryError::AllocationLimitExceeded { .. }) => (), // no contiguous span fits
+                    Err(e) => return Err(e),
+                }
+            }
             let block = self.direct.allocate(layout, stream)?;
             self.direct_bytes.fetch_add(layout.size(), Ordering::Relaxed);
             block
@@ -97,6 +123,12 @@ unsafe impl DeviceAllocator for TieredMemoryResource {
         let bytes = block.size();
         self.current.fetch_sub(bytes, Ordering::Relaxed);
         if bytes >= DIRECT_BYTES {
+            if let Some((arena, range)) = &self.large {
+                if range.contains(&block.cu_deviceptr()) {
+                    // SAFETY: no other tier can allocate inside this reserved arena.
+                    return unsafe { arena.deallocate(block, stream) };
+                }
+            }
             self.direct_bytes.fetch_sub(bytes, Ordering::Relaxed);
             // SAFETY: a block of this size came from the direct tier.
             unsafe { self.direct.deallocate(block, stream) }
@@ -145,6 +177,8 @@ pub struct Pool {
     stream: Arc<CudaStream>,
     context: Arc<CudaContext>,
     uploads: Mutex<UploadStaging>,
+    zeros: Mutex<Option<(Arc<ZeroSlab>, usize)>>,
+    batch_zeros: bool,
     // Cache the largest idle staging buffer across lanes. A download leases
     // it exclusively, without holding a pool lock across user scalar codecs.
     downloads: Arc<Mutex<Option<PinnedHostBuffer<u64>>>>,
@@ -160,6 +194,8 @@ impl Pool {
             stream,
             context,
             uploads: Mutex::new(UploadStaging::default()),
+            zeros: Mutex::new(None),
+            batch_zeros: std::env::var_os("GPU_DATALOG_BATCH_ZEROS").is_some(),
             downloads: Arc::new(Mutex::new(None)),
         }))
     }
@@ -173,6 +209,8 @@ impl Pool {
             stream: self.context.new_stream()?,
             context: self.context.clone(),
             uploads: Mutex::new(UploadStaging::default()),
+            zeros: Mutex::new(None),
+            batch_zeros: self.batch_zeros,
             downloads: self.downloads.clone(),
         }))
     }
@@ -192,11 +230,12 @@ impl Pool {
     pub fn memory_stats(&self) -> PoolMemoryStats {
         let tiers = self.memory.upstream();
         let stats = tiers.pool.stats();
+        let large = tiers.large.as_ref().map(|(pool, _)| pool.stats()).unwrap_or_default();
         PoolMemoryStats {
             current_bytes: tiers.current.load(Ordering::Relaxed),
             peak_bytes: tiers.peak.load(Ordering::Relaxed),
-            reserved_bytes: stats.pool_size + tiers.direct_bytes.load(Ordering::Relaxed),
-            cached_bytes: stats.free_bytes,
+            reserved_bytes: stats.pool_size + large.pool_size + tiers.direct_bytes.load(Ordering::Relaxed),
+            cached_bytes: stats.free_bytes + large.free_bytes,
         }
     }
     /// Return wholly unused pool chunks and the driver pool's idle large
@@ -330,6 +369,45 @@ impl UploadChunk {
     }
 }
 
+// One stream-ordered memset initializes 256 disjoint, CUDA-aligned control
+// records. The chunk does not own the Pool (which caches its current chunk).
+// When all its slots retire, the chunk is recyclable on the same stream.
+struct ZeroSlab {
+    block: Option<DeviceBlock>,
+    memory: Arc<MemoryResource>,
+    stream: Arc<CudaStream>,
+}
+impl Drop for ZeroSlab {
+    fn drop(&mut self) {
+        let block = self.block.take().unwrap();
+        if let Err(MemoryError::Driver(e)) = unsafe { self.memory.deallocate(block, &self.stream) } {
+            self.stream.context().record_err::<()>(Err(e));
+        }
+    }
+}
+impl Pool {
+    fn zero_slot(&self) -> Result<(Arc<ZeroSlab>, u64)> {
+        const BYTES: usize = 64 * 1024;
+        let mut cache = self.zeros.lock().map_err(|_| "control slab lock poisoned")?;
+        if cache.as_ref().is_none_or(|(_, next)| *next == BYTES) {
+            let slab = match cache.take() {
+                Some((slab, _)) if Arc::strong_count(&slab) == 1 => slab,
+                _ => {
+                    let block = self.memory.allocate(Layout::from_size_align(BYTES, 256)?, self.stream()).map_err(allocation_error)?;
+                    Arc::new(ZeroSlab { block: Some(block), memory: self.memory.clone(), stream: self.stream.clone() })
+                }
+            };
+            let base = slab.block.as_ref().unwrap().cu_deviceptr();
+            unsafe { cuda_core::simt::memory::memset_d8_async(base, 0, BYTES, self.stream().cu_stream())? };
+            *cache = Some((slab, 0));
+        }
+        let (slab, next) = cache.as_mut().unwrap();
+        let ptr = slab.block.as_ref().unwrap().cu_deviceptr() + *next as u64;
+        *next += 256;
+        Ok((slab.clone(), ptr))
+    }
+}
+
 /// An owned device allocation retaining its allocator, context and stream.
 /// Deallocation is ordered on that stream; there is no host-runtime lifetime.
 /// An immutable range may retain an allocation through its owner instead of
@@ -352,6 +430,11 @@ enum Storage<T: DeviceCopy> {
 }
 impl<T: DeviceCopy> Buffer<T> {
     pub fn zeroed(pool: Arc<Pool>, len: usize) -> Result<Self> {
+        if pool.batch_zeros && len != 0 && size_of::<T>() != 0 && len <= 256 / size_of::<T>() && align_of::<T>() <= 256 {
+            let (owner, ptr) = pool.zero_slot()?;
+            let allocation_bytes = owner.block.as_ref().unwrap().size();
+            return Ok(Self { pool, len, storage: Storage::Cast { owner, ptr, allocation_bytes }, marker: PhantomData });
+        }
         let buffer = unsafe { Self::uninitialized(pool, len)? };
         if buffer.bytes() != 0 {
             unsafe {

@@ -247,6 +247,15 @@ fn full_layouts(
     Ok(quote!(#(#updates)* #(#aliases)*))
 }
 
+/// One publication's admission, either serial (one blocking count per relation)
+/// or split around a shared count observation for the whole publication cut.
+struct AdmissionCode {
+    serial: TokenStream,
+    prepare: TokenStream,
+    resolve: TokenStream,
+    publish: TokenStream,
+}
+
 /// One member's admission and recorded publication transaction.
 fn admit_publish(
     program: &Program,
@@ -255,6 +264,16 @@ fn admit_publish(
     transaction: &round::Publication,
     phase: &str,
 ) -> syn::Result<TokenStream> {
+    Ok(publication_code(program, full_states, index_in_stratum, transaction, phase)?.serial)
+}
+
+fn publication_code(
+    program: &Program,
+    full_states: &FullStates,
+    index_in_stratum: usize,
+    transaction: &round::Publication,
+    phase: &str,
+) -> syn::Result<AdmissionCode> {
     let context = &program.context;
     let i = transaction.relation;
     let relation = &context.relations[i];
@@ -301,23 +320,21 @@ fn admit_publish(
             _ => unreachable!("checked publication operation"),
         });
     }
-    Ok(quote!({
-        let #fresh = {
-            let candidates = #candidates.iter().map(|batch| batch.len()).sum::<usize>();
-            if ::gpu_datalog_runtime::profiling() {
-                ::gpu_datalog_runtime::profile_enter(&__cq_gpu_pool, #index_in_stratum, "admit", #relation_name);
-            }
-            // SAFETY: every batch was packed with this relation's declared
-            // packing, which initializes exactly the recorded codec bit window.
-            // The bag is admitted one sort portion at a time, never copied whole.
-            let #fresh = unsafe { #canonical.fresh_batches(&#packing, &#candidates, #permutation)? };
-            ::std::mem::drop(#candidates);
-            if ::gpu_datalog_runtime::trace_kernels() {
-                ::std::eprintln!("gpu_datalog_admission\tstratum={}\tphase={}\tround={}\trelation={}\tcandidates={}\tadmitted={}",
-                    #index_in_stratum, #phase, __cq_gpu_round, #relation_name, candidates, #fresh.len());
-            }
-            #fresh
-        };
+    let size = local("admit_input_len", i);
+    let start = quote! {
+        let #size = #candidates.iter().map(|batch| batch.len()).sum::<usize>();
+        if ::gpu_datalog_runtime::profiling() {
+            ::gpu_datalog_runtime::profile_enter(&__cq_gpu_pool, #index_in_stratum, "admit", #relation_name);
+        }
+    };
+    let report = quote! {
+        if ::gpu_datalog_runtime::trace_kernels() {
+            ::std::eprintln!("gpu_datalog_admission\tstratum={}\tphase={}\tround={}\trelation={}\tcandidates={}\tadmitted={}",
+                #index_in_stratum, #phase, __cq_gpu_round, #relation_name, #size, #fresh.len());
+        }
+    };
+    let publish = quote!({
+        #report
         if ::gpu_datalog_runtime::profiling() {
             ::gpu_datalog_runtime::profile_enter(&__cq_gpu_pool, #index_in_stratum, "orders", #relation_name);
         }
@@ -329,7 +346,41 @@ fn admit_publish(
         if ::gpu_datalog_runtime::profiling() {
             ::gpu_datalog_runtime::profile_enter(&__cq_gpu_pool, #index_in_stratum, "holes", "");
         }
-    }))
+    });
+    // SAFETY: every candidate uses this relation's checked packing. Both
+    // paths gather at most one radix portion at a time.
+    let pending = local("pending_admission", i);
+    Ok(AdmissionCode {
+        serial: quote!({
+            #start
+            let #fresh = unsafe { #canonical.fresh_batches(&#packing, &#candidates, #permutation)? };
+            ::std::mem::drop(#candidates);
+            #publish
+        }),
+        // Ineligible bags (zero, oversized, packed/indexed subtraction) take
+        // the serial path inside the cut without consuming a count slot.
+        prepare: quote! {
+            #start
+            let #pending = unsafe {
+                #canonical.try_fresh_batches_in(&#packing, &#candidates, #permutation, &mut __cq_admit_group)?
+            };
+            let #fresh = if #pending.is_none() {
+                Some(unsafe { #canonical.fresh_batches(&#packing, &#candidates, #permutation)? })
+            } else { None };
+            ::std::mem::drop(#candidates);
+        },
+        resolve: quote! {
+            let #fresh = match #pending {
+                Some(pending) => {
+                    let (fresh, distinct) = pending.resolve_in(&__cq_admit_snapshot)?;
+                    #canonical.record_admission(&#packing, #permutation, #size, distinct);
+                    fresh
+                }
+                None => #fresh.expect("serial admission inside a grouped cut"),
+            };
+        },
+        publish,
+    })
 }
 
 /// Replace each host identifier read by a hole with a dereferenced reference
@@ -693,15 +744,12 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
     let mut shared_epochs = BTreeMap::new();
     let mut shared_sinks = BTreeMap::new();
     for (epoch,groups) in shared {
-        let (mut state,mut prepare) = (TokenStream::new(),TokenStream::new());
+        let mut emission = SharedEpoch::default();
         for group in groups {
             if group.holes().any(|i| excluded.contains(&i)) { continue; }
-            let (defs,producer,sinks) = crate::shared::lower(&group,&heads);
-            state.extend(defs);
-            prepare.extend(producer);
-            shared_sinks.extend(sinks);
+            shared_sinks.extend(crate::shared::lower(&group, &heads, &mut emission));
         }
-        shared_epochs.insert(epoch,(state,prepare));
+        if emission.slots != 0 { shared_epochs.insert(epoch, emission); }
     }
     // Only final rule writers are members: a key-set hole has an immediate
     // consumer, and a shared sink publishes without a Sequence result header.
@@ -765,12 +813,14 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             let (driver, lookup) = (source(&plan.driver)?, source(&plan.lookup)?);
             let (witness, group) = (plan.witness_second, plan.group_first);
             let result = if crate::bindings::head_argument(hole) || private.contains(&index) { quote!(Some(batch)) } else { quote!(batch) };
+            let deferred = if private.contains(&index) { quote!(None) } else { quote!(unreachable!("private union without a private writer slot")) };
             syn::parse2(quote!({
                 match ::gpu_datalog_runtime::union_project::execute(
                     &mut *__cq_gpu_arena, #driver, #lookup, #witness, #group
                 ).expect("checked UnionProject execution") {
-                    Some(batch) => #result,
-                    None => { #ordinary }
+                    ::gpu_datalog_runtime::union_project::Outcome::Detached(batch) => #result,
+                    ::gpu_datalog_runtime::union_project::Outcome::Private => #deferred,
+                    ::gpu_datalog_runtime::union_project::Outcome::Fallback => { #ordinary }
                 }
             }))
         };
@@ -1192,6 +1242,16 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
     }))
 }
 
+#[derive(Default)]
+pub(crate) struct SharedEpoch {
+    pub(crate) state: TokenStream,
+    pub(crate) prepare: TokenStream,
+    pub(crate) submit: TokenStream,
+    pub(crate) observe: TokenStream,
+    pub(crate) outputs: BTreeMap<usize, Ident>,
+    pub(crate) slots: usize,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Member {
     // Validation follows the original order: private writers in wave order,
@@ -1206,6 +1266,7 @@ fn head_attempts(
     group: &Ident, members: &BTreeMap<Member, usize>, phase: &str,
     functions: &[TokenStream], launches: &[TokenStream], replays: &[TokenStream],
     publish: &[TokenStream],
+    shared: Option<&SharedEpoch>, shared_heads: &[TokenStream],
 ) -> TokenStream {
     let phase_index = usize::from(phase == round::schedule::STEP);
     let mut begin = TokenStream::new();
@@ -1257,15 +1318,37 @@ fn head_attempts(
             }
         }
     }).collect::<TokenStream>();
+    let snapshot = if let Some(epoch) = shared {
+        let (submit, observe) = (&epoch.submit, &epoch.observe);
+        quote! {
+            let mut __cq_gpu_shared_pending = false;
+            if __cq_gpu_shared_enabled {
+                let __cq_gpu_shared_cursors = &#group;
+                #submit
+            }
+            let __cq_gpu_words = if __cq_gpu_shared_pending {
+                let all = #group.read_shared()?;
+                let __cq_gpu_words = #group.shared_records(&all);
+                __cq_gpu_shared_pending = false;
+                #observe
+                all
+            } else { #group.read()? };
+            let mut retry = __cq_gpu_shared_pending;
+        }
+    } else {
+        quote! { let __cq_gpu_words = #group.read()?; let mut retry = false; }
+    };
+    // Insert later holes first: positions exclude earlier deferred outputs.
+    let shared_heads = shared_heads.iter().rev();
     quote!({
         #begin #(#functions)* #(#launches)*
         loop {
-            let __cq_gpu_words = #group.read()?;
-            let mut retry = false;
+            #snapshot
             #validate
             if !retry { break; }
             #(#replays)*
         }
+        #(#shared_heads)*
         #(#publish)*
     })
 }
@@ -1276,7 +1359,7 @@ fn phase(
     index: usize,
     phase: &str,
     holes: &[TokenStream],
-    shared: &BTreeMap<(usize,&str,usize),(TokenStream,TokenStream)>,
+    shared: &BTreeMap<(usize,&str,usize),SharedEpoch>,
     private: &BTreeSet<usize>,
 ) -> syn::Result<(TokenStream, TokenStream)> {
     let context = &program.context;
@@ -1299,15 +1382,18 @@ fn phase(
     let mut groups = TokenStream::new();
     let mut steps = Vec::new();
     for (point, epoch) in crate::bindings::epochs(stratum, schedule, phase).into_iter().enumerate() {
-        let shared_prepare = shared.get(&(index,phase,point)).map(|(defs,prepare)| {
-            groups.extend(defs.clone());
-            prepare
+        let group = format_ident!("__cq_gpu_{}_group_{}", phase, point);
+        let round_shared = shared.get(&(index,phase,point));
+        let shared_prepare = round_shared.map(|e| {
+            groups.extend(e.state.clone());
+            let prepare = &e.prepare;
+            quote!(let __cq_gpu_shared_enabled = #group.shared_enabled(); #prepare)
         });
         let mut members = BTreeMap::new();
         let mut functions = Vec::new();
         let mut launches = Vec::new();
         let mut replays = Vec::new();
-        let group = format_ident!("__cq_gpu_{}_group_{}", phase, point);
+        let mut shared_heads = Vec::new();
         let mut publish = Vec::new();
         for rule_index in epoch.rules {
             let rule = &rules[rule_index];
@@ -1423,6 +1509,7 @@ fn phase(
                 #counter_report
                 #deliver
             });
+            let output = round_shared.and_then(|e| e.outputs.get(&hole));
             if head {
                 let next = members.len();
                 let slot = *members.entry(Member::Head(rule.head)).or_insert(next);
@@ -1439,8 +1526,22 @@ fn phase(
                 });
                 let previous = local("previous", rule.head);
                 let call = quote!(#function(&mut #arena, &mut #candidates, &mut #previous)?;);
-                replays.push(quote!(if #group.active(#slot) { #call }));
-                launches.push(call);
+                if let Some(output) = output {
+                    // Keep this detached lease outside a sibling's head retry.
+                    // Re-record its insertion point on each retry, since a
+                    // failed attempt clears this head's immediate batches.
+                    let position = local("shared_position", hole);
+                    let launch = quote!(if __cq_gpu_shared_enabled { #position = #candidates.len(); } else { #call });
+                    launches.push(quote!(let mut #position = 0usize; #launch));
+                    replays.push(quote!(if #group.active(#slot) { #launch }));
+                    shared_heads.push(quote!(if __cq_gpu_shared_enabled {
+                        let batch = unsafe { #output.finish(#arena.hole(#hole))? };
+                        #candidates.insert(#position, batch);
+                    }));
+                } else {
+                    replays.push(quote!(if #group.active(#slot) { #call }));
+                    launches.push(call);
+                }
             } else if private.contains(&hole) {
                 let slot = members.len();
                 members.insert(Member::Private { ordinal: slot, hole, relation: rule.head }, slot);
@@ -1458,13 +1559,19 @@ fn phase(
                     #arena.end_private(&#group, #slot);
                 });
                 publish.push(quote!(#candidates.push(#batch.expect("epoch validated private writer"));));
+            } else if let Some(output) = output {
+                let batch = local("result", hole);
+                launches.push(quote!(let #batch = if __cq_gpu_shared_enabled { None } else { Some(#launch) };));
+                publish.push(quote!(#candidates.push(if let Some(batch) = #batch { batch } else {
+                    unsafe { #output.finish(#arena.hole(#hole))? }
+                });));
             } else {
                 let batch = local("result", hole);
                 launches.push(quote!(let #batch = #launch;));
                 publish.push(quote!(#candidates.push(#batch);));
             }
         }
-        if members.is_empty() {
+        if members.is_empty() && round_shared.is_none() {
             steps.push(quote!({ #shared_prepare #(#launches)* #(#publish)* }));
         } else {
             let mut slots = vec![quote!(); members.len()];
@@ -1472,12 +1579,44 @@ fn phase(
                 let kind = match member { Member::Private { .. } => quote!(Private), Member::Head(_) => quote!(Head) };
                 slots[slot] = quote!(::gpu_datalog_runtime::EpochMember::#kind);
             }
-            groups.extend(quote!(let #group = ::gpu_datalog_runtime::EpochCut::new(__cq_gpu_pool.clone(), &[#(#slots),*])?;));
-            let attempts = head_attempts(&group, &members, phase, &functions, &launches, &replays, &publish);
+            if let Some(epoch) = round_shared {
+                let n = epoch.slots;
+                groups.extend(quote!(let #group = ::gpu_datalog_runtime::EpochCut::with_shared(__cq_gpu_pool.clone(), &[#(#slots),*], #n)?;));
+            } else {
+                groups.extend(quote!(let #group = ::gpu_datalog_runtime::EpochCut::new(__cq_gpu_pool.clone(), &[#(#slots),*])?;));
+            }
+            let attempts = head_attempts(&group, &members, phase, &functions, &launches, &replays, &publish, round_shared, &shared_heads);
             steps.push(quote!({ #shared_prepare #attempts }));
         }
-        for transaction in epoch.publications {
-            steps.push(admit_publish(program, full_states, index, transaction, phase)?);
+        // Publications in one cut admit disjoint canonical relations from
+        // already materialized candidates: submit every eligible admission,
+        // observe all their counts with one download, then publish in the
+        // recorded order (no run is installed before that read).
+        for txns in epoch.publications.chunks(8) {
+            // Group only admissions into pairwise distinct canonical states:
+            // two snapshots of one state must serialize their publications.
+            let canon = |p: &&round::Publication| program.context.relations[p.relation].providers.canonical;
+            let distinct = txns.iter().map(canon).collect::<BTreeSet<_>>().len() == txns.len();
+            if txns.len() == 1 || !distinct {
+                for txn in txns {
+                    steps.push(admit_publish(program, full_states, index, txn, phase)?);
+                }
+                continue;
+            }
+            let code = txns.iter().map(|p| publication_code(program, full_states, index, p, phase))
+                .collect::<syn::Result<Vec<_>>>()?;
+            let width = code.len();
+            let prepare = code.iter().map(|p| &p.prepare);
+            let resolve = code.iter().map(|p| &p.resolve);
+            let publish = code.iter().map(|p| &p.publish);
+            steps.push(quote!({
+                let mut __cq_admit_group =
+                    ::gpu_datalog_runtime::AdmissionCounts::new(__cq_gpu_pool.clone(), #width)?;
+                #(#prepare)*
+                let __cq_admit_snapshot = __cq_admit_group.observe()?;
+                #(#resolve)*
+                #(#publish)*
+            }));
         }
     }
     let before = memory_snapshot(

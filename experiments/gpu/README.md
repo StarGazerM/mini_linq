@@ -793,6 +793,18 @@ engines select each membership-only canonical layout's order among the orders
 already read (`cq_datalog_canonical::canonical(ordered)`, DL-CanonicalOrder),
 so a relation stores one sorted run set per distinct order its joins use.
 
+Host-control (per-round fixed cost). The vendored `rccl-memory` pool
+(`vendor/rccl-memory`, 317e8bf + event deferral) records no per-free event while
+only the default stream allocates; the first peer-stream use publishes one fence.
+Switches still default off, read once per process:
+
+* `GPU_DATALOG_ARENA_GIB=<n>`: one fixed `n`-GiB pooled arena serves requests of
+  ≥64 MiB; misses and fragmentation spill to the driver tier. 16 on the 48 GB Ada.
+  Off by default: the reservation is held for the whole process, so a workload
+  whose largest allocations exceed the remaining memory would run out.
+* `GPU_DATALOG_BATCH_ZEROS=1`: zeroed buffers of ≤256 B are slots of a 64 KiB slab
+  zeroed by one memset (one memset per 256 control records, no per-record alloc).
+
 Symbol columns are declared with
 `device_storage(symbols(IStr => MyCodec))`, where
 `MyCodec: gpu_datalog_runtime::SymbolCodec<IStr>` supplies a process-fixed,

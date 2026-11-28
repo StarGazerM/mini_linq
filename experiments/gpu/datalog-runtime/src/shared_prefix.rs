@@ -148,3 +148,142 @@ pub unsafe fn project(arena: &mut CandidateArena, packing: &Packing, n: usize, d
         cap = rows;
     }
 }
+
+// The first attempt may use the current driver extent as a small bootstrap
+// hint, never as an output bound. Beyond this, only observed counts determine
+// growth. The full count survives every bounded write.
+const BOOTSTRAP_BYTES: usize = 64 << 10;
+
+fn shared_position(words: &[u32], slot: usize) -> Result<usize> {
+    // CUDA writes a native little-endian u64. A nonzero upper word cannot
+    // address a candidate; it is an error, not a request for a partial bag.
+    if words[2 * slot + 1] != 0 { return Err("shared candidate position overflow".into()); }
+    Ok(words[2 * slot] as usize)
+}
+
+/// One epoch's unpublished prefix. On an output-only retry the validated
+/// witnesses stay leased; the retired device cursor may already be cleared.
+#[derive(Default)]
+pub struct WitnessAttempt {
+    rows: Option<Buffer<u32>>,
+    capacity: usize,
+    live: Option<usize>,
+}
+
+impl WitnessAttempt {
+    /// # Safety
+    /// As in `materialize`: on this pool stream the producer counts all rows
+    /// in the dedicated zeroed slot, writing every in-capacity tuple.
+    pub unsafe fn launch(&mut self, pool: &Arc<Pool>, group: &crate::EpochCut, slot: usize,
+        width: usize, roots: usize, hint: &mut WitnessHint,
+        launch: impl FnOnce(*mut u32, u64, *mut u64) -> Result<()>,
+    ) -> Result<()> {
+        if self.rows.is_some() { return Ok(()); }
+        let row_bytes = width.max(1).checked_mul(4).ok_or("shared witness width overflow")?;
+        if roots == 0 {
+            self.live = Some(0);
+            hint.0.record(0);
+        } else if self.capacity == 0 {
+            self.capacity = hint.0.hint(row_bytes).min(u32::MAX as usize)
+                .max(roots.min(BOOTSTRAP_BYTES / row_bytes));
+        }
+        let rows = unsafe { Buffer::uninitialized(pool.clone(),
+            self.capacity.checked_mul(width).ok_or("shared witness size overflow")?)? };
+        if roots != 0 { launch(rows.ptr(), self.capacity as u64, group.shared_cursor(slot, pool)?)?; }
+        self.rows = Some(rows);
+        Ok(())
+    }
+
+    /// Called before checking any of this prefix's projections.
+    pub fn observe(&mut self, words: &[u32], slot: usize, hint: &mut WitnessHint) -> Result<()> {
+        if self.live.is_none() {
+            let n = shared_position(words, slot)?;
+            if n > self.capacity {
+                self.rows = None;
+                self.capacity = n;
+            } else {
+                self.live = Some(n);
+                hint.0.record(n);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An unpublished independent output lease. Direct projections share their
+/// witness count; variable-cardinality suffixes own a separate cursor pair.
+#[derive(Default)]
+pub struct ProjectionAttempt {
+    lease: Option<crate::CandidateLease>,
+    required: usize,
+    live: Option<usize>,
+}
+
+impl ProjectionAttempt {
+    /// # Safety
+    /// On the arena stream the projector must read the witness cursor before
+    /// touching rows (or use `extent` when null), reject a count above extent,
+    /// and never write beyond the output capacity. Direct projections write
+    /// one row per witness; suffixes count all matches in their own slot.
+    pub unsafe fn launch(&mut self, arena: &mut CandidateArena, packing: &Packing,
+        group: &crate::EpochCut, witnesses: &WitnessAttempt, prefix_slot: usize,
+        suffix_slot: Option<usize>,
+        launch: impl FnOnce(*const u32, usize, *const u64, *mut u64, u64, *mut u64) -> Result<()>,
+    ) -> Result<()> {
+        if self.live.is_some() { return Ok(()); }
+        let extent = witnesses.live.unwrap_or(witnesses.capacity);
+        let cap = if suffix_slot.is_none() { extent } else if self.required != 0 {
+            self.required
+        } else if extent == 0 { 0 } else {
+            arena.capacity_hint(packing).min(u32::MAX as usize)
+                .max(extent.min(BOOTSTRAP_BYTES / size_of::<u64>()))
+        };
+        if self.lease.as_ref().is_none_or(|l| l.capacity() < cap) {
+            self.lease = None; // allow the pool to reuse/discard a failed lease
+            self.lease = Some(arena.reserve(packing.clone(), cap)?);
+        }
+        if witnesses.live == Some(0) {
+            self.live = Some(0);
+        } else if extent != 0 {
+            let read = if witnesses.live.is_some() { std::ptr::null() }
+                else { group.shared_cursor(prefix_slot, arena.pool())? as *const u64 };
+            let write = match suffix_slot {
+                Some(slot) => group.shared_cursor(slot, arena.pool())?,
+                None => std::ptr::null_mut(),
+            };
+            let rows = witnesses.rows.as_ref().ok_or("missing shared witness lease")?;
+            let lease = self.lease.as_ref().unwrap();
+            launch(rows.ptr(), extent, read, lease.buffer().ptr(), lease.capacity() as u64, write)?;
+        }
+        Ok(())
+    }
+
+    pub fn pending(&self) -> bool { self.live.is_none() }
+
+    pub fn observe(&mut self, words: &[u32], witnesses: &WitnessAttempt, suffix_slot: Option<usize>) -> Result<()> {
+        // A failed prefix gated *every* downstream projection. None of their
+        // apparently empty cursors can validate a batch on this attempt.
+        let Some(n) = witnesses.live else { return Ok(()) };
+        if self.live.is_none() {
+            let n = if let Some(slot) = suffix_slot { shared_position(words, slot)? } else { n };
+            let lease = self.lease.as_ref().ok_or("missing shared projection lease")?;
+            if n > lease.capacity() {
+                self.lease = None;
+                self.required = n;
+            } else {
+                self.live = Some(n);
+            }
+        }
+        Ok(())
+    }
+
+    /// # Safety
+    /// `observe` used the snapshot after this producer and its particular
+    /// prefix, on the same stream. No outstanding writer may use the lease.
+    pub unsafe fn finish(self, arena: &mut CandidateArena) -> Result<CandidateBatch> {
+        let n = self.live.ok_or("unchecked shared projection")?;
+        let lease = self.lease.ok_or("missing shared projection lease")?;
+        arena.record_count(n);
+        unsafe { lease.finish(n, vec![]) }
+    }
+}
