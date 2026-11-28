@@ -1041,22 +1041,19 @@ pub fn execute<KD: ScalarTuple, WD: Word + 'static, KR: ScalarTuple, WR: Word + 
     if n > u32::MAX as usize || rhs.len() > u32::MAX as usize { return Ok(Outcome::Fallback); }
     let crossover = 2_000_000 + 4 * n as u64;
     let append_raw = arena.has_head_target();
-    let host2 = crate::device_counts();
     let id = rhs.snapshot_id();
     let fanout_slot = id as usize % 32;
-    let shift = if host2 { rhs.packing().widths().nth(1).unwrap() } else { 0 };
+    let shift = rhs.packing().widths().nth(1).unwrap();
     let fields = (rhs.packing().bits() << 6) | shift;
-    let known = if host2 { FANOUT.with(|cache| {
+    let known = FANOUT.with(|cache| {
         let (seen, packing, bound) = cache.borrow()[fanout_slot];
         (seen == id && packing == fields && bound != 0).then_some(bound)
-    }) } else { None };
+    });
     let mut raw_bound = n as u64 * known.unwrap_or(rhs.len() as u64);
-    if host2 {
-        let group_bits = delta.packing().widths().nth(usize::from(!witness_second)).unwrap();
-        let per_rhs = ((1u64 << shift) * rhs.run_count() as u64).min(rhs.len() as u64);
-        let per_delta = ((1u64 << group_bits) * delta.run_count() as u64).min(n as u64);
-        raw_bound = raw_bound.min(n as u64 * per_rhs).min(rhs.len() as u64 * per_delta);
-    }
+    let group_bits = delta.packing().widths().nth(usize::from(!witness_second)).unwrap();
+    let per_rhs = ((1u64 << shift) * rhs.run_count() as u64).min(rhs.len() as u64);
+    let per_delta = ((1u64 << group_bits) * delta.run_count() as u64).min(n as u64);
+    raw_bound = raw_bound.min(n as u64 * per_rhs).min(rhs.len() as u64 * per_delta);
     // A set of binary rows contributes at most one pair per input pair.
     // If even that bound cannot select union, leave the native append kernel
     // on its asynchronous cursor without a pilot or per-hole count readback.
@@ -1105,11 +1102,11 @@ pub fn execute<KD: ScalarTuple, WD: Word + 'static, KR: ScalarTuple, WR: Word + 
         let need_directory = witness_second && n >= 65536 && rhs.len() <= n;
         let mut directory_extent = None;
         let mut staged_edges = None;
-        let skip_pilot = host2 && (raw_bound < crossover || (!append_raw && n <= sample));
+        let skip_pilot = raw_bound < crossover || (!append_raw && n <= sample);
         let estimate=if n<256 || skip_pilot {0} else {
-            let count=Buffer::<u64>::zeroed(pool.clone(),if host2 {4} else {1})?;
+            let count=Buffer::<u64>::zeroed(pool.clone(),4)?;
             m.up_direct(stream,&m.prepare_up_direct::<WD,WR>(cfg(sample))?,dv,rv,p,n,sample,count.ptr(),std::ptr::null_mut(),0,std::ptr::null(),0,0)?;
-            let sum = if host2 {
+            let sum = {
                 let pitch = rhs.len().div_ceil(2048);
                 if known.is_none() {
                     m.up_fanout_bound(stream, &m.prepare_up_fanout_bound::<WR>(cfg(rhs.len().div_ceil(pitch)))?,
@@ -1140,7 +1137,7 @@ pub fn execute<KD: ScalarTuple, WD: Word + 'static, KR: ScalarTuple, WR: Word + 
                     staged_edges = edge.map(|e| (e, h[3] as u32, (h[3] >> 32) as u32));
                 }
                 h[0]
-            } else { read64(&count)? };
+            };
             (u128::from(sum)*n as u128/sample as u128) as u64
         };
         // Same rule for both orientations/datasets. The fixed cost buys the
@@ -1174,7 +1171,7 @@ pub fn execute<KD: ScalarTuple, WD: Word + 'static, KR: ScalarTuple, WR: Word + 
             let mut validated = None;
             loop {
                 let lease=arena.reserve(pack.clone(),cap)?;
-                let deferred = if host2 { private_cursor(arena, raw_bound)? } else { None };
+                let deferred = private_cursor(arena, raw_bound)?;
                 let count = if deferred.is_some() { None } else { Some(Buffer::<u64>::zeroed(pool.clone(),1)?) };
                 let cursor = deferred.unwrap_or_else(|| count.as_ref().unwrap().ptr());
                 if !witness_second && (n<65536 || estimate>32*n as u64) {
@@ -1187,7 +1184,7 @@ pub fn execute<KD: ScalarTuple, WD: Word + 'static, KR: ScalarTuple, WR: Word + 
                     return Ok(Outcome::Private);
                 }
                 let rows = if let Some(rows) = validated { rows } else { usize::try_from(read64(count.as_ref().unwrap())?)? };
-                if host2 && skip_pilot && rows as u64 >= crossover { break; }
+                if skip_pilot && rows as u64 >= crossover { break; }
                 if rows>u32::MAX as usize{break;}
                 if rows<=lease.capacity(){
                     arena.record_count(rows);
@@ -1201,7 +1198,7 @@ pub fn execute<KD: ScalarTuple, WD: Word + 'static, KR: ScalarTuple, WR: Word + 
                 // just to throw it away at admission.
                 if rows as u64>=crossover {break;}
                 cap=rows;
-                if host2 { validated = Some(rows); }
+                validated = Some(rows);
             }
         }
         let (edges, mf, mg) = if let Some(staged) = staged_edges { staged } else {
@@ -1220,18 +1217,14 @@ pub fn execute<KD: ScalarTuple, WD: Word + 'static, KR: ScalarTuple, WR: Word + 
         let src = u32s(n.min(nf))?;
         // Pack child count, actual sources and largest occupied word into
         // one record. Dense scratch still respects HEAD's existing budgets.
-        let ctl = if host2 { Some(Buffer::<u64>::zeroed(pool.clone(), 2)?) } else { None };
-        let nsrc = if host2 { None } else { Some(zero(1)?) };
-        let source_count = ctl.as_ref().map_or_else(|| nsrc.as_ref().unwrap().ptr(),
-            |ctl| unsafe { ctl.ptr().add(1).cast::<u32>() });
+        let ctl = Buffer::<u64>::zeroed(pool.clone(), 2)?;
+        let source_count = unsafe { ctl.ptr().add(1).cast::<u32>() };
         m.up_sources(stream, &m.prepare_up_sources(cfg(n))?, edges.ptr(), n, fmap.ptr(), src.ptr(), source_count)?;
         let max_sources = n.min(nf);
-        let bounded = host2 && max_sources.saturating_mul(rhs.run_count()) <= 1 << 19;
-        let source_cap = if bounded { max_sources } else if let Some(nsrc) = &nsrc {
-            read(nsrc)?[0] as usize
-        } else {
+        let bounded = max_sources.saturating_mul(rhs.run_count()) <= 1 << 19;
+        let source_cap = if bounded { max_sources } else {
             let _trace = cq_gpu_runtime::nvtx::range(c"host2/read/union-source-count");
-            let h = ctl.as_ref().unwrap().to_host()?;
+            let h = ctl.to_host()?;
             crate::record_readback();
             h[1] as u32 as usize
         };
@@ -1239,17 +1232,13 @@ pub fn execute<KD: ScalarTuple, WD: Word + 'static, KR: ScalarTuple, WR: Word + 
             .ok_or("UnionProject span capacity overflow")?;
         let spans = u64s(span_cap)?;
         let off = u64s(source_cap)?;
-        let total = if host2 { None } else { Some(Buffer::<u64>::zeroed(pool.clone(), 1)?) };
-        let maxword = if host2 { None } else { Some(zero(1)?) };
-        let (total_ptr, peak_ptr) = if let Some(ctl) = &ctl {
-            (ctl.ptr(), unsafe { source_count.add(1) })
-        } else { (total.as_ref().unwrap().ptr(), maxword.as_ref().unwrap().ptr()) };
+        let (total_ptr, peak_ptr) = (ctl.ptr(), unsafe { source_count.add(1) });
         m.up_ranges(stream, &m.prepare_up_ranges::<WR>(cfg(source_cap))?, rv, src.ptr(), source_cap,
                     if bounded { source_count } else { std::ptr::null() },
                     fmap.ptr(), spans.ptr(), off.ptr(), total_ptr, peak_ptr)?;
         let gmap = zero(ng)?;
         m.up_live_edges(stream, &m.prepare_up_live_edges(cfg(n))?, edges.ptr(), n, fmap.ptr(), gmap.ptr())?;
-        let (sources, children, peak) = if let Some(ctl) = &ctl {
+        let (sources, children, peak) = {
             let _trace = cq_gpu_runtime::nvtx::range(c"host2/read/union-child-word-source-counts");
             let h = ctl.to_host()?;
             crate::record_readback();
@@ -1257,9 +1246,7 @@ pub fn execute<KD: ScalarTuple, WD: Word + 'static, KR: ScalarTuple, WR: Word + 
             if sources > source_cap || h[0] > rhs.len() as u64 {
                 return Err("UnionProject range count exceeded input bound".into());
             }
-            (sources, h[0] as usize, Some((h[1] >> 32) as u32))
-        } else {
-            (source_cap, read64(total.as_ref().unwrap())? as usize, None)
+            (sources, h[0] as usize, (h[1] >> 32) as u32)
         };
         let segments = sources * rhs.run_count();
         if children == 0 {
@@ -1268,7 +1255,7 @@ pub fn execute<KD: ScalarTuple, WD: Word + 'static, KR: ScalarTuple, WR: Word + 
 
         // A fragment covers at least one physical child; the range reservation
         // sized by physical children is therefore sufficient across all runs.
-        let nw = if let Some(peak) = peak { peak } else { read(maxword.as_ref().unwrap())?[0] } as usize + 1;
+        let nw = peak as usize + 1;
         if nw > MAX_WORDS { return Ok(Outcome::Fallback); }
         let frag = u64s(children)?;
         let length = zero(sources)?;
@@ -1280,17 +1267,16 @@ pub fn execute<KD: ScalarTuple, WD: Word + 'static, KR: ScalarTuple, WR: Word + 
         let fragment_cfg = LaunchConfig1D::new(span_blocks as u32, 128, 0);
         m.up_fragments(stream, &m.prepare_up_fragments::<WR>(fragment_cfg)?, rv, spans.ptr(), segments,
                        off.ptr(), length.ptr(), frag.ptr(), wmap.ptr())?;
-        let final_ctl = if host2 { Some(Buffer::<u64>::zeroed(pool.clone(), 2)?) } else { None };
-        let nc = if host2 { None } else { Some(zero(2)?) };
-        let shape = final_ctl.as_ref().map_or_else(|| nc.as_ref().unwrap().ptr(),
-            |ctl| unsafe { ctl.ptr().add(1).cast::<u32>() });
+        let final_ctl = Buffer::<u64>::zeroed(pool.clone(), 2)?;
+        let shape = unsafe { final_ctl.ptr().add(1).cast::<u32>() };
         let gdecode = u32s(n.min(ng))?;
         let wdecode = u32s(nw)?;
         m.up_rank(stream, &m.prepare_up_rank(cfg(ng))?, gmap.ptr(), ng, gdecode.ptr(), shape)?;
         m.up_rank(stream, &m.prepare_up_rank(cfg(nw))?, wmap.ptr(), nw, wdecode.ptr(), unsafe { shape.add(1) })?;
         m.up_remap_fragments(stream, &m.prepare_up_remap_fragments(cfg(sources * 32))?, off.ptr(), length.ptr(),
                              sources, frag.ptr(), wmap.ptr())?;
-        let (groups, words) = if let Some(ctl) = &final_ctl {
+        let (groups, words) = {
+            let ctl = &final_ctl;
             let max_cells = n.min(ng).saturating_mul(children.min(nw));
             let cells = max_cells.min(arena.previous_count().max(n.min(children)).clamp(1024, 1 << 22));
             if estimate < 50_000_000 {
@@ -1335,9 +1321,6 @@ pub fn execute<KD: ScalarTuple, WD: Word + 'static, KR: ScalarTuple, WR: Word + 
                 crate::record_readback();
                 (h[1] as u32 as usize, (h[1] >> 32) as usize)
             }
-        } else {
-            let nc = read(nc.as_ref().unwrap())?;
-            (nc[0] as usize, nc[1] as usize)
         };
         debug_assert!(groups > 0 && words > 0);
 
@@ -1426,7 +1409,7 @@ pub fn execute<KD: ScalarTuple, WD: Word + 'static, KR: ScalarTuple, WR: Word + 
         loop {
             let lease = arena.reserve(pack.clone(), cap)?;
             let bound = groups as u64 * children.min(32 * words) as u64;
-            let deferred = if host2 { private_cursor(arena, bound)? } else { None };
+            let deferred = private_cursor(arena, bound)?;
             let rows = if deferred.is_none() { Some(Buffer::<u64>::zeroed(pool.clone(), 1)?) } else { None };
             let cursor = deferred.unwrap_or_else(|| rows.as_ref().unwrap().ptr());
             for first in (0..groups).step_by(stripe) {
@@ -1452,7 +1435,7 @@ pub fn execute<KD: ScalarTuple, WD: Word + 'static, KR: ScalarTuple, WR: Word + 
                 unsafe { arena.park_private(lease, owners())? };
                 return Ok(Outcome::Private);
             }
-            let found = if host2 && populated { cap } else { read64(rows.as_ref().unwrap())? as usize };
+            let found = if populated { cap } else { read64(rows.as_ref().unwrap())? as usize };
             if found > u32::MAX as usize {
                 return Err("UnionProject candidate count exceeds arena limit".into());
             }

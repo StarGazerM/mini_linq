@@ -93,7 +93,7 @@ impl EpochCut {
             Ok(Slot { member, start, active: Cell::new(false) })
         }).collect::<Result<_>>()?;
         let shared_start = tail;
-        let shared = if private_enabled && crate::device_counts() { shared } else { 0 };
+        let shared = if private_enabled { shared } else { 0 };
         let words = shared.checked_mul(2).and_then(|n| tail.checked_add(n)).ok_or("shared metadata too large")?;
         Ok(Self { words: Arc::new(Buffer::zeroed(pool, words)?), slots, private_enabled, shared_start })
     }

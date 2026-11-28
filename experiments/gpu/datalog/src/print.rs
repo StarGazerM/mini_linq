@@ -1494,9 +1494,9 @@ fn phase(
             steps.push(quote!({ #shared_prepare #attempts }));
         }
         // Publications in one cut admit disjoint canonical relations from
-        // already materialized candidates. Under device counts, submit every
-        // eligible admission, observe all their counts with one download, then
-        // publish in the recorded order (no run is installed before that read).
+        // already materialized candidates: submit every eligible admission,
+        // observe all their counts with one download, then publish in the
+        // recorded order (no run is installed before that read).
         for txns in epoch.publications.chunks(8) {
             // Group only admissions into pairwise distinct canonical states:
             // two snapshots of one state must serialize their publications.
@@ -1511,19 +1511,16 @@ fn phase(
             let code = txns.iter().map(|p| publication_code(program, full_states, index, p, phase))
                 .collect::<syn::Result<Vec<_>>>()?;
             let width = code.len();
-            let serial = code.iter().map(|p| &p.serial);
             let prepare = code.iter().map(|p| &p.prepare);
             let resolve = code.iter().map(|p| &p.resolve);
             let publish = code.iter().map(|p| &p.publish);
             steps.push(quote!({
-                if ::gpu_datalog_runtime::device_counts() {
-                    let mut __cq_admit_group =
-                        ::gpu_datalog_runtime::AdmissionCounts::new(__cq_gpu_pool.clone(), #width)?;
-                    #(#prepare)*
-                    let __cq_admit_snapshot = __cq_admit_group.observe()?;
-                    #(#resolve)*
-                    #(#publish)*
-                } else { #(#serial)* }
+                let mut __cq_admit_group =
+                    ::gpu_datalog_runtime::AdmissionCounts::new(__cq_gpu_pool.clone(), #width)?;
+                #(#prepare)*
+                let __cq_admit_snapshot = __cq_admit_group.observe()?;
+                #(#resolve)*
+                #(#publish)*
             }));
         }
     }

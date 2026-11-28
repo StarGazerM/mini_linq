@@ -15,18 +15,18 @@
 //! all rounds, of which 175 M pass the probe. Nothing between the expansion
 //! and the output reads `heap`, and the delta's 52.8 M rows have only 0.64 M
 //! distinct `baseheap`s. So the join is factorized by `baseheap`:
-//! 1. `delta_groups`: one descriptor per distinct delta `baseheap` (a group
+//! 1. `resident_groups`: one descriptor per distinct delta `baseheap` (a group
 //!    of heaps) and component type of its allocation type;
-//! 2. `group_spans`: each group's `varpointsto(baseheap, ·)` range per run;
-//!    the host prefix-sums them (360 M rows on scala instead of 23.2 G);
-//! 3. `scan_points`: one thread per spanned row, balanced over the grid,
+//! 2. `resident_spans` + `resident_tile_offsets`: each group's
+//!    `varpointsto(baseheap, ·)` range per run, prefix-summed on the device
+//!    (360 M rows on scala instead of 23.2 G);
+//! 3. `resident_scan`: one thread per spanned row, balanced over the grid,
 //!    probes the small `loadarrayindex` by base, then `reachable`,
 //!    `var_type` and `supertypeof`, and appends one pair (group, `to`) with
 //!    the group's output rows reserved;
-//! 4. `expand_pairs`: one warp per pair writes every heap of its group.
-//! With `GPU_DATALOG_DEVICE_COUNTS` the same factorized join keeps the span prefix and all
-//! intermediate cardinalities on device. One final status validates a bounded
-//! attempt before any candidate prefix is published.
+//! 4. `resident_expand`: one warp per pair writes every heap of its group.
+//! All intermediate cardinalities stay on the device; one final status
+//! validates a bounded attempt before any candidate prefix is published.
 //! The candidate multiset is the generated plan's.
 use cuda_device::device;
 use gpu_datalog_runtime::radix_run::device::{decode_key, encode_prefix, interval, run};
@@ -105,9 +105,9 @@ const FAILED: usize = 4;
 
 /// Record that every heap of the delta group `[first, last)` of run
 /// `group_run` pairs with `to`: reserve its output rows (`counts[0]`) and
-/// append the pair (`counts[1]`). `expand_pairs` writes the rows.
+/// append the pair (`counts[1]`). `resident_expand` writes the rows.
 #[device]
-unsafe fn pair<const CHECKED: bool>(group: (u32, u64, u64), to: i64, pairs: *mut u64, pair_capacity: u64, counts: *mut u64) {
+unsafe fn pair(group: (u32, u64, u64), to: i64, pairs: *mut u64, pair_capacity: u64, counts: *mut u64) {
     let (group_run, first, last) = group;
     let rows = last - first;
     let base = unsafe { cuda_device::atomic::DeviceAtomicU64::from_ptr(counts) }
@@ -116,7 +116,7 @@ unsafe fn pair<const CHECKED: bool>(group: (u32, u64, u64), to: i64, pairs: *mut
         .fetch_add(1, cuda_device::atomic::AtomicOrdering::Relaxed);
     // The first reservation crossing the output position limit poisons the
     // attempt, even if subsequent u64 additions wrap. Never expand this bag.
-    if CHECKED && base <= u32::MAX as u64 && rows > u32::MAX as u64 - base {
+    if base <= u32::MAX as u64 && rows > u32::MAX as u64 - base {
         unsafe { cuda_device::atomic::DeviceAtomicU64::from_ptr(counts.add(FAILED)) }
             .store(1, cuda_device::atomic::AtomicOrdering::Relaxed);
     }
@@ -135,7 +135,7 @@ unsafe fn pair<const CHECKED: bool>(group: (u32, u64, u64), to: i64, pairs: *mut
 /// reachable `m`, then each type of `to` that is a supertype of `component`.
 #[device]
 #[allow(clippy::too_many_arguments)]
-unsafe fn load_row<WR: Word, WS: Word, WT: Word, WL: Word, const CHECKED: bool>(
+unsafe fn load_row<WR: Word, WS: Word, WT: Word, WL: Word>(
     reachable: RadixLayoutView<WR, u64>,
     supertype: RadixLayoutView<WS, u64>,
     var_type: RadixLayoutView<WT, u64>,
@@ -164,7 +164,7 @@ unsafe fn load_row<WR: Word, WS: Word, WT: Word, WL: Word, const CHECKED: bool>(
         while position < last {
             let ty = unsafe { decode_key(var_type, index, position, 1) };
             if unsafe { any(supertype, prefix2(supertype, ty, component)) } {
-                unsafe { pair::<CHECKED>(group, to, pairs, pair_capacity, counts) };
+                unsafe { pair(group, to, pairs, pair_capacity, counts) };
             }
             position += 1;
         }
@@ -182,29 +182,15 @@ pub mod kernels {
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain = 1, block = (256, 1, 1))]
-    pub fn delta_groups<WD: Copy + Word, WH: Copy + Word, WC: Copy + Word>(
-        delta: RadixLayoutView<WD, u64>,
-        hat: RadixLayoutView<WH, u64>,
-        component: RadixLayoutView<WC, u64>,
-        groups: *mut u64,
-        capacity: u64,
-        count: *mut u64,
-    ) {
-        make_groups::<WD, WH, WC, false>(delta, hat, component, groups, capacity, count);
-    }
-
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(domain = 1, block = (256, 1, 1))]
     pub fn resident_groups<WD: Copy + Word, WH: Copy + Word, WC: Copy + Word>(
         delta: RadixLayoutView<WD, u64>, hat: RadixLayoutView<WH, u64>, component: RadixLayoutView<WC, u64>,
         groups: *mut u64, capacity: u64, meta: *mut u64,
     ) {
-        make_groups::<WD, WH, WC, true>(delta, hat, component, groups, capacity, meta.wrapping_add(GROUP_COUNT));
+        make_groups::<WD, WH, WC>(delta, hat, component, groups, capacity, meta.wrapping_add(GROUP_COUNT));
     }
 
     #[inline(always)]
-    fn make_groups<WD: Word, WH: Word, WC: Word, const CHECKED: bool>(
+    fn make_groups<WD: Word, WH: Word, WC: Word>(
         delta: RadixLayoutView<WD, u64>, hat: RadixLayoutView<WH, u64>, component: RadixLayoutView<WC, u64>,
         groups: *mut u64, capacity: u64, count: *mut u64,
     ) {
@@ -246,7 +232,7 @@ pub mod kernels {
                                 component_slot += 1;
                                 let at = cuda_device::atomic::DeviceAtomicU64::from_ptr(count)
                                     .fetch_add(1, cuda_device::atomic::AtomicOrdering::Relaxed);
-                                if CHECKED && at == u32::MAX as u64 {
+                                if at == u32::MAX as u64 {
                                     cuda_device::atomic::DeviceAtomicU64::from_ptr(count.add(FAILED - GROUP_COUNT))
                                         .store(1, cuda_device::atomic::AtomicOrdering::Relaxed);
                                 }
@@ -268,80 +254,8 @@ pub mod kernels {
         }
     }
 
-    /// Step 2: a thread per (group, `varpointsto` run) writes the group's
-    /// `varpointsto(baseheap, ·)` slot range in that run as (first, length).
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(domain = 1, block = (256, 1, 1))]
-    pub fn group_spans<WV: Copy + Word>(points: RadixLayoutView<WV, u64>, groups: *const u64, count: u64, spans: *mut u64) {
-        unsafe {
-            let runs = points.keys.run_count as u64;
-            let stride = cuda_device::thread::gridDim_x() as u64 * 256;
-            let mut index = cuda_device::thread::blockIdx_x() as u64 * 256 + cuda_device::thread::threadIdx_x() as u64;
-            while index < count * runs {
-                let heap_base = *groups.add((index / runs) as usize * GROUP_WORDS + 3) as i64;
-                let (low, high, fits) = prefix1(points, heap_base);
-                let (first, last) = if fits {
-                    interval(run(points.keys, (index % runs) as u32), low, high)
-                } else {
-                    (0, 0)
-                };
-                *spans.add(index as usize * 2) = first;
-                *spans.add(index as usize * 2 + 1) = last - first;
-                index += stride;
-            }
-        }
-    }
-
-    /// Step 3: a thread per spanned `varpointsto` row of any group.
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(domain = 1, block = (256, 1, 1))]
-    #[allow(clippy::too_many_arguments)]
-    pub fn scan_points<WR: Copy + Word, WS: Copy + Word, WT: Copy + Word, WL: Copy + Word, WV: Copy + Word>(
-        reachable: RadixLayoutView<WR, u64>,
-        supertype: RadixLayoutView<WS, u64>,
-        var_type: RadixLayoutView<WT, u64>,
-        load: RadixLayoutView<WL, u64>,
-        points: RadixLayoutView<WV, u64>,
-        groups: *const u64,
-        spans: *const u64,
-        offsets: *const u64,
-        segments: u64,
-        rows: u64,
-        pairs: *mut u64,
-        pair_capacity: u64,
-        counts: *mut u64,
-    ) {
-        unsafe {
-            let runs = points.keys.run_count as u64;
-            let stride = cuda_device::thread::gridDim_x() as u64 * 256;
-            let mut row = cuda_device::thread::blockIdx_x() as u64 * 256 + cuda_device::thread::threadIdx_x() as u64;
-            while row < rows {
-                // The last segment starting at or before `row` holds it.
-                let (mut low, mut high) = (0u64, segments);
-                while low + 1 < high {
-                    let middle = (low + high) / 2;
-                    if *offsets.add(middle as usize) <= row {
-                        low = middle;
-                    } else {
-                        high = middle;
-                    }
-                }
-                let segment = low;
-                let group = groups.add((segment / runs) as usize * GROUP_WORDS);
-                let points_run = (segment % runs) as u32;
-                let slot = *spans.add(segment as usize * 2) + (row - *offsets.add(segment as usize));
-                row += stride;
-                probe_point::<WR, WS, WT, WL, WV, false>(
-                    reachable, supertype, var_type, load, points, group, points_run, slot, pairs, pair_capacity, counts,
-                );
-            }
-        }
-    }
-
     #[inline(always)]
-    unsafe fn probe_point<WR: Word, WS: Word, WT: Word, WL: Word, WV: Word, const CHECKED: bool>(
+    unsafe fn probe_point<WR: Word, WS: Word, WT: Word, WL: Word, WV: Word>(
         reachable: RadixLayoutView<WR, u64>, supertype: RadixLayoutView<WS, u64>, var_type: RadixLayoutView<WT, u64>,
         load: RadixLayoutView<WL, u64>, points: RadixLayoutView<WV, u64>, group: *const u64, points_run: u32,
         slot: u64, pairs: *mut u64, pair_capacity: u64, counts: *mut u64,
@@ -357,7 +271,7 @@ pub mod kernels {
                 let (load_first, load_last) = interval(run(load.keys, load_run), load_low, load_high);
                 let mut load_slot = load_first;
                 while load_slot < load_last {
-                    load_row::<WR, WS, WT, WL, CHECKED>(
+                    load_row::<WR, WS, WT, WL>(
                         reachable, supertype, var_type, load, load_run, load_slot, element, delta_group, pairs,
                         pair_capacity, counts,
                     );
@@ -485,7 +399,7 @@ pub mod kernels {
                 let first = tile * width;
                 let segment = last_prefix(spans.add(1), 2, local, first, (first + width).min(segments));
                 let slot = *spans.add(segment as usize * 2) + (local - *spans.add(segment as usize * 2 + 1));
-                probe_point::<WR, WS, WT, WL, WV, true>(
+                probe_point::<WR, WS, WT, WL, WV>(
                     reachable, supertype, var_type, load, points, groups.add((segment / runs) as usize * GROUP_WORDS),
                     (segment % runs) as u32, slot, pairs, pair_capacity, meta,
                 );
@@ -503,6 +417,7 @@ pub mod kernels {
         expand(delta, pairs, count, out);
     }
 
+    /// Step 4 inside the resident attempt, gated by its validated status.
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain = 1, block = (256, 1, 1))]
@@ -589,11 +504,9 @@ where
     WL: Copy + Word + 'static,
     WV: Copy + Word + 'static,
 {
-    use cuda_core::LaunchConfig1D;
     assert_eq!(reads, &READS[..], "VPT_LoadArray@3 inputs differ from the hand-written kernel's");
     (|| -> gpu_datalog_runtime::Result<CandidateBatch> {
         let pool = arena.pool().clone();
-        let stream = pool.stream();
         let packing = Packing::with_columns(&[<u32 as Scalar>::COLUMN, <u32 as Scalar>::COLUMN])?;
         let owners = vec![
             delta.owner(), hat.owner(), reachable.owner(), component.owner(),
@@ -605,115 +518,22 @@ where
                 *cache = Some((pool.context().clone(), unsafe { kernels::load(pool.context())? }));
             }
             let (_, module) = cache.as_ref().expect("loaded module");
-            let probe = |blocks| LaunchConfig1D::new(blocks, 256, 0);
-
-            if gpu_datalog_runtime::device_counts() {
-                if [delta.len(), hat.len(), reachable.len(), component.len(), supertype.len(), var_type.len(),
-                    load.len(), points.len()].contains(&0)
-                {
-                    let empty = arena.reserve(packing, 0)?;
-                    arena.record_count(0);
-                    return unsafe { empty.finish(0, owners) };
-                }
-                let (lease, rows) = resident_attempt(
-                    arena, &packing, module, delta.len(), points.len(), points.run_count(), delta.view_on(&pool)?,
-                    hat.view_on(&pool)?, component.view_on(&pool)?, reachable.view_on(&pool)?, supertype.view_on(&pool)?,
-                    var_type.view_on(&pool)?, load.view_on(&pool)?, points.view_on(&pool)?,
-                )?;
-                arena.record_count(rows);
-                // Both descriptor stages were complete and expand initialized
-                // all reserved rows on the arena stream before publication.
-                return unsafe { lease.finish(rows, owners) };
+            if [delta.len(), hat.len(), reachable.len(), component.len(), supertype.len(), var_type.len(),
+                load.len(), points.len()].contains(&0)
+            {
+                let empty = arena.reserve(packing, 0)?;
+                arena.record_count(0);
+                return unsafe { empty.finish(0, owners) };
             }
-
-            // 1. Groups: at most one per delta row and component type.
-            let mut capacity = delta.len().max(1);
-            let (groups, group_count) = loop {
-                // SAFETY: step 1 writes every group below the count it reports.
-                let groups = unsafe { Buffer::<u64>::uninitialized(pool.clone(), capacity * GROUP_WORDS)? };
-                let count = Buffer::<u64>::zeroed(pool.clone(), 1)?;
-                let blocks = grid(module.prepare_delta_groups::<WD, WH, WC>(probe(1))?.function(), delta.len())?;
-                module.delta_groups::<WD, WH, WC>(
-                    stream, &module.prepare_delta_groups::<WD, WH, WC>(probe(blocks))?,
-                    delta.view_on(&pool)?, hat.view_on(&pool)?, component.view_on(&pool)?,
-                    groups.ptr(), capacity as u64, count.ptr(),
-                )?;
-                let found = count.to_host()?[0] as usize;
-                gpu_datalog_runtime::record_readback();
-                if found <= capacity {
-                    break (groups, found);
-                }
-                capacity = found;
-            };
-
-            // 2. Spans of `varpointsto(baseheap, ·)` per group and run, prefix-summed on the host.
-            let runs = points.run_count();
-            let segments = group_count * runs;
-            let (spans, offsets, rows) = if segments == 0 {
-                (Buffer::<u64>::zeroed(pool.clone(), 2)?, Buffer::<u64>::zeroed(pool.clone(), 1)?, 0)
-            } else {
-                // SAFETY: step 2 writes both words of every segment.
-                let spans = unsafe { Buffer::<u64>::uninitialized(pool.clone(), segments * 2)? };
-                let blocks = grid(module.prepare_group_spans::<WV>(probe(1))?.function(), segments)?;
-                module.group_spans::<WV>(
-                    stream, &module.prepare_group_spans::<WV>(probe(blocks))?,
-                    points.view_on(&pool)?, groups.ptr(), group_count as u64, spans.ptr(),
-                )?;
-                let host = spans.to_host()?;
-                gpu_datalog_runtime::record_readback();
-                let mut offsets = Vec::with_capacity(segments + 1);
-                let mut total = 0u64;
-                for segment in 0..segments {
-                    offsets.push(total);
-                    total += host[segment * 2 + 1];
-                }
-                offsets.push(total);
-                (spans, Buffer::from_host(pool.clone(), &offsets)?, total as usize)
-            };
-
-            // 3. Pairs from every spanned row.
-            let mut pair_capacity = (PAIRS.get() * 2).max(1 << 16);
-            let (pairs, candidates, pair_count) = loop {
-                // SAFETY: step 3 writes every pair below the count it reports.
-                let pairs = unsafe { Buffer::<u64>::uninitialized(pool.clone(), pair_capacity * PAIR_WORDS)? };
-                let counts = Buffer::<u64>::zeroed(pool.clone(), 2)?;
-                if rows != 0 {
-                    let blocks = grid(module.prepare_scan_points::<WR, WS, WT, WL, WV>(probe(1))?.function(), rows)?;
-                    module.scan_points::<WR, WS, WT, WL, WV>(
-                        stream, &module.prepare_scan_points::<WR, WS, WT, WL, WV>(probe(blocks))?,
-                        reachable.view_on(&pool)?, supertype.view_on(&pool)?, var_type.view_on(&pool)?,
-                        load.view_on(&pool)?, points.view_on(&pool)?,
-                        groups.ptr(), spans.ptr(), offsets.ptr(), segments as u64, rows as u64,
-                        pairs.ptr(), pair_capacity as u64, counts.ptr(),
-                    )?;
-                }
-                let host = counts.to_host()?;
-                gpu_datalog_runtime::record_readback();
-                let (candidates, pair_count) = (host[0] as usize, host[1] as usize);
-                if pair_count <= pair_capacity {
-                    break (pairs, candidates, pair_count);
-                }
-                pair_capacity = pair_count;
-            };
-            PAIRS.set(pair_count);
-            if gpu_datalog_runtime::trace_kernels() {
-                eprintln!("gpu_manual_hole\trule=VPT_LoadArray@3\tdelta={}\tgroups={group_count}\tscanned={rows}\tpairs={pair_count}\tcandidates={candidates}", delta.len());
-            }
-            if candidates > u32::MAX as usize {
-                return Err("candidate rows exceed u32 positions".into());
-            }
-
-            // 4. Rows.
-            let lease = arena.reserve(packing.clone(), candidates)?;
-            if pair_count != 0 {
-                let blocks = grid(module.prepare_expand_pairs::<WD>(probe(1))?.function(), pair_count * 32)?;
-                module.expand_pairs::<WD>(
-                    stream, &module.prepare_expand_pairs::<WD>(probe(blocks))?,
-                    delta.view_on(&pool)?, pairs.ptr(), pair_count as u64, lease.buffer().ptr(),
-                )?;
-            }
-            arena.record_count(candidates);
-            unsafe { lease.finish(candidates, owners) }
+            let (lease, rows) = resident_attempt(
+                arena, &packing, module, delta.len(), points.len(), points.run_count(), delta.view_on(&pool)?,
+                hat.view_on(&pool)?, component.view_on(&pool)?, reachable.view_on(&pool)?, supertype.view_on(&pool)?,
+                var_type.view_on(&pool)?, load.view_on(&pool)?, points.view_on(&pool)?,
+            )?;
+            arena.record_count(rows);
+            // Both descriptor stages were complete and expand initialized
+            // all reserved rows on the arena stream before publication.
+            unsafe { lease.finish(rows, owners) }
         })
     })()
     .expect("hand-written VPT_LoadArray@3 failed")
