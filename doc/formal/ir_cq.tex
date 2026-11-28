@@ -11,7 +11,7 @@ Decl    ::= relation R(ColumnDecl, ...) [= (Expr)];
 ColumnDecl ::= c ":" Type ["[" LogicalTypeId "]"] ["in" ["[" DomainId "]"] "(" Expr ")"]
 Rule    ::= h(Expr, ...) :- Clause, ... ;
 Clause  ::= R(Arg, ...) | !R(NegArg, ...) | Guard | where P
-          | let Pat [: Type] = Expr | for Pat in Expr | Block
+          | let Pat [: Type] = Expr | for Pat [: Type] in Expr | Block
 Guard   ::= "if" Expr
 NegArg  ::= bound-variable | literal | closed-expression | _
 Arg     ::= x | _ | Expr
@@ -110,7 +110,7 @@ The generator RHS is checked in the old scope: its own pattern names are not
 in scope until subsequent clauses (and the head). As for scalar binds, rustc
 checks an irrefutable pattern and concrete binding types; for generators the
 pattern destructures \code{IntoIterator::Item}, not the collection.
-There is no surface generator type annotation. Finiteness and purity are
+The optional generator annotation constrains the yielded item. Finiteness and purity are
 semantic premises, not properties established by the structural scope check.
 An atom using a generator-supplied name requires that name already bound.
 

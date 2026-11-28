@@ -409,8 +409,10 @@ fn nested(
             let value = fresh.id("reference_generated");
             let expression = &generator.expression;
             let pattern = &generator.pattern;
+            let annotation = &generator.annotation;
             let next = nested(rest, heads, candidates, inputs, variables, scope, fresh)?;
             Ok(quote!(for #value in #expression {
+                let #value #annotation = #value;
                 let #pattern = &#value;
                 #next
             }))

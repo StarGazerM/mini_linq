@@ -10,7 +10,7 @@ OrderingInputs ::= ordering(seed = Bool, delta = none | Index,
     shared_demand = none | [Relation(ColumnIndex, ...), ...])
 Step ::= R@path(x, _, ...); | !R(Arg, ...); | x = y; | where Constraint;
        | if Expr; | let Pat [: Type] = Expr;
-       | for Pat in Expr;
+       | for Pat [: Type] in Expr;
        | reduce R@path with S@path(...);
        | restrict R@path where Constraint;
        | block @path(columns) Placement { Step* } (| { Step* })+;

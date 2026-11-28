@@ -290,7 +290,7 @@ pub(crate) fn check(
                         .copied(),
                     _ => None,
                 };
-                check_row_function(records, device, expression, row, &output, output_id, name)
+                check_row_function(records, device, expression, row, &analysis.gpu_bindings.carriers, &output, output_id, name)
                     .map_err(|message| error(message))?;
                 let index =
                     capture_reference(device).ok_or_else(|| error("unrecorded row function"))?;
@@ -463,6 +463,7 @@ fn check_row_function(
     device: &Expr,
     expression: &Expr,
     row: &cq_lang_structures::physical::Row,
+    carriers: &BTreeMap<String, Type>,
     output: &Type,
     output_id: Option<cq_syntax::LogicalTypeId>,
     output_column: &str,
@@ -499,7 +500,7 @@ fn check_row_function(
         ) => {
             let expected: Vec<_> = reads
                 .iter()
-                .map(|name| Some((row.bindings.get(name)?.clone(), row.types[name].clone())))
+                .map(|name| Some((row.bindings.get(name)?.clone(), carriers.get(name)?.clone())))
                 .collect::<Option<_>>()
                 .ok_or("callable read lacks a row binding")?;
             let arguments: Vec<Expr> = recorded
@@ -895,7 +896,7 @@ impl Captures {
                 }
             }
         }
-        let scope: BTreeSet<_> = types.keys().cloned().collect();
+        let scope: BTreeSet<_> = bindings.keys().cloned().collect();
         let reads = rust::free_variables(expression).dependencies(&scope);
         if reads.is_empty() {
             return self.value(expression, output, output_id, Some(output_column), codecs);

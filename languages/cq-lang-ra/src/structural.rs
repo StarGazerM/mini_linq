@@ -833,6 +833,7 @@ impl Structure {
                             &crate::syntax::For {
                                 for_token,
                                 pattern: b.pattern.clone(),
+                                annotation: b.annotation.clone(),
                                 in_token: Default::default(),
                                 expression: b.expression.clone(),
                             },
