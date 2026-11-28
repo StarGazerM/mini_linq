@@ -19,7 +19,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 # rccl-memory at 317e8bf plus deferred default-stream free events
-# (GPU_DATALOG_DEFER_FREE_EVENTS; join-lab/xarch/XarchHeadHost-data/event-deferral.patch).
+# (join-lab/xarch/XarchHeadHost-data/event-deferral.patch).
 [patch."https://github.com/StarGazerM/rccl.git"]
 rccl-memory = { path = "vendor/rccl-memory" }
 

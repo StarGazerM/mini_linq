@@ -105,7 +105,7 @@ impl<U: DeviceAllocator> PoolMemoryResource<U> {
                 free_by_size: BTreeSet::new(),
                 live: HashMap::new(),
                 stream_events: HashMap::new(),
-                defer_default_events: std::env::var_os("GPU_DATALOG_DEFER_FREE_EVENTS").is_some(),
+                defer_default_events: true,
                 upstream_blocks: Vec::new(),
                 pool_size: 0,
                 next_growth: initial_size.max(DEFAULT_GROWTH_SIZE),
