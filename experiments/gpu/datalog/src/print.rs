@@ -974,7 +974,7 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
         // Only EpochCut writers can be forked: their output is consumed after
         // the joined cut. Other writers of the same head stay on the owner.
         let mut lanes = BTreeMap::new();
-        if option_env!("CQ_GPU_WRITER_LANES") == Some("4") && !stratum.steps.is_empty() {
+        if !stratum.steps.is_empty() {
             for &i in &stratum.members {
                 if stratum.seeds.iter().chain(&stratum.steps).any(|rule| rule.head == i
                     && (crate::bindings::head_argument(&program.holes[rule.hole]) || private.contains(&rule.hole))) {

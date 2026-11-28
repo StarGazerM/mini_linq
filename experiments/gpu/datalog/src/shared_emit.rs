@@ -90,20 +90,12 @@ pub(crate) fn lower(group: &RoundShared, heads: &std::collections::BTreeSet<usiz
     let directories = format_ident!("__cq_round_shared_tables_{id}");
     let hint = format_ident!("__cq_round_shared_hint_{id}");
     let bindings = format_ident!("__cq_round_shared_witnesses_{id}");
-    let prefix = format_ident!("round_shared_prefix_{id}");
-    let prefix_prepare = format_ident!("prepare_{prefix}");
     let width = group.live.len();
     let stores: Vec<_> = group.live.iter().enumerate().map(|(i,&v)| {let v=var(v);quote!(*p.add(#i) = #v;)}).collect();
     let mut defs = TokenStream::new();
     let mut prepare = TokenStream::new();
     let mut kernels = TokenStream::new();
     let attr = quote!(#[kernel] #[launch_bounds(256)] #[launch_contract(domain=1,block=(256,1,1))]);
-    let body = loops(&group.prefix,0,quote! {
-        let slot = DeviceAtomicU64::from_ptr(cursor).fetch_add(1,Relaxed);
-        if slot < cap { let p = out.add(slot as usize * #width); #(#stores)* }
-    });
-    let (params,bounds,prefix_words) = reads(&group.prefix,0);
-    kernels.extend(quote! { #attr pub fn #prefix #bounds(#(#params,)* out: *mut u32, cap:u64, cursor:*mut u64) { unsafe { #body } } });
     // DL-RoundShared split: the first range after the root is the measured
     // unbounded fan-out (one root thread otherwise walks it serially). Read
     // it as a sorted radix interval: the same leading-key multiset as its hash
@@ -242,19 +234,27 @@ pub(crate) fn lower(group: &RoundShared, heads: &std::collections::BTreeSet<usiz
         branches.insert(sink.hole,if heads.contains(&sink.hole) {quote!(Some(#project))} else {project});
     }
     let root = &group.prefix[0].host;
-    let unsplit = quote! {
-        #instance.#prefix(__cq_gpu_pool.stream(), &#instance.#prefix_prepare #prefix_words (::gpu_datalog_runtime::shared_prefix::grid(#root.len()))?,
-            #(#prefix_inputs,)* out,cap,cursor)?;
-    };
     let launch = match &split {
-        None => unsplit,
+        None => {
+            let prefix = format_ident!("round_shared_prefix_{id}");
+            let prefix_prepare = format_ident!("prepare_{prefix}");
+            let body = loops(&group.prefix,0,quote! {
+                let slot = DeviceAtomicU64::from_ptr(cursor).fetch_add(1,Relaxed);
+                if slot < cap { let p = out.add(slot as usize * #width); #(#stores)* }
+            });
+            let (params,bounds,prefix_words) = reads(&group.prefix,0);
+            kernels.extend(quote! { #attr pub fn #prefix #bounds(#(#params,)* out: *mut u32, cap:u64, cursor:*mut u64) { unsafe { #body } } });
+            quote! {
+                #instance.#prefix(__cq_gpu_pool.stream(), &#instance.#prefix_prepare #prefix_words (::gpu_datalog_runtime::shared_prefix::grid(#root.len()))?,
+                    #(#prefix_inputs,)* out,cap,cursor)?;
+            }
+        }
         Some((words,split_a,split_b,words_a,words_b,host1)) => {
             let prepare_a = format_ident!("prepare_{split_a}");
             let prepare_b = format_ident!("prepare_{split_b}");
             let first = &prefix_inputs[0];
             let rest = &prefix_inputs[2..];
-            quote! {
-                if ::gpu_datalog_runtime::shared_prefix::split_enabled() {
+            quote! {{
                     let __split_view = #host1.view_on(&__cq_gpu_pool)?;
                     let __dcap = ::gpu_datalog_runtime::shared_prefix::SPLIT_DESCRIPTORS;
                     let __desc = ::gpu_datalog_runtime::Buffer::<u32>::uninitialized(__cq_gpu_pool.clone(), __dcap * #words)?;
@@ -264,8 +264,7 @@ pub(crate) fn lower(group: &RoundShared, heads: &std::collections::BTreeSet<usiz
                         #first, __split_view, #(#rest,)* __desc.ptr(), __dstart.ptr(), __dcount.ptr(), __dcap as u64, out, cap, cursor)?;
                     #instance.#split_b(__cq_gpu_pool.stream(), &#instance.#prepare_b #words_b (::gpu_datalog_runtime::shared_prefix::spread_grid())?,
                         __split_view, #(#rest,)* __desc.ptr(), __dstart.ptr(), __dcount.ptr(), out, cap, cursor)?;
-                } else { #unsplit }
-            }
+            }}
         }
     };
     // SAFETY: `stores` writes each live column once at the validated slot;

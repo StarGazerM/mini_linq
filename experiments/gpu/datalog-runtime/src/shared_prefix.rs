@@ -59,12 +59,6 @@ pub fn grid(n: usize) -> cuda_core::LaunchConfig1D {
 /// Descriptor capacity of the split prefix launch pair; ranges beyond it stay
 /// inline in the root thread, so the bound affects balance, never results.
 pub const SPLIT_DESCRIPTORS: usize = 1 << 16;
-/// Same-binary switch for the split RoundShared prefix (`GPU_DATALOG_SHARED_SPLIT=1`).
-pub fn split_enabled() -> bool {
-    static ON: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var("GPU_DATALOG_SHARED_SPLIT").is_ok_and(|v| v != "0"));
-    *ON
-}
 /// Grid of the children launch: its size is a device count, so cover the
 /// chip (142 SMs x 4 blocks) and stride; an empty launch exits at once.
 pub fn spread_grid() -> cuda_core::LaunchConfig1D {
