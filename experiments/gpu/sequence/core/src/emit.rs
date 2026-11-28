@@ -3346,6 +3346,7 @@ fn translate_with_metadata(
                         index,
                         packed_columns.as_deref(),
                         union.provider.as_ref(),
+                        None,
                     )?);
                 }
                 compiler.stored.push(Stored {
@@ -4706,6 +4707,32 @@ fn translate_with_metadata(
         let result_header = if defer_private {
             quote!(__cq_private_result.unwrap_or_else(|| __cq_resident.ptr()))
         } else { quote!(__cq_resident.ptr()) };
+        // GPU-DeviceBounds: measured provider keys of this flat publication
+        // reduce on the stream into metadata words after the count words, so
+        // the attempt's single count download also returns their bounds.
+        let measured = if !resident && !head && !final_output && share_words.is_none()
+            && matches!(execution.offsets, cq_lang_sequence::gpu::OffsetScan::None)
+        {
+            compiler.rows.device_measured(analysis, dispatch_result, &publication,
+                packed_columns.as_deref(), dispatch_provider.as_ref())
+        } else {
+            Vec::new()
+        };
+        let bounds_at = meta_words.next_multiple_of(2);
+        let meta_allocated = if measured.is_empty() { meta_words } else { bounds_at + 4 * measured.len() };
+        let measured_words = format_ident!("__cq_measured_{index}");
+        let enqueue_bounds = measured.iter().enumerate().map(|(k, (_, slot, width))| {
+            let at = bounds_at + 4 * k;
+            quote! {
+                unsafe { ::cq_gpu_sequence_runtime::ColumnDescriptor::enqueue_row_bounds(
+                    &#store_rows, __cq_capacity, #width, #slot, #store_meta.ptr(),
+                    #store_meta.ptr().wrapping_add(#at).cast::<u64>(), __cq_auxiliary.bounds)?; }
+            }
+        }).collect::<TokenStream>();
+        let declare_bounds = (!measured.is_empty())
+            .then(|| quote!(let mut #measured_words: ::std::vec::Vec<u32>;));
+        let capture_bounds = (!measured.is_empty())
+            .then(|| quote!(#measured_words = __cq_counts[#bounds_at..#meta_allocated].to_vec();));
         let (
             partials_setup,
             partials_pointer,
@@ -4736,7 +4763,7 @@ fn translate_with_metadata(
                 },
                 quote!(__cq_partials.ptr()),
                 quote!(),
-                quote!(let #store_meta=::cq_gpu_runtime::Buffer::<u32>::zeroed(__cq_pool.clone(),#meta_words #share_words)?;),
+                quote!(let #store_meta=::cq_gpu_runtime::Buffer::<u32>::zeroed(__cq_pool.clone(),#meta_allocated #share_words)?;),
                 vec![abi_argument(format_ident!("__meta"), quote!(#store_meta.ptr()))],
                 quote!(#store_meta),
             )
@@ -4809,6 +4836,7 @@ fn translate_with_metadata(
         });
         let publication_launch = if head { attempt } else { quote! {
             let mut __cq_capacity=#initial;
+            #declare_bounds
             let (#stores #output_keys,#store_meta,#store_length)=loop {
                 if __cq_capacity>u32::MAX as usize {return Err("Sequence output exceeds u32 positions".into());}
                 #allocations
@@ -4816,7 +4844,9 @@ fn translate_with_metadata(
                 #meta_allocation
                 #attempt
                 #defer_result
+                #enqueue_bounds
                 #count_readback
+                #capture_bounds
                 #record_readback
                 if __cq_counts[2]!=0 {return Err("Sequence device count or fold overflow".into());}
                 let __cq_required=__cq_counts[0] as usize;
@@ -4889,6 +4919,7 @@ fn translate_with_metadata(
                 index,
                 packed_columns.as_deref(),
                 dispatch_provider.as_ref(),
+                (!measured.is_empty()).then_some(&measured_words),
             )?);
         }
         compiler.stored.push(Stored {

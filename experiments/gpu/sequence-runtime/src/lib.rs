@@ -563,6 +563,60 @@ impl ColumnDescriptor {
         self.bounds = source_bounds(self.pool(), self.source, self.rows, geometry)?;
         Ok(())
     }
+    /// GPU-DeviceBounds: enqueue the exact bounds of field `slot` of the
+    /// first `min(*count, capacity)` rows of a flat row store into `out` (two
+    /// u64 words, zero on entry), so they return in the producer's own count
+    /// download (`adopt_bounds`) instead of a separate reduction readback.
+    ///
+    /// # Safety
+    /// `count` and `out` are live device words ordered on the store's pool
+    /// stream; rows below the device count are initialized by then.
+    pub unsafe fn enqueue_row_bounds(
+        rows: &Buffer<i64>,
+        capacity: usize,
+        width: usize,
+        slot: usize,
+        count: *const u32,
+        out: *mut u64,
+        geometry: Geometry,
+    ) -> Result<()> {
+        geometry.check("bounds", Auxiliary::SUPPORTED.bounds)?;
+        if slot >= width || capacity.checked_mul(width).is_none_or(|len| len > rows.len()) {
+            return Err("stored row projection exceeds its buffer".into());
+        }
+        let capacity_u32 = u32::try_from(capacity).map_err(|_| "numeric bounds exceed the u32 row domain")?;
+        let mut source = Self::native_source(rows.ptr().wrapping_add(if capacity == 0 { 0 } else { slot }).cast(), capacity);
+        source.stride = width as u64;
+        let pool = rows.pool();
+        let module = build_module(pool)?;
+        let blocks = geometry.grid(module.prepare_counted_bounds(geometry.config(1))?.function(), capacity.max(1))?;
+        module.counted_bounds(
+            pool.stream(),
+            &module.prepare_counted_bounds(geometry.config(blocks))?,
+            source,
+            count,
+            capacity_u32,
+            out,
+        )?;
+        Ok(())
+    }
+    /// Adopt the words written by `enqueue_bounds` (two u64 as four
+    /// little-endian u32 halves), after the producer validated `rows`.
+    pub fn adopt_bounds(&mut self, words: &[u32]) -> Result<()> {
+        let &[a, b, c, d] = words else {
+            return Err("device bounds need four metadata words".into());
+        };
+        let low = !(u64::from(a) | u64::from(b) << 32);
+        let high = u64::from(c) | u64::from(d) << 32;
+        self.bounds = if self.rows == 0 {
+            Bounds::Empty
+        } else if low > high {
+            return Err("device bounds missing for a nonempty publication".into());
+        } else {
+            Bounds::Inclusive { min: (low ^ 1 << 63) as i64, max: (high ^ 1 << 63) as i64 }
+        };
+        Ok(())
+    }
     pub fn rows(&self) -> usize {
         self.rows
     }

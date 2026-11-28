@@ -55,6 +55,44 @@ pub mod build {
         }
     }
 
+    /// GPU-DeviceBounds: exact bounds of the first `min(*count, capacity)`
+    /// rows of a stored publication field, read from the device count word.
+    /// `out` holds two u64 words, zero on entry: the complement of the biased
+    /// minimum and the biased maximum (bias flips the sign bit, so unsigned
+    /// order is signed order). One atomic pair per warp.
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(domain = 1, block = (256, 1, 1))]
+    pub fn counted_bounds(input: SourceView, count: *const u32, capacity: u32, out: *mut u64) {
+        let rows = unsafe { *count }.min(capacity) as usize;
+        let lane = thread::index_1d().get();
+        let stride = thread::gridDim_x() as usize * 256;
+        let mut row = lane;
+        let mut low = u64::MAX;
+        let mut high = 0u64;
+        while row < rows {
+            // DECODE V: bound reduction reconstructs every source value before index planning; P6 reuse recorded encoded-domain bounds.
+            let value = unsafe { gpu_device_columns::decode_source(input, row as u64) } as u64 ^ (1 << 63);
+            low = low.min(value);
+            high = high.max(value);
+            row += stride;
+        }
+        let mut distance = 16;
+        while distance > 0 {
+            low = low.min(cuda_device::warp::shuffle_xor_u64(low, distance));
+            high = high.max(cuda_device::warp::shuffle_xor_u64(high, distance));
+            distance /= 2;
+        }
+        if lane % 32 == 0 && low <= high {
+            unsafe {
+                cuda_device::atomic::DeviceAtomicU64::from_ptr(out)
+                    .fetch_max(!low, cuda_device::atomic::AtomicOrdering::Relaxed);
+                cuda_device::atomic::DeviceAtomicU64::from_ptr(out.add(1))
+                    .fetch_max(high, cuda_device::atomic::AtomicOrdering::Relaxed);
+            }
+        }
+    }
+
     /// Decode a key through an optional base-row permutation.
     #[kernel]
     #[launch_bounds(256)]
