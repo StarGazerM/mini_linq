@@ -74,10 +74,13 @@ macro_rules! engine {
             terminals = [::cq_gpu_sequence::translate_arena => batch];
             round = [::cq_gpu_datalog::bind_round(binding = 5, head_cursor $($legacy)*)];
             // VPT_LoadField@3 (#132) leaves the polled expansion pool for
-            // bulk-synchronous frontier passes (R10WideTail).
+            // bulk-synchronous frontier passes (R10WideTail). Only #128 and
+            // #132 offer work in pass 1, so they run three passes; no rule
+            // offers in pass 2 and an empty pass costs ~2.7 us per launch,
+            // so the rest run two (R10Shape-data/trace, `cq_frontier`).
             print = ::cq_gpu_datalog::print_rounds(
                 frontier("VPT_Cast@0", "VPT_Cast@4", "AIPT_Store@2", "AIPT_Store@3",
-                         "VPT_LoadArray@2", "VPT_LoadField@2", "VPT_LoadField@3") $($hooks)*
+                         "VPT_LoadArray@2" => 3, "VPT_LoadField@2", "VPT_LoadField@3" => 3) $($hooks)*
             );
         });
     };

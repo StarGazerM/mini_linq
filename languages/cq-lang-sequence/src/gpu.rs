@@ -166,9 +166,10 @@ pub enum Share {
     /// idle blocks copy the state and claim batches until all are claimed.
     Expansions { slots: usize, min_chunks: usize },
     /// GPU-FrontierResume: after its first batch, a producer may save an
-    /// expansion with at least `min_chunks` remaining. Each later launch
+    /// expansion with at least `min_chunks` remaining while a later pass
+    /// exists. The dispatch runs `passes` (≥ 2) launches; each later launch
     /// partitions the batches saved by the one before among its blocks.
-    Frontier { slots: usize, min_chunks: usize },
+    Frontier { slots: usize, min_chunks: usize, passes: u32 },
 }
 
 /// Pool slots for published expansions under `Spread`.
@@ -185,6 +186,9 @@ pub const SHARE_MIN_CHUNKS: usize = 32;
 // the producing block; 1,024 slots of up to 8.2 KB descriptors are 8.4 MB
 // per pool.
 const FRONTIER_SLOTS: usize = 1024;
+// A frontier producer offers an expansion with at least this many batches
+// left (R10Finish: s11-m8 traces).
+const FRONTIER_MIN_CHUNKS: usize = 2;
 
 /// Formal rule GPU-Launch: grading records partition, fold completion and
 /// synchronization before emission; target realization owns launch preparation.
@@ -738,7 +742,13 @@ fn admits_frontier(program: &Program, analysis: &Analysis, dispatch: &crate::Dis
 
 /// Refine the graded terminal's expansion share at an explicit arena request.
 /// Unlike grouped append, an unsupported frontier is a translation error.
-pub fn request_frontier(program: &Program, analysis: &mut Analysis) -> syn::Result<()> {
+pub fn request_frontier(program: &Program, analysis: &mut Analysis, passes: u32) -> syn::Result<()> {
+    if passes < 2 {
+        return Err(syn::Error::new(
+            proc_macro2::Span::call_site(),
+            "GPU-FrontierResume requires at least two passes",
+        ));
+    }
     let index = analysis.dispatches.iter().position(|dispatch| {
         dispatch.gpu.as_ref().is_some_and(|execution| {
             matches!(execution.share, Share::Expansions { slots: SHARE_SLOTS, .. })
@@ -751,7 +761,7 @@ pub fn request_frontier(program: &Program, analysis: &mut Analysis) -> syn::Resu
         ));
     };
     analysis.dispatches[index].gpu.as_mut().unwrap().share =
-        Share::Frontier { slots: FRONTIER_SLOTS, min_chunks: 2 };
+        Share::Frontier { slots: FRONTIER_SLOTS, min_chunks: FRONTIER_MIN_CHUNKS, passes };
     Ok(())
 }
 
@@ -835,14 +845,15 @@ pub fn check(program: &Program, analysis: &Analysis) -> syn::Result<()> {
                 ));
             }
         }
-        if let Share::Frontier { slots, min_chunks } = execution.share {
+        if let Share::Frontier { slots, min_chunks, passes } = execution.share {
             if !admits_frontier(program, analysis, dispatch)
                 || slots != FRONTIER_SLOTS
                 || min_chunks == 0
                 || u32::try_from(min_chunks).is_err()
+                || passes < 2
             {
                 return Err(error(
-                    "GPU-FrontierResume requires a resident expanding spread arena terminal, a 1024-slot pool and a positive u32 batch threshold",
+                    "GPU-FrontierResume requires a resident expanding spread arena terminal, a 1024-slot pool, a positive u32 batch threshold and at least two passes",
                 ));
             }
         }

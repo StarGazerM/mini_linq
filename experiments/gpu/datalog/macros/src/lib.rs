@@ -10,9 +10,10 @@ pub fn device_storage(input: TokenStream) -> TokenStream {
     .into()
 }
 
-/// `print_rounds(frontier("rule@delta", ...), manual("rule@delta" => path, ...), observe(...))`.
+/// `print_rounds(frontier("rule@delta", "rule@delta" => passes, ...), manual("rule@delta" => path, ...), observe(...))`.
 /// Each section is optional. `frontier` selects the generated GPU frontier plan
-/// and cannot replace a manual version. Observers may accompany either.
+/// (two passes unless `=> passes`, at least two) and cannot replace a manual
+/// version. Observers may accompany either.
 #[proc_macro]
 pub fn print_rounds(input: TokenStream) -> TokenStream {
     cq_stage::pass::<cq_lang_datalog_round::Program, syn::Expr>(input.into(), |source, args| {
@@ -36,7 +37,18 @@ fn hooks(args: proc_macro2::TokenStream) -> syn::Result<cq_gpu_datalog_core::pri
                 let label: syn::LitStr = content.parse()?;
                 let key = label.value();
                 let duplicate = if name == "frontier" {
-                    !hooks.frontier.insert(key)
+                    let passes = if content.peek(syn::Token![=>]) {
+                        content.parse::<syn::Token![=>]>()?;
+                        let passes: syn::LitInt = content.parse()?;
+                        let value: u32 = passes.base10_parse()?;
+                        if value < 2 {
+                            return Err(syn::Error::new_spanned(passes, "a frontier needs at least two passes"));
+                        }
+                        value
+                    } else {
+                        2
+                    };
+                    hooks.frontier.insert(key, passes).is_some()
                 } else {
                     content.parse::<syn::Token![=>]>()?;
                     let path = content.parse()?;
@@ -86,12 +98,13 @@ mod tests {
     use super::hooks;
 
     #[test]
-    fn frontier_labels_are_bare_strings_and_can_be_observed() {
-        let parsed = hooks(r#"observe("A@0" => watch), frontier("A@0", "B@seed",)"#.parse().unwrap()).unwrap();
+    fn frontier_labels_are_bare_strings_with_optional_passes_and_can_be_observed() {
+        let parsed = hooks(r#"observe("A@0" => watch), frontier("A@0", "B@seed" => 3,)"#.parse().unwrap()).unwrap();
         assert_eq!(parsed.frontier.len(), 2);
-        assert!(parsed.frontier.contains("A@0") && parsed.observe.contains_key("A@0"));
-        assert!(parsed.frontier.contains("B@seed"));
+        assert!(parsed.frontier.get("A@0") == Some(&2) && parsed.observe.contains_key("A@0"));
+        assert_eq!(parsed.frontier.get("B@seed"), Some(&3));
         assert!(hooks(r#"frontier("A@0" => watch)"#.parse().unwrap()).is_err());
+        assert!(hooks(r#"frontier("A@0" => 1)"#.parse().unwrap()).is_err());
     }
 
     #[test]

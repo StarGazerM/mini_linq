@@ -243,9 +243,9 @@ pub unsafe fn frontier_slot(used: *mut u32, slots: u32) -> u32 {
 
 /// Close a frontier pass's offer pool for the next launch; called by all 256
 /// converged threads of the pass's last block. Clamps the offered count
-/// (offers reserve by `fetch_add` and overshoot by the failed ones), keeps the
-/// attempted count in the pad word (diagnostics), and writes the `u64` prefix
-/// of the batch counts (`slots + 1` entries after the counts) by one block
+/// (offers reserve by `fetch_add` and overshoot by the failed ones) and
+/// writes the `u64` prefix of the batch counts (`slots + 1` entries after
+/// the counts) by one block
 /// scan over per-thread runs of `slots / 256` counts. The `u32` scan does not
 /// wrap: a pass's batches are bounded by its producers' child rows. `scratch`
 /// is the eight-word block-scan scratch.
@@ -253,8 +253,7 @@ pub unsafe fn frontier_slot(used: *mut u32, slots: u32) -> u32 {
 #[inline(always)]
 pub unsafe fn frontier_close(pool: *mut u32, slots: usize, scratch: *mut u32) {
     let tid = thread::threadIdx_x() as usize;
-    let attempted = unsafe { *pool };
-    let n = (attempted as usize).min(slots);
+    let n = (unsafe { *pool } as usize).min(slots);
     let per = slots.div_ceil(256);
     let first = (tid * per).min(n);
     let last = (first + per).min(n);
@@ -279,7 +278,6 @@ pub unsafe fn frontier_close(pool: *mut u32, slots: usize, scratch: *mut u32) {
         unsafe {
             *prefix = 0;
             *pool = n as u32;
-            *pool.add(1) = attempted;
         }
     }
 }
@@ -326,29 +324,3 @@ fn release_query_cache() {
     BODIES.with(|cache| cache.borrow_mut().take());
 }
 
-thread_local! {
-    static KNOBS: RefCell<std::collections::HashMap<(&'static str, &'static str), Option<u32>>> =
-        RefCell::new(std::collections::HashMap::new());
-}
-
-/// Launch-shape setting of one dispatch module from the environment variable
-/// `name`: a comma list of `module_substring:value` entries and at most one
-/// bare `value` for every other module. Absent or unmatched: `default`.
-/// Parsed once per (name, module) per thread.
-pub fn knob(name: &'static str, module: &'static str, default: u32) -> u32 {
-    KNOBS.with(|knobs| {
-        *knobs.borrow_mut().entry((name, module)).or_insert_with(|| {
-            let value = std::env::var(name).ok()?;
-            let mut fallback = None;
-            for entry in value.split(',').map(str::trim).filter(|e| !e.is_empty()) {
-                match entry.split_once(':') {
-                    Some((key, v)) if module.contains(key) => return v.parse().ok(),
-                    Some(_) => {}
-                    None => fallback = entry.parse().ok(),
-                }
-            }
-            fallback
-        })
-    })
-    .unwrap_or(default)
-}

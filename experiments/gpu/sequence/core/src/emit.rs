@@ -1536,6 +1536,8 @@ struct ShareSites {
     slots: usize,
     min_chunks: usize,
     frontier: bool,
+    /// Frontier launches per dispatch (GPU-FrontierResume); 1 otherwise.
+    passes: u32,
     /// Expansion sites so far, numbered in pre-order: within one chain every
     /// site with a smaller number encloses every site with a larger one.
     sites: usize,
@@ -2053,7 +2055,7 @@ impl Kernel<'_, '_> {
                         // site starts with the "pool full" slot (`u32::MAX - 1`),
                         // so the test carries no extra live state.
                         let (should_offer, acquire, publish, after_publish) = if share.frontier {
-                            (quote!(__share_next == 1 && __share_last - __share_next >= __cq_frontier_min_chunks
+                            (quote!(__share_next == 1 && __share_last - __share_next >= #min_chunks
                                     && __cq_frontier_pass + 1 < __cq_frontier_passes),
                              quote!(::cq_gpu_sequence_runtime::share::frontier_slot(__cq_offer_pool, #slots)),
                              quote! {
@@ -3811,8 +3813,8 @@ fn translate_with_metadata(
                     arguments.push(abi_argument(id.clone(), quote!(#id.ptr() as *const u32)));
                 }
                 root_select = Some((test, domain.clone(), enabled.clone(), count.clone()));
-                // A frontier's pass 0 may stripe selected slots over its root
-                // tiles in warp-sized chunks (`__cq_root_stripe`). When striped
+                // A frontier's pass 0 stripes selected slots over its root
+                // tiles in warp-sized chunks when it can. When striped
                 // (bit 31 of the block's `__tile_slot`, set at the root loop),
                 // every block owns exactly one padded tile `t`, its partition
                 // is the tile's own rows `0..rows`, and row `i` reads selected
@@ -3884,17 +3886,21 @@ fn translate_with_metadata(
             // always need their descriptors, regardless of either condition.
             let direct = !frontier && execution.chains[chain_index].strips.len() == 2
                 && root_select.is_none();
-            if let Share::Expansions { slots, min_chunks } | Share::Frontier { slots, min_chunks } = execution.share
+            if let Share::Expansions { slots, min_chunks } | Share::Frontier { slots, min_chunks, .. } = execution.share
                 && !direct
             {
                 let busy = 4 + chains.len();
                 parameters.push(abi_parameter(format_ident!("__cq_share"), syn::parse_quote!(*mut u32)));
                 arguments.push(abi_argument(format_ident!("__cq_share"), quote!(__cq_share)));
                 if frontier {
-                    for name in ["__cq_frontier_pass", "__cq_frontier_passes", "__cq_frontier_min_chunks"] {
+                    // The pass index and the (compile-time) pass count are
+                    // launch parameters: a literal count lets ptxas spill
+                    // more in the #128 nest (R10Finish build-f1: 88/108 B).
+                    let passes = match execution.share { Share::Frontier { passes, .. } => passes, _ => 1 };
+                    for (name, value) in [("__cq_frontier_pass", quote!(__cq_frontier_pass)), ("__cq_frontier_passes", quote!(#passes))] {
                         let id = format_ident!("{name}");
                         parameters.push(abi_parameter(id.clone(), syn::parse_quote!(u32)));
-                        arguments.push(abi_argument(id.clone(), quote!(#id)));
+                        arguments.push(abi_argument(id, value));
                     }
                     // Pool headers and bodies of this pass, chosen by the host
                     // per launch: parameters, so no pointer stays live in the nest.
@@ -3902,10 +3908,6 @@ fn translate_with_metadata(
                         let id = format_ident!("{name}");
                         parameters.push(abi_parameter(id.clone(), syn::parse_quote!(*mut u32)));
                         arguments.push(abi_argument(id.clone(), quote!(#id)));
-                    }
-                    if root_select.is_some() {
-                        parameters.push(abi_parameter(format_ident!("__cq_root_stripe"), syn::parse_quote!(u32)));
-                        arguments.push(abi_argument(format_ident!("__cq_root_stripe"), quote!(__cq_root_stripe)));
                     }
                 }
                 generator.share = Some(ShareSites {
@@ -3915,6 +3917,7 @@ fn translate_with_metadata(
                     slots,
                     min_chunks,
                     frontier,
+                    passes: match execution.share { Share::Frontier { passes, .. } => passes, _ => 1 },
                     sites: 0,
                     stride: 0,
                 });
@@ -3954,9 +3957,12 @@ fn translate_with_metadata(
                 // b, b + blocks, ...): no shared ticket. Later passes split the
                 // resumed pool's prefix-summed batches statically per block.
                 // Striping needs one unclamped tile per block (tile * blocks
-                // covers the selected count) of at least one warp chunk.
+                // covers the selected count) of at least one warp chunk. A
+                // selected-root frontier always stripes when it can: it moves
+                // the heaviest launch's busiest SM (Scala #126 R186 pass 0
+                // 1,595 -> 1,163 us) and leaves module totals within 0.4 ms.
                 let striped = if root_select.is_some() {
-                    quote!(__cq_root_stripe != 0 && #tile >= 32 && (#tile as u64) * (__blocks as u64) >= #domain as u64)
+                    quote!(#tile >= 32 && (#tile as u64) * (__blocks as u64) >= #domain as u64)
                 } else {
                     quote!(false)
                 };
@@ -4718,6 +4724,19 @@ fn translate_with_metadata(
             )
         };
         let partial_count = if whole_reduction { chains.len() } else { 0 };
+        // Polled ExpansionShare dispatches (idle blocks poll the pool) launch
+        // two blocks per three resident (2/SM at `launch_bounds(256, 3)`):
+        // fewer pollers, -4.3/-4.3/-6.8/-5.8 ms kernel time S/J/So/K
+        // (R10Shape-data/trace *-p4s-g284). Frontier passes keep full
+        // residency: capping them lost 15-55 ms per module.
+        let polled = dispatch_share.as_ref().is_some_and(|share| !share.frontier);
+        let polled_cap = |resident: TokenStream| polled.then(|| quote! {
+            let __cq_resident_grid = #resident;
+            let __cq_grid = __cq_grid.min((__cq_resident_grid - __cq_resident_grid / 3).max(1));
+        });
+        let invocation_cap = polled_cap(quote!(::cq_gpu_runtime::launch_grid_for_kernel(
+            __cq_probe.function(), usize::MAX, 256, #shared_u32)?));
+        let program_cap = polled_cap(quote!(__cq_prepared.resident_blocks()));
         let launch_setup = match launch {
             Launch::InvocationOccupancy => {
                 let probe = dispatch_abi.prepare(quote!(::cuda_core::LaunchConfig1D::new(1,256,#shared_u32)));
@@ -4726,7 +4745,7 @@ fn translate_with_metadata(
                     let __cq_probe = #probe?;
                     let __cq_grid=::cq_gpu_runtime::launch_grid_for_kernel(
                         __cq_probe.function(), #parts, 256, #shared_u32)?;
-                    let __cq_grid=::cq_gpu_sequence_runtime::share::knob("CQ_GRID_CAP", stringify!(#module_name), __cq_grid).clamp(1, __cq_grid);
+                    #invocation_cap
                     #spread
                     let __cq_prepared = #prepare?;
                 }
@@ -4739,8 +4758,7 @@ fn translate_with_metadata(
                 quote! {
                     let __cq_prepared = #cached?;
                     let __cq_grid=(#parts).max(1).min(__cq_prepared.resident_blocks() as usize) as u32;
-                    // Per-rule launch grid (measured choice), never above residency.
-                    let __cq_grid=::cq_gpu_sequence_runtime::share::knob("CQ_GRID_CAP", stringify!(#module_name), __cq_grid).clamp(1, __cq_grid);
+                    #program_cap
                     #spread
                 }
             }
@@ -4876,35 +4894,11 @@ fn translate_with_metadata(
         let dispatch_calls = if frontier {
             let pools = dispatch_share.as_ref().expect("a frontier dispatch has a pool");
             let (pool_headers, pool_words, pool_bodies) = (pools.headers, pools.pool_words(), pools.slots * pools.stride);
-            let min_chunks = pools.min_chunks as u32;
+            let passes = pools.passes;
             // GPU-FrontierResume: pass 0 runs roots; every later pass resumes
             // the descriptors the previous pass offered (static split).
-            let stripe = root_select.is_some().then(|| quote! {
-                let __cq_root_stripe: u32 = ::cq_gpu_sequence_runtime::share::knob("CQ_ROOT_STRIPE", stringify!(#module_name), 0);
-            });
-            // Diagnostics only (`CQ_FRONTIER_TRACE`, synchronizing): the
-            // descriptors each non-final pass offered (and attempted, beyond
-            // the pool) and their batch total.
-            let trace = dispatch_share.as_ref().filter(|_| resident).map(|share| {
-                let (headers, pool_words, slots, stride) = (share.headers, share.pool_words(), share.slots, share.stride);
-                let words = RESIDENT_HEADER + share.headers + pool_words * 2;
-                quote! {
-                    if __cq_frontier_trace && __cq_frontier_pass + 1 < __cq_frontier_passes {
-                        let __w = __cq_resident.to_host_prefix(#words)?;
-                        let __at = #RESIDENT_HEADER + #headers + (__cq_frontier_pass as usize & 1) * #pool_words;
-                        let __n = __w[__at] as usize;
-                        let __batches: u64 = (0..__n).map(|i| __w[__at + 2 + i] as u64).sum();
-                        ::std::eprintln!("cq_frontier\tmodule={}\tpass={}\tdescriptors={}\tbatches={}\tslots={}\tdescriptor_bytes={}\tgrid={}\tattempted={}",
-                            stringify!(#module_name), __cq_frontier_pass, __n, __batches, #slots, __n * #stride * 4, __cq_grid, __w[__at + 1]);
-                    }
-                }
-            });
             quote! {
-                let __cq_frontier_passes: u32 = ::cq_gpu_sequence_runtime::share::knob("CQ_FRONTIER_PASSES", stringify!(#module_name), 2).max(2);
-                let __cq_frontier_trace = ::cq_gpu_sequence_runtime::share::knob("CQ_FRONTIER_TRACE", stringify!(#module_name), 0) != 0;
-                let __cq_frontier_min_chunks: u32 = ::cq_gpu_sequence_runtime::share::knob("CQ_FRONTIER_MIN_CHUNKS", stringify!(#module_name), #min_chunks).max(1);
-                #stripe
-                for __cq_frontier_pass in 0u32..__cq_frontier_passes {
+                for __cq_frontier_pass in 0u32..#passes {
                     let __cq_meta_words = __cq_resident.ptr().wrapping_add(#RESIDENT_HEADER + #pool_headers);
                     let __cq_odd = (__cq_frontier_pass & 1) as usize;
                     let __cq_offer_pool = __cq_meta_words.wrapping_add(__cq_odd * #pool_words);
@@ -4912,7 +4906,6 @@ fn translate_with_metadata(
                     let __cq_offer_share = __cq_share.wrapping_add(__cq_odd * #pool_bodies);
                     let __cq_resume_share = __cq_share.wrapping_add((1 - __cq_odd) * #pool_bodies);
                     #dispatch_call?;
-                    #trace
                 }
             }
         } else {
