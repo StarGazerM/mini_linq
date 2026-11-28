@@ -941,6 +941,46 @@ complete CPU output sets. Logs, runners and nsys round ledgers are in
 `/data/design-notes/ddisasm-port/hoist/` (coqidetop address SCC: median 105 → 19
 kernels per round).
 
+#### Full extraction (`ddisasm-full-gpu`)
+
+`features/datalog/ddisasm-full/translate.py` mechanically translates the
+pinned 1,523-line Soufflé `ddisasm.dl` (156 ordinary clauses, 99 inputs,
+37 outputs) into one `datalog!` program; the generated
+`src/generated.rs` is checked in. Logical types are interned `u32`
+symbols, `u64` unsigned/address, `i64` number, and each `stack_var`
+record as two columns; stored columns hold W31B word codes (`cq-word`,
+`u32`/`i32`): low 32 bits inside the window, ranked or interned dictionary
+codes in two bands next to 2³¹. To the engine these are identity columns;
+generated Rust decodes (`words.dec_*`), matches computed keys by
+`words.lookup_*` (absent words match nothing) and stores computed values by
+`words.intern_*` through the captured `gpu_datalog_runtime::word::DeviceWords`
+handle. Byte-reading functors are joins on a host memory
+image `mem(ea,width,unsigned,signed)` (`full/mem/<dataset>/mem.facts`),
+`range` (DL:697) is an equality-only recursive walk (no `for`), and the
+`value_reg` subsumption is dropped (insert-only; Steps minima still match).
+Bodies keep positive atoms as one contiguous prefix so
+`driver(delta_first)` can lead with each version's delta.
+`experiments/gpu/ddisasm-full` instantiates it with the pipeline above:
+
+```sh
+cargo oxide build --arch sm_89 --materialize-cubin -- --release -p ddisasm-full-gpu
+"$CARGO_TARGET_DIR/release/ddisasm-full-gpu" FACTS_DIR MEM_FACTS [--out DIR]
+```
+
+On cvc5, the GPU completes one seed plus 1,058 steps. All 37 decoded
+outputs, including the nonminimal `value_reg` Steps, match the insert-only
+CPU port as complete tuple sets. The independent Soufflé oracle keeps one
+minimum Steps per key; `features/datalog/ddisasm-full/compare.py` applies
+that distinct comparison. Both ports insert 108 positive dictionary words
+beyond the statically ranked inputs.
+
+The Sequence runtime keeps at most 16 idle exact-length scratch buffers per
+element type on the active pool. Previously, changing relation sizes retained
+old scratch until query teardown. With memory diagnostics enabled, cvc5
+now peaks at 2.13 GB live rather than exhausting the device at step 887.
+Evidence: `/data/design-notes/round10/R10Ddisasm.md` (including native vs
+diagnostic execution), `/data/design-notes/ddisasm-port/codec/codec.md`.
+
 ### DOOP points-to benchmark
 
 `doop-gpu` instantiates `doop_shared::doop_engine!` with the GPU pipeline above.

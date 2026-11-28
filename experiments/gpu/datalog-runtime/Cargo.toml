@@ -12,6 +12,7 @@ admission-trace = ["cq-gpu-runtime/nvtx"]
 
 [dependencies]
 cq-load = { path = "../../../io/cq-load" }
+cq-word = { path = "../../../runtime/cq-word" }
 cuda-core.workspace = true
 cuda-device.workspace = true
 cuda-host.workspace = true

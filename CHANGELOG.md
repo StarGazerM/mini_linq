@@ -25,6 +25,39 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
     **1,337.7 → 765.6 ms**; cvc5 611.3 → 596.8; lean4 447.9 → 421.6;
     z3 1,158.4 → 1,054.6 ms.
     Evidence: `/data/design-notes/ddisasm-port/hoist/`.
+- W31B word codec for 64-bit Datalog words. New
+  host crate `cq-word` (window codes = low 32 bits, sign-sided exception
+  bands, ranked static words, lock-free CAS interning where slot = code,
+  `MISSING` for failed lookups, event counters) and
+  `gpu_datalog_runtime::word::{DeviceDictionary, DeviceWords}` (device bands
+  and a `Copy` handle captured by device callables). `ddisasm-full`'s
+  generator now stores `u32`/`i32` codes and chooses per site: code copy,
+  `lookup` for matched keys, `intern` for stores (reusing body matches),
+  decoded compares for ordered predicates on dynamic-capable columns.
+  - cvc5 GPU: **37/37 exact full tuple sets vs the CPU codec** over one seed
+    and 1,058 recursive steps; both engines insert 108 new positive words.
+    Against Soufflé, compare the minimum Steps for each `value_reg` key
+    (the port is insert-only); the other 36 outputs are exact as stored.
+  - Bound the Sequence exact-length scratch cache to 16 idle buffers per
+    element type and active pool. At the end of cvc5 step 887 the old GPU
+    run held 34.35 GB live; the rebased, capped run holds 1.59 GB and
+    completes with a 2.13 GB peak (`GPU_DATALOG_TRACE_MEMORY=1`, sm_89).
+    Evidence: `/data/design-notes/round10/R10Ddisasm.md`.
+- New `datalog-ddisasm-full` crate: `translate.py` mechanically translates
+  the pinned Soufflé ddisasm extraction (156 ordinary clauses, 99 inputs,
+  37 outputs, one 39-relation SCC) into a checked-in `datalog!` program,
+  with a loader (string interning, `stack_var` flattening, host memory
+  image for the byte functors) and a Soufflé-format writer. `range`
+  (DL:697) becomes an equality-only recursive walk; `value_reg`
+  subsumption is dropped by decision. `ddisasm-full-gpu` instantiates the
+  same program with the GPU pipeline.
+  - cvc5, parallel CPU (12 rayon threads, `driver(delta_first)`): **37/37
+    outputs equal Soufflé** (36 exact tuple sets; `value_reg` same 975,967
+    keys and per-key minimum Steps, 976,049 insert-only rows). Evaluation
+    **402.3 s** median of 3 (366.4–402.4 s) under foreign machine load (noisy).
+  - GPU: compiles; cvc5 stops at EDB setup because 18 input columns and
+    both memory-image values exceed the radix 32-bit key limit.
+  - Evidence: `/data/design-notes/ddisasm-port/fullport.md`.
 
 - GPU Datalog packs EDB rows from their checked scalar tuple schema instead
   of range-checking an `i128` array against runtime fields for every row.

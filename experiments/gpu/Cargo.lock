@@ -1079,6 +1079,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cq-word"
+version = "0.1.0"
+
+[[package]]
 name = "cq-workload-authored"
 version = "0.1.0"
 dependencies = [
@@ -1265,6 +1269,36 @@ dependencies = [
  "cq-storage",
  "mini-linq",
  "serde_json",
+]
+
+[[package]]
+name = "datalog-ddisasm-full"
+version = "0.1.0"
+dependencies = [
+ "cq-datalog",
+ "cq-storage",
+ "cq-word",
+ "mini-linq",
+]
+
+[[package]]
+name = "ddisasm-full-gpu"
+version = "0.1.0"
+dependencies = [
+ "cq-datalog",
+ "cq-datalog-canonical",
+ "cq-gpu-datalog",
+ "cq-gpu-runtime",
+ "cq-gpu-sequence",
+ "cq-gpu-sequence-runtime",
+ "cq-sequence-rewrites",
+ "cq-storage",
+ "cuda-core",
+ "cuda-device",
+ "cuda-host",
+ "datalog-ddisasm-full",
+ "gpu-datalog-runtime",
+ "mini-linq",
 ]
 
 [[package]]
@@ -1469,6 +1503,7 @@ dependencies = [
  "cq-gpu-runtime",
  "cq-load",
  "cq-storage",
+ "cq-word",
  "cuda-core",
  "cuda-device",
  "cuda-host",

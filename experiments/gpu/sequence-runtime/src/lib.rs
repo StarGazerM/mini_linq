@@ -1537,10 +1537,13 @@ fn key_bits(domain: usize) -> u32 {
         usize::BITS - (domain - 1).leading_zeros()
     }
 }
+/// Reuse released scratch buffers of matching length. Evicting the oldest
+/// release bounds the number of idle buffers when row counts change each round.
 struct TemporaryCache<T: DeviceCopy> {
     buffers: Vec<DeviceBuffer<T>>,
     pool: Arc<Pool>,
 }
+const TEMPORARY_BUFFERS: usize = 16;
 thread_local! {
     static TEMP_U32: RefCell<Option<TemporaryCache<u32>>> = const { RefCell::new(None) };
     static TEMP_U64: RefCell<Option<TemporaryCache<u64>>> = const { RefCell::new(None) };
@@ -1573,7 +1576,7 @@ fn temporary<T: TemporaryElement>(pool: &Arc<Pool>, len: usize) -> Result<Device
         }
         let buffers = &mut cache.as_mut().unwrap().buffers;
         if let Some(index) = buffers.iter().position(|buffer| buffer.len() == len) {
-            return Ok(buffers.swap_remove(index));
+            return Ok(buffers.remove(index));
         }
         // SAFETY: all private callers retain this pool until returned scratch
         // drops or is returned to this cache. Published SelectedRows retains it.
@@ -1592,10 +1595,36 @@ fn release<T: TemporaryElement>(stream: &CudaStream, buffer: DeviceBuffer<T>) ->
                 && Arc::ptr_eq(cache.pool.context(), stream.context())
             {
                 cache.buffers.push(buffer);
+                if cache.buffers.len() > TEMPORARY_BUFFERS {
+                    // Stream-ordered free of the least recently released buffer.
+                    drop(cache.buffers.remove(0));
+                }
                 return Ok(());
             }
         }
         drop(buffer);
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod temporary_cache_tests {
+    use super::*;
+
+    #[test]
+    fn changing_lengths_do_not_retain_every_round() -> Result<()> {
+        let pool = Pool::new(0, 1 << 20, 8 << 20)?;
+        let scope = QueryScope::new();
+        let end = TEMPORARY_BUFFERS * 3;
+        for len in 1..=end {
+            let buffer = temporary::<u32>(&pool, len)?;
+            release(pool.stream(), buffer)?;
+        }
+        // Check actual live allocator bytes, not reserved chunks or cache metadata.
+        let retained: usize = (end + 1 - TEMPORARY_BUFFERS..=end).sum();
+        assert_eq!(pool.memory_stats().current_bytes, retained * size_of::<u32>());
+        drop(scope);
+        assert_eq!(pool.memory_stats().current_bytes, 0);
+        Ok(())
+    }
 }
