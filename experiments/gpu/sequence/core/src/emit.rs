@@ -4725,18 +4725,19 @@ fn translate_with_metadata(
         };
         let partial_count = if whole_reduction { chains.len() } else { 0 };
         // Polled ExpansionShare dispatches (idle blocks poll the pool) launch
-        // two blocks per three resident (2/SM at `launch_bounds(256, 3)`):
-        // fewer pollers, -4.3/-4.3/-6.8/-5.8 ms kernel time S/J/So/K
-        // (R10Shape-data/trace *-p4s-g284). Frontier passes keep full
-        // residency: capping them lost 15-55 ms per module.
+        // at most two blocks per SM: at 3/SM residency (`launch_bounds(256,
+        // 3)`) that trims pollers, -4.3/-4.3/-6.8/-5.8 ms kernel time S/J/So/K
+        // (R10Shape-data/trace *-p4s-g284). Dispatches resident at <= 2/SM
+        // keep every block: cutting the default config's VPT_LoadArray@3
+        // (#129, 2/SM, 2.5 s of Scala kernels) to 190 blocks cost +794 ms
+        // (R10Finish.md §8). Frontier passes keep full residency: capping
+        // them lost 15-55 ms per module.
         let polled = dispatch_share.as_ref().is_some_and(|share| !share.frontier);
-        let polled_cap = |resident: TokenStream| polled.then(|| quote! {
-            let __cq_resident_grid = #resident;
-            let __cq_grid = __cq_grid.min((__cq_resident_grid - __cq_resident_grid / 3).max(1));
+        let invocation_cap = polled.then(|| quote! {
+            let __cq_grid = __cq_grid.min(::cq_gpu_runtime::polled_grid_for_kernel(
+                __cq_probe.function(), 256, #shared_u32)?);
         });
-        let invocation_cap = polled_cap(quote!(::cq_gpu_runtime::launch_grid_for_kernel(
-            __cq_probe.function(), usize::MAX, 256, #shared_u32)?));
-        let program_cap = polled_cap(quote!(__cq_prepared.resident_blocks()));
+        let program_cap = polled.then(|| quote!(let __cq_grid = __cq_grid.min(__cq_prepared.polled_blocks());));
         let launch_setup = match launch {
             Launch::InvocationOccupancy => {
                 let probe = dispatch_abi.prepare(quote!(::cuda_core::LaunchConfig1D::new(1,256,#shared_u32)));
