@@ -171,8 +171,6 @@ pub struct CandidateArena {
     private_target: Option<(Arc<Buffer<u32>>, usize)>,
     private_attempts: VecDeque<PrivateAttempt>,
     set_collector: Option<crate::radix_run::chunked_set::Collector>,
-    prefer_large_private: bool,
-    trace_capacity: bool,
 }
 impl CandidateArena {
     pub fn new(pool: Arc<Pool>) -> Self {
@@ -188,8 +186,6 @@ impl CandidateArena {
             private_target: None,
             set_collector: None,
             private_attempts: VecDeque::new(),
-            prefer_large_private: std::env::var_os("GPU_DATALOG_PRIVATE_LARGE_SLOT").as_deref() == Some("1".as_ref()),
-            trace_capacity: std::env::var_os("GPU_DATALOG_TRACE_CAPACITY").is_some(),
         }
     }
 
@@ -230,10 +226,6 @@ impl CandidateArena {
             // still abort before the head is published.
             self.hole(hole).previous_counts[hole].chunk_replay = true;
             return Ok(None);
-        }
-        if self.trace_capacity {
-            eprintln!("gpu_private_capacity\thole={hole}\tcapacity={}\trows={rows}\treplay={}",
-                lease.capacity(), usize::from(rows > lease.capacity()));
         }
         self.hole(hole).record_count(rows);
         if rows > lease.capacity() { return Ok(None); }
@@ -460,13 +452,7 @@ impl CandidateArena {
     /// `GPU_DATALOG_TRACE_MEMORY=1` logs requested and actual backing bytes on
     /// allocation/growth, including failed retries, without device readbacks.
     pub fn reserve(&mut self, packing: Packing, capacity: usize) -> Result<CandidateLease> {
-        // Only a parked, historically large writer gets first pick of idle
-        // retained space. Do not grow its request, displace in-use slots, or
-        // let cold and tiny siblings pin the large buffer before it arrives.
-        let largest = self.prefer_large_private && self.private_target.is_some()
-            && capacity > SPECULATIVE_SLOT_BYTES / (packing.word_bits() as usize / 8)
-            && self.previous_counts.get(self.hole).is_some_and(|counts| counts.high > capacity);
-        self.reserve_ordered(packing, capacity, largest)
+        self.reserve_ordered(packing, capacity, false)
     }
 
     fn reserve_ordered(&mut self, packing: Packing, capacity: usize, largest: bool) -> Result<CandidateLease> {
