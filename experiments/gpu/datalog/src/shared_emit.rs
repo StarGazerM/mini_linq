@@ -95,10 +95,8 @@ pub(crate) fn lower(group: &RoundShared, heads: &std::collections::BTreeSet<usiz
     let prefix_offset = epoch.slots;
     epoch.slots += 1;
     let prefix_slot = quote!(#prefix_offset);
-    let prefix = format_ident!("round_shared_prefix_{id}");
-    let prefix_prepare = format_ident!("prepare_{prefix}");
     let width = group.live.len();
-    let stores = group.live.iter().enumerate().map(|(i,&v)| {let v=var(v);quote!(*p.add(#i) = #v;)});
+    let stores: Vec<_> = group.live.iter().enumerate().map(|(i,&v)| {let v=var(v);quote!(*p.add(#i) = #v;)}).collect();
     let mut defs = TokenStream::new();
     let mut prepare = TokenStream::new();
     let mut kernels = TokenStream::new();
@@ -112,13 +110,92 @@ pub(crate) fn lower(group: &RoundShared, heads: &std::collections::BTreeSet<usiz
     let exhausted = quote!(else if slot >= u32::MAX as u64 {
         DeviceAtomicU64::from_ptr(cursor).store(u32::MAX as u64 + 1, Relaxed);
     });
-    let body = loops(&group.prefix,0,quote!(#reserve #store));
-    let checked_body = loops(&group.prefix,0,quote!(#reserve #store #exhausted));
-    let checked_prefix = format_ident!("{prefix}_checked");
-    let checked_prepare = format_ident!("prepare_{checked_prefix}");
-    let (params,bounds,prefix_words) = reads(&group.prefix,0);
-    kernels.extend(quote! { #attr pub fn #prefix #bounds(#(#params,)* out: *mut u32, cap:u64, cursor:*mut u64) { unsafe { #body } } });
-    kernels.extend(quote! { #attr pub fn #checked_prefix #bounds(#(#params,)* out: *mut u32, cap:u64, cursor:*mut u64) { unsafe { #checked_body } } });
+    // DL-RoundShared split: the first range after the root is the measured
+    // unbounded fan-out (one root thread otherwise walks it serially). Read
+    // it as a sorted radix interval: the same leading-key multiset as its hash
+    // directory. A range longer than 8 rows becomes one descriptor whose
+    // children a second launch spreads over the whole grid; one 64-bit atomic
+    // per descriptor yields its index and child offset together, so offsets
+    // are monotone in index. Short ranges, and ranges past the fixed
+    // descriptor capacity, stay inline exactly as in the unsplit kernel.
+    let split = (group.prefix.len() >= 2).then(|| {
+        let mut sp = group.prefix.clone();
+        sp[1].access = Access::Radix;
+        let (a0,a1) = (&sp[0],&sp[1]);
+        let v0: Vec<_> = a0.vars.iter().map(|&v| var(v)).collect();
+        let words = 3 + v0.len();
+        let keys1: Vec<_> = a1.vars[..a1.keys].iter().map(|&v| var(v)).collect();
+        let nk1 = a1.keys as u32;
+        let load1 = a1.vars.iter().enumerate().skip(a1.keys).map(|(c,&v)| {let c=c as u32;let v=var(v);quote!(let #v = decode_key(src1, r, row, #c) as u32;)}).collect::<TokenStream>();
+        let store = quote! {
+            let slot = DeviceAtomicU64::from_ptr(cursor).fetch_add(1,Relaxed);
+            if slot < cap { let p = out.add(slot as usize * #width); #(#stores)* }
+            #exhausted
+        };
+        let tail = loops(&sp[2..],2,store);
+        let put = v0.iter().enumerate().map(|(j,v)| {let j=3+j;quote!(*d.add(#j) = #v;)});
+        let get = v0.iter().enumerate().map(|(j,v)| {let j=3+j;quote!(let #v = *d.add(#j);)});
+        let emit = quote! {{
+            let values = [#(#keys1 as i64),*];
+            let (low,high,fits) = encode_prefix(src1,values.as_ptr(),#nk1);
+            if fits { let mut r = 0; while r < src1.keys.run_count {
+                let (mut row,end) = interval(run(src1.keys,r),low,high);
+                let mut inline = true;
+                let len = end - row;
+                let mask = (1u64 << 40) - 1;
+                if len > 8 && len <= mask {
+                    // One count and one starting child rank, in the same order.
+                    // Do not let an unheld range overflow either packed field.
+                    let count = DeviceAtomicU64::from_ptr(dcount);
+                    let mut old = count.load(Relaxed);
+                    while old >> 40 < dcap && (old & mask) <= mask - len {
+                        match count.compare_exchange(old, old + (1u64 << 40) + len, Relaxed, Relaxed) {
+                            Ok(_) => {
+                                let idx = (old >> 40) as usize;
+                                let d = desc.add(idx * #words);
+                                *d = r; *d.add(1) = row as u32; *d.add(2) = (row >> 32) as u32;
+                                #(#put)*
+                                *dstart.add(idx) = old & mask;
+                                inline = false;
+                                break;
+                            }
+                            Err(observed) => old = observed,
+                        }
+                    }
+                }
+                if inline { while row < end { #load1 #tail row += 1; } }
+                r += 1;
+            }}
+        }};
+        let body_a = loops(&sp[..1],0,emit);
+        let body_b = quote! {
+            let packed = *dcount;
+            let held = packed >> 40;
+            if held != 0 {
+                let n = packed & ((1u64 << 40) - 1);
+                let mut c = shared_tid() as u64;
+                while c < n {
+                    let mut a = 0u64; let mut b = held;
+                    while b - a > 1 { let m = a + (b-a)/2; if *dstart.add(m as usize) <= c { a = m; } else { b = m; } }
+                    let d = desc.add(a as usize * #words);
+                    let r = *d;
+                    let row = ((*d.add(1) as u64) | ((*d.add(2) as u64) << 32)) + (c - *dstart.add(a as usize));
+                    #(#get)*
+                    #load1 #tail
+                    c += shared_stride() as u64;
+                }
+            }
+        };
+        let split_a = format_ident!("round_shared_split_{id}");
+        let split_b = format_ident!("round_shared_expand_{id}");
+        let (params_a,bounds_a,words_a) = reads(&sp,0);
+        let (params_b,bounds_b,words_b) = reads(&sp[1..],1);
+        kernels.extend(quote! {
+            #attr pub fn #split_a #bounds_a(#(#params_a,)* desc:*mut u32, dstart:*mut u64, dcount:*mut u64, dcap:u64, out:*mut u32, cap:u64, cursor:*mut u64) { unsafe { #body_a } }
+            #attr pub fn #split_b #bounds_b(#(#params_b,)* desc:*const u32, dstart:*const u64, dcount:*const u64, out:*mut u32, cap:u64, cursor:*mut u64) { unsafe { #body_b } }
+        });
+        (words, split_a, split_b, words_a, words_b, sp[1].host.clone())
+    });
     // Use unique local names outside each kernel's ABI: several groups may be
     // live simultaneously, and a branch must not observe another group's view.
     let mut bind = |a: &Atom,i: usize| {
@@ -138,13 +215,47 @@ pub(crate) fn lower(group: &RoundShared, heads: &std::collections::BTreeSet<usiz
     let mut next = group.prefix.len();
     let mut branches = BTreeMap::new();
     let root = &group.prefix[0].host;
-    let launch_prefix = |kernel: &Ident, prepare: &Ident| quote! {
-        #instance.#kernel(__cq_gpu_pool.stream(), &#instance.#prepare #prefix_words (::gpu_datalog_runtime::shared_prefix::grid(#root.len()))?,
-            #(#prefix_inputs,)* out,cap,cursor)?;
-        Ok(())
+    // Use the same descriptor pair for grouped and immediate publication;
+    // its saturated cursor also satisfies the grouped overflow contract.
+    let (prefix_call, checked_call) = match &split {
+        None => {
+            let prefix = format_ident!("round_shared_prefix_{id}");
+            let checked_prefix = format_ident!("{prefix}_checked");
+            let (params,bounds,prefix_words) = reads(&group.prefix,0);
+            let body = loops(&group.prefix,0,quote!(#reserve #store));
+            let checked_body = loops(&group.prefix,0,quote!(#reserve #store #exhausted));
+            kernels.extend(quote! { #attr pub fn #prefix #bounds(#(#params,)* out: *mut u32, cap:u64, cursor:*mut u64) { unsafe { #body } } });
+            kernels.extend(quote! { #attr pub fn #checked_prefix #bounds(#(#params,)* out: *mut u32, cap:u64, cursor:*mut u64) { unsafe { #checked_body } } });
+            let launch = |kernel: &Ident| {
+                let prepare = format_ident!("prepare_{kernel}");
+                quote! {
+                    #instance.#kernel(__cq_gpu_pool.stream(), &#instance.#prepare #prefix_words (::gpu_datalog_runtime::shared_prefix::grid(#root.len()))?,
+                        #(#prefix_inputs,)* out,cap,cursor)?;
+                    Ok(())
+                }
+            };
+            (launch(&prefix), launch(&checked_prefix))
+        }
+        Some((words,split_a,split_b,words_a,words_b,host1)) => {
+            let prepare_a = format_ident!("prepare_{split_a}");
+            let prepare_b = format_ident!("prepare_{split_b}");
+            let first = &prefix_inputs[0];
+            let rest = &prefix_inputs[2..];
+            let launch = quote! {{
+                    let __split_view = #host1.view_on(&__cq_gpu_pool)?;
+                    let __dcap = ::gpu_datalog_runtime::shared_prefix::SPLIT_DESCRIPTORS;
+                    let __desc = ::gpu_datalog_runtime::Buffer::<u32>::uninitialized(__cq_gpu_pool.clone(), __dcap * #words)?;
+                    let __dstart = ::gpu_datalog_runtime::Buffer::<u64>::uninitialized(__cq_gpu_pool.clone(), __dcap)?;
+                    let __dcount = ::gpu_datalog_runtime::Buffer::<u64>::zeroed(__cq_gpu_pool.clone(), 1)?;
+                    #instance.#split_a(__cq_gpu_pool.stream(), &#instance.#prepare_a #words_a (::gpu_datalog_runtime::shared_prefix::grid(#root.len()))?,
+                        #first, __split_view, #(#rest,)* __desc.ptr(), __dstart.ptr(), __dcount.ptr(), __dcap as u64, out, cap, cursor)?;
+                    #instance.#split_b(__cq_gpu_pool.stream(), &#instance.#prepare_b #words_b (::gpu_datalog_runtime::shared_prefix::spread_grid())?,
+                        __split_view, #(#rest,)* __desc.ptr(), __dstart.ptr(), __dcount.ptr(), out, cap, cursor)?;
+                    Ok(())
+            }};
+            (launch.clone(), launch)
+        }
     };
-    let prefix_call = launch_prefix(&prefix,&prefix_prepare);
-    let checked_call = launch_prefix(&checked_prefix,&checked_prepare);
     epoch.submit.extend(quote! {
         unsafe { #pending.launch(&__cq_gpu_pool, __cq_gpu_shared_cursors, #prefix_slot,
             #width, #root.len(), &mut #hint, |out,cap,cursor| { #checked_call })?; }
@@ -210,17 +321,24 @@ pub(crate) fn lower(group: &RoundShared, heads: &std::collections::BTreeSet<usiz
         });
         // SAFETY: the emitted suffix's only store is `write` above, using
         // this packing, either at the witness position or a bounded reservation.
-        let project = quote! { unsafe {
+        // The kernel runs on the arena's stream, which orders the lease, its
+        // cursor and every later reuse; with writer lanes that is a split lane,
+        // not the owner stream (`__cq_gpu_pool`).
+        let project = quote! { {
             let #bindings = #bindings.as_ref().expect("legacy shared witnesses");
-            ::gpu_datalog_runtime::shared_prefix::project(__cq_gpu_arena, &#packing, #bindings.len, #direct, |out,cap,cursor| {
-            #instance.#proj(__cq_gpu_pool.stream(), &#instance.#project_prepare #words (::gpu_datalog_runtime::shared_prefix::grid(#bindings.len))?,
-                #(#inputs,)* #bindings.ptr(), #bindings.len, out, cap, cursor)?;
-            Ok(())
-        })? } };
+            let __cq_sink_stream = __cq_gpu_arena.pool().stream().clone();
+            unsafe { ::gpu_datalog_runtime::shared_prefix::project(__cq_gpu_arena, &#packing, #bindings.len, #direct, |out,cap,cursor| {
+                #instance.#proj(&__cq_sink_stream, &#instance.#project_prepare #words (::gpu_datalog_runtime::shared_prefix::grid(#bindings.len))?,
+                    #(#inputs,)* #bindings.ptr(), #bindings.len, out, cap, cursor)?;
+                Ok(())
+            })? }
+        } };
         branches.insert(sink.hole,if heads.contains(&sink.hole) {quote!(Some(#project))} else {project});
     }
     // SAFETY: `stores` writes each live column once at the validated slot;
     // the bounded store and unconditional count run on this pool's stream.
+    // The split pair counts every witness once: a range is either inlined or
+    // held by exactly one descriptor whose children the second launch covers.
     prepare.extend(quote!{
         let #bindings = if __cq_gpu_shared_enabled { None } else {
             Some(unsafe { ::gpu_datalog_runtime::shared_prefix::materialize(&__cq_gpu_pool,#width,&mut #hint,#root.is_empty(),|out,cap,cursor| { #prefix_call })? })

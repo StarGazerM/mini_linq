@@ -56,6 +56,15 @@ pub fn grid(n: usize) -> cuda_core::LaunchConfig1D {
     cuda_core::LaunchConfig1D::new(n.div_ceil(256).clamp(1,65535) as u32, 256, 0)
 }
 
+/// Descriptor capacity of the split prefix launch pair; ranges beyond it stay
+/// inline in the root thread, so the bound affects balance, never results.
+pub const SPLIT_DESCRIPTORS: usize = 1 << 16;
+/// Grid of the children launch: its size is a device count, so cover the
+/// chip (142 SMs x 4 blocks) and stride; an empty launch exits at once.
+pub fn spread_grid() -> cuda_core::LaunchConfig1D {
+    cuda_core::LaunchConfig1D::new(568, 256, 0)
+}
+
 struct Index { snapshot: u64, keys: u32, heads: Buffer<u32>, rows: Buffer<u32> }
 pub struct Directories(shared_directory_kernels::LoadedModule);
 impl Directories {

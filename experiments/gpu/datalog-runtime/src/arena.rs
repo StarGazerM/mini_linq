@@ -47,6 +47,49 @@ fn head_capacity_hint(rows: usize, packing: &Packing) -> usize {
     rows.saturating_add(extra).min(limit)
 }
 
+/// Writer lanes of one recursive stratum: split pools on their own streams.
+/// Every lane use of an epoch starts after `fork` (all owner-stream work so
+/// far, i.e. the previous publications and admissions that consumed and
+/// dropped lane-allocated candidates) and is joined into the owner stream
+/// by `join` before the epoch's cut is read or any candidate is admitted.
+pub struct Lanes {
+    owner: Arc<Pool>,
+    lanes: Vec<Arc<Pool>>,
+    fork: cuda_core::CudaEvent,
+    joins: Vec<cuda_core::CudaEvent>,
+}
+impl Lanes {
+    pub fn new(owner: &Arc<Pool>, count: usize) -> Result<Self> {
+        let lanes = (0..count).map(|i| owner.split_lane(i)).collect::<Result<Vec<_>>>()?;
+        let joins = (0..count).map(|_| owner.context().new_event(None)).collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(Self { owner: owner.clone(), lanes, fork: owner.context().new_event(None)?, joins })
+    }
+    /// The execution pool for lane `index`, or the owner when lanes are off.
+    pub fn pool(&self, index: usize) -> Arc<Pool> {
+        if self.lanes.is_empty() { self.owner.clone() } else { self.lanes[index % self.lanes.len()].clone() }
+    }
+    pub fn fork(&self) -> Result<()> {
+        if self.lanes.is_empty() { return Ok(()); }
+        self.fork.record(self.owner.stream())?;
+        for lane in &self.lanes { lane.stream().wait(&self.fork)?; }
+        Ok(())
+    }
+    pub fn join(&self) -> Result<()> {
+        for (lane, event) in self.lanes.iter().zip(&self.joins) {
+            event.record(lane.stream())?;
+            self.owner.stream().wait(event)?;
+        }
+        Ok(())
+    }
+}
+impl Drop for Lanes {
+    fn drop(&mut self) {
+        // Error exits need not reach a join; owner snapshots must outlive
+        // every lane read. Once per stratum, never on the round hot path.
+        for lane in &self.lanes { self.owner.context().record_err(lane.stream().synchronize()); }
+    }
+}
+
 /// A head's shared [cursor, failure] pair or one Sequence resident header.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum EpochMember { Head, Private }
@@ -101,7 +144,9 @@ impl EpochCut {
 
     fn begin(&self, pool: &Arc<Pool>, index: usize, kind: EpochMember) -> Result<usize> {
         let slot = self.slots.get(index).ok_or("invalid epoch slot")?;
-        if !Arc::ptr_eq(pool, self.words.pool()) || slot.member != kind || slot.active.replace(true) {
+        // A writer may run on a split lane of the cut's pool; the printer
+        // joins every lane into the cut's stream before reading it.
+        if !pool.shares_memory(self.words.pool()) || slot.member != kind || slot.active.replace(true) {
             return Err("invalid or active epoch member".into());
         }
         Ok(slot.start)
@@ -371,6 +416,12 @@ impl CandidateArena {
         Ok(batch)
     }
 
+    /// The printer proved every producer empty, without opening a head attempt.
+    /// Preserve the capacity feedback of `finish_head(0)` for the next round.
+    pub fn skip_empty_head(&mut self, phase: usize) {
+        self.head_hints[phase] = 0;
+    }
+
     /// Diagnostic only: read one cumulative cursor, never candidate rows.
     pub fn trace_head_count(&self) -> Result<usize> {
         let head = self.head.as_ref().ok_or("no active candidate head")?;
@@ -419,6 +470,13 @@ impl CandidateArena {
         let hole = self.hole;
         let counts = &mut self.hole(hole).previous_counts[hole];
         counts.record(rows);
+    }
+    /// An exact zero needs no lease, and no hint entry if this hole is new.
+    /// Keep its high-water mark just as `record_count(0)` would.
+    pub fn skip_empty_hole(&mut self, hole: usize) {
+        if let Some(counts) = self.previous_counts.get_mut(hole) {
+            counts.last = 0;
+        }
     }
     /// GPU-ResidentMeta: at least `words` resident metadata words, zero on
     /// entry. Each dispatch that uses them must leave every word zero again in

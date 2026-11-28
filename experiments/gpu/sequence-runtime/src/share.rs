@@ -259,30 +259,34 @@ pub unsafe fn frontier_owner(prefix: *const u64, mut slots: u32, work: u64) -> u
 }
 
 thread_local! {
-    static BODIES: RefCell<Option<(Arc<Pool>, Buffer<u32>)>> = const { RefCell::new(None) };
+    static BODIES: RefCell<Vec<(Arc<Pool>, Buffer<u32>)>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Slot bodies of at least `words` words for kernels on `pool`'s stream. The
-/// buffer is retained per thread for the most recent pool and grows by
-/// replacement; the old buffer is released on its stream, after every kernel
-/// that used it. Bodies need no initialization: a slot's claim word, in the
-/// launch's zeroed metadata, is published only after its body is written.
+/// Slot bodies of at least `words` words for kernels on `pool`'s stream. One
+/// buffer is retained per thread for each recent execution pool (owner and
+/// split lanes) and grows by replacement; the old buffer is released on its
+/// stream, after every kernel that used it. Bodies need no initialization: a
+/// slot's claim word, in the launch's zeroed metadata, is published only
+/// after its body is written.
 pub fn bodies(pool: &Arc<Pool>, words: usize) -> Result<*mut u32> {
     crate::register_query_cleanup(release_query_cache);
     BODIES.with(|cache| {
         let mut cache = cache.borrow_mut();
-        let reusable = cache
-            .as_ref()
-            .is_some_and(|(owner, buffer)| Arc::ptr_eq(owner, pool) && buffer.len() >= words);
-        if !reusable {
-            drop(cache.take());
-            let buffer = unsafe { Buffer::<u32>::uninitialized(pool.clone(), words.max(1))? };
-            *cache = Some((pool.clone(), buffer));
+        let index = cache.iter().position(|(owner, _)| Arc::ptr_eq(owner, pool));
+        if let Some(index) = index.filter(|&index| cache[index].1.len() >= words) {
+            return Ok(cache[index].1.ptr());
         }
-        Ok(cache.as_ref().expect("retained bodies").1.ptr())
+        if let Some(index) = index {
+            drop(cache.remove(index));
+        } else if cache.len() >= crate::POOL_CACHE_ENTRIES {
+            drop(cache.remove(0));
+        }
+        let buffer = unsafe { Buffer::<u32>::uninitialized(pool.clone(), words.max(1))? };
+        cache.push((pool.clone(), buffer));
+        Ok(cache.last().expect("retained bodies").1.ptr())
     })
 }
 
 fn release_query_cache() {
-    BODIES.with(|cache| cache.borrow_mut().take());
+    BODIES.with(|cache| cache.borrow_mut().clear());
 }

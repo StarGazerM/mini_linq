@@ -582,7 +582,7 @@ impl Rows {
             }
             if first {
                 setup.extend(quote! {
-                    let __cq_pool = #id.pool().clone();
+                    let __cq_pool = __cq_execution_pool.clone().unwrap_or_else(|| #id.pool().clone());
                 });
                 first = false;
             }
@@ -661,7 +661,10 @@ impl Rows {
             ordered
         };
         if first {
-            setup.extend(quote!(let __cq_pool = ::gpu_datalog_runtime::thread_pool()?;));
+            setup.extend(quote!(let __cq_pool = match __cq_execution_pool.clone() {
+                ::core::option::Option::Some(pool) => pool,
+                ::core::option::Option::None => ::gpu_datalog_runtime::thread_pool()?,
+            };));
         }
         let output_width = output_columns.len();
         let auxiliary = crate::reduce::auxiliary_tokens(

@@ -762,6 +762,17 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
     let set_writers: BTreeSet<_> = context.strata.iter().flat_map(|s| s.seeds.iter().chain(&s.steps))
         .map(|r| r.hole).filter(|i| !observes_witnesses && !non_replayable.contains(i)
             && crate::bindings::set_replay_safe(&program.holes[*i].cq)).collect();
+    // Manual replacements may publish other heads, observers must see every
+    // call, and shared sinks consume a group producer: those stay unconditional.
+    let required = required_inputs(program);
+    let mut gates = vec![None; program.holes.len()];
+    for rule in context.strata.iter().flat_map(|s| s.seeds.iter().chain(&s.steps)) {
+        if replaced.contains_key(&rule.hole) || observed.contains_key(&rule.hole) || shared_sinks.contains_key(&rule.hole) {
+            continue;
+        }
+        let hosts = required[rule.variant].values();
+        gates[rule.hole] = Some(quote!(true #(&& !#hosts.is_empty())*));
+    }
     // Each hole is a separate function item: rustc type-checks a closure with
     // its enclosing body, so closures would keep the whole program one query.
     // A hole whose query reads a local of the code around `datalog!` keeps the
@@ -1076,9 +1087,20 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             quote!(::cq_gpu_sequence_runtime::__codegen::#partition::run)
         };
         let (stratum_runner, seed_runner, step_runner) = (runner(0), runner(1), runner(2));
-        let (seed_groups, seed) = phase(program, &full_states, index, round::schedule::SEED, &holes, &shared_epochs, &private)?;
+        // Only EpochCut writers can be forked: their output is consumed after
+        // the joined cut. Other writers of the same head stay on the owner.
+        let mut lanes = BTreeMap::new();
+        if !stratum.steps.is_empty() {
+            for &i in &stratum.members {
+                if stratum.seeds.iter().chain(&stratum.steps).any(|rule| rule.head == i
+                    && (crate::bindings::head_argument(&program.holes[rule.hole]) || private.contains(&rule.hole))) {
+                    lanes.insert(i, lanes.len() % 4);
+                }
+            }
+        }
+        let (seed_groups, seed) = phase(program, &full_states, index, round::schedule::SEED, &holes, &shared_epochs, &private, &gates, &lanes)?;
         let seed = quote!(#seed_runner(#[inline] || -> ::gpu_datalog_runtime::Result<()> { #seed Ok(()) })?;);
-        let (step_groups, step) = phase(program, &full_states, index, round::schedule::STEP, &holes, &shared_epochs, &private)?;
+        let (step_groups, step) = phase(program, &full_states, index, round::schedule::STEP, &holes, &shared_epochs, &private, &gates, &lanes)?;
         let step = quote!(#step_runner(#[inline] || -> ::gpu_datalog_runtime::Result<()> { #step Ok(()) })?;);
         let lengths = stratum
             .termination
@@ -1133,10 +1155,24 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
         // Trim between strata, but leave the final stratum's free pages in
         // the pool for output materialization and eventual pool teardown.
         let trim = (index + 1 < context.strata.len()).then(|| quote!(__cq_gpu_pool.release_unused()?;));
+        let lane_count = lanes.len().min(4);
+        let lane_setup = (lane_count != 0).then(|| quote!(
+            let __cq_gpu_lanes = ::gpu_datalog_runtime::Lanes::new(&__cq_gpu_pool, #lane_count)?;
+        ));
         let arenas = stratum.members.iter().map(|&i| {
             let arena = local("arena", i);
             let (ty, init) = (&device.relations[i].arena, &device.relations[i].arena_init);
-            quote!(let mut #arena: #ty = #init;)
+            match lanes.get(&i) {
+                Some(&k) => {
+                    let owner = local("arena_owner", i);
+                    quote!(
+                        let mut #arena: #ty = { let __cq_gpu_pool = __cq_gpu_lanes.pool(#k); #init };
+                        #[allow(unused_mut, unused_variables)]
+                        let mut #owner: #ty = #init;
+                    )
+                }
+                None => quote!(let mut #arena: #ty = #init;),
+            }
         });
         let released = memory_snapshot(
             context,
@@ -1147,6 +1183,7 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
         );
         strata.push(quote!({
             #stratum_runner(#[inline] || -> ::gpu_datalog_runtime::Result<()> {
+                #lane_setup
                 #(#arenas)*
                 #(#keys)*
                 #seed_groups #step_groups
@@ -1260,13 +1297,32 @@ enum Member {
     Head(usize),
 }
 
+/// Storage records exactly one read per positive occurrence, never a frozen
+/// anti-join or another version's alternative. All permutations of a snapshot
+/// have the same row count. Test the delta first, even for static-root plans.
+fn required_inputs(program: &Program) -> Vec<BTreeMap<(bool, usize), &Ident>> {
+    let context = &program.context;
+    let mut inputs = vec![BTreeMap::new(); program.storage.incremental.variants.len()];
+    for read in &program.storage.reads {
+        let (full, relation, host) = if read.kind == "direct" {
+            (false, read.index, context.relations[read.index].delta_host.as_ref().expect("checked delta"))
+        } else {
+            let full = read.kind == "full";
+            let layout = if full { &context.layouts[read.index] } else { &context.delta_layouts[read.index] };
+            (full, layout.relation, &layout.host)
+        };
+        inputs[read.variant].entry((full, relation)).or_insert(host);
+    }
+    inputs
+}
+
 /// One cut and one replay loop. Head appends replay in the original wave
 /// order; a private shortfall re-enters its ordinary checked terminal.
 fn head_attempts(
-    group: &Ident, members: &BTreeMap<Member, usize>, phase: &str,
+    group: &Ident, members: &BTreeMap<Member, usize>, head_live: &BTreeMap<usize, Vec<Ident>>, phase: &str,
     functions: &[TokenStream], launches: &[TokenStream], replays: &[TokenStream],
-    publish: &[TokenStream],
-    shared: Option<&SharedEpoch>, shared_heads: &[TokenStream],
+    publish: &[TokenStream], lanes_used: bool,
+    shared: Option<&SharedEpoch>, shared_heads: &[TokenStream], shared_owner_arenas: &TokenStream,
 ) -> TokenStream {
     let phase_index = usize::from(phase == round::schedule::STEP);
     let mut begin = TokenStream::new();
@@ -1289,8 +1345,16 @@ fn head_attempts(
                 let candidates = local("candidates", head);
                 let packing = local("packing", head);
                 let previous = local("previous", head);
+                let live = &head_live[&head];
+                // A head whose producers all have an empty positive input opens
+                // no lease or cursor; its slot stays inactive, so the cut never
+                // reads it (an all-inactive cut performs no download).
                 begin.extend(quote! {
-                    #arena.begin_head(&#group, #slot, #packing.clone(), #phase_index)?;
+                    if false #(|| #live)* {
+                        #arena.begin_head(&#group, #slot, #packing.clone(), #phase_index)?;
+                    } else {
+                        #arena.skip_empty_head(#phase_index);
+                    }
                     let mut #previous = 0usize;
                 });
                 quote! {
@@ -1324,6 +1388,7 @@ fn head_attempts(
             let mut __cq_gpu_shared_pending = false;
             if __cq_gpu_shared_enabled {
                 let __cq_gpu_shared_cursors = &#group;
+                #shared_owner_arenas
                 #submit
             }
             let __cq_gpu_words = if __cq_gpu_shared_pending {
@@ -1340,14 +1405,20 @@ fn head_attempts(
     };
     // Insert later holes first: positions exclude earlier deferred outputs.
     let shared_heads = shared_heads.iter().rev();
+    let fork = lanes_used.then(|| quote!(__cq_gpu_lanes.fork()?;));
+    let join = lanes_used.then(|| quote!(__cq_gpu_lanes.join()?;));
     quote!({
+        #fork
         #begin #(#functions)* #(#launches)*
         loop {
+            #join
             #snapshot
             #validate
             if !retry { break; }
+            #fork
             #(#replays)*
         }
+        #join
         #(#shared_heads)*
         #(#publish)*
     })
@@ -1361,6 +1432,8 @@ fn phase(
     holes: &[TokenStream],
     shared: &BTreeMap<(usize,&str,usize),SharedEpoch>,
     private: &BTreeSet<usize>,
+    gates: &[Option<TokenStream>],
+    lanes: &BTreeMap<usize, usize>,
 ) -> syn::Result<(TokenStream, TokenStream)> {
     let context = &program.context;
     let device = device(program);
@@ -1389,19 +1462,41 @@ fn phase(
             let prepare = &e.prepare;
             quote!(let __cq_gpu_shared_enabled = #group.shared_enabled(); #prepare)
         });
+        // Grouped prefix and suffix counters are owned by the cut stream.
+        // Bind only their submitted projections to the owner's arena; ordinary
+        // head writers of the same relation keep their split-lane arena.
+        let shared_owner_arenas = epoch.rules.iter().map(|&r| &rules[r])
+            .filter(|r| lanes.contains_key(&r.head) && round_shared.is_some_and(|e| e.outputs.contains_key(&r.hole)))
+            .map(|r| r.head).collect::<BTreeSet<_>>().into_iter().map(|head| {
+                let arena = local("arena", head);
+                let owner = local("arena_owner", head);
+                quote!(let #arena = &mut #owner;)
+            }).collect::<TokenStream>();
         let mut members = BTreeMap::new();
         let mut functions = Vec::new();
         let mut launches = Vec::new();
         let mut replays = Vec::new();
         let mut shared_heads = Vec::new();
         let mut publish = Vec::new();
+        // Formal rule GPU-EmptyInputSkip: evaluated on this epoch's host views.
+        let mut checks = Vec::new();
+        let mut head_live: BTreeMap<usize, Vec<Ident>> = BTreeMap::new();
         for rule_index in epoch.rules {
             let rule = &rules[rule_index];
             let candidates = local("candidates", rule.head);
             let head = crate::bindings::head_argument(&program.holes[rule.hole]);
-            let arena = local("arena", rule.head);
+            let member = head || private.contains(&rule.hole);
+            let lane = if member { lanes.get(&rule.head).copied() } else { None };
+            let arena = if !member && lanes.contains_key(&rule.head) {
+                local("arena_owner", rule.head)
+            } else {
+                local("arena", rule.head)
+            };
             let invocation = &holes[rule.hole];
             let hole = rule.hole;
+            let live = local("enabled", hole);
+            let gate = gates[hole].clone().unwrap_or_else(|| quote!(true));
+            checks.push(quote!(let #live: bool = #gate;));
             let head_name = context.relations[rule.head].declaration.name.to_string();
             let scan = rule.scan.as_ref().map(|scan| {
                 let binding = &scan.binding;
@@ -1490,29 +1585,41 @@ fn phase(
                     __cq_gpu_batch
                 }
             } else {
-                quote!(#trace_batch __cq_gpu_batch)
+                quote!(#trace_batch Some(__cq_gpu_batch))
             };
+            let skipped = if head { quote!(()) } else { quote!(None) };
             let launch = quote!({
-                if ::gpu_datalog_runtime::profiling() {
-                    ::gpu_datalog_runtime::profile_enter(&__cq_gpu_pool, #index, "holes", #profile_label);
-                }
                 #scan
-                if __cq_gpu_trace_memory {
-                    let memory = __cq_gpu_pool.memory_stats();
-                    ::std::eprintln!("gpu_datalog_hole\tstratum={}\tphase={}\thole={}\thead={}\tcurrent_bytes={}\treserved_bytes={}\tarena_bytes={}",
-                        #index, #phase, #hole, #head_name, memory.current_bytes, memory.reserved_bytes, #arena.allocated_bytes());
+                if #live {
+                    if ::gpu_datalog_runtime::profiling() {
+                        ::gpu_datalog_runtime::profile_enter(&__cq_gpu_pool, #index, "holes", #profile_label);
+                    }
+                    if __cq_gpu_trace_memory {
+                        let memory = __cq_gpu_pool.memory_stats();
+                        ::std::eprintln!("gpu_datalog_hole\tstratum={}\tphase={}\thole={}\thead={}\tcurrent_bytes={}\treserved_bytes={}\tarena_bytes={}",
+                            #index, #phase, #hole, #head_name, memory.current_bytes, memory.reserved_bytes, #arena.allocated_bytes());
+                    }
+                    // Sequence-ineligible fallback still owns its per-hole hint.
+                    let __cq_gpu_arena = #arena.hole(#hole);
+                    #counter_scope
+                    let __cq_gpu_batch = #invocation;
+                    #counter_report
+                    #deliver
+                } else {
+                    // A positive input is empty: no lease, no launch, no readback.
+                    #arena.skip_empty_hole(#hole);
+                    if ::gpu_datalog_runtime::trace_kernels() {
+                        ::std::eprintln!("gpu_datalog_hole_skip\tstratum={}\tphase={}\tround={}\thole={}",
+                            #index, #phase, __cq_gpu_round, #hole);
+                    }
+                    #skipped
                 }
-                // Sequence-ineligible fallback still owns its per-hole hint.
-                let __cq_gpu_arena = #arena.hole(#hole);
-                #counter_scope
-                let __cq_gpu_batch = #invocation;
-                #counter_report
-                #deliver
             });
             let output = round_shared.and_then(|e| e.outputs.get(&hole));
             if head {
                 let next = members.len();
                 let slot = *members.entry(Member::Head(rule.head)).or_insert(next);
+                head_live.entry(rule.head).or_default().push(live.clone());
                 // Share one body (and one expansion of its kernels) across
                 // the original and retry call sites.
                 let function = local("launch", hole);
@@ -1531,16 +1638,17 @@ fn phase(
                     // Re-record its insertion point on each retry, since a
                     // failed attempt clears this head's immediate batches.
                     let position = local("shared_position", hole);
+                    let owner = if lane.is_some() { local("arena_owner", rule.head) } else { arena.clone() };
                     let launch = quote!(if __cq_gpu_shared_enabled { #position = #candidates.len(); } else { #call });
-                    launches.push(quote!(let mut #position = 0usize; #launch));
+                    launches.push((lane, quote!(let mut #position = 0usize; #launch)));
                     replays.push(quote!(if #group.active(#slot) { #launch }));
                     shared_heads.push(quote!(if __cq_gpu_shared_enabled {
-                        let batch = unsafe { #output.finish(#arena.hole(#hole))? };
+                        let batch = unsafe { #output.finish(#owner.hole(#hole))? };
                         #candidates.insert(#position, batch);
                     }));
                 } else {
                     replays.push(quote!(if #group.active(#slot) { #call }));
-                    launches.push(call);
+                    launches.push((lane, call));
                 }
             } else if private.contains(&hole) {
                 let slot = members.len();
@@ -1553,24 +1661,29 @@ fn phase(
                         Ok(#launch)
                     };
                 });
-                launches.push(quote! {
+                launches.push((lane, quote! {
                     #arena.begin_private(&#group, #slot)?;
                     let mut #batch = #function(&mut #arena)?;
                     #arena.end_private(&#group, #slot);
-                });
-                publish.push(quote!(#candidates.push(#batch.expect("epoch validated private writer"));));
+                }));
+                publish.push(quote!(if #live { #candidates.push(#batch.expect("epoch validated private writer")); }));
             } else if let Some(output) = output {
                 let batch = local("result", hole);
-                launches.push(quote!(let #batch = if __cq_gpu_shared_enabled { None } else { Some(#launch) };));
-                publish.push(quote!(#candidates.push(if let Some(batch) = #batch { batch } else {
-                    unsafe { #output.finish(#arena.hole(#hole))? }
-                });));
+                launches.push((lane, quote!(let #batch = if __cq_gpu_shared_enabled { None } else { #launch };)));
+                publish.push(quote!(if __cq_gpu_shared_enabled {
+                    #candidates.push(unsafe { #output.finish(#arena.hole(#hole))? });
+                } else if let Some(batch) = #batch { #candidates.push(batch); }));
             } else {
                 let batch = local("result", hole);
-                launches.push(quote!(let #batch = #launch;));
-                publish.push(quote!(#candidates.push(#batch);));
+                launches.push((lane, quote!(let #batch = #launch;)));
+                publish.push(quote!(if let Some(batch) = #batch { #candidates.push(batch); }));
             }
         }
+        // Keep order within each lane and submit the owner's blocking writers last.
+        let lanes_used = launches.iter().any(|(lane, _)| lane.is_some());
+        if lanes_used { launches.sort_by_key(|(lane, _)| lane.unwrap_or(usize::MAX)); }
+        let launches: Vec<_> = launches.into_iter().map(|(_, launch)| launch).collect();
+        steps.extend(checks);
         if members.is_empty() && round_shared.is_none() {
             steps.push(quote!({ #shared_prepare #(#launches)* #(#publish)* }));
         } else {
@@ -1585,7 +1698,8 @@ fn phase(
             } else {
                 groups.extend(quote!(let #group = ::gpu_datalog_runtime::EpochCut::new(__cq_gpu_pool.clone(), &[#(#slots),*])?;));
             }
-            let attempts = head_attempts(&group, &members, phase, &functions, &launches, &replays, &publish, round_shared, &shared_heads);
+            let attempts = head_attempts(&group, &members, &head_live, phase, &functions, &launches,
+                &replays, &publish, lanes_used, round_shared, &shared_heads, &shared_owner_arenas);
             steps.push(quote!({ #shared_prepare #attempts }));
         }
         // Publications in one cut admit disjoint canonical relations from
