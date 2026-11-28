@@ -214,6 +214,11 @@ fn exclusive_scan_on(
     Ok((offsets, total))
 }
 
+/// Loads the interval kernels into `pool`'s context (see [`crate::sweep::preload`]).
+pub(crate) fn preload(pool: &Pool) -> Result<()> {
+    module(pool).map(drop)
+}
+
 thread_local! {
     static MODULE: std::cell::RefCell<Option<(Arc<cuda_core::CudaContext>, std::rc::Rc<interval_kernels::LoadedModule>)>> =
         const { std::cell::RefCell::new(None) };

@@ -101,6 +101,16 @@ pub fn closure<K: 'static, W: Word + 'static>(
     {
         return decline("packing or guard shape", started);
     }
+    if edges.rows.len() == 0 {
+        // No propagation edge: the closure is the seeds and nothing is fresh.
+        if trace() {
+            eprintln!("gpu_datalog_sweep\tnodes=0\tedges=0\tkeys=0\tseeds={}\tpasses=0\tfresh=0\tsorted=true\tms={:.3}",
+                relation.len(), started.elapsed().as_secs_f64() * 1e3);
+        }
+        // SAFETY: an empty batch reads no row of its one-word buffer.
+        let output = unsafe { Buffer::<W>::uninitialized(state.pool().clone(), 1)? };
+        return Ok(Some(unsafe { SortedBatch::from_sorted(output, 0)? }));
+    }
     // Emission walks keys in key-word order, then points in code order: that is
     // the packed order exactly when the point is the least significant field.
     let sorted = fields[point].shift == 0;
@@ -341,6 +351,23 @@ pub fn closure<K: 'static, W: Word + 'static>(
     Ok(Some(batch))
 }
 
+/// Loads the sweep kernels and the scan kernels they use into `pool`'s
+/// context. [`crate::thread_pool`] calls it once when it creates the pool, so
+/// the one-time module load is a pool-creation cost like context creation,
+/// not a cost of the first swept stratum (it dominated small bodies:
+/// mime_guess fixpoint 0.023 → 0.050 s with the load on first use).
+pub fn preload(pool: &Pool) -> Result<()> {
+    if std::env::var_os("GPU_DATALOG_SWEEP").as_deref() == Some(std::ffi::OsStr::new("0")) {
+        return Ok(());
+    }
+    let started = std::time::Instant::now();
+    module(pool)?;
+    crate::interval::preload(pool)?;
+    if trace() {
+        eprintln!("gpu_datalog_sweep_preload\tms={:.3}", started.elapsed().as_secs_f64() * 1e3);
+    }
+    Ok(())
+}
 
 thread_local! {
     static MODULE: std::cell::RefCell<Option<(Arc<cuda_core::CudaContext>, std::rc::Rc<sweep_kernels::LoadedModule>)>> =
