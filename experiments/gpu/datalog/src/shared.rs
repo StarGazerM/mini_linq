@@ -19,6 +19,10 @@ struct Atom {
     vars: Vec<usize>,
     keys: usize,
     access: Access,
+    /// GPU-FactorRoot distinct mode (DL-FanBack root): the scan reads a proper
+    /// prefix of its sorted columns, the rest are `_`, so it visits only the
+    /// first row of each prefix group (the distinct projection; set heads).
+    leaders: bool,
 }
 #[derive(Clone)]
 struct Body {
@@ -78,7 +82,14 @@ fn body(program: &Program, component: usize, rule: &RuleHole, symbols: &Symbols)
         if decl.columns.len() != atom.args.len() || !decl.columns.iter().all(column_ok) { return None; }
         if is_delta { delta = Some((program.storage.incremental.variants[rule.variant].delta?, host.clone())); }
         let before = names.len();
-        let vars = atom.args.iter().zip(&decl.columns).map(|(a,col)| {
+        // A scan's trailing wildcards are unread sorted columns (DL-FanBack).
+        let read = if i == 0 {
+            atom.args.len() - atom.args.iter().rev().take_while(|a| matches!(cq_syntax::rust::unparen(a), syn::Expr::Infer(_))).count()
+        } else {
+            atom.args.len()
+        };
+        let leaders = read < atom.args.len();
+        let vars = atom.args.iter().take(read).zip(&decl.columns).map(|(a,col)| {
             let var = cq_syntax::symbol_name(cq_syntax::rust::variable(a)?);
             let next = names.len();
             let id = *names.entry(var).or_insert(next);
@@ -95,7 +106,7 @@ fn body(program: &Program, component: usize, rule: &RuleHole, symbols: &Symbols)
         // never build a full-IDB hash table to disguise that cost.
         serial_growing_range |= i != 0 && !is_delta && changing.contains(&relation) && keys < vars.len();
         let access = if i == 0 { Access::Scan } else if keys > 3 || is_delta || (changing.contains(&relation) && keys < vars.len()) { Access::Radix } else { Access::Hash };
-        atoms.push(Atom {host:host.clone(),word:word.clone(),vars,keys,access});
+        atoms.push(Atom {host:host.clone(),word:word.clone(),vars,keys,access,leaders});
     }
     let head = cq.query.head.args.iter().zip(output).map(|(e,col)| {
         let id = *names.get(&cq_syntax::symbol_name(cq_syntax::rust::variable(e)?))?;
@@ -205,7 +216,7 @@ mod tests {
     use super::*;
     fn atom(host: &str, keys: usize, vars: &[usize]) -> Atom {
         Atom { host:syn::parse_str(host).unwrap(), word:syn::parse_quote!(u64), vars:vars.to_vec(), keys,
-            access:if keys == 0 { Access::Scan } else { Access::Hash } }
+            access:if keys == 0 { Access::Scan } else { Access::Hash }, leaders: false }
     }
     #[test]
     fn physical_roles_not_variable_spellings_identify_a_prefix() {
