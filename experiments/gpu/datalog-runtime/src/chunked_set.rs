@@ -81,7 +81,7 @@ fn collect_with_limit<W: Word>(arena: &mut CandidateArena, packing: &Packing, ro
         offset += bytes;
     }
     if offset / size_of::<W>() != rows { return Err("chunked set did not materialize its entire union".into()); }
-    if crate::trace_kernels() || crate::trace_memory() {
+    if crate::trace_kernels() {
         eprintln!("gpu_sequence_chunks\troots={roots}\tchunks={chunks}\twitnesses={witnesses}\tunique={rows}");
     }
     Ok((output, rows))
