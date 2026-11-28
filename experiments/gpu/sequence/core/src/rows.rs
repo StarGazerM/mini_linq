@@ -1483,44 +1483,9 @@ impl Rows {
     pub fn is_capture_output(&self, column: &str) -> bool {
         self.capture_types.contains_key(column)
     }
-    /// GPU-DeviceBounds: the measured key columns of a flat provider
-    /// publication, once each in first-use order, with their row slot and the
-    /// row width. Empty for packed publications or without a provider build.
-    pub fn device_measured(
-        &self,
-        analysis: &Analysis,
-        result: &str,
-        publication: &str,
-        packed: Option<&[String]>,
-        build: Option<&ProviderBuild>,
-    ) -> Vec<(String, usize, usize)> {
-        let (Some(build), None) = (build, packed) else {
-            return Vec::new();
-        };
-        let Some(cq_lang_sequence::gpu::publication::PublicationStorage::FlatRows(layout)) =
-            analysis.gpu_publications.get(publication).map(|record| &record.storage) else {
-            return Vec::new();
-        };
-        let mut measured: Vec<(String, usize, usize)> = Vec::new();
-        for &layout_index in &build.layouts {
-            for key in &self.provider_layouts[result][layout_index].keys {
-                let slot = layout.columns.iter().position(|field| field == key);
-                if let (true, Some(slot)) = (build.columns.get(key).is_some_and(|b| b.measure), slot) {
-                    if !measured.iter().any(|(name, ..)| name == key) {
-                        measured.push((key.clone(), slot, layout.width));
-                    }
-                }
-            }
-        }
-        measured
-    }
     /// Realize the recorded provider only after its device store has published
     /// its live count. Descriptors borrow the stored layout without transposing
     /// or copying it before the ordinary radix/lower-bound range build.
-    /// `device_bounds` names the download holding `device_measured` bounds
-    /// (four words per column, in that order); otherwise measured keys reduce
-    /// with their own readback.
-    #[allow(clippy::too_many_arguments)]
     pub fn publish_provider(
         &mut self,
         structure_analysis: &cq_lang_structures::Analysis,
@@ -1530,13 +1495,7 @@ impl Rows {
         index: usize,
         packed: Option<&[String]>,
         build: Option<&ProviderBuild>,
-        device_bounds: Option<&Ident>,
     ) -> syn::Result<TokenStream> {
-        let measured = if device_bounds.is_some() {
-            self.device_measured(analysis, result, publication, packed, build)
-        } else {
-            Vec::new()
-        };
         let Some(build) = build else {
             return Ok(TokenStream::new());
         };
@@ -1608,11 +1567,7 @@ impl Rows {
             let mut key_descriptors = Vec::new();
             for key in &keys {
                 let source = column(key)?;
-                let device = measured.iter().position(|(name, ..)| name == key).zip(device_bounds);
-                let measure = build.columns[key].measure.then(|| if let Some((k, words)) = device {
-                    let (first, last) = (4 * k, 4 * k + 4);
-                    quote!(column.adopt_bounds(&#words[#first..#last])?;)
-                } else {
+                let measure = build.columns[key].measure.then(|| {
                     quote! {
                         column.measure_bounds(__cq_auxiliary.bounds)?;
                         if column.rows() != 0 { ::gpu_datalog_runtime::record_readback(); }
