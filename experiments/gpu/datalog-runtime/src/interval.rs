@@ -91,17 +91,20 @@ pub unsafe fn coalesce<W: Word>(pool: &Arc<Pool>, shape: IntervalShape, rows: &B
     let tile_head = Buffer::<u32>::zeroed(pool.clone(), tiles)?;
     let tile_max = Buffer::<u32>::zeroed(pool.clone(), tiles)?;
     let carry = Buffer::<u32>::zeroed(pool.clone(), tiles)?;
-    let tile_starts = Buffer::<u32>::zeroed(pool.clone(), tiles)?;
+    // Per-tile start counts, scanned in place into exclusive tile offsets.
+    let offsets = Buffer::<u64>::zeroed(pool.clone(), tiles)?;
+    let total = Buffer::<u64>::zeroed(pool.clone(), 1)?;
     // SAFETY: coalesce_flags writes every row's running maximum.
     let runmax = unsafe { Buffer::<u32>::uninitialized(pool.clone(), n)? };
     let shared = || LaunchConfig1D::new(grid(tiles), 256, 4096);
     module.coalesce_tiles::<W>(stream, &module.prepare_coalesce_tiles::<W>(shared())?,
         rows.ptr(), n as u64, shape, tile_head.ptr(), tile_max.ptr())?;
-    module.coalesce_carry(stream, &module.prepare_coalesce_carry(LaunchConfig1D::new(1, 32, 0))?,
+    module.coalesce_carry(stream, &module.prepare_coalesce_carry(LaunchConfig1D::new(1, 256, 4096))?,
         tile_head.ptr(), tile_max.ptr(), tiles as u64, carry.ptr())?;
     module.coalesce_flags::<W>(stream, &module.prepare_coalesce_flags::<W>(shared())?,
-        rows.ptr(), n as u64, shape, carry.ptr(), runmax.ptr(), tile_starts.ptr())?;
-    let (offsets, total) = exclusive_scan_on(pool, &module, &tile_starts, tiles)?;
+        rows.ptr(), n as u64, shape, carry.ptr(), runmax.ptr(), offsets.ptr())?;
+    module.scan_top(stream, &module.prepare_scan_top(LaunchConfig1D::new(1, 256, 256 * 8))?,
+        offsets.ptr(), tiles as u64, total.ptr())?;
     let groups = read_u64(pool, &total)? as usize;
     // SAFETY: coalesce_write and coalesce_finish initialize all `groups` rows.
     let output = unsafe { Buffer::<W>::uninitialized(pool.clone(), groups)? };
@@ -330,23 +333,38 @@ mod interval_kernels {
         }
     }
 
-    /// Sequential carry into each tile: the running max at the row before it.
+    /// Carry into each tile: the running max at the row before it, by one
+    /// block's segmented scan over the tile aggregates, 256 tiles at a time.
     #[kernel]
-    #[launch_bounds(32)]
-    #[launch_contract(domain = 1, block = (32, 1, 1))]
+    #[launch_bounds(256)]
+    #[launch_contract(domain = 1, block = (256, 1, 1), dynamic_shared_range = (4096, 4096))]
     pub fn coalesce_carry(tile_head: *const u32, tile_max: *const u32, tiles: u64, carry: *mut u32) {
-        if thread::threadIdx_x() != 0 {
-            return;
-        }
+        let flags = DynamicSharedArray::<u32>::get();
+        let values = unsafe { flags.add(256) };
+        let tid = thread::threadIdx_x();
         let mut running = 0u32;
-        let mut tile = 0u64;
-        while tile < tiles {
-            unsafe {
-                *carry.add(tile as usize) = running;
-                let value = *tile_max.add(tile as usize);
-                running = if *tile_head.add(tile as usize) != 0 || value > running { value } else { running };
+        let mut base = 0u64;
+        while base < tiles {
+            let tile = base + tid as u64;
+            let (head, value) = if tile < tiles {
+                unsafe { (*tile_head.add(tile as usize), *tile_max.add(tile as usize)) }
+            } else {
+                (0, 0)
+            };
+            segmented_max(head, value, flags, values, tid);
+            if tile < tiles {
+                let before = if tid == 0 {
+                    running
+                } else {
+                    let (previous_head, previous) = unsafe { (*flags.add(tid as usize - 1), *values.add(tid as usize - 1)) };
+                    if previous_head == 0 && running > previous { running } else { previous }
+                };
+                unsafe { *carry.add(tile as usize) = before };
             }
-            tile += 1;
+            let (chunk_head, chunk) = unsafe { (*flags.add(255), *values.add(255)) };
+            running = if chunk_head != 0 || chunk > running { chunk } else { running };
+            thread::sync_threads();
+            base += 256;
         }
     }
 
@@ -356,7 +374,7 @@ mod interval_kernels {
     #[launch_bounds(256)]
     #[launch_contract(domain = 1, block = (256, 1, 1), dynamic_shared_range = (4096, 4096))]
     pub fn coalesce_flags<W: Word>(
-        rows: *const W, n: u64, shape: IntervalShape, carry: *const u32, runmax: *mut u32, tile_starts: *mut u32,
+        rows: *const W, n: u64, shape: IntervalShape, carry: *const u32, runmax: *mut u32, tile_starts: *mut u64,
     ) {
         let flags = DynamicSharedArray::<u32>::get();
         let values = unsafe { flags.add(256) };
@@ -407,7 +425,7 @@ mod interval_kernels {
             }
             thread::sync_threads();
             if tid == 0 {
-                unsafe { *tile_starts.add(tile as usize) = *counter };
+                unsafe { *tile_starts.add(tile as usize) = *counter as u64 };
             }
             thread::sync_threads();
             tile += thread::gridDim_x() as u64;
