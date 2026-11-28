@@ -3817,22 +3817,23 @@ fn translate_with_metadata(
                 // every block owns exactly one padded tile `t`, its partition
                 // is the tile's own rows `0..rows`, and row `i` reads selected
                 // slot `((i / 32) * blocks + t) * 32 + i % 32`; padding past the
-                // selected count is dead. The tile index is read from shared
-                // memory and the row is the partition position itself, so no
-                // tile state stays live across the nest.
+                // selected count is dead (it reads the last slot, clamped). The
+                // tile index is read from shared memory and the row is the
+                // partition position itself, so no tile state stays live across
+                // the nest. Online dispatches keep the base load unchanged.
                 let stripe = frontier.then(|| quote! {
                     let __v = *__tile_slot;
                     let __position = if __v >> 31 != 0 {
                         let __in = __position as u32;
-                        ((((__in >> 5) * __blocks + (__v & 0x7fff_ffff)) as u64) << 5) | (__in & 31) as u64
+                        let __p = ((((__in >> 5) * __blocks + (__v & 0x7fff_ffff)) as u64) << 5) | (__in & 31) as u64;
+                        if __p >= #domain as u64 { __live = false; }
+                        __p.min(#domain as u64 - 1)
                     } else { __position };
                 });
                 quote! {
                     #stripe
-                    if __position < #domain as u64 {
-                        let __position = *__cq_select.add(__position as usize) as u64;
-                        #source
-                    } else { __live = false; }
+                    let __position = *__cq_select.add(__position as usize) as u64;
+                    #source
                 }
             } else {
                 source
