@@ -591,16 +591,27 @@ impl Analysis {
     /// Rust row expressions require identity representations for every read column.
     /// Closed captures are evaluated by the host and do not read encoded rows.
     /// An unannotated computed binding has no authored device result layout.
+    /// A generator requires host iterator expansion regardless of its item type.
     pub fn rust_requires_host(
         &self,
         physical: &cq_lang_structures::physical::Analysis,
         operator: &cq_lang_structures::physical::Operator,
     ) -> bool {
+        self.representation.rust_requires_host(physical, operator)
+    }
+}
+
+impl Representation {
+    fn rust_requires_host(
+        &self,
+        physical: &cq_lang_structures::physical::Analysis,
+        operator: &cq_lang_structures::physical::Operator,
+    ) -> bool {
         matches!(operator, cq_lang_structures::physical::Operator::Bind(bind)
-            if bind.annotation.is_none())
+            if bind.for_token.is_some() || bind.annotated_column().is_none())
             || physical
                 .rust_reads(operator)
-                .is_some_and(|reads| !reads.is_subset(&self.representation.identity))
+                .is_some_and(|reads| !reads.is_subset(&self.identity))
     }
 }
 

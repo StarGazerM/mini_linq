@@ -2,6 +2,15 @@ use cq_syntax::algebra::Bind;
 use quote::ToTokens;
 
 #[test]
+fn typed_generator_declares_its_item_not_its_iterator() {
+    let generator: cq_syntax::For = syn::parse_quote!(for x: u32 in 0..*limit);
+    let [(name, ty)] = &generator.binding().binding_types()[..] else { panic!() };
+    assert_eq!(name, "x");
+    assert_eq!(*ty, syn::parse_quote!(u32));
+    assert_eq!(syn::parse2::<cq_syntax::For>(generator.to_token_stream()).unwrap(), generator);
+}
+
+#[test]
 fn generator_and_bind_round_trip_preserve_kind() {
     let generator: cq_syntax::For = syn::parse_quote!(for (x, y) in pairs(seed));
     assert_eq!(

@@ -239,13 +239,11 @@ pub fn record_representation(
     // layout when the generated boundary or callable uses that result.
     for definition in &physical.program.definitions {
         if let cq_lang_structures::physical::Operator::Bind(bind) = &definition.operator
-            && bind.annotation.is_some()
+            && let Some(binding) = bind.annotated_column()
         {
-            for binding in cq_lang_structures::syntax::rust::bindings(&bind.pattern) {
-                let column = symbol_name(&binding);
-                if !target.representation.encoded.contains(&column) {
-                    target.representation.identity.insert(column);
-                }
+            let column = symbol_name(binding);
+            if !target.representation.encoded.contains(&column) {
+                target.representation.identity.insert(column);
             }
         }
     }

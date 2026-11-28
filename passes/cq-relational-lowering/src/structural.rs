@@ -321,7 +321,7 @@ impl Emitter {
             with_token: Default::default(),
             for_token: Some(binding.for_token),
             pattern: binding.pattern.clone(),
-            annotation: None,
+            annotation: binding.annotation.clone(),
             eq_token: Default::default(),
             capture: None,
             expression_paren: Default::default(),

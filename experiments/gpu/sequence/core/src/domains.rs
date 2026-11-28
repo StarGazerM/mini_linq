@@ -55,6 +55,26 @@ fn device_carrier(codecs: &crate::runs::Codecs, column: &str, logical: &syn::Typ
     }
 }
 
+/// Match an inferred host column to its declared relational use. This chooses
+/// a boundary type, not device placement for the producing Rust expression.
+fn column_type<'a>(
+    codecs: &crate::runs::Codecs,
+    logicals: &BTreeMap<cq_lang_structures::syntax::LogicalTypeId, &'a syn::Type>,
+    column: &str,
+    id: Option<cq_lang_structures::syntax::LogicalTypeId>,
+    ty: &'a syn::Type,
+) -> syn::Result<&'a syn::Type> {
+    let id = id.or_else(|| match ty {
+        syn::Type::Infer(_) => codecs.logical_type_id(column),
+        _ => None,
+    });
+    match id {
+        Some(id) => logicals.get(&id).copied()
+            .ok_or_else(|| error("GPU-Representation: logical identity lacks a declaration")),
+        None => Ok(ty),
+    }
+}
+
 /// Record the device carrier of every Physical column and capture answer
 /// column; a capture answer publishes one host value of its declared type.
 pub(crate) fn carriers(
@@ -68,12 +88,7 @@ pub(crate) fn carriers(
     let logicals = logical_types(physical);
     for row in structure_analysis.physical.rows.values() {
         for (column, ty) in &row.types {
-            let ty = match row.logical_type_ids.get(column) {
-                Some(id) => logicals.get(id).copied().ok_or_else(|| {
-                    error("GPU-Representation: logical identity lacks a declaration")
-                })?,
-                None => ty,
-            };
+            let ty = column_type(&codecs, &logicals, column, row.logical_type_ids.get(column).copied(), ty)?;
             carriers.insert(column.clone(), device_carrier(&codecs, column, ty));
         }
     }
@@ -98,12 +113,7 @@ fn check_carriers(
     let logicals = logical_types(physical);
     for row in structure_analysis.physical.rows.values() {
         for (column, ty) in &row.types {
-            let ty = match row.logical_type_ids.get(column) {
-                Some(id) => logicals.get(id).copied().ok_or_else(|| {
-                    error("GPU-Representation: logical identity lacks a declaration")
-                })?,
-                None => ty,
-            };
+            let ty = column_type(&codecs, &logicals, column, row.logical_type_ids.get(column).copied(), ty)?;
             typed.entry(column).or_default().push(ty);
         }
     }

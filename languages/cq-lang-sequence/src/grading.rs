@@ -29,7 +29,7 @@ struct Checker<'a> {
     definitions: BTreeMap<String, usize>,
     physical: BTreeMap<String, &'a cq_lang_structures::physical::Definition>,
     physical_facts: &'a cq_lang_structures::physical::Analysis,
-    identity: &'a BTreeSet<String>,
+    representation: &'a crate::Representation,
     roots: Vec<usize>,
     nodes: Vec<Node<'a>>,
     collectives: Vec<(String, Monoid, Vec<String>)>,
@@ -164,7 +164,7 @@ pub(crate) fn check_grading_in(
     let mut checker = Checker {
         program,
         physical_facts: &structure_analysis.physical,
-        identity: &analysis.representation.identity,
+        representation: &analysis.representation,
         levels,
         grades,
         definitions,
@@ -976,13 +976,12 @@ impl<'a> Checker<'a> {
                 continue;
             };
             if self
-                .physical_facts
-                .rust_reads(&definition.operator)
-                .is_some_and(|reads| !reads.is_subset(self.identity))
+                .representation
+                .rust_requires_host(self.physical_facts, &definition.operator)
             {
                 return Err(syn::Error::new(
                     result.span(),
-                    "BE-RustRepresentation: Rust reading encoded columns must run at host",
+                    "BE-RustRepresentation: generator, inferred binding or Rust reading encoded columns must run at host",
                 ));
             }
             pending.extend(definition.operator.operands().into_iter().map(symbol_name));

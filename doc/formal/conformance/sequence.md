@@ -2,6 +2,11 @@
 
 Scope: Structures→Sequence lowering, cq-sequence-plan rewrites/placement/cost, cq-lang-sequence contract/grading/resources.
 
+Generator binds are host maps regardless of item annotation: the device Bind
+ABI returns one scalar per input. A concrete carrier for an unannotated
+host binding can be supplied by another occurrence of the same column; this
+does not grant the opaque Rust expression device placement.
+
 Produced 2026-10-28 by a read-only audit pairing each `\Rule` in `doc/formal/*.tex`
 (and its `doc/formal/rules.tsv` row) with the code anchor that implements it.
 Status legend: `exact` (code checks the written premises), `weaker` (checks

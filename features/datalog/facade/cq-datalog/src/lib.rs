@@ -212,7 +212,7 @@
 //! `where x == y`, `where x >= 2`, or `where x != constants.excluded`.
 //! Closed Rust operands are evaluated once on the host. Row-dependent calls,
 //! arithmetic, and string methods remain opaque Rust `if` expressions.
-//! Bodies also accept `for pattern in expression`, using an irrefutable Rust
+//! Bodies also accept `for pattern [: ItemType] in expression`, using an irrefutable Rust
 //! pattern and a pure finite `IntoIterator`, for example
 //! `Reach(next) :- Reach(x), where x < 4, for next in [*x + 1, *x + 1];`.
 //! Generated bindings are available to later clauses and heads, as with `let`;

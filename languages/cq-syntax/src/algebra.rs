@@ -658,6 +658,15 @@ pub struct Bind {
 }
 
 impl Bind {
+    /// A single value binder whose annotation describes the entire column.
+    /// An annotation on a destructuring pattern describes the item as a whole,
+    /// not the type of any individual field.
+    pub fn annotated_column(&self) -> Option<&Ident> {
+        let syn::Pat::Ident(pattern) = &self.pattern else { return None };
+        (self.annotation.is_some() && pattern.by_ref.is_none() && pattern.subpat.is_none())
+            .then_some(&pattern.ident)
+    }
+
     pub fn binding(&self) -> crate::Let {
         crate::Let {
             let_token: Default::default(),

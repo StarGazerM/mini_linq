@@ -473,11 +473,10 @@ impl Rows {
         let mut physical_rows = structure_analysis.physical.rows.clone();
         for row in physical_rows.values_mut() {
             for (column, ty) in &mut row.types {
-                if codecs
-                    .get(row.logical_type_ids.get(column).copied())
-                    .is_some()
+                if matches!(ty, syn::Type::Infer(_))
+                    || codecs.get(row.logical_type_ids.get(column).copied()).is_some()
                 {
-                    *ty = syn::parse_quote!(u32);
+                    *ty = analysis.gpu_bindings.carriers[column].clone();
                 }
             }
         }

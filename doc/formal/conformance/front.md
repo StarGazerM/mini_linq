@@ -41,6 +41,10 @@ suffix, and drainage does not annotate a following stationary read.
 
 ### CQ, normalization, and shared syntax
 
+Generator grammar: `for pattern [: ItemType] in expression`. An annotation
+constrains each yielded item, not the iterator; lowering preserves it on the
+set-valued Bind. An omitted annotation leaves the pattern to Rust inference.
+
 | Rule | TeX file:line | Code anchor opened | Premises as written | What the code checks/does | Status | INVARIANT |
 |---|---|---|---|---|---|---|
 | FV-Name | `doc/formal/ir_cq.tex:33` | `languages/cq-syntax/src/rust.rs:119-131` | `x ∉ A`. | Records a simple path not in the bound-name set. | exact | Free simple names are retained. |

@@ -993,7 +993,7 @@ fn opaque_multi_atom_guard_runs_once_its_free_variables_are_available() {
 fn generator_elaboration_round_trips_and_certifies_set_valued_binding() {
     let normal = cq(quote! {
         struct Q; relation R(a: i32); relation answer(b: i32);
-        answer(b) :- R(a), for b in 0..a, let c = b;
+        answer(b) :- R(a), for b: i32 in 0..a, let c = b;
     });
     let source = coarse(&normal);
     let target = compile(&normal, &source).unwrap();
@@ -1012,6 +1012,7 @@ fn generator_elaboration_round_trips_and_certifies_set_valued_binding() {
     let ra::Operator::Bind(binding) = &mut changed.plan.definitions[generator].operator else {
         unreachable!()
     };
+    assert_eq!(binding.annotation.as_ref().unwrap().ty, syn::parse_quote!(i32));
     binding.for_token = None;
     assert!(check(&normal, &source, &changed).is_err());
     let mut changed = target.clone();

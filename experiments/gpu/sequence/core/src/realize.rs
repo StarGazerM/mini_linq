@@ -574,7 +574,7 @@ fn captures(facts: &Facts) -> syn::Result<Captures> {
                 let row = &structure_analysis.physical.rows[&symbol_name(&guard.input)];
                 captures.rust_expression(
                     &guard.condition,
-                    &row.types,
+                    facts.carriers,
                     &row.bindings,
                     &syn::parse_quote!(bool),
                     None,
@@ -589,7 +589,7 @@ fn captures(facts: &Facts) -> syn::Result<Captures> {
                     &structure_analysis.physical.rows[name].types[&symbol_name(&names[0])];
                 captures.rust_expression(
                     &bind.expression,
-                    &row.types,
+                    facts.carriers,
                     &row.bindings,
                     output,
                     structure_analysis.physical.rows[name]

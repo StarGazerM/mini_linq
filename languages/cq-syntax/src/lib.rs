@@ -382,6 +382,8 @@ pub struct For {
     pub for_token: Token![for],
     #[parse(syn::Pat::parse_single)]
     pub pattern: syn::Pat,
+    #[syn(optional, peek = Token![:])]
+    pub annotation: Option<TypeAnnotation>,
     pub in_token: Token![in],
     pub expression: syn::Expr,
 }
@@ -392,7 +394,7 @@ impl For {
         Let {
             let_token: Default::default(),
             pattern: self.pattern.clone(),
-            annotation: None,
+            annotation: self.annotation.clone(),
             eq_token: Default::default(),
             capture: None,
             expression: self.expression.clone(),
