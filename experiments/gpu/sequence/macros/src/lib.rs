@@ -187,7 +187,8 @@ enum ArenaMode {
 }
 
 struct ArenaArgument {
-    frontier: bool,
+    /// Frontier pass count: `frontier;` = 2, `frontier(N);` = N.
+    frontier: Option<u32>,
     mode: ArenaMode,
     arena: syn::Expr,
 }
@@ -199,10 +200,27 @@ impl syn::parse::Parse for ArenaArgument {
             syn::custom_keyword!(head);
             syn::custom_keyword!(private);
         }
-        let frontier = input.peek(keyword::frontier) && input.peek2(syn::Token![;]);
-        if frontier {
-            input.parse::<keyword::frontier>()?;
-            input.parse::<syn::Token![;]>()?;
+        let fork = input.fork();
+        let passes = (|| -> syn::Result<u32> {
+            fork.parse::<keyword::frontier>()?;
+            let passes = if fork.peek(syn::token::Paren) {
+                let content;
+                syn::parenthesized!(content in fork);
+                let passes = content.parse::<syn::LitInt>()?.base10_parse()?;
+                if !content.is_empty() {
+                    return Err(content.error("expected one pass count"));
+                }
+                passes
+            } else {
+                2
+            };
+            fork.parse::<syn::Token![;]>()?;
+            Ok(passes)
+        })();
+        let frontier = passes.ok();
+        if frontier.is_some() {
+            use syn::parse::discouraged::Speculative;
+            input.advance_to(&fork);
         }
         let mode = if input.peek(keyword::head) && input.peek2(syn::Token![;]) {
             input.parse::<keyword::head>()?;
@@ -227,8 +245,9 @@ impl syn::parse::Parse for ArenaArgument {
 /// `Option<CandidateBatch>`: `None` for append, `Some` for legacy publication.
 /// `translate_arena(private; &mut arena)` returns `None` for a parked private
 /// lease, `Some` for a ready batch (including a closed gate).
-/// Prefix any arena terminal with `frontier;` to require checked two-pass
-/// expansion. An ineligible terminal is an error, not a scheduling fallback.
+/// Prefix any arena terminal with `frontier;` (two passes) or `frontier(N);`
+/// to require checked N-pass expansion. An ineligible terminal is an error,
+/// not a scheduling fallback.
 #[proc_macro]
 pub fn translate_arena(input: TokenStream) -> TokenStream {
     cq_stage::Sequence::<Physical, Structures, Sequence>::pass::<syn::Expr>(input.into(), |physical: &Physical, structures: &Structures, source: &Sequence, arguments| {
@@ -241,8 +260,8 @@ pub fn translate_arena(input: TokenStream) -> TokenStream {
         let ArenaArgument { frontier, mode, arena } = syn::parse2(arguments)?;
         let source = cq_gpu_sequence_core::runs::record_representation(physical, structures, source)?;
         let mut analysis = cq_lang_sequence::check_grading(physical, structures, &source, &cq_gpu_sequence_core::machine())?;
-        if frontier {
-            cq_lang_sequence::gpu::request_frontier(&source, &mut analysis)?;
+        if let Some(passes) = frontier {
+            cq_lang_sequence::gpu::request_frontier(&source, &mut analysis, passes)?;
         }
         match mode {
             ArenaMode::Head => cq_gpu_sequence_core::translate_arena_head(physical, structures, &source, analysis, &arena),
@@ -320,10 +339,10 @@ mod tests {
     #[test]
     fn frontier_precedes_the_optional_mode_and_requires_an_arena() {
         let bare: ArenaArgument = syn::parse_quote!(frontier);
-        assert!(!bare.frontier);
+        assert!(bare.frontier.is_none());
         assert_eq!(bare.mode, ArenaMode::Batch);
         let ordinary: ArenaArgument = syn::parse_quote!(frontier; head);
-        assert!(ordinary.frontier);
+        assert_eq!(ordinary.frontier, Some(2));
         assert_eq!(ordinary.mode, ArenaMode::Batch);
         assert_eq!(ordinary.arena, syn::parse_quote!(head));
         for (tokens, mode) in [
@@ -331,13 +350,17 @@ mod tests {
             (quote!(frontier; private; &mut arena), ArenaMode::Private),
         ] {
             let marked = syn::parse2::<ArenaArgument>(tokens).unwrap();
-            assert!(marked.frontier);
+            assert_eq!(marked.frontier, Some(2));
             assert_eq!(marked.mode, mode);
             assert_eq!(marked.arena, syn::parse_quote!(&mut arena));
         }
+        let three = syn::parse2::<ArenaArgument>(quote!(frontier(3); head; &mut arena)).unwrap();
+        assert_eq!((three.frontier, three.mode), (Some(3), ArenaMode::Head));
+        let call: ArenaArgument = syn::parse_quote!(frontier(3));
+        assert!(call.frontier.is_none());
         for invalid in [quote!(frontier;), quote!(frontier; head;), quote!(frontier; private;),
                         quote!(head; frontier; arena), quote!(private; frontier; arena),
-                        quote!(frontier; frontier; arena)] {
+                        quote!(frontier; frontier; arena), quote!(frontier(3);)] {
             assert!(syn::parse2::<ArenaArgument>(invalid).is_err());
         }
     }

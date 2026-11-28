@@ -507,8 +507,9 @@ pub fn compile(program: &Program) -> syn::Result<syn::Expr> {
 /// Round printer hooks keyed by `rule@delta` (the profile label without `#hole`).
 #[derive(Default)]
 pub struct HoleHooks {
-    /// Requests GPU-FrontierResume from the generated terminal for each version.
-    pub frontier: BTreeSet<String>,
+    /// Requests GPU-FrontierResume from the generated terminal for each
+    /// version, with its pass count (at least two).
+    pub frontier: BTreeMap<String, u32>,
     /// Replaces the generated hole. Receives the arena, read descriptions,
     /// optional scan, and inputs in the hook's declared order; returns a
     /// `CandidateBatch`.
@@ -687,7 +688,7 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
     let mut scans = BTreeMap::new();
     let mut replaced = BTreeMap::new();
     let mut observed = BTreeMap::new();
-    let mut frontier = BTreeSet::new();
+    let mut frontier = BTreeMap::new();
     for stratum in &context.strata {
         for key in &stratum.keys {
             hosts.insert(key.name.to_string(), key.provider.ty.clone());
@@ -706,11 +707,11 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             let label = version_label(program, rule.variant, rule.head);
             let observer = hooks.observe.get(&label);
             let manual = hooks.manual.get(&label);
-            if hooks.frontier.contains(&label) {
+            if let Some(&passes) = hooks.frontier.get(&label) {
                 if manual.is_some() {
                     return Err(syn::Error::new_spanned(rule, format!("rule version `{label}` cannot be both manual and frontier")));
                 }
-                frontier.insert(rule.hole);
+                frontier.insert(rule.hole, passes);
             }
             if (observer.is_some() || manual.is_some()) && crate::bindings::head_argument(&program.holes[rule.hole]) {
                 return Err(syn::Error::new_spanned(rule, format!(
@@ -732,13 +733,13 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             }
         }
     }
-    if let Some(unknown) = hooks.manual.keys().chain(hooks.observe.keys()).chain(&hooks.frontier).find(|key| {
+    if let Some(unknown) = hooks.manual.keys().chain(hooks.observe.keys()).chain(hooks.frontier.keys()).find(|key| {
         !context.strata.iter().flat_map(|stratum| stratum.seeds.iter().chain(&stratum.steps))
             .any(|rule| &version_label(program, rule.variant, rule.head) == *key)
     }) {
         return Err(syn::Error::new(proc_macro2::Span::call_site(), format!("hole hook `{unknown}` names no rule version")));
     }
-    let excluded: BTreeSet<_> = replaced.keys().chain(observed.keys()).chain(&frontier).copied().collect();
+    let excluded: BTreeSet<_> = replaced.keys().chain(observed.keys()).chain(frontier.keys()).copied().collect();
     let non_replayable: BTreeSet<_> = replaced.keys().chain(observed.keys()).copied().collect();
     let heads = program.holes.iter().enumerate().filter(|(_,h)| crate::bindings::head_argument(h)).map(|(i,_)| i).collect();
     let mut shared_epochs = BTreeMap::new();
@@ -804,9 +805,14 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                 let arena = &terminal.arguments;
                 terminal.arguments = quote!(private; #arena);
             }
-            if frontier.contains(&index) {
+            if let Some(&passes) = frontier.get(&index) {
                 let arena = &terminal.arguments;
-                terminal.arguments = quote!(frontier; #arena);
+                terminal.arguments = if passes == 2 {
+                    quote!(frontier; #arena)
+                } else {
+                    let passes = proc_macro2::Literal::u32_unsuffixed(passes);
+                    quote!(frontier(#passes); #arena)
+                };
             }
             let ordinary = pipeline.start(cq.to_token_stream())?;
             // Input observers also receive the unadmitted candidate count.

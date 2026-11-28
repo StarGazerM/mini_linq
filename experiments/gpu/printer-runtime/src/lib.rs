@@ -35,6 +35,18 @@ pub fn launch_grid_for_kernel(
     Ok((parts.max(1) as u64).min(resident).min(u64::from(u32::MAX)) as u32)
 }
 
+/// Polled ExpansionShare grid: at most two blocks per SM, never above
+/// residency (one-block probe preparation, as [`launch_grid_for_kernel`]).
+/// Kernels resident at two or fewer blocks per SM keep their full grid.
+pub fn polled_grid_for_kernel(
+    function: &cuda_core::CudaFunction,
+    threads: u32,
+    shared: u32,
+) -> Result<u32> {
+    let resident = launch_grid_for_kernel(function, usize::MAX, threads, shared)?;
+    Ok(resident.min(function.context().multiprocessor_count()?.saturating_mul(2)))
+}
+
 /// GPU-ProgramLaunch: a validated one-dimensional launch envelope, owned by
 /// one compiled CUDA entry point and context. Its argument ABI remains the
 /// generated wrapper's obligation, not a runtime type-inspection decision.
@@ -42,6 +54,7 @@ pub fn launch_grid_for_kernel(
 pub struct ProgramLaunch {
     function: cuda_core::CudaFunction,
     config: cuda_core::simt::LaunchConfig,
+    multiprocessors: u32,
 }
 
 impl ProgramLaunch {
@@ -57,11 +70,18 @@ impl ProgramLaunch {
         {
             return Err("program launch requires an ordinary one-dimensional kernel".into());
         }
-        Ok(Self { function: prepared.function().clone(), config })
+        let multiprocessors = prepared.function().context().multiprocessor_count()?;
+        Ok(Self { function: prepared.function().clone(), config, multiprocessors })
     }
 
     pub fn resident_blocks(&self) -> u32 {
         self.config.grid_dim.0
+    }
+
+    /// Polled ExpansionShare grid: at most two blocks per SM within the
+    /// envelope (fewer pollers); kernels resident at <= 2/SM are unchanged.
+    pub fn polled_blocks(&self) -> u32 {
+        self.resident_blocks().min(self.multiprocessors.saturating_mul(2))
     }
 
     /// Launch within the already validated residency envelope; no CUDA query,

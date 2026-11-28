@@ -938,7 +938,7 @@ fn frontier_prefixes_only_its_terminal_and_preserves_the_arena_abi() {
         let args = if head { quote!(binding = #binding, head_cursor) } else { quote!(binding = #binding) };
         let bound = crate::bindings::compile_with(&round, args).unwrap();
         let mut hooks = print::HoleHooks::default();
-        hooks.frontier.insert("FirstA@seed".into());
+        hooks.frontier.insert("FirstA@seed".into(), 2);
         if !head {
             hooks.observe.insert("FirstA@seed".into(), syn::parse_quote!(watch));
         }
@@ -954,6 +954,12 @@ fn frontier_prefixes_only_its_terminal_and_preserves_the_arena_abi() {
             assert!(source.contains("watch ("));
         }
     }
+    let bound = crate::bindings::compile_with(&round, quote!(binding = #binding)).unwrap();
+    let mut hooks = print::HoleHooks::default();
+    hooks.frontier.insert("FirstA@seed".into(), 3);
+    let source = print::compile_with(&bound, &hooks).unwrap().to_token_stream().to_string();
+    assert_eq!(source.matches("frontier (3) ;").count(), 1);
+    assert!(!source.contains("frontier ;"));
 }
 
 #[test]
@@ -961,10 +967,10 @@ fn frontier_rejects_unknown_versions_and_manual_replacements() {
     let (round, binding) = multihead_round(syn::parse_quote!(*y));
     let bound = crate::bindings::compile_with(&round, quote!(binding = #binding)).unwrap();
     let mut hooks = print::HoleHooks::default();
-    hooks.frontier.insert("Typo@0".into());
+    hooks.frontier.insert("Typo@0".into(), 2);
     assert!(print::compile_with(&bound, &hooks).unwrap_err().to_string().contains("`Typo@0` names no rule version"));
     hooks.frontier.clear();
-    hooks.frontier.insert("FirstA@seed".into());
+    hooks.frontier.insert("FirstA@seed".into(), 2);
     hooks.manual.insert("FirstA@seed".into(), manual_hook(syn::parse_quote!(replace), &["E[0, 1]"]));
     assert!(print::compile_with(&bound, &hooks).unwrap_err().to_string().contains("`FirstA@seed` cannot be both manual and frontier"));
 }

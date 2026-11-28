@@ -19,7 +19,7 @@
 
 use crate::{Buffer, Pool, Result};
 use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32, DeviceAtomicU64};
-use cuda_device::device;
+use cuda_device::{device, thread};
 use std::{cell::RefCell, sync::Arc};
 
 /// Metadata words per slot header.
@@ -229,20 +229,57 @@ pub unsafe fn wanted(hungry: *mut u32, headers: *mut u32) -> bool {
     hungry != 0 && hungry > unsafe { published(headers) }.load(AtomicOrdering::Relaxed)
 }
 
-/// Reserve one immutable continuation for a later launch. Saturation leaves
-/// the remaining work with the caller. `used` starts at zero for the pair.
+/// Reserve one immutable continuation for a later launch: one `fetch_add` on
+/// the pool's own count word (nothing else is packed in it). Saturation leaves
+/// the remaining work with the caller; the count may overshoot `slots` by the
+/// number of failed offers, so the pass's last block clamps it before reading.
+/// `used` starts at zero for the pass.
 #[device]
 #[inline(always)]
 pub unsafe fn frontier_slot(used: *mut u32, slots: u32) -> u32 {
-    let used = unsafe { DeviceAtomicU32::from_ptr(used) };
-    let mut old = used.load(AtomicOrdering::Relaxed);
-    while old < slots {
-        match used.compare_exchange(old, old + 1, AtomicOrdering::Relaxed, AtomicOrdering::Relaxed) {
-            Ok(_) => return old,
-            Err(actual) => old = actual,
+    let old = unsafe { DeviceAtomicU32::from_ptr(used) }.fetch_add(1, AtomicOrdering::Relaxed);
+    if old < slots { old } else { u32::MAX - 1 }
+}
+
+/// Close a frontier pass's offer pool for the next launch; called by all 256
+/// converged threads of the pass's last block. Clamps the offered count
+/// (offers reserve by `fetch_add` and overshoot by the failed ones) and
+/// writes the `u64` prefix of the batch counts (`slots + 1` entries after
+/// the counts) by one block
+/// scan over per-thread runs of `slots / 256` counts. The `u32` scan does not
+/// wrap: a pass's batches are bounded by its producers' child rows. `scratch`
+/// is the eight-word block-scan scratch.
+#[device]
+#[inline(always)]
+pub unsafe fn frontier_close(pool: *mut u32, slots: usize, scratch: *mut u32) {
+    let tid = thread::threadIdx_x() as usize;
+    let n = (unsafe { *pool } as usize).min(slots);
+    let per = slots.div_ceil(256);
+    let first = (tid * per).min(n);
+    let last = (first + per).min(n);
+    let counts = unsafe { pool.add(POOL_WORDS) };
+    let mut sum = 0u32;
+    let mut i = first;
+    while i < last {
+        sum = sum.wrapping_add(unsafe { *counts.add(i) });
+        i += 1;
+    }
+    let (exclusive, _) = gpu_tiles::scan(sum, scratch);
+    let prefix = unsafe { pool.add(POOL_WORDS + slots) }.cast::<u64>();
+    let mut run = exclusive as u64;
+    let mut i = first;
+    while i < last {
+        run += unsafe { *counts.add(i) } as u64;
+        unsafe { *prefix.add(i + 1) = run };
+        i += 1;
+    }
+    thread::sync_threads();
+    if tid == 0 {
+        unsafe {
+            *prefix = 0;
+            *pool = n as u32;
         }
     }
-    u32::MAX - 1
 }
 
 /// Return the descriptor containing weighted batch `work`; only called for
@@ -290,3 +327,4 @@ pub fn bodies(pool: &Arc<Pool>, words: usize) -> Result<*mut u32> {
 fn release_query_cache() {
     BODIES.with(|cache| cache.borrow_mut().clear());
 }
+

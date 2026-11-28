@@ -194,7 +194,7 @@ fn arena_hole(
     let mut analysis = cq_lang_sequence::check_grading(&planned.physical, &planned.structures, &planned.program, &machine)?;
     if let Terminal::Head { frontier } = request {
         if frontier {
-            cq_lang_sequence::gpu::request_frontier(&planned.program, &mut analysis)?;
+            cq_lang_sequence::gpu::request_frontier(&planned.program, &mut analysis, 2)?;
         }
         return cq_gpu_sequence_core::translate_arena_head(
             &planned.physical, &planned.structures, &planned.program, analysis, &syn::parse_quote!(&mut arena),
