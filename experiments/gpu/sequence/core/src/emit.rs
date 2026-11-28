@@ -2049,9 +2049,11 @@ impl Kernel<'_, '_> {
                         // GPU-FrontierResume, bulk-synchronous: a fresh visit (not
                         // the resumed site itself) offers into the running pass's
                         // pool whenever a later pass exists; the next launch
-                        // splits the pool statically. No block polls.
+                        // splits the pool statically. No block polls. The resumed
+                        // site starts with the "pool full" slot (`u32::MAX - 1`),
+                        // so the test carries no extra live state.
                         let (should_offer, acquire, publish, after_publish) = if share.frontier {
-                            (quote!(!__share_here && __share_next == 1 && __share_last - __share_next >= #min_chunks
+                            (quote!(__share_next == 1 && __share_last - __share_next >= #min_chunks
                                     && __cq_frontier_pass + 1 < __cq_frontier_passes),
                              quote!(::cq_gpu_sequence_runtime::share::frontier_slot(__cq_offer_pool, #slots)),
                              quote! {
@@ -2071,6 +2073,18 @@ impl Kernel<'_, '_> {
                         // A block resuming this site copies its published state
                         // instead of scanning; one passing through to a deeper
                         // site scans with dead lanes and runs one empty batch.
+                        // Online pools resume and offer through the one body
+                        // array; a frontier's pass chooses them per launch.
+                        let (resume_share, offer_share) = if share.frontier {
+                            (quote!(__cq_resume_share), quote!(__cq_offer_share))
+                        } else {
+                            (quote!(__cq_share), quote!(__cq_share))
+                        };
+                        let first_slot = if share.frontier {
+                            quote!(if __share_here { u32::MAX - 1 } else { u32::MAX })
+                        } else {
+                            quote!(u32::MAX)
+                        };
                         let expansion = quote! {
                             #pointers
                             let #begins = __shared.add(#begin_offset).cast::<u32>();
@@ -2078,7 +2092,7 @@ impl Kernel<'_, '_> {
                             let __share_here = __resume == #site;
                             let __share_pass = __resume != u32::MAX && __resume > #site;
                             let __children = if __share_here {
-                                let __share_body = __cq_resume_share.add(__resume_slot as usize * __cq_share_stride);
+                                let __share_body = #resume_share.add(__resume_slot as usize * __cq_share_stride);
                                 #(#load_parents)*
                                 *#begins.add(__tid) = *__share_body.add(#begins_word + __tid);
                                 *#offsets.add(__tid) = *__share_body.add(#offsets_word + __tid);
@@ -2104,7 +2118,7 @@ impl Kernel<'_, '_> {
                             // local batch, the end, and the slot (`u32::MAX`
                             // local, `u32::MAX - 1` local with a full pool).
                             let mut __share_next = __share_first;
-                            let mut __share_slot = u32::MAX;
+                            let mut __share_slot = #first_slot;
                             loop {
                                 let __share_batch = if __share_slot >= u32::MAX - 1 {
                                     if __share_next >= __share_last { break; }
@@ -2118,7 +2132,7 @@ impl Kernel<'_, '_> {
                                         __share_slot = *__claim_slot;
                                         ::cuda_device::thread::sync_threads();
                                         if __share_slot < u32::MAX - 1 {
-                                            let __share_body = __cq_offer_share.add(__share_slot as usize * __cq_share_stride);
+                                            let __share_body = #offer_share.add(__share_slot as usize * __cq_share_stride);
                                             #(#store_parents)*
                                             *__share_body.add(#begins_word + __tid) = *#begins.add(__tid);
                                             *__share_body.add(#offsets_word + __tid) = *#offsets.add(__tid);
@@ -2163,7 +2177,7 @@ impl Kernel<'_, '_> {
                             }
                             ::cuda_device::thread::sync_threads();
                         };
-                        (expansion, Some(site))
+                        (expansion, Some((site, resume_share)))
                     }
                     _ => (
                         quote! {
@@ -2191,9 +2205,9 @@ impl Kernel<'_, '_> {
                     // this site reads only the published run; one passing
                     // through to a deeper site reads one run.
                     let range = match shared_site {
-                        Some(site) => quote! {
+                        Some((site, resume_share)) => quote! {
                             if __resume == #site {
-                                let __share_run = *__cq_resume_share.add(__resume_slot as usize * __cq_share_stride + 1);
+                                let __share_run = *#resume_share.add(__resume_slot as usize * __cq_share_stride + 1);
                                 __share_run..__share_run + 1
                             } else if __resume != u32::MAX && __resume > #site {
                                 0..1
@@ -4324,13 +4338,6 @@ fn translate_with_metadata(
         // path; the stolen slot and batch range are read there).
         let share_prologue = dispatch_share.as_ref().map(|share| {
             let stride = share.stride;
-            // GPU-FrontierResume: pass `p` offers into pool `p % 2` and
-            // resumes pool `(p + 1) % 2`; the host passes both pools' header
-            // and body pointers per launch. An online pool has one of each.
-            let pools = (!share.frontier).then(|| quote! {
-                let __cq_offer_share = __cq_share;
-                let __cq_resume_share = __cq_share;
-            });
             quote! {
                 let __claim_slot=__shared.add(44).cast::<u32>();
                 let __cq_share_stride: usize = #stride;
@@ -4338,7 +4345,6 @@ fn translate_with_metadata(
                 let mut __resume_slot=0u32;
                 let mut __resume_first=0u32;
                 let mut __resume_last=0u32;
-                #pools
             }
         });
         let prologue = quote! {
