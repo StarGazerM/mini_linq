@@ -1233,7 +1233,7 @@ fn frontier_refines_only_the_checked_expanding_arena_terminal() {
 
     let before = analysis.clone();
     gpu::request_frontier(&p, &mut analysis).unwrap();
-    let frontier = gpu::Share::Frontier { slots: 256, min_chunks: 2 };
+    let frontier = gpu::Share::Frontier { slots: 1024, min_chunks: 2 };
     assert_eq!(analysis.dispatches[0].gpu.as_ref().unwrap().share, frontier);
     gpu::check(&p, &analysis).unwrap();
     assert!(gpu::request_head_cursor(&p, &mut analysis));
@@ -1257,7 +1257,7 @@ fn frontier_refines_only_the_checked_expanding_arena_terminal() {
     refused(|a| a.output = Some(("other".into(), OutputProtocol::ReservePrevious)));
     refused(|a| a.gpu_publications.get_mut("a").unwrap().arena = None);
 
-    for (slots, min_chunks) in [(255, 2), (256, 0)] {
+    for (slots, min_chunks) in [(256, 2), (1024, 0)] {
         let mut forged = before.clone();
         forged.dispatches[0].gpu.as_mut().unwrap().share = gpu::Share::Frontier { slots, min_chunks };
         reject_gpu_launch(&p, &forged);

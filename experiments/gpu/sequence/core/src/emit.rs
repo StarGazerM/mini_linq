@@ -2053,7 +2053,7 @@ impl Kernel<'_, '_> {
                         // site starts with the "pool full" slot (`u32::MAX - 1`),
                         // so the test carries no extra live state.
                         let (should_offer, acquire, publish, after_publish) = if share.frontier {
-                            (quote!(__share_next == 1 && __share_last - __share_next >= #min_chunks
+                            (quote!(__share_next == 1 && __share_last - __share_next >= __cq_frontier_min_chunks
                                     && __cq_frontier_pass + 1 < __cq_frontier_passes),
                              quote!(::cq_gpu_sequence_runtime::share::frontier_slot(__cq_offer_pool, #slots)),
                              quote! {
@@ -3891,7 +3891,7 @@ fn translate_with_metadata(
                 parameters.push(abi_parameter(format_ident!("__cq_share"), syn::parse_quote!(*mut u32)));
                 arguments.push(abi_argument(format_ident!("__cq_share"), quote!(__cq_share)));
                 if frontier {
-                    for name in ["__cq_frontier_pass", "__cq_frontier_passes"] {
+                    for name in ["__cq_frontier_pass", "__cq_frontier_passes", "__cq_frontier_min_chunks"] {
                         let id = format_ident!("{name}");
                         parameters.push(abi_parameter(id.clone(), syn::parse_quote!(u32)));
                         arguments.push(abi_argument(id.clone(), quote!(#id)));
@@ -4221,22 +4221,14 @@ fn translate_with_metadata(
             };
             let plan = dispatch_share.as_ref().filter(|s| s.frontier).map(|s| {
                 let slots = s.slots;
-                // A pass with a later pass: clamp the offered count (offers
-                // reserve by fetch_add and may overshoot), prefix-sum its batch
-                // counts for the next launch's static split, and empty the
-                // pool this pass resumed from: the next pass offers into it.
+                // A pass with a later pass: the whole last block closes its
+                // offer pool (clamped count, batch prefix for the next
+                // launch's static split) and thread 0 empties the pool this
+                // pass resumed from: the next pass offers into it.
                 quote! {
                     if __cq_frontier_pass + 1 < __cq_frontier_passes {
+                        ::cq_gpu_sequence_runtime::share::frontier_close(__cq_offer_pool, #slots, __scratch);
                         if __tid == 0 {
-                            let __n = (*__cq_offer_pool).min(#slots as u32);
-                            *__cq_offer_pool = __n;
-                            let __prefix = __cq_offer_pool.add(2 + #slots).cast::<u64>();
-                            *__prefix = 0;
-                            let mut __i = 0usize;
-                            while __i < __n as usize {
-                                *__prefix.add(__i + 1) = *__prefix.add(__i) + *__cq_offer_pool.add(2 + __i) as u64;
-                                __i += 1;
-                            }
                             *__cq_resume_pool = 0;
                             ::cuda_device::atomic::DeviceAtomicU32::from_ptr(__meta_result.add(#finished))
                                 .store(0, ::cuda_device::atomic::AtomicOrdering::Relaxed);
@@ -4884,13 +4876,15 @@ fn translate_with_metadata(
         let dispatch_calls = if frontier {
             let pools = dispatch_share.as_ref().expect("a frontier dispatch has a pool");
             let (pool_headers, pool_words, pool_bodies) = (pools.headers, pools.pool_words(), pools.slots * pools.stride);
+            let min_chunks = pools.min_chunks as u32;
             // GPU-FrontierResume: pass 0 runs roots; every later pass resumes
             // the descriptors the previous pass offered (static split).
             let stripe = root_select.is_some().then(|| quote! {
                 let __cq_root_stripe: u32 = ::cq_gpu_sequence_runtime::share::knob("CQ_ROOT_STRIPE", stringify!(#module_name), 0);
             });
             // Diagnostics only (`CQ_FRONTIER_TRACE`, synchronizing): the
-            // descriptors each non-final pass offered and their batch total.
+            // descriptors each non-final pass offered (and attempted, beyond
+            // the pool) and their batch total.
             let trace = dispatch_share.as_ref().filter(|_| resident).map(|share| {
                 let (headers, pool_words, slots, stride) = (share.headers, share.pool_words(), share.slots, share.stride);
                 let words = RESIDENT_HEADER + share.headers + pool_words * 2;
@@ -4900,14 +4894,15 @@ fn translate_with_metadata(
                         let __at = #RESIDENT_HEADER + #headers + (__cq_frontier_pass as usize & 1) * #pool_words;
                         let __n = __w[__at] as usize;
                         let __batches: u64 = (0..__n).map(|i| __w[__at + 2 + i] as u64).sum();
-                        ::std::eprintln!("cq_frontier\tmodule={}\tpass={}\tdescriptors={}\tbatches={}\tslots={}\tdescriptor_bytes={}\tgrid={}",
-                            stringify!(#module_name), __cq_frontier_pass, __n, __batches, #slots, __n * #stride * 4, __cq_grid);
+                        ::std::eprintln!("cq_frontier\tmodule={}\tpass={}\tdescriptors={}\tbatches={}\tslots={}\tdescriptor_bytes={}\tgrid={}\tattempted={}",
+                            stringify!(#module_name), __cq_frontier_pass, __n, __batches, #slots, __n * #stride * 4, __cq_grid, __w[__at + 1]);
                     }
                 }
             });
             quote! {
                 let __cq_frontier_passes: u32 = ::cq_gpu_sequence_runtime::share::knob("CQ_FRONTIER_PASSES", stringify!(#module_name), 2).max(2);
                 let __cq_frontier_trace = ::cq_gpu_sequence_runtime::share::knob("CQ_FRONTIER_TRACE", stringify!(#module_name), 0) != 0;
+                let __cq_frontier_min_chunks: u32 = ::cq_gpu_sequence_runtime::share::knob("CQ_FRONTIER_MIN_CHUNKS", stringify!(#module_name), #min_chunks).max(1);
                 #stripe
                 for __cq_frontier_pass in 0u32..__cq_frontier_passes {
                     let __cq_meta_words = __cq_resident.ptr().wrapping_add(#RESIDENT_HEADER + #pool_headers);

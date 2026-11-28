@@ -166,8 +166,8 @@ pub enum Share {
     /// idle blocks copy the state and claim batches until all are claimed.
     Expansions { slots: usize, min_chunks: usize },
     /// GPU-FrontierResume: after its first batch, a producer may save an
-    /// expansion with at least `min_chunks` remaining. The second launch
-    /// partitions those saved batches among its blocks.
+    /// expansion with at least `min_chunks` remaining. Each later launch
+    /// partitions the batches saved by the one before among its blocks.
     Frontier { slots: usize, min_chunks: usize },
 }
 
@@ -178,9 +178,13 @@ pub const SHARE_SLOTS: usize = 256;
 /// so only expansions with many batches left pay for them.
 pub const SHARE_MIN_CHUNKS: usize = 32;
 
-// The arena frontier layout uses 256 lengths followed by an aligned u64
-// prefix in the resident pool. This is not the general stealing pool.
-const FRONTIER_SLOTS: usize = 256;
+// The arena frontier layout uses `FRONTIER_SLOTS` lengths followed by an
+// aligned u64 prefix in the resident pool. This is not the general stealing
+// pool: 256 slots saturated in 9-94 heavy invocations per dataset of
+// #126/#132 (R10Shape-data/trace, `cq_frontier` lines), keeping their work in
+// the producing block; 1,024 slots of up to 8.2 KB descriptors are 8.4 MB
+// per pool.
+const FRONTIER_SLOTS: usize = 1024;
 
 /// Formal rule GPU-Launch: grading records partition, fold completion and
 /// synchronization before emission; target realization owns launch preparation.
@@ -737,13 +741,13 @@ fn admits_frontier(program: &Program, analysis: &Analysis, dispatch: &crate::Dis
 pub fn request_frontier(program: &Program, analysis: &mut Analysis) -> syn::Result<()> {
     let index = analysis.dispatches.iter().position(|dispatch| {
         dispatch.gpu.as_ref().is_some_and(|execution| {
-            matches!(execution.share, Share::Expansions { slots: FRONTIER_SLOTS, .. })
+            matches!(execution.share, Share::Expansions { slots: SHARE_SLOTS, .. })
         }) && admits_frontier(program, analysis, dispatch)
     });
     let Some(index) = index else {
         return Err(syn::Error::new(
             proc_macro2::Span::call_site(),
-            "GPU-FrontierResume requires a resident raw arena terminal with a single expanding, fold-free spread chain and a 256-slot expansion pool",
+            "GPU-FrontierResume requires a resident raw arena terminal with a single expanding, fold-free spread chain and the standard expansion pool",
         ));
     };
     analysis.dispatches[index].gpu.as_mut().unwrap().share =
@@ -838,7 +842,7 @@ pub fn check(program: &Program, analysis: &Analysis) -> syn::Result<()> {
                 || u32::try_from(min_chunks).is_err()
             {
                 return Err(error(
-                    "GPU-FrontierResume requires a resident expanding spread arena terminal, a 256-slot pool and a positive u32 batch threshold",
+                    "GPU-FrontierResume requires a resident expanding spread arena terminal, a 1024-slot pool and a positive u32 batch threshold",
                 ));
             }
         }
