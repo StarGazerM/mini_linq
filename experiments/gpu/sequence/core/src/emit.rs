@@ -3800,14 +3800,16 @@ fn translate_with_metadata(
                 // A frontier's pass 0 may stripe selected slots over its root
                 // tiles in warp-sized chunks (`__cq_root_stripe`). When striped
                 // (bit 31 of the block's `__tile_slot`, set at the root loop),
-                // every block owns exactly one padded tile `t` and row `i` of it
-                // reads selected slot `((i / 32) * blocks + t) * 32 + i % 32`;
-                // padding past the selected count is dead. All state is read
-                // from shared memory: nothing is hoisted across the nest.
+                // every block owns exactly one padded tile `t`, its partition
+                // is the tile's own rows `0..rows`, and row `i` reads selected
+                // slot `((i / 32) * blocks + t) * 32 + i % 32`; padding past the
+                // selected count is dead. The tile index is read from shared
+                // memory and the row is the partition position itself, so no
+                // tile state stays live across the nest.
                 let stripe = frontier.then(|| quote! {
                     let __v = *__tile_slot;
                     let __position = if __v >> 31 != 0 {
-                        let __in = (__position - __partition_begin) as u32;
+                        let __in = __position as u32;
                         ((((__in >> 5) * __blocks + (__v & 0x7fff_ffff)) as u64) << 5) | (__in & 31) as u64
                     } else { __position };
                 });
@@ -3966,9 +3968,8 @@ fn translate_with_metadata(
                             let __t = (__v & 0x7fff_ffff) as u64;
                             if __v >> 31 != 0 {
                                 if __t >= __blocks as u64 { break; }
-                                let __rows = (#tile.div_ceil(32) * 32) as u64;
-                                __partition_begin = __t * __rows;
-                                __partition_end = __partition_begin + __rows;
+                                __partition_begin = 0u64;
+                                __partition_end = (#tile.div_ceil(32) * 32) as u64;
                             } else {
                                 __partition_begin = __t * #tile as u64;
                                 if __partition_begin >= #domain as u64 { break; }
