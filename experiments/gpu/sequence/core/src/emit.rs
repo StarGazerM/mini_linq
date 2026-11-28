@@ -1759,8 +1759,10 @@ impl Kernel<'_, '_> {
                         product.0.insert(slot, quote!(#id));
                     }
                 }
+                // Only output-read P are decoded; unread P (wildcards) stay dead.
+                let written: BTreeSet<usize> = decoded.0.keys().copied().collect();
                 let decode = decoded.rewrite(self.compiler.rows.source_columns(
-                    &factor.source, quote!(__fk_at), quote!(__row), Some(&factor.payload))?)?;
+                    &factor.source, quote!(__fk_at), quote!(__row), Some(&written))?)?;
                 let write = product.rewrite(self.output_write()?)?;
                 let found_group = format_ident!("__found_code_{group}");
                 emit = Self::reserve(
@@ -1947,10 +1949,12 @@ impl Kernel<'_, '_> {
         if keys.is_empty() || payload.is_empty() || payload.iter().any(|slot| reads.contains(slot)) {
             return Ok(None);
         }
-        let product = payload.iter().any(|slot| output.contains(slot));
+        // Product mode carries the group interval in an output-read P slot,
+        // which the gathered terminal keeps per leaf row.
+        let group = payload.iter().copied().find(|slot| output.contains(slot));
         Ok(Some(FactorRoot {
             source: source.to_owned(),
-            group: product.then(|| ordered[split].0),
+            group,
             keys,
             payload,
         }))
