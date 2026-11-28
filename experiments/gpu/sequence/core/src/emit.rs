@@ -3798,20 +3798,18 @@ fn translate_with_metadata(
                 }
                 root_select = Some((test, domain.clone(), enabled.clone(), count.clone()));
                 // A frontier's pass 0 may stripe selected slots over its root
-                // tiles in warp-sized chunks (`__cq_root_stripe`, tiles of at
-                // least 32 rows padded to a multiple of 32): row `i` of tile
-                // `t` (the block-uniform tile in `__tile_slot`) reads selected
-                // slot `((i / 32) * tiles + t) * 32 + i % 32`. Padding past the
-                // selected count is dead. No 64-bit division in the lane path.
-                let stripe = frontier.then(|| {
-                    let tile = format_ident!("__cq_tile_{chain_index}");
-                    quote! {
-                        let __position = if __cq_root_stripe != 0 && #tile >= 32 {
-                            let __in = (__position - __partition_begin) as u32;
-                            let __tiles = #domain.div_ceil(#tile.div_ceil(32) * 32);
-                            ((((__in >> 5) * __tiles + *__tile_slot) as u64) << 5) | (__in & 31) as u64
-                        } else { __position };
-                    }
+                // tiles in warp-sized chunks (`__cq_root_stripe`). When striped
+                // (bit 31 of the block's `__tile_slot`, set at the root loop),
+                // every block owns exactly one padded tile `t` and row `i` of it
+                // reads selected slot `((i / 32) * blocks + t) * 32 + i % 32`;
+                // padding past the selected count is dead. All state is read
+                // from shared memory: nothing is hoisted across the nest.
+                let stripe = frontier.then(|| quote! {
+                    let __v = *__tile_slot;
+                    let __position = if __v >> 31 != 0 {
+                        let __in = (__position - __partition_begin) as u32;
+                        ((((__in >> 5) * __blocks + (__v & 0x7fff_ffff)) as u64) << 5) | (__in & 31) as u64
+                    } else { __position };
                 });
                 quote! {
                     #stripe
@@ -3931,12 +3929,13 @@ fn translate_with_metadata(
                 // Pass 0 assigns root tiles statically (block b takes tiles
                 // b, b + blocks, ...): no shared ticket. Later passes split the
                 // resumed pool's prefix-summed batches statically per block.
-                let rows = if root_select.is_some() {
-                    quote!(if __cq_root_stripe != 0 && #tile >= 32 { #tile.div_ceil(32) * 32 } else { #tile })
+                // Striping needs one unclamped tile per block (tile * blocks
+                // covers the selected count) of at least one warp chunk.
+                let striped = if root_select.is_some() {
+                    quote!(__cq_root_stripe != 0 && #tile >= 32 && (#tile as u64) * (__blocks as u64) >= #domain as u64)
                 } else {
-                    quote!(#tile)
+                    quote!(false)
                 };
-                let striped = if root_select.is_some() { quote!(__cq_root_stripe != 0 && #tile >= 32) } else { quote!(false) };
                 quote! {
                     let __prefix = __cq_resume_pool.add(2 + #slots).cast::<u64>();
                     let __n = if __cq_frontier_pass != 0 { *__cq_resume_pool } else { 0 };
@@ -3946,22 +3945,28 @@ fn translate_with_metadata(
                     let __r = __total % __blocks as u64;
                     let mut __work = __q * __bid + __bid.min(__r);
                     let __stop = __work + __q + ((__bid < __r) as u64);
-                    // The block's current root tile lives in shared memory,
-                    // like the former ticket: nothing extra stays live below.
-                    if __tid == 0 { *__tile_slot = __bid as u32; }
+                    // The block's current root tile (bit 31: striped) lives in
+                    // shared memory, like the former ticket.
+                    if __tid == 0 {
+                        *__tile_slot = __bid as u32 | if __cq_frontier_pass == 0 && #striped { 1u32 << 31 } else { 0 };
+                    }
                     ::cuda_device::thread::sync_threads();
                     loop {
                         let __partition_begin;
                         let __partition_end;
                         if __cq_frontier_pass == 0 {
-                            let __rows = (#rows) as u64;
-                            __partition_begin = *__tile_slot as u64 * __rows;
-                            if __partition_begin >= #domain as u64 { break; }
-                            __partition_end = if #striped {
-                                __partition_begin + __rows
+                            let __v = *__tile_slot;
+                            let __t = (__v & 0x7fff_ffff) as u64;
+                            if __v >> 31 != 0 {
+                                if __t >= __blocks as u64 { break; }
+                                let __rows = (#tile.div_ceil(32) * 32) as u64;
+                                __partition_begin = __t * __rows;
+                                __partition_end = __partition_begin + __rows;
                             } else {
-                                (__partition_begin + __rows).min(#domain as u64)
-                            };
+                                __partition_begin = __t * #tile as u64;
+                                if __partition_begin >= #domain as u64 { break; }
+                                __partition_end = (__partition_begin + #tile as u64).min(#domain as u64);
+                            }
                             __resume = u32::MAX;
                         } else {
                             if __work == __stop { break; }
