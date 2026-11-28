@@ -3492,9 +3492,6 @@ fn translate_with_metadata(
             .as_ref()
             .ok_or_else(|| error("GPU dispatch lacks checked launch refinement"))?;
         let head = execution.synchronization == [cq_lang_sequence::gpu::Synchronization::HeadCursor];
-        let chunkable = !head && final_output && arena.is_some() && !expansion_counters
-            && virtual_range.is_none() && matches!(record.storage, PublicationStorage::PackedKeys(_))
-            && !chains.iter().flat_map(|c| &c.operations).any(|op| matches!(op, Operation::Fold(_)));
         // Formal rule GPU-FrontierResume: the checked record selects both
         // launches of one arena attempt; neither launch chooses a schedule.
         let frontier = matches!(execution.share, Share::Frontier { .. });
@@ -3522,6 +3519,9 @@ fn translate_with_metadata(
                 Some(compiler.rows.provider_name(provider, keys)?)
             }
         };
+        let chunkable = !head && final_output && arena.is_some() && !expansion_counters
+            && virtual_range.is_none() && matches!(record.storage, PublicationStorage::PackedKeys(_))
+            && !chains.iter().flat_map(|c| &c.operations).any(|op| matches!(op, Operation::Fold(_)));
         let packed_columns = packed_columns(&record.storage);
         let local_packing = record
             .storage
