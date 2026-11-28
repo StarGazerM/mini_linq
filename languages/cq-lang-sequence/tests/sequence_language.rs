@@ -1994,24 +1994,30 @@ fn rust_without_identity_representation_stays_host() {
 }
 
 #[test]
-fn typed_generator_requires_host_even_with_identity_inputs() {
-    let mut p: Program = syn::parse_quote! {
-        physical {
-            relation R(a:i32);
-            r = pipe rename R {a -> a};
-            b = let canon bind r with for n:i32 = (0..*a);
-            return b as answer(a,n);
-        } structures { providers { reader = Reader { reads [exact, range, membership], build inferred }; sort = ::cq_storage::dedup::Sort { reads [distinct, comparator_rows], build inferred, shared }; }
-            r host scan = @reader as Reader [];
-            b canon = rows;
-            b rows = @sort as ::cq_storage::dedup::Sort;
-        } sequence { a = store map b rows r; }
-        representation { identity [a,n]; }
-    };
-    grade(&mut p, quote!(a at device;));
-    reject_grade(&p, &gpu(), "BE-RustRepresentation");
-    grade(&mut p, quote!(a at host;));
-    common::check_grading(&p, &gpu()).unwrap();
+fn device_bind_requires_one_scalar_result_even_with_identity_inputs() {
+    for (binding, columns) in [
+        (quote!(for n:i32 = (0..*a)), quote!(a,n)),
+        (quote!(():() = (())), quote!(a)),
+        (quote!((n,m):(i32,i32) = ((*a, -*a))), quote!(a,n,m)),
+    ] {
+        let mut p: Program = syn::parse_quote! {
+            physical {
+                relation R(a:i32);
+                r = pipe rename R {a -> a};
+                b = let canon bind r with #binding;
+                return b as answer(#columns);
+            } structures { providers { reader = Reader { reads [exact, range, membership], build inferred }; sort = ::cq_storage::dedup::Sort { reads [distinct, comparator_rows], build inferred, shared }; }
+                r host scan = @reader as Reader [];
+                b canon = rows;
+                b rows = @sort as ::cq_storage::dedup::Sort;
+            } sequence { a = store map b rows r; }
+            representation { identity [#columns]; }
+        };
+        grade(&mut p, quote!(a at device;));
+        reject_grade(&p, &gpu(), "BE-RustRepresentation");
+        grade(&mut p, quote!(a at host;));
+        common::check_grading(&p, &gpu()).unwrap();
+    }
 }
 
 #[test]

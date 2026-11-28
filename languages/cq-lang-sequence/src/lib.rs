@@ -608,7 +608,7 @@ impl Representation {
         operator: &cq_lang_structures::physical::Operator,
     ) -> bool {
         matches!(operator, cq_lang_structures::physical::Operator::Bind(bind)
-            if bind.for_token.is_some() || bind.annotation.is_none())
+            if bind.for_token.is_some() || bind.annotated_column().is_none())
             || physical
                 .rust_reads(operator)
                 .is_some_and(|reads| !reads.is_subset(&self.identity))
