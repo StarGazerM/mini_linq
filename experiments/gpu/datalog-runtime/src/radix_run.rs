@@ -740,6 +740,13 @@ pub struct HostRadixRun<W, O, H> {
     pub items: H,
 }
 
+/// Bags below this many candidates deduplicate and subtract committed keys
+/// with one count readback (`SetOps::sort_subtract`). It is the smallest bag
+/// [`AdmissionHistory::slots`] may hash, so the paths never compete; flagging
+/// and selecting all candidates instead of only distinct keys then costs at
+/// most a few MB of scans, below one host round trip.
+const FUSED_ADMISSION_ROWS: usize = 1 << 18;
+
 /// Previous nonempty admission's (candidate, distinct-before-subtraction)
 /// counts, published together; a simultaneous read may use an older hint.
 #[derive(Default)]
@@ -756,7 +763,7 @@ impl AdmissionHistory {
     fn slots(&self, candidates: usize) -> Option<u32> {
         const MAX_DISTINCT: usize = 1 << 21;
         // Stay with sort for small admissions and bags outside u32 index space.
-        if !((1 << 18)..=u32::MAX as usize).contains(&candidates) {
+        if !(FUSED_ADMISSION_ROWS..=u32::MAX as usize).contains(&candidates) {
             return None;
         }
         static ENABLED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
@@ -1061,8 +1068,9 @@ impl<W: Word, O: OffsetWord, C: DeviceItemColumns> DeviceRadixRun<W, O, C> {
             work.offset_bytes += ((rows + 1) * size_of::<O>()) as u64;
         });
         let distinct = unsafe { Buffer::<W>::uninitialized(pool.clone(), rows)? };
-        let mut offset_count = Native::<u64>::new(pool, 1)?;
-        let mut key_count = Native::<u64>::new(pool, 1)?;
+        // SAFETY: each select scatter below always writes its count.
+        let mut offset_count = unsafe { Native::<u64>::uninit(pool, 1)? };
+        let mut key_count = unsafe { Native::<u64>::uninit(pool, 1)? };
         let mut workspace = rccl_cub::thrust_integration::compaction_workspace_in(
             pool.resource(),
             &launch,
@@ -1164,8 +1172,9 @@ impl<W: Word, O: OffsetWord, C: DeviceItemColumns> DeviceRadixRun<W, O, C> {
             work.offset_bytes += ((slots + 1) * size_of::<O>()) as u64;
         });
         let distinct = unsafe { Buffer::<W>::uninitialized(pool.clone(), slots)? };
-        let mut offset_count = Native::<u64>::new(pool, 1)?;
-        let mut key_count = Native::<u64>::new(pool, 1)?;
+        // SAFETY: each select scatter below always writes its count.
+        let mut offset_count = unsafe { Native::<u64>::uninit(pool, 1)? };
+        let mut key_count = unsafe { Native::<u64>::uninit(pool, 1)? };
         let mut workspace = rccl_cub::thrust_integration::compaction_workspace_in(
             pool.resource(),
             &launch,
@@ -1358,10 +1367,53 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
         if let Some(index) = &self.pair_cache.index {
             return self.set_ops().subtract_indexed(&unique, index);
         }
-        let accepted = self.runs.iter().map(|run| runs::RunView {
-            ptr: run.keys.ptr(), len: run.key_count,
-        }).collect::<Vec<_>>();
-        self.set_ops().subtract(&unique, &accepted)
+        self.set_ops().subtract(&unique, &self.accepted_views())
+    }
+
+    fn accepted_views(&self) -> Vec<runs::RunView<W>> {
+        self.runs.iter().map(|run| runs::RunView { ptr: run.keys.ptr(), len: run.key_count }).collect()
+    }
+
+    /// Whether [`Self::uncommitted`] subtracts the committed runs directly.
+    fn plain_subtraction(&self) -> bool {
+        #[cfg(feature = "packed-radix")]
+        if self.packed_set().is_some() {
+            return false;
+        }
+        self.pair_cache.index.is_none()
+    }
+
+    /// Submit a one-block admission without downloading its fresh count.
+    /// `None` means the bag or subtraction representation needs the ordinary
+    /// admission path. The keys must already be in this set's published order.
+    /// # Safety
+    /// Same initialized, stream-ready padded key prefix as [`Self::fresh`].
+    pub unsafe fn try_fresh_small(
+        &self, input: &Buffer<W>, rows: usize,
+    ) -> Result<Option<runs::PendingAdmission<W>>> {
+        unsafe { self.fresh_small_impl(input, rows, None) }
+    }
+
+    /// As [`Self::try_fresh_small`], writing into the next slot of `group`
+    /// only if a block is submitted. The group must belong to this pool.
+    /// # Safety
+    /// Same as [`Self::try_fresh_small`].
+    pub unsafe fn try_fresh_small_in(
+        &self, input: &Buffer<W>, rows: usize, group: &mut runs::AdmissionCounts,
+    ) -> Result<Option<runs::PendingAdmission<W>>> {
+        unsafe { self.fresh_small_impl(input, rows, Some(group)) }
+    }
+
+    unsafe fn fresh_small_impl(
+        &self, input: &Buffer<W>, rows: usize, group: Option<&mut runs::AdmissionCounts>,
+    ) -> Result<Option<runs::PendingAdmission<W>>> {
+        if !self.full_key_set {
+            return Err("set admission requires a full-key set constructor".into());
+        }
+        if !runs::small_admission_fits::<W>(rows) || !self.plain_subtraction() {
+            return Ok(None);
+        }
+        self.set_ops().pending_small(input, rows, &self.accepted_views(), group).map(Some)
     }
 
     /// [`Self::fresh`] over one publication's candidate batches, packed in
@@ -1381,6 +1433,44 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
         unsafe { self.fresh_portions(packing, batches, order, runs::SORT_PORTION_ROWS) }
     }
 
+    fn gathered(
+        &self, packing: &Packing, batches: &[crate::CandidateBatch], order: Option<(&[usize], u32)>,
+    ) -> Result<Buffer<W>> {
+        let rows = crate::arena::gather_ranges::<W>(self.pool.clone(), packing,
+            batches.iter().map(|batch| (batch, 0, batch.len())), true)?;
+        match order {
+            Some((order, threads)) => packing.permute_device(&rows, rows.len(), order, threads),
+            None => Ok(rows),
+        }
+    }
+
+    /// Try grouped small admission before allocating or permuting the bag.
+    /// On success, after observing the group, pass its distinct count and the
+    /// ticket's original capacity to [`Self::record_admission`].
+    /// # Safety
+    /// Same candidate packing and readiness contract as [`Self::fresh_batches`].
+    pub unsafe fn try_fresh_batches_in(
+        &self, packing: &Packing, batches: &[crate::CandidateBatch], order: Option<(&[usize], u32)>,
+        group: &mut runs::AdmissionCounts,
+    ) -> Result<Option<runs::PendingAdmission<W>>> {
+        if !self.full_key_set { return Err("set admission requires a full-key set constructor".into()); }
+        let n = batches.iter().map(crate::CandidateBatch::len).sum();
+        if !runs::small_admission_fits::<W>(n) || !self.plain_subtraction() { return Ok(None); }
+        let rows = self.gathered(packing, batches, order)?;
+        self.set_ops().pending_small(&rows, n, &self.accepted_views(), Some(group)).map(Some)
+    }
+
+    /// Update representation policy from a completed admission, before append.
+    pub fn record_admission(
+        &self, packing: &Packing, order: Option<(&[usize], u32)>, candidates: usize, distinct: usize,
+    ) {
+        if W::BITS > 64 {
+            self.admission.record(candidates, distinct);
+        } else if W::BITS == 64 {
+            self.pair_cache.consider(|| self.len(), distinct, packing, order.map(|(columns, _)| columns));
+        }
+    }
+
     unsafe fn fresh_portions(
         &self,
         packing: &Packing,
@@ -1392,10 +1482,18 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
             return Err("set admission requires a full-key set constructor".into());
         }
         debug_assert_ne!(portion, 0);
-        // Single-lane keys already have a cheap direct radix sort. Do not
-        // even scan their batch metadata to collect unused policy history.
+        let candidates = batches.iter().map(|b| b.len()).sum::<usize>();
+        if candidates < FUSED_ADMISSION_ROWS.min(portion) && self.plain_subtraction() {
+            // One portion below the hash and pair-index thresholds:
+            // deduplicate and subtract with a single count readback.
+            let rows = self.gathered(packing, batches, order)?;
+            let (fresh, distinct) = self.set_ops().sort_subtract(&rows, rows.len(), &self.accepted_views())?;
+            self.record_admission(packing, order, candidates, distinct);
+            return Ok(fresh);
+        }
+        // Single-lane keys already have a cheap direct radix sort and keep no
+        // hash-admission history.
         let unique = if W::BITS > 64 {
-            let candidates = batches.iter().map(|b| b.len()).sum();
             let slots = self.admission.slots(candidates);
             let unique = unsafe { self.unique_portions(packing, batches, order, portion, slots)? };
             self.admission.record(candidates, unique.len());
@@ -4176,6 +4274,82 @@ mod set_representation_tests {
                 assert_eq!(fresh.buffer().to_host()?, pack(stored, &expected)?);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn fused_admission_matches_portioned_subtraction() -> Result<()> {
+        let pool = Pool::new(0, 0, 0)?;
+        let packing = Packing::with_columns(&[crate::Column::U64; 3])?;
+        let mut state = DeviceRadixRun::<[u64; 3], u32, ()>::new_set(pool.clone(), PARAMS, 192)?;
+        let key = |i: u64| [i % 7, i.wrapping_mul(0x9e37_79b9_7f4a_7c15), i];
+        // Three disjoint committed runs: 64, 8 and 2 keys stay unmerged at ratio 4.
+        for range in [0..64u64, 100..108, 200..202] {
+            let keys = range.map(key).collect::<Vec<_>>();
+            let seen = Buffer::from_host(pool.clone(), &keys)?;
+            // SAFETY: initialized rows in this set's packing, disjoint from the set.
+            unsafe {
+                let seen = state.sort_unique(&seen, keys.len())?;
+                state.append_sorted(seen)?;
+            }
+        }
+        assert_eq!(state.runs.len(), 3);
+        let mut arena = crate::CandidateArena::new(pool.clone());
+        let mut batch = |keys: &[[u64; 3]]| -> Result<crate::CandidateBatch> {
+            let lease = arena.reserve(packing.clone(), keys.len())?;
+            // SAFETY: the lease's only writer initializes the published prefix.
+            unsafe {
+                lease.buffer().write_async(keys.as_flattened())?;
+                lease.finish(keys.len(), vec![])
+            }
+        };
+        let committed = (0..64u64).chain(100..108).chain(200..202).map(key).collect::<std::collections::BTreeSet<_>>();
+        let mut check = |groups: &[Vec<[u64; 3]>], portion: usize| -> Result<()> {
+            let batches = groups.iter().map(|keys| batch(keys)).collect::<Result<Vec<_>>>()?;
+            let distinct = groups.iter().flatten().copied().collect::<std::collections::BTreeSet<_>>();
+            let expected = distinct.difference(&committed).copied().collect::<Vec<_>>();
+            // SAFETY: every batch holds initialized rows in `packing`.
+            let fused = unsafe { state.fresh_portions(&packing, &batches, None, runs::SORT_PORTION_ROWS)? };
+            let portioned = unsafe { state.fresh_portions(&packing, &batches, None, portion)? };
+            let fused_rows = fused.buffer().to_host()?;
+            assert_eq!(fused_rows, portioned.buffer().to_host()?);
+            let mut sorted = fused_rows.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, expected);
+            // The single readback also reports the distinct count before subtraction.
+            let rows = crate::concatenate_batches::<[u64; 3]>(pool.clone(), &packing, &batches)?;
+            let (fresh, unique) = state.set_ops().sort_subtract(&rows, rows.len(), &state.accepted_views())?;
+            assert_eq!((fresh.len(), unique), (expected.len(), distinct.len()));
+            if runs::small_admission_fits::<[u64; 3]>(rows.len()) {
+                let mut group = crate::AdmissionCounts::new(pool.clone(), 2)?;
+                let first = unsafe { state.try_fresh_batches_in(&packing, &batches, None, &mut group)? }.unwrap();
+                let second = unsafe { state.try_fresh_small_in(&rows, 1, &mut group)? }.unwrap();
+                assert!(unsafe { state.try_fresh_small_in(&rows, 1, &mut group) }.is_err());
+                let reads = crate::readback_count();
+                let snapshot = group.observe()?;
+                let (fresh, count) = first.resolve_in(&snapshot)?;
+                let (_single, count_one) = second.resolve_in(&snapshot)?;
+                assert_eq!(crate::readback_count(), reads + 1);
+                assert_eq!((fresh.buffer().to_host()?, count, count_one), (fused_rows, unique, 1));
+                let empty = crate::AdmissionCounts::new(pool.clone(), 1)?.observe()?;
+                assert_eq!(crate::readback_count(), reads + 1);
+                let mut other = crate::AdmissionCounts::new(pool.clone(), 1)?;
+                let ticket = unsafe { state.try_fresh_small_in(&rows, 1, &mut other)? }.unwrap();
+                assert!(ticket.resolve_in(&empty).is_err());
+            }
+            Ok(())
+        };
+        // One block: duplicates within and across batches, members of every
+        // committed run, extremes, and fresh keys.
+        check(&[
+            vec![key(3), key(300), key(301), [u64::MAX; 3], key(300), key(105), [0; 3]],
+            vec![key(201), key(301), key(63), [u64::MAX; 3], key(400), key(0)],
+        ], 5)?;
+        // Radix sort, then subtraction gated on the device distinct count.
+        let wide = (0..3000u64).map(|i| key(i * 7 % 1500)).collect::<Vec<_>>();
+        check(&[wide[..1700].to_vec(), wide[1700..].to_vec()], 1100)?;
+        // Every candidate already committed: nothing is fresh.
+        check(&[vec![key(5), key(201), key(5), key(107)]], 3)?;
         Ok(())
     }
 
