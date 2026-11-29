@@ -1175,3 +1175,38 @@ fn heapalloc_filters_captured_constants_before_known_membership() {
         .is_empty()
     );
 }
+
+/// DL-FanBack (distinct-key rule B): the delta root keeps only its join key,
+/// the key-only prefix runs once per key, and a keyed re-read restores the
+/// other column before the first atom that reads it. Answers are unchanged.
+#[test]
+fn fan_back_roots_preserve_recursive_answers() {
+    let seed = [(1_i32, 10_i32), (2, 10), (3, 11), (4, 12)];
+    let base = [(100_i32, 10_i32), (101, 10), (102, 11), (103, 20), (104, 21)];
+    let method = [(100_i32, 7_i32), (101, 8), (102, 7), (103, 7), (104, 8)];
+    let alloc = [(1_i32, 50_i32), (2, 51), (3, 50), (4, 51), (5, 50), (6, 51)];
+    let look = [(7_i32, 50_i32, 20_i32), (7, 51, 21), (8, 50, 21), (8, 51, 12)];
+    macro_rules! run {
+        ($($arguments:tt)*) => {
+            cq_datalog::datalog! {
+                pipeline {
+                    incremental = ::cq_datalog::passes::incremental(driver(delta_first); $($arguments)*);
+                }
+                struct Dispatch;
+                relation Seed(h:i32,v:i32) = (seed);
+                relation Base(i:i32,b:i32) = (base);
+                relation Meth(i:i32,m:i32) = (method);
+                relation Alloc(h:i32,t:i32) = (alloc);
+                relation Look(m:i32,t:i32,to:i32) = (look);
+                relation Pts(h:i32,v:i32);
+                output Pts;
+                Pts(*h,*v) :- Seed(h,v);
+                Pts(*h,*to) :- Pts(h,b), Base(i,b), Meth(i,m), Alloc(h,t), Look(m,t,to);
+            }
+            .collect::<BTreeSet<_>>()
+        };
+    }
+    let plain = run!();
+    assert_eq!(run!(factor_roots(fan_back);), plain);
+    assert!(plain.contains(&(1, 21)) && plain.contains(&(2, 12)), "{plain:?}");
+}

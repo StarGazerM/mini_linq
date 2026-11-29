@@ -497,6 +497,24 @@ pub(crate) fn check_storage_with_analysis(
                                 .collect();
                             declaration
                         }
+                        InputSource::DeltaLayout(index) => {
+                            let layout = context.delta_layouts.get(index).ok_or_else(|| {
+                                syn::Error::new_spanned(source, "scan delta layout is out of range")
+                            })?;
+                            ensure(
+                                layout.key == 0 && layout.name == atom.relation,
+                                source,
+                                "scan requires the key-zero delta layout its occurrence reads",
+                            )?;
+                            let mut declaration =
+                                context.relations[layout.relation].declaration.clone();
+                            declaration.columns = layout
+                                .columns
+                                .iter()
+                                .map(|&column| declaration.columns[column].clone())
+                                .collect();
+                            declaration
+                        }
                     };
                     declaration.name = scan.binding.clone();
                     let binding = &scan.binding;

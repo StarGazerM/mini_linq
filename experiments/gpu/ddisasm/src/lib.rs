@@ -10,7 +10,9 @@ pub fn run(facts: datalog_ddisasm::Facts) -> Result<datalog_ddisasm::Results, &'
 
 mod engine {
 datalog_ddisasm::ddisasm_engine!(evaluate, u32, [, dictionary: &crate::ids::Dictionary], |row| dictionary.decode(row), pipeline {
-    incremental = ::cq_datalog::passes::incremental(driver(delta_first); hoist_invariants;);
+    // DL-FactorRoot: key-factored delta roots read their J ++ P delta layout;
+    // the emitter factors them when built with CQ_FACTOR_ROOTS (GPU-FactorRoot).
+    incremental = ::cq_datalog::passes::incremental(driver(delta_first); hoist_invariants; factor_roots;);
     storage_rewrites = [::cq_datalog_canonical::canonical(ordered), ::cq_gpu_datalog::device_storage];
     cq = pipeline {
         physical = [::cq_gpu_sequence::capture_constants];

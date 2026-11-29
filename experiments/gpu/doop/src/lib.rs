@@ -33,6 +33,7 @@ macro_rules! engine {
         doop_shared::doop_engine!(run, pipeline {
             incremental = ::cq_datalog::passes::incremental(
                 driver(delta_first);
+                factor_roots;
                 plan(VPT_Cast, delta(reachable), order(reachable, assigncast, varpointsto, heapallocation_type, supertypeof));
                 plan(VPT_Cast, delta(varpointsto), order(varpointsto, assigncast, reachable, heapallocation_type, supertypeof));
                 plan(AIPT_Store, delta(varpointsto@2), order(varpointsto@2, storearrayindex, reachable, heapallocation_type@5, componenttype, varpointsto@3, heapallocation_type@4, supertypeof));
