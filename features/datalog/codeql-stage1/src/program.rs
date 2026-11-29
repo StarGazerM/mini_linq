@@ -172,7 +172,7 @@ pub fn $name(facts: $crate::Facts) -> $crate::Results {
     R(g,n,b) :- RIR(g,call,kd,b), RITR(g,call,dis,n), where kd != dis, Fp(g,n);
     // revFlowConsCand (S1:789-796), revFlowStore (S1:799-805).
     RCC(g,c) :- R(g,mid,_), ReadSet(g,node,cs,mid), Fp(g,node), FCCS(g,cs,c);
-    RS(g,c,n,b) :- R(g,mid,b), FCC(g,c), StoreC(g,n,c,mid);
+    RS(g,c,n,b) :- R(g,mid,b), StoreC(g,n,c,mid), FCC(g,c);
     // revFlowOut (S1:824-829), revFlowInToReturn (S1:844-851), revFlowIsReturned (S1:859-864).
     RO(g,pos) :- R(g,out,_), VRPOF1(g,_,pos,out);
     RITR(g,call,dis,arg) :- R(g,p,k.t), VPAF1(g,call,p,arg), Disallowed(p,dis);
