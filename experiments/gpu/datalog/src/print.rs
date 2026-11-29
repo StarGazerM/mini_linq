@@ -752,12 +752,49 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
     let factored: BTreeSet<_> = context.strata.iter().flat_map(|s| s.seeds.iter().chain(&s.steps))
         .filter(|rule| program.storage.incremental.variants[rule.variant].factor)
         .map(|rule| rule.hole).collect();
-    let private: BTreeSet<_> = context.strata.iter().flat_map(|s| s.seeds.iter().chain(&s.steps))
-        .map(|rule| rule.hole).filter(|i| {
-            let h = &program.holes[*i];
-            !observes_witnesses && !replaced.contains_key(i) && !shared_sinks.contains_key(i)
-                && !crate::bindings::head_argument(h) && crate::bindings::replay_safe(&h.cq)
-        }).collect();
+    let writer = |i: usize| {
+        let h = &program.holes[i];
+        !observes_witnesses && !replaced.contains_key(&i) && !shared_sinks.contains_key(&i)
+            && !crate::bindings::head_argument(h)
+    };
+    // GPU-WriterLanes: a recursive stratum forks a writer lane for a head only
+    // when a grouped-head writer or a syntactically replay-safe private writer
+    // (`head_replay_safe`) already puts it on the cut.
+    let lane_reasons = |cursor: bool| -> BTreeSet<(usize, usize)> {
+        context.strata.iter().enumerate()
+            .filter(|(_, s)| !s.steps.is_empty())
+            .flat_map(|(index, s)| s.seeds.iter().chain(&s.steps).filter(move |rule| {
+                let h = &program.holes[rule.hole];
+                crate::bindings::head_argument(h)
+                    || (!cursor && writer(rule.hole) && crate::bindings::head_replay_safe(&h.cq))
+            }).map(move |rule| (index, rule.head)))
+            .collect()
+    };
+    let lane_heads = lane_reasons(false);
+    let cursor_heads = lane_reasons(true);
+    // A writer certified only by GPU-ReplayProof (staged scalars, codec calls,
+    // constraints) joins the cut only where that saves reads without adding
+    // replays or serialization:
+    // - only as a recursive step. A seed runs once per stratum entry with no
+    //   count hint, so a nonempty seed falls short on its only call; at the cut
+    //   that replays its whole hole instead of retrying its final dispatch, and
+    //   saves no read;
+    // - not on a head whose lane holds only private writers. It would move
+    //   from the owner stream behind them, losing the overlap, and turn its
+    //   final-dispatch retry into a whole-hole replay. A grouped cursor head
+    //   already moved its writers to the lane and re-runs whole holes on a
+    //   cut shortfall (`retry_head`), so there it only adds a member.
+    // Elsewhere it stays an immediate owner writer.
+    let private: BTreeSet<_> = context.strata.iter().enumerate()
+        .flat_map(|(index, s)| s.seeds.iter().map(move |rule| (index, rule, false))
+            .chain(s.steps.iter().map(move |rule| (index, rule, true))))
+        .filter(|&(index, rule, step)| writer(rule.hole) && {
+            let cq = &program.holes[rule.hole].cq;
+            let head = (index, rule.head);
+            crate::bindings::head_replay_safe(cq) || (step && crate::bindings::replay_safe(cq)
+                && (!lane_heads.contains(&head) || cursor_heads.contains(&head)))
+        })
+        .map(|(_, rule, _)| rule.hole).collect();
     let set_writers: BTreeSet<_> = context.strata.iter().flat_map(|s| s.seeds.iter().chain(&s.steps))
         .map(|r| r.hole).filter(|i| !observes_witnesses && !replaced.contains_key(i)
             && crate::bindings::set_replay_safe(&program.holes[*i].cq)).collect();
@@ -1091,12 +1128,9 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
         // Only EpochCut writers can be forked: their output is consumed after
         // the joined cut. Other writers of the same head stay on the owner.
         let mut lanes = BTreeMap::new();
-        if !stratum.steps.is_empty() {
-            for &i in &stratum.members {
-                if stratum.seeds.iter().chain(&stratum.steps).any(|rule| rule.head == i
-                    && (crate::bindings::head_argument(&program.holes[rule.hole]) || private.contains(&rule.hole))) {
-                    lanes.insert(i, lanes.len() % 4);
-                }
+        for &i in &stratum.members {
+            if lane_heads.contains(&(index, i)) {
+                lanes.insert(i, lanes.len() % 4);
             }
         }
         let (seed_groups, seed) = phase(program, &full_states, index, round::schedule::SEED, &holes, &shared_epochs, &private, &gates, &lanes)?;
