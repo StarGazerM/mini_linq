@@ -1164,7 +1164,7 @@ mod tests {
             let lease = arena.reserve(packing.clone(), 32)?;
             unsafe {
                 if !failed { lease.buffer().write_async(&[0x0304, 0x0304])?; }
-                arena.park_private(lease, vec![])?;
+                arena.park_private(lease, vec![], None)?;
                 cut.words.write_async(&[2, u32::MAX, failed as u32, 99, 99, 99, 99, 99])?;
             }
             arena.end_private(&cut, 0);
