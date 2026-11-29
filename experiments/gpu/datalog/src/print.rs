@@ -1235,7 +1235,7 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                 // DECODE P: generated SymbolCodec inverse resolves final datalog host output fields.
                 Some(codec) => quote!(<#codec as ::gpu_datalog_runtime::SymbolCodec<#ty>>::decode(__cq_gpu_row.field(#position) as u32)),
                 // DECODE P: generated numeric carrier inversion constructs final host output fields.
-                None => quote!(__cq_gpu_row.field(#position) as #ty),
+                None => quote!(<#ty as ::gpu_datalog_runtime::Scalar>::decode(__cq_gpu_row.field(#position))),
             }
         });
         // Canonical keys cross to the host only at the output boundary, where

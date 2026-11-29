@@ -132,7 +132,7 @@ fn resident_extrema_publish_projected_lanes_and_suppress_empty_global_groups() {
             relation Global(lo:i32, hi:i32);
             output Groups, Global;
             Groups(max(v), b, min(v), a) :- Input(a,b,v);
-            Global(min(v), max(v)) :- Input(_,_,v), where *v > 0;
+            Global(min(v), max(v)) :- Input(_,_,v), if *v > 0;
         };
         let mut groups: Vec<_> = groups.collect();
         groups.sort_unstable();
