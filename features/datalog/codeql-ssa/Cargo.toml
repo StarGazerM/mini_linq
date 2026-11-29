@@ -1,0 +1,20 @@
+[package]
+name = "datalog-codeql-ssa"
+version = "0.1.0"
+edition.workspace = true
+rust-version = "1.85.1"
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "codeql-ssa"
+path = "src/main.rs"
+
+[[bin]]
+name = "codeql-ssa-encode"
+path = "src/bin/encode.rs"
+
+[dependencies]
+cq-datalog.workspace = true
+mini-linq.workspace = true
+cq-storage.workspace = true

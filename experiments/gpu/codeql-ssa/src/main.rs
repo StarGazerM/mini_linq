@@ -1,0 +1,45 @@
+//! `codeql-ssa-gpu ENCODED_DIR [--reps N] [--no-compare] [--dump DIR]`: evaluate the C/C++ dataflow
+//! SSA core on the GPU, `N` times in one process (default 1), and compare the first evaluation's
+//! outputs with CodeQL's tuples (or, with `--dump`, write them to DIR for
+//! `codeql-ssa compare DIR ENCODED_DIR` outside the GPU hold). Set `GPU_DATALOG_PHASES=1` for the
+//! synchronized `phase setup|fixpoint|output` records (fixpoint = resident device time).
+use datalog_codeql_ssa as ssa;
+use std::{path::PathBuf, time::Instant};
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let usage = "usage: codeql-ssa-gpu ENCODED_DIR [--reps N] [--no-compare] [--dump DIR]";
+    let mut args = std::env::args_os().skip(1);
+    let dir = PathBuf::from(args.next().ok_or(usage)?);
+    let (mut reps, mut compare, mut dump) = (1usize, true, None);
+    while let Some(arg) = args.next() {
+        match arg.to_str() {
+            Some("--reps") => reps = args.next().and_then(|a| a.into_string().ok()).ok_or(usage)?.parse()?,
+            Some("--no-compare") => compare = false,
+            Some("--dump") => dump = Some(PathBuf::from(args.next().ok_or(usage)?)),
+            _ => return Err(format!("unknown argument {arg:?}; {usage}").into()),
+        }
+    }
+    let start = Instant::now();
+    let facts = ssa::Facts::load(&dir).map_err(|e| e.to_string())?;
+    println!("load_seconds\t{:.3}", start.elapsed().as_secs_f64());
+    let total: usize = facts.sizes().iter().map(|(_, n)| n).sum();
+    println!("input_rows\t{total}");
+    let _pool = gpu_datalog_runtime::thread_pool()?;
+    for rep in 0..reps {
+        let input = facts.clone();
+        let start = Instant::now();
+        let results = codeql_ssa_gpu::engine::evaluate(input);
+        println!("rep\t{rep}\tgpu_evaluation_seconds\t{:.6}", start.elapsed().as_secs_f64());
+        if rep == 0 {
+            let rows: usize = results.relations.iter().map(|(_, a, f)| f.len() / a).sum();
+            println!("output_rows\t{rows}");
+            if let Some(out) = &dump {
+                ssa::dump(&results.relations, out).map_err(|e| e.to_string())?;
+            } else if compare {
+                let comparisons = ssa::compare(&results.relations, &dir).map_err(|e| e.to_string())?;
+                ssa::print_comparisons(&comparisons);
+            }
+        }
+    }
+    Ok(())
+}

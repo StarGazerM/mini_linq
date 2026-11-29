@@ -61,6 +61,7 @@ members = [
     "features/datalog/ddisasm",
     "features/datalog/ddisasm-full",
     "features/datalog/codeql-stage1",
+    "features/datalog/codeql-ssa",
     "features/datalog/doop",
     "features/datalog/doop/engines/ascent",
     "features/datalog/doop/engines/mini",

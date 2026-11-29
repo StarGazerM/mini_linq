@@ -1,5 +1,5 @@
 [workspace]
-members = ["tiles", "compress", "compress-host", "h05-reference", "printer-runtime", "h05-compiled", "device-columns", "device-columns-oracle", "sequence", "sequence-runtime", "datalog-runtime", "datalog", "datalog/facade", "datalog/macros", "ddisasm", "ddisasm-full", "codeql-stage1", "doop", "polonius", "srd-doop", "tpch", "fuzz", "join-lab"]
+members = ["tiles", "compress", "compress-host", "h05-reference", "printer-runtime", "h05-compiled", "device-columns", "device-columns-oracle", "sequence", "sequence-runtime", "datalog-runtime", "datalog", "datalog/facade", "datalog/macros", "ddisasm", "ddisasm-full", "codeql-stage1", "codeql-ssa", "doop", "polonius", "srd-doop", "tpch", "fuzz", "join-lab"]
 # Vendored dependency patch, not a workspace crate.
 exclude = ["vendor"]
 resolver = "2"
