@@ -251,8 +251,10 @@ pub fn $name(facts: $crate::Facts) -> $crate::Results {
     RelevantSink(g,nx) :- CfSink1(g,n), NxNodeOrIR(nx,n);
     ToNormalSink(g,nx,r) :- CfSink1(g,n), NxNodeOrIR(nx,n), NxNode(r,n);
     ToNormalSink(g,nx,r) :- Sink2Any(g,n), NxNodeOrIR(nx,n), NxNode(r,n);
-    // localFlowStepEx (S1:375-378) with stepFilter (S1:349-354).
-    LocalStepM(g,a,b,m) :- Cfg(g), LfsImpl(a,b,m), !OutBarrier(g,a), !InBarrier(g,b), !FullBarrier(g,a), !FullBarrier(g,b);
+    // localFlowStepEx (S1:375-378) with stepFilter (S1:349-354). The shared step relation is the
+    // first atom: decomposition keeps the written order and launches one block per root tile, so a
+    // configuration-first body (11 roots) ran on 11 of the GPU's 142 SMs (BOTTLENECK.md B1).
+    LocalStepM(g,a,b,m) :- LfsImpl(a,b,m), Cfg(g), !OutBarrier(g,a), !InBarrier(g,b), !FullBarrier(g,a), !FullBarrier(g,b);
     // additionalLocalFlowStep (S1:383-391), additionalLocalStateStep (S1:393-404) with stateStepFilter (S1:358-364).
     AddLocalM(g,a,b,m) :- CfAddStep(g,n1,n2,m), NodeEncl(n1,c), NodeEncl(n2,c), NxNodeOrIR(a,n1), NxNode(b,n2),
         !OutBarrier(g,a), !InBarrier(g,b), !FullBarrier(g,a), !FullBarrier(g,b);
@@ -268,11 +270,11 @@ pub fn $name(facts: $crate::Facts) -> $crate::Results {
         NxNodeOrIR(a,n1), NxNode(b,n2), !OutBarrier(g,a), !InBarrier(g,b), !FullBarrier(g,a), !FullBarrier(g,b),
         !OutBarrierS(g,a,s1), !InBarrierS(g,b,s2), !StateBarrier(g,a,s1), !StateBarrier(g,b,s2);
     // readSetEx (S1:448-461).
-    ReadSet(g,a,cs,b) :- Cfg(g), ReadEx(a,cs,b), !OutBarrier(g,a), !InBarrier(g,b), !FullBarrier(g,a), !FullBarrier(g,b);
+    ReadSet(g,a,cs,b) :- ReadEx(a,cs,b), Cfg(g), !OutBarrier(g,a), !InBarrier(g,b), !FullBarrier(g,a), !FullBarrier(g,b);
     ReadSet(g,a,cs,b) :- CfImplicitRead(g,n,cs), NxIR(b,n), NxNode(a,n), !FullBarrier(g,a);
     ReadSet(g,b,cs,b) :- CfImplicitRead(g,n,cs), NxIR(b,n);
     // storeUnrestricted (S1:473-478), hasReadStep (S1:481), store (S1:484-489).
-    StoreU(g,a,c,b,t1,t2) :- Cfg(g), StoreEx(a,c,b,t1,t2), !OutBarrier(g,a), !InBarrier(g,b), !FullBarrier(g,a), !FullBarrier(g,b);
+    StoreU(g,a,c,b,t1,t2) :- StoreEx(a,c,b,t1,t2), Cfg(g), !OutBarrier(g,a), !InBarrier(g,b), !FullBarrier(g,a), !FullBarrier(g,b);
     HasReadStep(g,c) :- ReadSet(g,_,cs,_), ReadContent(cs,c);
     Store(g,a,c,b,t1,t2) :- StoreU(g,a,c,b,t1,t2), HasReadStep(g,c);
 
@@ -288,8 +290,8 @@ pub fn $name(facts: $crate::Facts) -> $crate::Results {
     EdgeJ(g,a,b) :- AddJumpM(g,a,b,_);
     EdgeJ(g,a,b) :- AddJumpStateM(g,a,_,b,_,_);
     F(g,n,cc) :- F(g,m,cc), EdgeL(g,m,n);
-    StoreP(g,a,b) :- UseFieldFlow(g,k.t), Store(g,a,_,b,_,_);
-    StoreCB(g,a,c) :- UseFieldFlow(g,k.t), Store(g,a,c,b,_,_), !FullBarrier(g,b);
+    StoreP(g,a,b) :- Store(g,a,_,b,_,_), UseFieldFlow(g,k.t);
+    StoreCB(g,a,c) :- Store(g,a,c,b,_,_), UseFieldFlow(g,k.t), !FullBarrier(g,b);
     StoreC(g,a,c,b) :- Store(g,a,c,b,_,_);
     // RA r7/r8/r9: jumps reset cc.
     F(g,n,k.f) :- F(g,m,_), EdgeJ(g,m,n);
