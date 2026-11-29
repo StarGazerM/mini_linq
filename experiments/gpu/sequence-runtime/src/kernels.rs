@@ -18,6 +18,13 @@ unsafe fn key_lower_bound(keys: *const u32, mut lo: u32, mut hi: u32, key: u32) 
     lo
 }
 
+#[cuda_device::device]
+#[inline(always)]
+unsafe fn ordered_key(key: SourceView, order: *const u32, pos: usize) -> i64 {
+    let row = if order.is_null() { pos } else { unsafe { *order.add(pos) as usize } };
+    unsafe { decode_source(key, row as u64) }
+}
+
 #[cuda_device::cuda_module]
 pub mod build {
     use super::*;
@@ -67,23 +74,20 @@ pub mod build {
         keys: *mut u32,
         order: *mut u32,
     ) {
-        let mut i = thread::index_1d().get() as u32;
-        let stride = thread::gridDim_x() * 256;
-        while i < rows {
+        let mut i = thread::blockIdx_x() as usize * 256 + thread::threadIdx_x() as usize;
+        let stride = thread::gridDim_x() as usize * 256;
+        while i < rows as usize {
             unsafe {
                 let row = if source.is_null() {
-                    i
+                    i as u32
                 } else {
-                    *source.add(i as usize)
+                    *source.add(i)
                 };
                 // DECODE V: index key extraction reconstructs values before sorting; P6 sort recorded codes or keep index runs plain.
-                *keys.add(i as usize) = (decode_source(key, row as u64) - base) as u32;
-                *order.add(i as usize) = row;
+                *keys.add(i) = decode_source(key, row as u64).wrapping_sub(base) as u32;
+                *order.add(i) = row;
             }
-            i = match i.checked_add(stride) {
-                Some(next) => next,
-                None => break,
-            };
+            i += stride;
         }
     }
 
@@ -142,6 +146,65 @@ pub mod build {
         }
     }
 
+    /// Publish a nonempty sorted key stream. `words` counts payload words only;
+    /// the caller reserves at least two per row, plus an i64-aligned header.
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(domain = 1, block = (256, 1, 1))]
+    pub fn adaptive_directory(
+        key: SourceView,
+        sorted_rows: *const u32,
+        rows: u32,
+        words: u64,
+        output: *mut u32,
+    ) {
+        let mut i = thread::blockIdx_x() as usize * 256 + thread::threadIdx_x() as usize;
+        let stride = thread::gridDim_x() as usize * 256;
+        unsafe {
+            let base = ordered_key(key, sorted_rows, 0);
+            let last = ordered_key(key, sorted_rows, rows as usize - 1);
+            let delta = last.wrapping_sub(base) as u64;
+            let domain = if delta < (u32::MAX - 1) as u64 && delta + 2 <= words {
+                delta as u32 + 1
+            } else {
+                0
+            };
+            if i == 0 {
+                *output.cast::<i64>() = base;
+                *output.add(2) = domain;
+                *output.add(3) = 0;
+            }
+            let data = output.add(crate::device::PUBLICATION_HEADER_WORDS);
+            if domain == 0 {
+                while i < rows as usize {
+                    *data.cast::<i64>().add(i) = ordered_key(key, sorted_rows, i);
+                    i += stride;
+                }
+            } else {
+                // One lower bound per entry: even a large hole is filled in parallel.
+                while i <= domain as usize {
+                    let mut lo = 0;
+                    if i == domain as usize {
+                        lo = rows;
+                    } else if i != 0 {
+                        let target = base + i as i64; // never past the observed maximum
+                        let mut hi = rows;
+                        while lo < hi {
+                            let mid = lo + (hi - lo) / 2;
+                            if ordered_key(key, sorted_rows, mid as usize) < target {
+                                lo = mid + 1;
+                            } else {
+                                hi = mid;
+                            }
+                        }
+                    }
+                    *data.add(i) = lo;
+                    i += stride;
+                }
+            }
+        }
+    }
+
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain = 1, block = (256, 1, 1))]
@@ -152,23 +215,20 @@ pub mod build {
         source: *const u32,
         rows: u32,
         out: *mut u32,
+        high: *mut u32,
     ) {
-        let mut i = thread::index_1d().get() as u32;
-        let stride = thread::gridDim_x() * 256;
-        while i < rows {
+        let mut i = thread::blockIdx_x() as usize * 256 + thread::threadIdx_x() as usize;
+        let stride = thread::gridDim_x() as usize * 256;
+        while i < rows as usize {
             unsafe {
-                let row = if source.is_null() {
-                    i
-                } else {
-                    *source.add(i as usize)
-                };
                 // DECODE V: permutation gather reconstructs keys for a later sort; P6 compare encoded fields.
-                *out.add(i as usize) = (decode_source(key, row as u64) - base) as u32;
+                let value = ordered_key(key, source, i).wrapping_sub(base) as u64;
+                *out.add(i) = value as u32;
+                if !high.is_null() {
+                    *high.add(i) = (value >> 32) as u32;
+                }
             }
-            i = match i.checked_add(stride) {
-                Some(next) => next,
-                None => break,
-            };
+            i += stride;
         }
     }
 

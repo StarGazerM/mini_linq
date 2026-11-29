@@ -79,3 +79,62 @@ pub use gpu_tiles::owner;
 pub unsafe fn range(offsets: *const u32, key: u32) -> (u32, u32) {
     unsafe { (*offsets.add(key as usize), *offsets.add(key as usize + 1)) }
 }
+
+pub(crate) const PUBLICATION_HEADER_WORDS: usize = 4;
+
+/// Return the half-open occurrence interval for an exact signed key.
+///
+/// # Safety
+/// If `len` is nonzero, `offsets` is an i64-aligned adaptive directory for
+/// that many occurrences, and publication is complete before the lookup.
+#[device]
+#[inline(always)]
+pub unsafe fn publication_range(offsets: *const u32, len: u32, key: i64) -> (u32, u32) {
+    if len == 0 {
+        return (0, 0);
+    }
+    unsafe {
+        let domain = *offsets.add(2);
+        let data = offsets.add(PUBLICATION_HEADER_WORDS);
+        if domain != 0 {
+            let base = *offsets.cast::<i64>();
+            if key < base {
+                return (0, 0);
+            }
+            let index = key.wrapping_sub(base) as u64;
+            if index >= domain as u64 {
+                return (len, len);
+            }
+            return range(data, index as u32);
+        }
+
+        // Upper-bound comparison is inclusive rather than searching for key+1,
+        // which would wrap at i64::MAX.
+        let keys = data.cast::<i64>();
+        let mut lo = 0;
+        let mut hi = len;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if *keys.add(mid as usize) < key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let first = lo;
+        if first == len || *keys.add(first as usize) != key {
+            return (first, first);
+        }
+        lo += 1;
+        hi = len;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if *keys.add(mid as usize) <= key {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        (first, lo)
+    }
+}

@@ -73,7 +73,7 @@ pub struct Auxiliary {
     pub group: Geometry,
     /// Per-block dense keyed partial tables and their combine.
     pub group_reduce: Geometry,
-    /// `numeric_bounds` reduction of uploads and measured publications.
+    /// `numeric_bounds` reduction for host adapter uploads.
     pub bounds: Geometry,
 }
 
@@ -554,15 +554,6 @@ impl ColumnDescriptor {
     pub fn bounds(&self) -> Bounds {
         self.bounds
     }
-    /// Measure a computed publication when its declared scalar range is not
-    /// a usable provider domain, with the recorded `bounds` family geometry.
-    /// Only reduction metadata crosses to the host.
-    pub fn measure_bounds(&mut self, geometry: Geometry) -> Result<()> {
-        geometry.check("bounds", Auxiliary::SUPPORTED.bounds)?;
-        // DECODE V: measuring a computed packed publication reconstructs values before provider planning; P6 reuse recorded summaries.
-        self.bounds = source_bounds(self.pool(), self.source, self.rows, geometry)?;
-        Ok(())
-    }
     pub fn rows(&self) -> usize {
         self.rows
     }
@@ -612,6 +603,15 @@ fn source_bounds(
 pub struct KeyDescriptor {
     pub column: ColumnDescriptor,
     pub domain_size: usize,
+}
+
+/// Enclosure certified by a full-key radix input's immutable packing.
+pub fn radix_field_bounds(packing: &gpu_datalog_runtime::Packing, index: usize) -> Result<Bounds> {
+    let field = packing.packed_fields().nth(index).ok_or("missing radix bounds field")?;
+    if !(1..=32).contains(&field.bits) { return Err("invalid radix field width".into()); }
+    let span = 1i64 << field.bits;
+    let min = if field.signed != 0 { -(span / 2) } else { 0 };
+    Ok(Bounds::Inclusive { min, max: min + span - 1 })
 }
 
 fn key_base(bounds: Bounds) -> i64 {
@@ -912,6 +912,29 @@ pub struct RangeView {
     pub len: u32,
 }
 
+/// Kernel ABI of a provider built over a completed publication. Only the
+/// device knows whether `index` holds dense offsets or exact sparse keys.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PublicationView {
+    pub index: *const u32,
+    pub payload: *const device::RangePayloadView,
+    pub len: u32,
+}
+
+pub struct PublishedRange(RangeProvider);
+impl PublishedRange {
+    /// # Safety
+    /// Keep this owner alive on its build stream for every user of the view.
+    pub unsafe fn view(&self) -> PublicationView {
+        PublicationView {
+            index: self.0.offsets.ptr(),
+            payload: self.0.payload_views.ptr(),
+            len: self.0.len,
+        }
+    }
+}
+
 /// One shared base-row map for all immutable payload columns. The pool
 /// outlives the RCCL buffer, whose resource and stream it owns.
 struct RangeOrder {
@@ -1161,12 +1184,15 @@ impl RangeWorkspace {
         let entries = descriptor
             .directory_entries()
             .ok_or("range domain overflow")?;
+        Self::for_shape(pool, rows, descriptor.payload.len(), entries)
+    }
+    fn for_shape(pool: Arc<Pool>, rows: usize, columns: usize, entries: usize) -> Result<Self> {
         Ok(Self {
             row_count: Arc::new(Buffer::from_host(pool.clone(), &[rows as u64])?),
             payload_views: Arc::new(unsafe {
-                Buffer::uninitialized(pool, descriptor.payload.len())?
+                Buffer::uninitialized(pool, columns)?
             }),
-            host_views: Vec::with_capacity(descriptor.payload.len()),
+            host_views: Vec::with_capacity(columns),
             row_value: rows,
             base_rows: rows,
             entries,
@@ -1213,6 +1239,39 @@ impl<'pool> RangeBuilder<'pool> {
     ) -> Result<RangeProvider> {
         self.build(&RangeDescriptor::from_catalog(catalog, descriptor)?)
     }
+    /// Index a validated publication. The row-bounded reservation always
+    /// fits its exact sparse form, independent of the signed key span.
+    pub fn build_publication(&self, keys: &[ColumnDescriptor], payload: &[PayloadDescriptor]) -> Result<PublishedRange> {
+        let rows = keys.first().or_else(|| payload.first().map(|p| &p.column))
+            .ok_or("range publication has no source column")?.rows;
+        u32::try_from(rows)?;
+        u32::try_from(payload.len())?;
+        for column in keys.iter().chain(payload.iter().map(|p| &p.column)) {
+            if column.rows != rows || !Arc::ptr_eq(column.pool(), self.pool) {
+                return Err("range publication columns must share a pool and live prefix".into());
+            }
+        }
+        validate_payload(payload, rows)?;
+        let mut workspace = RangeWorkspace::for_shape(self.pool.clone(), rows, payload.len(), 0)?;
+        let (offsets, order) = match keys.first() {
+            Some(first) if rows != 0 => {
+                let (sorted, order) = self.sorted_order(keys.iter(), rows, None)?;
+                let words = rows.checked_mul(2).ok_or("publication index size overflow")?;
+                let offsets = unsafe { Buffer::uninitialized(self.pool.clone(),
+                    words.checked_add(device::PUBLICATION_HEADER_WORDS).ok_or("publication header size overflow")?)? };
+                let shape = self.module.prepare_adaptive_directory(self.range.config(1))?;
+                let blocks = self.range.grid(shape.function(), rows)?;
+                self.module.adaptive_directory(self.pool.stream(),
+                    &self.module.prepare_adaptive_directory(self.range.config(blocks))?,
+                    first.view(), pointer(&order), rows as u32, words as u64, offsets.ptr())?;
+                if let Some(sorted) = sorted { release(self.pool.stream(), sorted)?; }
+                (offsets, Some(order))
+            }
+            _ => (Buffer::zeroed(self.pool.clone(), 0)?, None),
+        };
+        let payload = range_payloads(self.pool, payload, order, rows, workspace.row_count.clone())?;
+        finish(offsets, payload, 0, 0, rows, &mut workspace).map(PublishedRange)
+    }
     pub fn build(&self, descriptor: &RangeDescriptor) -> Result<RangeProvider> {
         let mut workspace = RangeWorkspace::new(self.pool.clone(), descriptor)?;
         self.build_with_workspace(descriptor, &mut workspace)
@@ -1254,23 +1313,10 @@ impl<'pool> RangeBuilder<'pool> {
         if let Some(selection) = &descriptor.selection {
             check_column(&selection.column)?;
         }
-        for payload in &descriptor.payload {
-            check_column(&payload.column)?;
-            let (low, high) = match payload.kind {
-                PayloadKind::U32 => (0, u32::MAX as i64),
-                PayloadKind::I32 => (i32::MIN as i64, i32::MAX as i64),
-                PayloadKind::I64 => (i64::MIN, i64::MAX),
-            };
-            match payload.column.bounds() {
-                Bounds::Empty if base_rows == 0 => {}
-                Bounds::Inclusive { min, max } if min >= low && min <= max && max <= high => {}
-                _ => return Err("payload bounds do not fit the declared lane type".into()),
-            }
-        }
+        for payload in &descriptor.payload { check_column(&payload.column)?; }
+        validate_payload(&descriptor.payload, base_rows)?;
         let pool = self.pool;
         let stream = pool.stream();
-        let exec = self.thrust.par_in(stream, pool.resource())?;
-        let launch = self.cub.on(stream)?;
         let module = &self.module;
         let (rows, selected) = match &descriptor.selection {
             Some(selection) if base_rows > 0 => {
@@ -1308,9 +1354,8 @@ impl<'pool> RangeBuilder<'pool> {
             return finish(offsets, payload, 0, 0, rows, workspace);
         }
         let first = &descriptor.key[0];
-        // Empty selections still own a complete all-zero directory.
         if rows == 0 {
-            let offsets = self.directory(None, workspace.entries)?;
+            let offsets = self.directory(None, 0)?;
             let payload = range_payloads(pool, &descriptor.payload, None, 0, row_count)?;
             if let Some(selected) = selected {
                 release(stream, selected)?;
@@ -1318,57 +1363,88 @@ impl<'pool> RangeBuilder<'pool> {
             return finish(
                 offsets,
                 payload,
-                first.domain_size,
-                key_base(first.column.bounds()),
+                0,
+                0,
                 rows,
                 workspace,
             );
         }
-        let mut keys = temporary::<u32>(pool, rows)?;
-        let mut order = temporary::<u32>(pool, rows)?;
-        let source = selected
-            .as_ref()
-            .map_or(std::ptr::null(), |selected| pointer(selected) as *const u32);
-        let shape = module.prepare_keys_and_rows(self.range.config(1))?;
-        let blocks = self.range.grid(shape.function(), rows)?;
-        let keys_prepared = module.prepare_keys_and_rows(self.range.config(blocks))?;
-        if descriptor.key.len() > 1 {
+        let (sorted, order) = self.sorted_order(descriptor.key.iter().map(|k| &k.column), rows, selected.as_ref())?;
+        let keys = if let Some(keys) = sorted { keys } else {
+            let keys = temporary::<u32>(pool, rows)?;
+            let shape = module.prepare_sequence_decode_column(self.range.config(1))?;
+            let blocks = self.range.grid(shape.function(), rows)?;
+            module.sequence_decode_column(stream, &module.prepare_sequence_decode_column(self.range.config(blocks))?,
+                first.column.view(), key_base(first.column.bounds()), pointer(&order), rows as u32, pointer(&keys), std::ptr::null_mut())?;
+            keys
+        };
+        let offsets = self.directory(Some(&keys), workspace.entries)?;
+        let payload = range_payloads(pool, &descriptor.payload, Some(order), rows, row_count)?;
+        for buffer in std::iter::once(keys).chain(selected) { release(stream, buffer)?; }
+        finish(offsets, payload, first.domain_size, key_base(first.column.bounds()), rows, workspace)
+    }
+
+    /// Sort the exact mathematical tuple, preserving duplicate occurrences.
+    /// A wide coordinate uses two u32 lanes for (value - enclosing minimum).
+    fn sorted_order<'a>(&self, fields: impl ExactSizeIterator<Item = &'a ColumnDescriptor> + Clone,
+        rows: usize, selected: Option<&DeviceBuffer<u32>>) -> Result<(Option<DeviceBuffer<u32>>, DeviceBuffer<u32>)> {
+        let pool = self.pool;
+        let stream = pool.stream();
+        let module = &self.module;
+        let source = selected.map_or(std::ptr::null(), |s| pointer(s) as *const u32);
+        let first = fields.clone().next().ok_or("range sort needs a key")?;
+        let width = |column: &ColumnDescriptor| -> Result<u32> {
+            match column.bounds() {
+                Bounds::Inclusive { min, max } if min <= max =>
+                    Ok(u64::BITS - (max.wrapping_sub(min) as u64).leading_zeros()),
+                _ => Err("nonempty range sort lacks a valid enclosure".into()),
+            }
+        };
+        if fields.len() > 1 || width(first)? > 32 {
+            let exec = self.thrust.par_in(stream, pool.resource())?;
             let shape = module.prepare_sequence_decode_column(self.range.config(1))?;
             let blocks = self.range.grid(shape.function(), rows)?;
             let decode_prepared =
                 module.prepare_sequence_decode_column(self.range.config(blocks))?;
-            let plain = descriptor
-                .key
-                .iter()
-                .map(|key| {
-                    let out = temporary::<u32>(pool, rows)?;
-                    // DECODE V: multi-key index build launches full column reconstruction before sorting; P6 sort retained encoded fields.
-                    module.sequence_decode_column(
-                        stream,
-                        &decode_prepared,
-                        key.column.view(),
-                        key_base(key.column.bounds()),
-                        source,
-                        rows as u32,
-                        pointer(&out),
-                    )?;
-                    Ok(out)
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let widths = descriptor
-                .key
-                .iter()
-                .map(|key| key_bits(key.domain_size))
-                .collect::<Vec<_>>();
+            let mut plain = Vec::with_capacity(fields.len());
+            let mut widths = Vec::with_capacity(fields.len());
+            for column in fields {
+                let bits = width(column)?;
+                let lo = temporary::<u32>(pool, rows)?;
+                let hi = (bits > 32).then(|| temporary::<u32>(pool, rows)).transpose()?;
+                module.sequence_decode_column(stream, &decode_prepared, column.view(),
+                    key_base(column.bounds()), source, rows as u32, pointer(&lo),
+                    hi.as_ref().map_or(std::ptr::null_mut(), pointer))?;
+                if let Some(hi) = hi { plain.push(hi); widths.push(bits - 32); }
+                plain.push(lo);
+                widths.push(bits.min(32));
+            }
             let mut permutation = temporary::<u32>(pool, rows)?;
-            sort_columns_lexicographic(
-                &exec,
-                &plain.iter().collect::<Vec<_>>(),
-                &widths,
-                &mut permutation,
-                None,
-            )?;
-            let base_order = match &selected {
+            // RCCL's tuple sorter handles a bounded number of lanes. Preserve
+            // wide tuples by stably composing sorted chunks, least significant
+            // first (never dropping high lanes to satisfy its arity limit).
+            let chunk = rccl_thrust::MAX_LEXICOGRAPHIC_COLUMNS;
+            let mut end = plain.len();
+            let start = end.saturating_sub(chunk);
+            sort_columns_lexicographic(&exec, &plain[start..end].iter().collect::<Vec<_>>(),
+                &widths[start..end], &mut permutation, None)?;
+            end = start;
+            while end != 0 {
+                let start = end.saturating_sub(chunk);
+                let mut scratch = temporary::<u32>(pool, rows)?;
+                for column in &mut plain[start..end] {
+                    gather(&exec, &*column, &permutation, &mut scratch)?;
+                    std::mem::swap(column, &mut scratch);
+                }
+                sort_columns_lexicographic(&exec, &plain[start..end].iter().collect::<Vec<_>>(),
+                    &widths[start..end], &mut scratch, None)?;
+                let mut merged = temporary::<u32>(pool, rows)?;
+                gather(&exec, &permutation, &scratch, &mut merged)?;
+                release(stream, scratch)?;
+                release(stream, std::mem::replace(&mut permutation, merged))?;
+                end = start;
+            }
+            let base_order = match selected {
                 Some(selected) => {
                     let mut mapped = temporary::<u32>(pool, rows)?;
                     gather(
@@ -1382,33 +1458,26 @@ impl<'pool> RangeBuilder<'pool> {
                 }
                 None => permutation,
             };
-            // DECODE V: leading-key reconstruction follows tuple sort for directory building; P6 retain encoded key order.
-            module.keys_and_rows(
-                stream,
-                &keys_prepared,
-                first.column.view(),
-                key_base(first.column.bounds()),
-                pointer(&base_order),
-                rows as u32,
-                pointer(&keys),
-                pointer(&order),
-            )?;
-            for buffer in plain.into_iter().chain([base_order]) {
-                release(stream, buffer)?;
-            }
+            for buffer in plain { release(stream, buffer)?; }
+            Ok((None, base_order))
         } else {
+            let mut keys = temporary::<u32>(pool, rows)?;
+            let mut order = temporary::<u32>(pool, rows)?;
+            let shape = module.prepare_keys_and_rows(self.range.config(1))?;
+            let blocks = self.range.grid(shape.function(), rows)?;
+            let keys_prepared = module.prepare_keys_and_rows(self.range.config(blocks))?;
             // DECODE V: single-key reconstruction precedes radix sort; P6 sort recorded codes or use plain indexes.
             module.keys_and_rows(
                 stream,
                 &keys_prepared,
-                first.column.view(),
-                key_base(first.column.bounds()),
+                first.view(),
+                key_base(first.bounds()),
                 source,
                 rows as u32,
                 pointer(&keys),
                 pointer(&order),
             )?;
-            let bits = key_bits(first.domain_size);
+            let bits = width(first)?;
             if rows > 1 && bits > 0 {
                 let mut alternate_keys = temporary::<u32>(pool, rows)?;
                 let mut alternate_order = temporary::<u32>(pool, rows)?;
@@ -1417,6 +1486,7 @@ impl<'pool> RangeBuilder<'pool> {
                     (&mut alternate_keys, &mut alternate_order),
                 )
                 .ok_or("radix double buffer extents differ")?;
+                let launch = self.cub.on(stream)?;
                 with_radix_workspace(pool, &launch, rows, false, |workspace| {
                     rccl_cub::device_radix_sort_pairs_buffer(
                         &launch,
@@ -1435,20 +1505,8 @@ impl<'pool> RangeBuilder<'pool> {
                 release(stream, alternate_keys)?;
                 release(stream, alternate_order)?;
             }
+            Ok((Some(keys), order))
         }
-        let offsets = self.directory(Some(&keys), workspace.entries)?;
-        let payload = range_payloads(pool, &descriptor.payload, Some(order), rows, row_count)?;
-        for buffer in std::iter::once(keys).chain(selected) {
-            release(stream, buffer)?;
-        }
-        finish(
-            offsets,
-            payload,
-            first.domain_size,
-            key_base(first.column.bounds()),
-            rows,
-            workspace,
-        )
     }
 
     /// Formal rule GPU-DenseDirectory: publish lower-bound ranks in their final storage.
@@ -1477,6 +1535,22 @@ impl<'pool> RangeBuilder<'pool> {
             None => Buffer::zeroed(self.pool.clone(), entries),
         }
     }
+}
+
+fn validate_payload(payload: &[PayloadDescriptor], rows: usize) -> Result<()> {
+    for payload in payload {
+        let (low, high) = match payload.kind {
+            PayloadKind::U32 => (0, u32::MAX as i64),
+            PayloadKind::I32 => (i32::MIN as i64, i32::MAX as i64),
+            PayloadKind::I64 => (i64::MIN, i64::MAX),
+        };
+        match payload.column.bounds() {
+            Bounds::Empty if rows == 0 => {}
+            Bounds::Inclusive { min, max } if min >= low && min <= max && max <= high => {}
+            _ => return Err("payload bounds do not fit the declared lane type".into()),
+        }
+    }
+    Ok(())
 }
 
 fn finish(
@@ -1540,13 +1614,6 @@ fn range_payloads(
         };
         Ok(RangePayload { storage, len: rows, bounds })
     }).collect()
-}
-fn key_bits(domain: usize) -> u32 {
-    if domain <= 1 {
-        0
-    } else {
-        usize::BITS - (domain - 1).leading_zeros()
-    }
 }
 /// Reuse released scratch buffers of matching length. Evicting the oldest
 /// release bounds the number of idle buffers when row counts change each round.

@@ -148,10 +148,12 @@ pub struct HostEvaluation {
 }
 
 /// One bounds domain used by a provider descriptor column.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BoundSource {
     /// Recorded resident input column metadata (`host`, layout index).
     Resident { host: String, index: usize },
+    /// Signed or unsigned field of an immutable full-key radix input.
+    Radix { host: String, index: usize },
     /// Bounds metadata of an uploaded host publication (layout index).
     Upload { publication: String, index: usize },
 }
@@ -166,13 +168,12 @@ pub enum BaseBounds {
 }
 
 /// Bounds printed into a provider descriptor column: the base domain, then
-/// each upload merged pairwise in order. A measured key replaces the bounds
-/// by one device reduction over the published column (one readback).
+/// each upload merged pairwise in order. These are enclosures, not exact
+/// extrema of a filtered output.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DescriptorBounds {
     pub base: BaseBounds,
     pub merges: Vec<BoundSource>,
-    pub measure: bool,
 }
 
 /// Range providers built over one completed device publication.

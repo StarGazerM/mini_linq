@@ -83,6 +83,7 @@ struct Provider {
     payload: Vec<String>,
     keys: Vec<String>,
     radix: Option<RadixKernel>,
+    publication: bool,
 }
 
 /// Kernel ABI of a recorded radix provider: the key view is `Provider::view`.
@@ -120,12 +121,16 @@ impl DirectoryPrint for DirectoryPolicy {
 }
 
 /// Formal rule GPU-ProviderDomain: print recorded descriptor bounds, the base
-/// domain then pairwise upload merges; a recorded measured key is reduced once.
+/// domain then pairwise upload merges. No provider build downloads extrema.
 fn descriptor_bounds(bounds: &DescriptorBounds) -> syn::Result<TokenStream> {
     let source = |source: &BoundSource| match source {
         BoundSource::Resident { host, index } => {
             let host = format_ident!("__cq_sequence_host_{}", host);
             quote!(#host.storage().bounds[#index])
+        }
+        BoundSource::Radix { host, index } => {
+            let host = format_ident!("__cq_sequence_host_{}", host);
+            quote!(::cq_gpu_sequence_runtime::radix_field_bounds(#host.packing(), #index)?)
         }
         BoundSource::Upload { publication, index } => {
             let host = format_ident!("__cq_sequence_uploaded_{publication}");
@@ -144,12 +149,14 @@ fn descriptor_bounds(bounds: &DescriptorBounds) -> syn::Result<TokenStream> {
                 })
             }
         }
-        BaseBounds::Scalar(ty) => quote! {
-            ::cq_gpu_runtime::Bounds::Inclusive {
-                min: <#ty as ::gpu_datalog_runtime::Scalar>::MIN as i64,
-                max: <#ty as ::gpu_datalog_runtime::Scalar>::MAX as i64,
-            }
-        },
+        BaseBounds::Scalar(ty) => quote! {{
+            // The row ABI preserves storage bits in i64 (also for u64).
+            let min = <#ty as ::gpu_datalog_runtime::Scalar>::MIN as i64;
+            let max = <#ty as ::gpu_datalog_runtime::Scalar>::MAX as i64;
+            if max < min {
+                ::cq_gpu_runtime::Bounds::Inclusive { min: i64::MIN, max: i64::MAX }
+            } else { ::cq_gpu_runtime::Bounds::Inclusive { min, max } }
+        }},
         BaseBounds::None => source(
             merges
                 .next()
@@ -879,6 +886,7 @@ impl Rows {
                             keys: provider_payload[..recorded.keys.len()].to_vec(),
                             payload: provider_payload,
                             radix: None,
+                            publication: false,
                         },
                     );
                     run_providers.insert(provider_name.clone());
@@ -1051,6 +1059,7 @@ impl Rows {
                                 items,
                                 lanes: lanes.clone(),
                             }),
+                            publication: false,
                         },
                     );
                     continue;
@@ -1165,6 +1174,7 @@ impl Rows {
                         payload,
                         keys,
                         radix: None,
+                        publication: false,
                     },
                 );
             } else {
@@ -1463,6 +1473,9 @@ impl Rows {
                 ))
             })
     }
+    pub fn published_range(&self, name: &str) -> bool {
+        self.providers.get(name).is_some_and(|provider| provider.publication)
+    }
     pub fn run_provider(&self, name: &str) -> bool {
         self.run_providers.contains(name)
     }
@@ -1523,10 +1536,9 @@ impl Rows {
                     "GPU-ProviderLayout: recorded provider cannot build a row publication",
                 ));
             }
-            let directory = layout
-                .directory
-                .as_ref()
-                .ok_or_else(|| error("GPU-ProviderLayout: missing directory"))?;
+            if layout.directory.is_none() {
+                return Err(error("GPU-ProviderLayout: missing directory"));
+            }
             let keys = layout.keys;
             let payload = layout.payload;
             let length = format_ident!("__cq_store_length_{index}");
@@ -1540,7 +1552,6 @@ impl Rows {
             } else {
                 format!("{result}__{}", sorted_keys.join("__"))
             };
-            let descriptor = format_ident!("__cq_sequence_descriptor_{provider_name}");
             let owner = format_ident!("__cq_sequence_provider_{provider_name}");
             let view = format_ident!("__cq_sequence_provider_view_{provider_name}");
             let column = |column: &str| -> syn::Result<TokenStream> {
@@ -1572,23 +1583,7 @@ impl Rows {
                     }
                 })
             };
-            let mut key_descriptors = Vec::new();
-            for key in &keys {
-                let source = column(key)?;
-                let measure = build.columns[key].measure.then(|| {
-                    quote! {
-                        column.measure_bounds(__cq_auxiliary.bounds)?;
-                        if column.rows() != 0 { ::gpu_datalog_runtime::record_readback(); }
-                    }
-                });
-                let domain_size = directory.domain(quote!(column.bounds()));
-                key_descriptors.push(quote! {{
-                    let mut column = #source;
-                    #measure
-                    let domain_size = #domain_size;
-                    ::cq_gpu_sequence_runtime::KeyDescriptor { column, domain_size }
-                }});
-            }
+            let key_descriptors = keys.iter().map(|key| column(key)).collect::<syn::Result<Vec<_>>>()?;
             let mut payload_descriptors = Vec::new();
             for name in &payload {
                 let source = column(name)?;
@@ -1599,7 +1594,7 @@ impl Rows {
             }
             self.parameters.push((
                 view.clone(),
-                syn::parse_quote!(::cq_gpu_sequence_runtime::RangeView),
+                syn::parse_quote!(::cq_gpu_sequence_runtime::PublicationView),
                 quote!(unsafe { #owner.view() }),
             ));
             for name in [result, publication] {
@@ -1615,19 +1610,13 @@ impl Rows {
                         payload: payload.clone(),
                         keys: keys.clone(),
                         radix: None,
+                        publication: true,
                     },
                 );
             }
-            let directory_entries = directory.allocation();
             output.extend(quote! {
-                let __cq_provider_keys: Vec<::cq_gpu_sequence_runtime::KeyDescriptor> = vec![#(#key_descriptors),*];
-                let #descriptor = ::cq_gpu_sequence_runtime::RangeDescriptor {
-                    directory_entries: #directory_entries,
-                    key: __cq_provider_keys,
-                    selection: None,
-                    payload: vec![#(#payload_descriptors),*],
-                };
-                let #owner = __cq_range_builder.build(&#descriptor)?;
+                let #owner = __cq_range_builder.build_publication(
+                    &[#(#key_descriptors),*], &[#(#payload_descriptors),*])?;
             });
         }
         Ok(output)

@@ -1167,7 +1167,6 @@ struct Shape {
 #[derive(Clone, Default)]
 struct BoundsState {
     columns: BTreeMap<String, (BaseBounds, Vec<BoundSource>)>,
-    measured: BTreeSet<String>,
 }
 
 struct Steps<'f, 'a> {
@@ -1182,71 +1181,38 @@ struct Steps<'f, 'a> {
 impl<'f, 'a> Steps<'f, 'a> {
     fn new(facts: &'f Facts<'a>, sources: &'f BTreeMap<String, SourceRealization>) -> Self {
         let mut bounds = BoundsState::default();
-        // Run reads carry Scalar ranges; a provider key over them is measured.
-        for source in sources.values() {
-            let SourceOrigin::RadixRelation { host, .. } = &source.origin else {
-                continue;
-            };
-            for original in &facts.structure_analysis.host_layouts[host] {
-                let Some((column, _)) = source.columns.iter().find(|(_, o)| *o == original) else {
-                    continue;
-                };
-                let ty = facts.carriers[column].clone();
-                bounds.measured.insert(column.clone());
-                bounds
-                    .columns
-                    .insert(column.clone(), (BaseBounds::Scalar(ty), Vec::new()));
-            }
-        }
-        let mut origins: BTreeMap<String, BTreeSet<(String, usize, bool)>> = BTreeMap::new();
+        let mut origins: BTreeMap<String, BTreeSet<BoundSource>> = BTreeMap::new();
         for (name, source) in sources {
-            let (host, layout, upload) = match &source.origin {
-                SourceOrigin::Resident { host } => {
-                    (host, &facts.structure_analysis.host_layouts[host], false)
-                }
-                SourceOrigin::Uploaded { .. } => {
-                    (name, &facts.structure_analysis.layouts[name], true)
-                }
-                SourceOrigin::RadixRelation { .. } => continue,
+            let (host, layout) = match &source.origin {
+                SourceOrigin::Resident { host } | SourceOrigin::RadixRelation { host, .. } =>
+                    (host, &facts.structure_analysis.host_layouts[host]),
+                SourceOrigin::Uploaded { .. } => (name, &facts.structure_analysis.layouts[name]),
             };
             for (column, original) in &source.columns {
                 let index = layout
                     .iter()
                     .position(|c| c == original)
                     .expect("source column in layout");
-                origins
-                    .entry(column.clone())
-                    .or_default()
-                    .insert((host.clone(), index, upload));
+                let origin = match &source.origin {
+                    SourceOrigin::RadixRelation { .. } => BoundSource::Radix { host: host.clone(), index },
+                    SourceOrigin::Resident { .. } => BoundSource::Resident { host: host.clone(), index },
+                    SourceOrigin::Uploaded { .. } => BoundSource::Upload { publication: host.clone(), index },
+                };
+                origins.entry(column.clone()).or_default().insert(origin);
             }
         }
         for (column, origins) in origins {
-            bounds.measured.remove(&column);
-            let union = origins
-                .into_iter()
-                .map(|(host, index, upload)| {
-                    if upload {
-                        BoundSource::Upload {
-                            publication: host,
-                            index,
-                        }
-                    } else {
-                        BoundSource::Resident { host, index }
-                    }
-                })
-                .collect();
+            let union = origins.into_iter().collect();
             bounds
                 .columns
                 .insert(column, (BaseBounds::Union(union), Vec::new()));
         }
         for row in facts.structure_analysis.physical.rows.values() {
             for column in &row.computed {
-                bounds.columns.entry(column.clone()).or_insert_with(|| {
-                    (
-                        BaseBounds::Scalar(facts.carriers[column].clone()),
-                        Vec::new(),
-                    )
-                });
+                // A computed value need not belong to any renamed input
+                // domain, even when another branch supplies the same column.
+                bounds.columns.insert(column.clone(), (
+                    BaseBounds::Scalar(facts.carriers[column].clone()), Vec::new()));
             }
         }
         Self {
@@ -1516,8 +1482,6 @@ impl<'f, 'a> Steps<'f, 'a> {
                     DescriptorBounds {
                         base: base.clone(),
                         merges: merges.clone(),
-                        measure: self.bounds.measured.contains(column)
-                            && layout.keys.contains(column),
                     },
                 );
             }
@@ -2413,27 +2377,20 @@ impl CheckState {
                 "provider build must name exactly its device layouts in order",
             ));
         }
-        let keys: BTreeSet<_> = layouts.iter().flat_map(|layout| &layout.keys).collect();
         let columns: BTreeSet<_> = layouts
             .iter()
             .flat_map(|layout| layout.keys.iter().chain(&layout.payload))
             .collect();
         for (column, bounds) in &provider.columns {
-            if !columns.contains(column) || (bounds.measure && !keys.contains(column)) {
-                return Err(error(
-                    "descriptor bounds name a non-layout column or measure a payload",
-                ));
+            if !columns.contains(column) {
+                return Err(error("descriptor bounds name a non-layout column"));
             }
             let mut origins = Vec::new();
             for (name, source) in &records.sources {
-                let (publication, layout, upload) = match &source.origin {
-                    SourceOrigin::Resident { host } => {
-                        (host, &facts.structure_analysis.host_layouts[host], false)
-                    }
-                    SourceOrigin::Uploaded { .. } => {
-                        (name, &facts.structure_analysis.layouts[name], true)
-                    }
-                    SourceOrigin::RadixRelation { .. } => continue,
+                let (publication, layout) = match &source.origin {
+                    SourceOrigin::Resident { host } | SourceOrigin::RadixRelation { host, .. } =>
+                        (host, &facts.structure_analysis.host_layouts[host]),
+                    SourceOrigin::Uploaded { .. } => (name, &facts.structure_analysis.layouts[name]),
                 };
                 let Some(original) = source.columns.get(column) else {
                     continue;
@@ -2442,21 +2399,16 @@ impl CheckState {
                     .iter()
                     .position(|c| c == original)
                     .ok_or_else(|| error("source column is absent from its origin layout"))?;
-                origins.push(if upload {
-                    BoundSource::Upload {
-                        publication: publication.clone(),
-                        index,
-                    }
-                } else {
-                    BoundSource::Resident {
-                        host: publication.clone(),
-                        index,
-                    }
+                origins.push(match &source.origin {
+                    SourceOrigin::Resident { .. } => BoundSource::Resident { host: publication.clone(), index },
+                    SourceOrigin::RadixRelation { .. } => BoundSource::Radix { host: publication.clone(), index },
+                    SourceOrigin::Uploaded { .. } => BoundSource::Upload { publication: publication.clone(), index },
                 });
             }
             let sources: Vec<&BoundSource> = match &bounds.base {
                 BaseBounds::Union(sources) => {
-                    if origins.iter().any(|origin| !sources.contains(origin)) {
+                    if facts.structure_analysis.physical.rows.values().any(|row| row.computed.contains(column))
+                        || origins.iter().any(|origin| !sources.contains(origin)) {
                         return Err(error(
                             "descriptor Union omits a source origin of the column",
                         ));
@@ -2748,8 +2700,12 @@ fn check_resident_chain(
 /// it, or an uploaded publication's layout column.
 fn publishes(facts: &Facts, source: &BoundSource, column: &str) -> bool {
     match source {
-        BoundSource::Resident { host, index } => {
-            facts.resident.contains(host)
+        BoundSource::Resident { host, index } | BoundSource::Radix { host, index } => {
+            let correct_input = match source {
+                BoundSource::Radix { .. } => facts.analysis.gpu_bindings.relation_inputs.contains_key(host),
+                _ => facts.resident.contains(host),
+            };
+            correct_input
                 && facts.physical
                     .program
                     .definitions

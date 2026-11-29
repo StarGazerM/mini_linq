@@ -1431,12 +1431,23 @@ impl<'a> Compiler<'a> {
                 });
             }
         }
+        let directory = if self.rows.published_range(provider) {
+            quote!(::cq_gpu_sequence_runtime::device::publication_range(
+                #view.index, #view.len, __row[#slot] as i64))
+        } else {
+            quote!({
+                let key = __row[#slot] as i64;
+                let relative = key.wrapping_sub(#view.base) as u64;
+                if key >= #view.base && relative < #view.domain as u64 {
+                    ::cq_gpu_sequence_runtime::device::range(#view.offsets, relative as u32)
+                } else { (0, 0) }
+            })
+        };
         Ok(quote! {
             let mut __member_found = false;
             let (mut __begin, mut __end) = (0u32, 0u32);
-            let __directory_key = (__row[#slot] as i64).wrapping_sub(#view.base) as u64;
-            if __live && (__row[#slot] as i64) >= #view.base && __directory_key < #view.domain as u64 {
-                (__begin, __end) = ::cq_gpu_sequence_runtime::device::range(#view.offsets, __directory_key as u32);
+            if __live {
+                (__begin, __end) = #directory;
                 __member_found = __begin < __end;
             }
             #membership_checks
