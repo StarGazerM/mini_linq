@@ -13,6 +13,19 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
 
 ## Unreleased
 
+- `gpu_datalog_runtime::resident` gains the stage-6 substrate for device-run
+  SCCs. It is not yet used by generated programs. The pieces:
+  - an SCC bump slab;
+  - 48-byte counted bag/run records;
+  - a device writer cut with exact retry;
+  - counted one-block admission;
+  - delta-slot install and a FULL run table with ratio-law merges;
+  - one-launch conditional graphs (`SccGraph`: WHILE/IF bodies set by device
+    words).
+
+  A test SCC runs seed, rounds, retries, merges and termination in a single
+  `cuGraphLaunch` with no device-to-host copy or host fence inside.
+
 - GPU range providers no longer read key bounds back to the host. Builders
   take sound inherited enclosures or tight min/max computed on the device in
   the first consumer, for successful non-empty outputs only. Radix passes

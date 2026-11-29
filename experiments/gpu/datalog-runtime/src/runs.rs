@@ -241,14 +241,14 @@ pub(crate) const SORT_PORTION_ROWS: usize = (1 << 28) - (1 << 20);
 /// memory (`run_kernels::small_fresh`): one launch instead of radix passes,
 /// compactions and their scans. The block holds the next power of two keys.
 pub(crate) const SMALL_ADMISSION_ROWS: usize = 1024;
-const SMALL_BLOCK_THREADS: usize = 512;
+pub(crate) const SMALL_BLOCK_THREADS: usize = 512;
 /// Static dynamic-shared-memory limit; no function attribute opt-in needed.
 const SMALL_SHARED_BYTES: usize = 48 << 10;
 
-fn small_block_keys(rows: usize) -> usize {
+pub(crate) fn small_block_keys(rows: usize) -> usize {
     rows.next_power_of_two().max(32)
 }
-fn small_shared_bytes<W: Word>(keys: usize) -> usize {
+pub(crate) fn small_shared_bytes<W: Word>(keys: usize) -> usize {
     keys * (std::mem::size_of::<W>() + 2 * std::mem::size_of::<u32>())
 }
 pub(crate) fn small_admission_fits<W: Word>(rows: usize) -> bool {
@@ -1564,6 +1564,31 @@ pub(crate) mod run_kernels {
         counts: *mut u64,
     ) {
         unsafe { admit_block(input, rows, size, runs, count, output, counts, None); }
+    }
+
+    /// Counted small admission for a resident SCC: the input length, the
+    /// committed run table and the output reservation are device records.
+    /// `out.live`/`out.aux` receive `[kept, distinct]`. An empty bag or an
+    /// unreserved output (fatal error upstream) admits nothing.
+    #[kernel]
+    #[launch_bounds(512)]
+    pub fn small_fresh_counted<W: Word>(
+        bag: *const crate::resident::Counted, table: *const crate::resident::RunTable<W>,
+        out: *mut crate::resident::Counted, size: u32,
+    ) {
+        unsafe {
+            let n = (*bag).live;
+            let counts = core::ptr::addr_of_mut!((*out).live);
+            if n == 0 || (*out).lease.capacity < n || n > size as u64 {
+                if thread::threadIdx_x() == 0 { *counts = 0; *counts.add(1) = 0; }
+                return;
+            }
+            let n = n as u32;
+            let active = n.next_power_of_two().max(32).min(size);
+            let runs = core::ptr::addr_of!((*table).runs).cast::<RunView<W>>();
+            admit_block((*bag).lease.base as *const W, n, active, runs, (*table).count,
+                (*out).lease.base as *mut W, counts, None);
+        }
     }
 
     #[kernel]

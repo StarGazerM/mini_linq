@@ -28,7 +28,33 @@ pub struct Relation {
 /// Persist numeric codes, not Rust enum discriminants, in shared memory.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Failure { NoCapacity = 1, ArithmeticOverflow = 2, InvalidLease = 3 }
+pub enum Failure { NoCapacity = 1, ArithmeticOverflow = 2, InvalidLease = 3, BlockBound = 4, RunTableFull = 5 }
+
+/// One counted operator output: a candidate bag (`live` = rows requested by
+/// all appends of this attempt, possibly above `lease.capacity`) or a sorted
+/// unique run (`live` = initialized rows, `aux` = distinct input keys). Rows
+/// at or past `lease.capacity` are never written; rows at or past `live` are
+/// never read. `attempt` counts exact retries of the same input.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Counted {
+    pub lease: Lease,
+    pub live: u64,
+    pub aux: u64,
+    pub status: u32,
+    pub attempt: u32,
+}
+
+/// A device bump region reserved before SCC entry. `cursor` only grows; the
+/// whole region is reclaimed after SCC exit. All quantities are bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct SlabState {
+    pub base: u64,
+    pub bytes: u64,
+    pub cursor: u64,
+    pub allocations: u64,
+}
 
 /// All-zero means success. On failure detail is the requested/available extent
 /// (rows for a relation lease or bytes for the allocator, according to site).
@@ -76,6 +102,8 @@ mod tests {
         assert_eq!((offset_of!(Lease, base), offset_of!(Lease, capacity), offset_of!(Lease, page_rows), offset_of!(Lease, layout)), (0, 8, 16, 20));
         assert_eq!((offset_of!(Relation, lease), offset_of!(Relation, live), offset_of!(Relation, generation), offset_of!(Relation, status)), (0, 24, 32, 40));
         assert_eq!((offset_of!(ErrorRecord, code), offset_of!(ErrorRecord, relation), offset_of!(ErrorRecord, required), offset_of!(ErrorRecord, available)), (0, 4, 8, 16));
+        assert_eq!((size_of::<Counted>(), align_of::<Counted>(), size_of::<SlabState>()), (48, 8, 32));
+        assert_eq!((offset_of!(Counted, live), offset_of!(Counted, aux), offset_of!(Counted, status), offset_of!(Counted, attempt)), (24, 32, 40, 44));
     }
     #[test]
     fn commits_only_initialized_prefix_and_first_failure_is_sticky() {
