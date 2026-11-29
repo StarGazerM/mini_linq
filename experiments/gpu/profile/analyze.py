@@ -6,6 +6,7 @@ memcpy and memset intervals, not the sum. Rounds use host NVTX boundaries;
 launch-correlated kernel counts remain correct when kernels outlive a range.
 """
 import argparse
+import csv
 from collections import Counter, defaultdict
 import json
 from pathlib import Path
@@ -112,7 +113,21 @@ def concurrency(kernels, windows):
             'kernel_overlap_pct': overlap / max(1, total) * 100}
 
 
-def analyze(path, range_name, window_index=None):
+def write_dispatches(out, kernels, windows):
+    """Actual device activity, never inferred from a host wall-time interval."""
+    writer = csv.writer(out, delimiter='\t', lineterminator='\n')
+    writer.writerow(('process', 'device', 'context', 'stream', 'correlation', 'start_ns',
+                     'end_ns', 'in_window_ns', 'kernel'))
+    for k in kernels:
+        elapsed = sum(min(k['end'], b) - max(k['start'], a) for a, b in windows
+                      if k['start'] < b and k['end'] > a)
+        if elapsed:
+            writer.writerow([k.get(field) for field in
+                             ('globalPid', 'deviceId', 'contextId', 'streamId', 'correlationId',
+                              'start', 'end')] + [elapsed, k['name']])
+
+
+def analyze(path, range_name, window_index=None, dispatch_tsv=None):
     db = sqlite3.connect(f'file:{Path(path).resolve()}?mode=ro', uri=True)
     db.row_factory = sqlite3.Row
     tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -151,6 +166,9 @@ def analyze(path, range_name, window_index=None):
     def intersects(event, spans=windows):
         return any(event['start'] < b and event['end'] > a for a, b in spans)
     selected = [k for k in kernels if intersects(k)]
+    if dispatch_tsv is not None:
+        with dispatch_tsv.open('w', newline='') as out:
+            write_dispatches(out, selected, windows)
     selected_apis = [a for a in apis if intersects(a)]
     # Runtime and driver API wrappers may nest. Keep individual calls for counts,
     # but use interval union for host API time; never add nested call durations.
@@ -245,8 +263,9 @@ def main():
     p.add_argument('--window-index', type=int, help='zero-based chronological matching range')
     p.add_argument('--json', type=Path)
     p.add_argument('--markdown', type=Path)
+    p.add_argument('--dispatch-tsv', type=Path, help='device interval and symbol for each CUDA kernel')
     args = p.parse_args()
-    result = analyze(args.sqlite, args.range_name, args.window_index)
+    result = analyze(args.sqlite, args.range_name, args.window_index, args.dispatch_tsv)
     if args.json:
         args.json.write_text(json.dumps(result, indent=2) + '\n')
     rendered = markdown(result)

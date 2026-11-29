@@ -20,4 +20,5 @@ fi
 "$nsys" profile -t cuda,nvtx,osrt --cuda-memory-usage=true --sample=none \
     --cpuctxsw=none --force-overwrite=true "${capture[@]}" -o "$out" "$@" 2>&1 | tee "$out.log"
 "$nsys" export --type sqlite --force-overwrite=true -o "$out.sqlite" "$out.nsys-rep"
-python3 "$here/analyze.py" "$out.sqlite" --json "$out.analysis.json" --markdown "$out.summary.md"
+python3 "$here/analyze.py" "$out.sqlite" --json "$out.analysis.json" \
+    --markdown "$out.summary.md" --dispatch-tsv "$out.dispatch.tsv"
