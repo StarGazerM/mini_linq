@@ -5,7 +5,7 @@
 use datalog_codeql_stage1 as s1;
 use std::{path::PathBuf, time::Instant};
 
-fn main() -> s1::Result<()> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let usage = "usage: codeql-stage1-gpu ENCODED_DIR [--reps N] [--no-compare]";
     let mut args = std::env::args_os().skip(1);
     let dir = PathBuf::from(args.next().ok_or(usage)?);
@@ -18,7 +18,7 @@ fn main() -> s1::Result<()> {
         }
     }
     let start = Instant::now();
-    let facts = s1::Facts::load(&dir)?;
+    let facts = s1::Facts::load(&dir).map_err(|e| e.to_string())?;
     println!("load_seconds\t{:.3}", start.elapsed().as_secs_f64());
     let total: usize = facts.sizes().iter().map(|(_, n)| n).sum();
     println!("input_rows\t{total}");
@@ -32,7 +32,7 @@ fn main() -> s1::Result<()> {
             let rows: usize = results.relations.iter().map(|(_, a, f)| f.len() / a).sum();
             println!("output_rows\t{rows}");
             if compare {
-                let comparisons = s1::compare(&results, &dir)?;
+                let comparisons = s1::compare(&results, &dir).map_err(|e| e.to_string())?;
                 let mut exact = 0;
                 for c in &comparisons {
                     exact += usize::from(c.exact());

@@ -48,6 +48,11 @@ pub fn $name(facts: $crate::Facts) -> $crate::Results {
      relation PosKindSome(pos:u32,o:u32) = (facts.sh_posKindSome);
      relation ReadContent(cs:u32,c:u32) = (facts.sh_readContent);
      relation Pfta(p:u32,kd:u32) = (facts.sh_paramFlowThroughAllowed);
+     // CodeQL's `project#...::store/5` copies, with the configuration-constant guards of their
+     // recursive uses (`useFieldFlow()`, `not fullBarrier(node2)`) applied once, before the SCC.
+     relation StoreP(g:u32,a:u32,b:u32);
+     relation StoreCB(g:u32,a:u32,c:u32);
+     relation StoreC(g:u32,a:u32,c:u32,b:u32);
      // ---- forward SCC (S1:524-694) ----
      relation F(g:u32,n:u32,cc:u32);
      relation FCC(g:u32,c:u32);
@@ -94,12 +99,15 @@ pub fn $name(facts: $crate::Facts) -> $crate::Results {
     F(g,n,cc) :- F(g,m,cc), LocalStep(g,m,n);
     F(g,n,cc) :- F(g,m,cc), AddLocal(g,m,n);
     F(g,n,cc) :- F(g,m,cc), AddLocalState(g,m,_,n,_);
+    StoreP(g,a,b) :- UseFieldFlow(g,k.t), Store(g,a,_,b,_,_);
+    StoreCB(g,a,c) :- UseFieldFlow(g,k.t), Store(g,a,c,b,_,_), !FullBarrier(g,b);
+    StoreC(g,a,c,b) :- Store(g,a,c,b,_,_);
     // RA r7/r8/r9: jumps reset cc.
     F(g,n,k.f) :- F(g,m,_), Jump(g,m,n);
     F(g,n,k.f) :- F(g,m,_), AddJump(g,m,n);
     F(g,n,k.f) :- F(g,m,_), AddJumpState(g,m,_,n,_);
     // RA r10: store (fwdFlow delta x useFieldFlow, then project#store).
-    F(g,n,cc) :- F(g,m,cc), UseFieldFlow(g,k.t), Store(g,m,_,n,_,_);
+    F(g,n,cc) :- F(g,m,cc), StoreP(g,m,n);
     // RA r1/r2: read through a consumed content set.
     F(g,n,cc) :- FCCS(g,cs,_), FRS(g,cs,n,cc);
     // RA r3/r4: flow in, call-context-reduced dispatch.
@@ -121,7 +129,7 @@ pub fn $name(facts: $crate::Facts) -> $crate::Results {
     // viableImplInSomeFwdFlowCallContextExt (S1:632-637).
     VISF(g,call,target) :- FIE(g,ctx,_,_), ViableCtx(call,ctx,target);
     // fwdFlowConsCand (S1:653-660), fwdFlowConsCandSet (S1:667-670).
-    FCC(g,c) :- F(g,mid,_), UseFieldFlow(g,k.t), Store(g,mid,c,node,_,_), !FullBarrier(g,node);
+    FCC(g,c) :- F(g,mid,_), StoreCB(g,mid,c);
     FCCS(g,cs,c) :- FCC(g,c), ReadContent(cs,c);
     // fwdFlowReadSet (S1:642-647), fwdFlowReturnPosition (S1:673-678).
     FRS(g,cs,n,cc) :- F(g,mid,cc), ReadSet(g,mid,cs,n);
@@ -160,7 +168,7 @@ pub fn $name(facts: $crate::Facts) -> $crate::Results {
     R0(g,n,b) :- RIR(g,call,kd,b), RITR(g,call,dis,n), where kd != dis;
     // revFlowConsCand (S1:789-796), revFlowStore (S1:799-805).
     RCC(g,c) :- R(g,mid,_), ReadSet(g,node,cs,mid), Fp(g,node), FCCS(g,cs,c);
-    RS(g,c,n,b) :- R(g,mid,b), FCC(g,c), Store(g,n,c,mid,_,_);
+    RS(g,c,n,b) :- R(g,mid,b), FCC(g,c), StoreC(g,n,c,mid);
     // revFlowOut (S1:824-829), revFlowInToReturn (S1:844-851), revFlowIsReturned (S1:859-864).
     RO(g,pos) :- R(g,out,_), VRPOF1(g,_,pos,out);
     RITR(g,call,dis,arg) :- R(g,p,k.t), VPAF1(g,call,p,arg), Disallowed(p,dis);
