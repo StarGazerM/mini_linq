@@ -1040,6 +1040,15 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             ));
         }
     }
+    let mut sweeps: BTreeMap<_, _> = (0..context.strata.len()).filter_map(|i| {
+        hooks.sweep.then(|| crate::sweep::plan(program, i)).flatten().map(|plan| (i, plan))
+    }).collect();
+    let graphs: BTreeSet<_> = sweeps.values().map(|plan| plan.2).collect();
+    let mut derived = BTreeSet::new();
+    for edge in graphs.iter().filter(|g| !g.edb) {
+        let handle = edge.binding();
+        initialize.push(quote!(let #handle;));
+    }
     // EDB loading is one admission against the empty canonical layout followed
     // by publication into every full layout of the relation.
     for (index, relation) in context.relations.iter().enumerate() {
@@ -1064,14 +1073,27 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             .collect::<Vec<_>>();
         let publish = full_layouts(program, &full_states, context, index, &layouts)?;
         let runner = program_runner();
+        let cfg: Vec<_> = graphs.iter().filter(|edge| edge.edb && edge.relation == index).collect();
+        let handles: Vec<_> = cfg.iter().map(|edge| edge.binding()).collect();
+        let packing = local("packing", index);
+        let prepare = cfg.iter().map(|edge| {
+            let (from, to) = (edge.from, edge.to);
+            quote!(::gpu_datalog_runtime::sweep::prepare(&__cq_gpu_pool, &words, &#packing, #from, #to)?)
+        });
+        let (bind, result_type, prepare, result) = if handles.is_empty() {
+            (quote!(), quote!(()), quote!(), quote!(()))
+        } else {
+            (quote!(let (#(#handles,)*) =), quote!(_), quote!(let graphs = (#(#prepare,)*);), quote!(graphs))
+        };
         initialize.push(quote!(
-            #runner(#[inline] || -> ::gpu_datalog_runtime::Result<()> {
+            #bind #runner(#[inline] || -> ::gpu_datalog_runtime::Result<#result_type> {
                 __cq_gpu_edb_phase("edb/input", #name);
                 let host = &(#expression);
                 __cq_gpu_edb_phase("edb/pack", #name);
                 let words = ::cq_storage::rows::Rows::rows(host)
                     .map(<(#(#columns,)*) as ::gpu_datalog_runtime::ScalarTuple>::pack_row::<#word>)
                     .collect::<::std::vec::Vec<_>>();
+                #prepare
                 __cq_gpu_edb_phase("edb/upload", #name);
                 let #upload = ::gpu_datalog_runtime::Buffer::from_host_async(__cq_gpu_pool.clone(), &words)?;
                 __cq_gpu_edb_phase("edb/admit", #name);
@@ -1080,7 +1102,7 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                 #orders
                 __cq_gpu_edb_phase("edb/publish", #name);
                 #publish
-                Ok(())
+                Ok(#result)
             })?;
         ));
     }
@@ -1155,8 +1177,22 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
         };
         // Translation choice: a linear-recursion stratum runs as one per-key
         // sweep closure; the runtime may decline, and then the rounds run.
-        let rounds = match hooks.sweep.then(|| crate::sweep::plan(program, index)).flatten() {
-            Some((relation, call)) => {
+        let edge = sweeps.get(&index).map(|plan| plan.2);
+        let prepare_graph = edge.filter(|g| !g.edb && derived.insert(*g)).map(|g| {
+            let name = g.binding();
+            let layout = context.relations[g.relation].providers.canonical;
+            let rows = &context.layouts[layout].host;
+            let (from, to) = (g.from, g.to);
+            quote!(#name = ::gpu_datalog_runtime::sweep::prepare_derived(&__cq_gpu_pool, &#rows, #from, #to)?;)
+        });
+        let release_graph = edge.filter(|g| !sweeps.range((index+1)..).any(|(_, p)| p.2 == *g)).map(|g| {
+            let name = g.binding();
+            quote!(drop(#name);)
+        });
+        let trace_init = sweeps.contains_key(&index).then(|| quote!(let mut __cq_gpu_sweep_trace = None;));
+        let trace_finish = sweeps.contains_key(&index).then(|| quote!(if let Some(trace) = __cq_gpu_sweep_trace { trace.finish()?; }));
+        let rounds = match sweeps.remove(&index) {
+            Some((relation, call, _)) => {
                 let fresh = local("fresh", relation);
                 let orders = admitted_orders(program, relation, &fresh);
                 let layouts = context.layouts.iter().enumerate()
@@ -1213,6 +1249,8 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
         );
         let stratum_id = u32::try_from(index).expect("stratum index exceeds marker ABI");
         strata.push(quote!({
+            #trace_init
+            #prepare_graph
             let __cq_gpu_scc = ::gpu_datalog_runtime::phases::SccRange::enter(#stratum_id);
             #stratum_runner(#[inline] || -> ::gpu_datalog_runtime::Result<()> {
                 #lane_setup
@@ -1230,6 +1268,8 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             }
             #released
             __cq_gpu_scc.finish();
+            #trace_finish
+            #release_graph
         }));
     }
     let outputs = context.outputs.iter().map(|output| {
