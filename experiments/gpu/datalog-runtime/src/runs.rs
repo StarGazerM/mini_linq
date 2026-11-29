@@ -47,10 +47,11 @@ impl AdmissionCounts {
     fn ticket(&mut self, pool: &Arc<Pool>) -> Result<CountTicket> {
         if !Arc::ptr_eq(pool, &self.pool) { return Err("admission group stream differs".into()); }
         if self.used == self.slots { return Err("admission count group full".into()); }
-        // Each submitted admission writes both words before observation.
+        // Each submitted admission writes both words before observation; a
+        // counted one accumulates its distinct word, so the group starts zeroed.
         let words = match &mut self.words {
             Some(words) => words,
-            slot @ None => slot.insert(Arc::new(unsafe { Native::uninit(pool, 2 * self.slots)? })),
+            slot @ None => slot.insert(Arc::new(Native::new(pool, 2 * self.slots)?)),
         };
         let ticket = CountTicket::Group(words.clone(), self.used);
         self.used += 1;
@@ -215,6 +216,21 @@ unsafe impl<W: Word> cuda_host::KernelSliceArg for Output<W> {
 }
 // SAFETY: mutable access is exclusive and output is unpublished until launch.
 unsafe impl<W: Word> cuda_host::KernelSliceArgMut for Output<W> {}
+
+/// One count word of a live admission ticket, written by a CUB selection.
+struct CountWord(cuda_core::sys::CUdeviceptr);
+// SAFETY: the ticket owning this word outlives every enqueued writer.
+unsafe impl cuda_host::KernelSliceArg for CountWord {
+    type Elem = u64;
+    fn cu_deviceptr(&self) -> cuda_core::sys::CUdeviceptr {
+        self.0
+    }
+    fn len(&self) -> usize {
+        1
+    }
+}
+// SAFETY: one admission writes its ticket's word exactly once.
+unsafe impl cuda_host::KernelSliceArgMut for CountWord {}
 
 /// Rows given to one RCCL radix sort. RCCL accepts a single CUB Policy800
 /// portion, `2^28 - 1` rounded down to its tile size; this stays below that
@@ -495,10 +511,7 @@ impl SetOps<'_> {
         Ok((output, compaction.map(|(count, _)| count)))
     }
     /// [`Self::sort`] then [`Self::subtract`] over one portion, with one count
-    /// readback instead of two. A small portion is admitted by one block;
-    /// otherwise subtraction reads the device-resident distinct count and
-    /// flags every row past it present, so the host needs no count between
-    /// the steps, and flagging and selection span the `rows` bound.
+    /// readback instead of two: [`Self::pending_counted`], resolved at once.
     /// Returns the fresh rows and the distinct count before subtraction.
     pub(crate) fn sort_subtract<W: Word>(
         &self, input: &Buffer<W>, rows: usize, accepted: &[RunView<W>],
@@ -512,21 +525,7 @@ impl SetOps<'_> {
             return Ok((fresh, distinct));
         }
         self.check_sort_input(input, rows)?;
-        crate::stats::record_sort(crate::stats::SortKind::Canonical, rows, self.active_bits, W::BITS != 64);
-        if small_admission_fits::<W>(rows) {
-            return self.pending_small(input, rows, accepted, None)?.resolve();
-        }
-        let (unique, distinct) = self.sort_portion_counted(input.ptr().cast_const(), rows, false)?;
-        let distinct = distinct.ok_or("deduplicating sort reports no count")?;
-        crate::stats::trace_step(self.pool, "subtract", rows, std::mem::size_of::<W>() + 4);
-        crate::phases::admission_scope!(c"admit/plain-subtract", rows);
-        let flags = self.absent_flags(unique.ptr(), rows, accepted, distinct.get().cu_deviceptr() as *const u64)?;
-        // SAFETY: stable select initializes the reported prefix.
-        let output = unsafe { Buffer::<W>::uninitialized(self.pool.clone(), rows)? };
-        let [fresh, distinct] = self.select_counted(unique.ptr(), rows, &flags, &output, Some(&distinct))?;
-        // SAFETY: stable selection of rows below the distinct count preserves
-        // the sorted uniqueness of the deduplicated prefix.
-        Ok((unsafe { SortedBatch::from_sorted(output, fresh)? }, distinct))
+        self.pending_counted(input.ptr().cast_const(), rows, accepted, None, None)?.resolve()
     }
 
     pub(crate) fn pending_small<W: Word>(
@@ -542,72 +541,82 @@ impl SetOps<'_> {
         Ok(PendingAdmission { output, counts })
     }
 
-    /// Counted admission of one sort portion beyond a single block: a
-    /// deduplicating sort, subtraction of `accepted` (through the pair
-    /// `index` when given) and stable selection, each bounded by the
-    /// device-resident distinct count. The group ticket receives
-    /// `[fresh, distinct]`; no count reaches the host before the epoch's
-    /// summary. Selection scans `rows` slots, not just the distinct prefix.
+    /// Counted admission of one sort portion: one block for a small bag;
+    /// otherwise a radix sort that keeps duplicates, one flag pass marking
+    /// the first occurrence of each key absent from `accepted` (through the
+    /// pair `index` when given) while it counts distinct keys on device, and
+    /// one stable selection. The kernels write `[fresh, distinct]` into the
+    /// ticket themselves: no count is copied, and none reaches the host
+    /// before the epoch's summary. Flagging and selection span `rows`, the
+    /// extent the exact path spends on its separate deduplicating compaction.
     pub(crate) fn pending_counted<W: Word>(
         &self, input: *const W, rows: usize, accepted: &[RunView<W>],
-        index: Option<&crate::pair_bitmap::Index>, group: &mut AdmissionCounts,
+        index: Option<&crate::pair_bitmap::Index>, group: Option<&mut AdmissionCounts>,
     ) -> Result<PendingAdmission<W>> {
         if rows == 0 || rows > SORT_PORTION_ROWS || self.active_bits == 0 || self.active_bits > W::BITS {
             return Err("counted admission needs one nonempty sort portion of active keys".into());
         }
+        if index.is_some() && W::BITS != 64 { return Err("pair membership needs a single-lane key".into()); }
         crate::stats::record_sort(crate::stats::SortKind::Canonical, rows, self.active_bits, W::BITS != 64);
-        let counts = group.ticket(self.pool)?;
-        let (unique, distinct) = self.sort_portion_counted(input, rows, false)?;
-        let distinct = distinct.ok_or("deduplicating sort reports no count")?;
-        let live = distinct.get().cu_deviceptr();
-        let stream = self.pool.stream().cu_stream();
-        let words = counts.ptr() as u64;
-        if accepted.is_empty() {
-            // Nothing committed: every distinct key is fresh.
-            // SAFETY: both stream-ordered words are initialized and live.
-            unsafe {
-                cuda_core::simt::memory::memcpy_dtod_async(words, live, 8, stream)?;
-                cuda_core::simt::memory::memcpy_dtod_async(words + 8, live, 8, stream)?;
-            }
-            return Ok(PendingAdmission { output: unique, counts });
-        }
-        crate::stats::trace_step(self.pool, "subtract", rows, std::mem::size_of::<W>() + 4);
-        crate::phases::admission_scope!(c"admit/counted-subtract", rows);
-        let flags = match index {
-            Some(index) => {
-                if W::BITS != 64 { return Err("pair membership needs a single-lane key".into()); }
-                // SAFETY: the absent kernel initializes every flag below `rows`.
-                let flags = unsafe { Buffer::<u32>::uninitialized(self.pool.clone(), rows)? };
-                let runs = Buffer::from_host_async(self.pool.clone(), accepted)?;
-                index.absent(unique.ptr().cast(), rows, flags.ptr(), runs.ptr().cast(),
-                    accepted.len().try_into()?, live as *const u64)?;
-                flags
-            }
-            None => self.absent_flags(unique.ptr(), rows, accepted, live as *const u64)?,
+        let counts = match group {
+            Some(group) => group.ticket(self.pool)?,
+            // Zeroed: the flag pass accumulates the distinct word.
+            None => CountTicket::Single(Native::new(self.pool, 2)?),
         };
-        // SAFETY: stable select initializes the counted prefix, which keeps
-        // the sorted uniqueness of the deduplicated keys below `distinct`.
-        let output = unsafe { Buffer::<W>::uninitialized(self.pool.clone(), rows)? };
+        if small_admission_fits::<W>(rows) {
+            let output = self.small_fresh(input, rows, accepted, counts.ptr())?;
+            return Ok(PendingAdmission { output, counts });
+        }
+        crate::stats::trace_step(self.pool, "sort/portion-counted", rows, std::mem::size_of::<W>());
         let cub = rccl_cub::cuda::Program::load(self.pool.context())?;
         let launch = cub.on(self.pool.stream())?;
-        // SAFETY: the select scatter writes its count word before the copy.
-        let mut count = unsafe { Native::<u64>::uninit(self.pool, 1)? };
+        let distinct = counts.ptr().wrapping_add(1);
+        // SAFETY: stable select initializes the counted prefix: the first
+        // occurrence of each absent key, in sorted order, hence unique.
+        let output = unsafe { Buffer::<W>::uninitialized(self.pool.clone(), rows)? };
+        let mut fresh = CountWord(counts.ptr() as u64);
         let mut workspace = rccl_cub::thrust_integration::compaction_workspace_in(self.pool.resource(), &launch, rows)?;
-        rccl_cub::thrust_integration::device_select_flagged(
-            &launch, DeviceSliceRead::new(unique.ptr().cast_const()), DeviceSliceRead::new(flags.ptr()),
-            DeviceSliceWrite::new(output.ptr()), count.get_mut(), rows, &mut workspace,
-        )?;
-        // SAFETY: both stream-ordered words are initialized and live.
-        unsafe {
-            cuda_core::simt::memory::memcpy_dtod_async(words, count.get().cu_deviceptr(), 8, stream)?;
-            cuda_core::simt::memory::memcpy_dtod_async(words + 8, live, 8, stream)?;
+        crate::stats::trace_step(self.pool, "subtract", rows, std::mem::size_of::<W>() + 4);
+        crate::phases::admission_scope!(c"admit/counted-subtract", rows);
+        if W::BITS == 64 {
+            let sorted = stable_keys(self.pool, &launch, input, rows, self.active_bits)?;
+            let flags = match index {
+                Some(index) => {
+                    // SAFETY: the pair kernel initializes every flag below `rows`.
+                    let flags = unsafe { Buffer::<u32>::uninitialized(self.pool.clone(), rows)? };
+                    let runs = Buffer::from_host_async(self.pool.clone(), accepted)?;
+                    index.absent(sorted.ptr().cast(), rows, flags.ptr(), runs.ptr().cast(),
+                        accepted.len().try_into()?, distinct)?;
+                    flags
+                }
+                None => self.absent_flags(sorted.ptr(), std::ptr::null(), rows, accepted, distinct)?,
+            };
+            rccl_cub::thrust_integration::device_select_flagged(
+                &launch, DeviceSliceRead::new(sorted.ptr().cast_const()), DeviceSliceRead::new(flags.ptr()),
+                DeviceSliceWrite::new(output.ptr()), &mut fresh, rows, &mut workspace,
+            )?;
+        } else {
+            // The permutation owner lives until its consumers are enqueued.
+            let permutation = stable_row_order(
+                self.pool, &self.module, &launch, input.cast(), rows, self.active_bits,
+                W::BITS / 64, W::MS_FIRST, self.params.block_threads,
+            )?;
+            let order = permutation.get().cu_deviceptr() as *const u32;
+            let flags = self.absent_flags(input, order, rows, accepted, distinct)?;
+            let sorted = rccl_cub::DeviceMap::new(DeviceSliceRead::new(order), move |row: u32| unsafe {
+                *input.add(row as usize)
+            });
+            rccl_cub::thrust_integration::device_select_flagged(
+                &launch, sorted, DeviceSliceRead::new(flags.ptr()),
+                DeviceSliceWrite::new(output.ptr()), &mut fresh, rows, &mut workspace,
+            )?;
         }
         Ok(PendingAdmission { output, counts })
     }
 
     /// Make submitted hash claims admissible without observing their status:
-    /// pad `[claims, capacity)` with the first claim (a duplicate, removed by
-    /// the deduplicating sort), or zero every slot of an exhausted pass.
+    /// pad `[claims, capacity)` with the first claim (a duplicate, never a
+    /// first occurrence after the counted sort), or zero every slot of an exhausted pass.
     pub(crate) fn pad_claims<W: Word>(&self, claims: &Buffer<W>, status: &Buffer<u32>) -> Result<()> {
         let threads = self.params.block_threads;
         let initial = self.module.prepare_pad_claims::<W>(LaunchConfig1D::new(1, threads, 0))?;
@@ -691,16 +700,18 @@ impl SetOps<'_> {
         let rows = unique.len();
         crate::stats::trace_step(self.pool, "subtract", rows, std::mem::size_of::<W>() + 4);
         crate::phases::admission_scope!(c"admit/plain-subtract", rows);
-        let flags = self.absent_flags(unique.buffer.ptr(), rows, accepted, std::ptr::null())?;
+        let flags = self.absent_flags(unique.buffer.ptr(), std::ptr::null(), rows, accepted, std::ptr::null_mut())?;
         // SAFETY: the stable select initializes the reported prefix.
         let output = unsafe { Buffer::<W>::uninitialized(self.pool.clone(), rows)? };
         self.select_flagged(unique, &flags, output)
     }
 
-    /// One flag per key in `keys[..rows]`: absent from every accepted run.
-    /// A non-null `live` device count flags every row at or past it present.
+    /// One flag per occurrence `keys[order[i]]` (`keys[i]` for a null
+    /// `order`), `i < rows`: absent from every accepted run. A non-null
+    /// `heads` word marks the occurrences sorted with duplicates: only the
+    /// first of each equal run is flagged, and their number is added to it.
     fn absent_flags<W: Word>(
-        &self, keys: *const W, rows: usize, accepted: &[RunView<W>], live: *const u64,
+        &self, keys: *const W, order: *const u32, rows: usize, accepted: &[RunView<W>], heads: *mut u64,
     ) -> Result<Buffer<u32>> {
         let descriptors = {
             crate::phases::admission_scope!(c"admit/member-upload");
@@ -728,10 +739,11 @@ impl SetOps<'_> {
             self.pool.stream(),
             &self.module.prepare_absent::<W>(config)?,
             keys,
+            order,
             rows as u64,
             descriptors.ptr(),
             accepted.len() as u32,
-            live,
+            heads,
             flags.ptr(),
         )?;
         Ok(flags)
@@ -746,29 +758,17 @@ impl SetOps<'_> {
         let output = unsafe { Buffer::<W>::uninitialized(self.pool.clone(), rows)? };
         if W::BITS != 64 { return Err("pair membership needs a single-lane key".into()); }
         let runs = Buffer::from_host_async(self.pool.clone(), accepted)?;
-        index.absent(unique.buffer.ptr().cast(), rows, flags.ptr(), runs.ptr().cast(), accepted.len().try_into()?, std::ptr::null())?;
+        index.absent(unique.buffer.ptr().cast(), rows, flags.ptr(), runs.ptr().cast(), accepted.len().try_into()?, std::ptr::null_mut())?;
         self.select_flagged(unique, &flags, output)
     }
 
+    /// Stable flagged selection of `unique`'s rows into `output`, with one count readback.
     fn select_flagged<W: Word>(&self, unique: &SortedBatch<W>, flags: &Buffer<u32>, output: Buffer<W>) -> Result<SortedBatch<W>> {
-        let [fresh] = self.select_counted(unique.buffer.ptr(), unique.len(), flags, &output, None)?;
-        // SAFETY: stable selection preserves sorted uniqueness of the input.
-        unsafe { SortedBatch::from_sorted(output, fresh) }
-    }
-
-    /// Stable flagged selection of `keys[..rows]` into `output`. Its count and,
-    /// when given, one further device count cross in a single readback.
-    fn select_counted<W: Word, const N: usize>(
-        &self, keys: *const W, rows: usize, flags: &Buffer<u32>, output: &Buffer<W>,
-        also: Option<&Native<u64>>,
-    ) -> Result<[usize; N]> {
-        if N != 1 + usize::from(also.is_some()) {
-            return Err("selection count arity differs from its readback".into());
-        }
+        let rows = unique.len();
         let cub = rccl_cub::cuda::Program::load(self.pool.context())?;
         let launch = cub.on(self.pool.stream())?;
-        // SAFETY: the select scatter writes word 0; `also` is copied to word 1.
-        let mut count = unsafe { Native::<u64>::uninit(&self.pool, N)? };
+        // SAFETY: the select scatter writes its count word.
+        let mut count = unsafe { Native::<u64>::uninit(self.pool, 1)? };
         let mut workspace = rccl_cub::thrust_integration::compaction_workspace_in(
             self.pool.resource(),
             &launch,
@@ -776,23 +776,16 @@ impl SetOps<'_> {
         )?;
         rccl_cub::thrust_integration::device_select_flagged(
             &launch,
-            DeviceSliceRead::new(keys),
+            DeviceSliceRead::new(unique.buffer.ptr().cast_const()),
             DeviceSliceRead::new(flags.ptr()),
             DeviceSliceWrite::new(output.ptr()),
             count.get_mut(),
             rows,
             &mut workspace,
         )?;
-        if let Some(also) = also {
-            // SAFETY: both one-word counts are initialized on this stream.
-            unsafe {
-                cuda_core::simt::memory::memcpy_dtod_async(
-                    count.get().cu_deviceptr() + 8, also.get().cu_deviceptr(), 8,
-                    self.pool.stream().cu_stream(),
-                )?;
-            }
-        }
-        read_counts(&self.pool, count.get())
+        let fresh = read_count(self.pool, count.get())?;
+        // SAFETY: stable selection preserves sorted uniqueness of the input.
+        unsafe { SortedBatch::from_sorted(output, fresh) }
     }
     pub(crate) fn merge<W: Word>(&self, first: &SortedBatch<W>, second: &SortedBatch<W>) -> Result<SortedBatch<W>> {
         let rows = first
@@ -1494,43 +1487,62 @@ pub(crate) mod run_kernels {
     #[launch_contract(domain = 1, block = (256, 1, 1))]
     pub fn absent<W: Word>(
         input: *const W,
+        order: *const u32,
         rows: u64,
         runs: *const RunView<W>,
         count: u32,
-        live: *const u64,
+        heads: *mut u64,
         flags: *mut u32,
     ) {
+        use cuda_device::{atomic::{AtomicOrdering::Relaxed, DeviceAtomicU64}, warp};
         let mut row = thread::index_1d().get() as usize;
         let stride = thread::gridDim_x() as usize * 256;
-        // Rows at or past a non-null live count are not keys: never select them.
-        let live = if live.is_null() { rows } else { unsafe { *live } };
+        let mut distinct = 0u32;
         while row < rows as usize {
-            let mut absent = (row as u64) < live;
-            if absent {
-                let value = unsafe { *input.add(row) };
-                let mut run = 0;
-                while run < count as usize && absent {
-                    let view = unsafe { &*runs.add(run) };
-                    let mut begin = 0;
-                    let mut end = view.len;
-                    while begin < end {
-                        let mid = begin + (end - begin) / 2;
-                        if unsafe { &*view.ptr.add(mid) }.compare(&value).is_lt() {
-                            begin = mid + 1;
-                        } else {
-                            end = mid;
-                        }
+            let value = unsafe { occurrence(input, order, row) };
+            // Sorted occurrences: only the first of an equal run is a key.
+            let mut absent = heads.is_null() || row == 0
+                || !unsafe { occurrence(input, order, row - 1) }.compare(&value).is_eq();
+            distinct += absent as u32;
+            let mut run = 0;
+            while run < count as usize && absent {
+                let view = unsafe { &*runs.add(run) };
+                let mut begin = 0;
+                let mut end = view.len;
+                while begin < end {
+                    let mid = begin + (end - begin) / 2;
+                    if unsafe { &*view.ptr.add(mid) }.compare(&value).is_lt() {
+                        begin = mid + 1;
+                    } else {
+                        end = mid;
                     }
-                    absent = begin == view.len
-                        || !unsafe { &*view.ptr.add(begin) }.compare(&value).is_eq();
-                    run += 1;
                 }
+                absent = begin == view.len
+                    || !unsafe { &*view.ptr.add(begin) }.compare(&value).is_eq();
+                run += 1;
             }
             unsafe {
                 *flags.add(row) = absent as u32;
             }
             row += stride;
         }
+        if !heads.is_null() {
+            // Every lane of the block reaches here: one atomic per warp.
+            let mut lane = 16;
+            while lane != 0 {
+                distinct += warp::shuffle_xor_sync(u32::MAX, distinct, lane);
+                lane /= 2;
+            }
+            if warp::lane_id() == 0 && distinct != 0 {
+                unsafe { DeviceAtomicU64::from_ptr(heads) }.fetch_add(distinct as u64, Relaxed);
+            }
+        }
+    }
+
+    /// `input[order[row]]`, or `input[row]` for a null `order`.
+    #[inline(always)]
+    unsafe fn occurrence<W: Word>(input: *const W, order: *const u32, row: usize) -> W {
+        unsafe { *input.add(if order.is_null() { row } else { *order.add(row) as usize }) }
     }
 
     /// One block admits `rows <= size` keys, `size` a power of two: a bitonic

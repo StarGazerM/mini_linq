@@ -1546,7 +1546,7 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
         }
         let rows = self.gathered(packing, batches, order)?;
         let index = if W::BITS == 64 { self.pair_cache.index.as_deref() } else { None };
-        let ticket = set_ops.pending_counted(rows.ptr(), n, &accepted, index, group)?;
+        let ticket = set_ops.pending_counted(rows.ptr(), n, &accepted, index, Some(group))?;
         Ok(Admission::Pending { ticket, candidates: n, replay: None })
     }
 
@@ -1571,7 +1571,7 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
             Some((order, threads)) => packing.permute_device(&claims, claims.len(), order, threads)?,
             None => claims,
         };
-        let ticket = set_ops.pending_counted(claims.ptr(), claims.len(), &self.accepted_views(), None, group)?;
+        let ticket = set_ops.pending_counted(claims.ptr(), claims.len(), &self.accepted_views(), None, Some(group))?;
         set_ops.mark_replay(&status, &ticket)?;
         Ok(Admission::Pending { ticket, candidates: n, replay: Some(batches.to_vec()) })
     }
@@ -4344,6 +4344,39 @@ mod set_representation_tests {
     }
 
     #[test]
+    fn counted_admission_keeps_first_occurrences_with_or_without_a_pair_index() -> Result<()> {
+        let pool = Pool::new(0, 0, 0)?;
+        let sorted = |xs: &[u64]| -> Result<runs::SortedBatch<u64>> {
+            unsafe { runs::SortedBatch::from_sorted(Buffer::from_host(pool.clone(), xs)?, xs.len()) }
+        };
+        // 3,000 unordered occurrences of 32 keys: past one block, duplicate-heavy.
+        let bag = (0..3000u64).map(|i| ((i * 7) % 4) << 8 | (i * 3 + i / 5) % 8).collect::<Vec<_>>();
+        let input = Buffer::from_host(pool.clone(), &bag)?;
+        let distinct = bag.iter().copied().collect::<std::collections::BTreeSet<_>>();
+        // Plain runs; a complete pair index; an overflowed one (a key outside
+        // the tiny index's major domain), which must fall back to the runs.
+        for case in 0..3 {
+            let mut state = DeviceRadixRun::<u64, u32, ()>::new_set(pool.clone(), PARAMS, 16)?;
+            let mut committed = vec![0u64, 3, 1 << 8 | 1, 1 << 8 | 5];
+            if case == 2 { committed.push(8 << 8); }
+            let index = crate::pair_bitmap::Index::tiny(&pool)?;
+            let run = sorted(&committed)?;
+            index.insert(run.buffer().ptr().cast_const(), committed.len())?;
+            unsafe { state.append_sorted(run)?; }
+            let expected = distinct.iter().copied().filter(|k| !committed.contains(k)).collect::<Vec<_>>();
+            let mut group = crate::AdmissionCounts::new(pool.clone(), 1)?;
+            let reads = crate::readback_count();
+            let ticket = state.set_ops().pending_counted(input.ptr().cast_const(), bag.len(),
+                &state.accepted_views(), (case != 0).then_some(&*index), Some(&mut group))?;
+            let snapshot = group.observe()?;
+            let (fresh, count) = ticket.resolve_in(&snapshot)?;
+            assert_eq!(crate::readback_count(), reads + 1);
+            assert_eq!((fresh.buffer().to_host()?, count), (expected, distinct.len()));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn unit_item_occurrences_keep_materialized_group_offsets() -> Result<()> {
         let pool = Pool::new(0, 0, 0)?;
         let mut state = DeviceRadixRun::<u64, u32, ()>::new(pool.clone(), PARAMS)?;
@@ -4569,7 +4602,8 @@ mod set_representation_tests {
             let run = state.sort_known_unique(&committed, 3)?;
             state.append_sorted(run)?;
         }
-        for slots in [2048u32, 8] {
+        // 2,048 slots admit 1,024 padded claims in one block; 4,096 sort 2,048 by radix.
+        for slots in [2048u32, 4096, 8] {
             let mut group = crate::AdmissionCounts::new(pool.clone(), 1)?;
             let reads = crate::readback_count();
             let admission = unsafe { state.admit_hashed(&packing, &batches, order, slots, &mut group)? };
@@ -4579,7 +4613,7 @@ mod set_representation_tests {
             let fresh = unsafe { state.resolve_admission(admission, &snapshot, &packing, order)? };
             assert_eq!(fresh.buffer().to_host()?, expected[3..]);
             // Only the exhausted table's exact replay reads further counts.
-            assert_eq!(crate::readback_count() == reads + 1, slots == 2048);
+            assert_eq!(crate::readback_count() == reads + 1, slots != 8);
         }
         Ok(())
     }
