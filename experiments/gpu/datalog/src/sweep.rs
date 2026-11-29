@@ -23,9 +23,24 @@ fn variables(atom: &Atom) -> Option<Vec<String>> {
     (distinct.len() == names.len()).then_some(names)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct StaticEdges {
+    pub relation: usize,
+    pub edb: bool,
+    /// EDB: original upload columns; derived: canonical layout fields.
+    pub from: usize,
+    pub to: usize,
+}
+
+impl StaticEdges {
+    pub fn binding(self) -> syn::Ident {
+        format_ident!("__cq_gpu_sweep_cfg_{}_{}", self.relation, self.from)
+    }
+}
+
 /// The closure call for stratum `index`, binding `__cq_gpu_sweep`, and the
 /// member relation it closes; `None` when the stratum lacks the shape.
-pub(crate) fn plan(program: &Program, index: usize) -> Option<(usize, TokenStream)> {
+pub(crate) fn plan(program: &Program, index: usize) -> Option<(usize, TokenStream, StaticEdges)> {
     let context = &program.context;
     let stratum = &context.strata[index];
     let ([relation], [step]) = (&stratum.members[..], &stratum.steps[..]) else { return None };
@@ -98,9 +113,14 @@ pub(crate) fn plan(program: &Program, index: usize) -> Option<(usize, TokenStrea
             if !*positive || edges.is_some() {
                 return None;
             }
-            let (from, to) = (field(*target, position(y)?)?, field(*target, position(x)?)?);
-            let rows = host(*target);
-            edges = Some(quote!(::gpu_datalog_runtime::sweep::Edges { rows: &#rows, from: #from, to: #to }));
+            let (src, dst) = (position(y)?, position(x)?);
+            // An initializer alone isn't a proof: a head can also write this
+            // relation. Only a pure EDB has exactly its initial edge set.
+            let edb = context.relations[*target].declaration.value.is_some()
+                && !context.strata.iter().flat_map(|s| s.seeds.iter().chain(&s.steps))
+                    .any(|r| r.head == *target);
+            let (from, to) = if edb {(src,dst)} else {(field(*target, src)?,field(*target, dst)?)};
+            edges = Some(StaticEdges { relation: *target, from, to, edb });
             continue;
         }
         if names.len() != keys.len() + 1 || position(y).is_some() {
@@ -113,17 +133,18 @@ pub(crate) fn plan(program: &Program, index: usize) -> Option<(usize, TokenStrea
         let guard_point = field(*target, position(x)?)?;
         let rows = host(*target);
         guards.push(quote!(::gpu_datalog_runtime::sweep::Guard {
-            rows: &#rows, keys: ::std::vec![#(#key_fields),*], point: #guard_point, positive: #positive,
+            rows: &#rows, keys: &[#(#key_fields),*], point: #guard_point, positive: #positive,
         }));
     }
     let edges = edges?;
+    let graph = edges.binding();
     let canonical = context.relations[relation].providers.canonical;
     let state = format_ident!("__cq_gpu_layout_{}", canonical);
     let rows = host(relation);
     let key_fields = keys.iter().map(|(f, _)| *f);
     Some((relation, quote!(
         let __cq_gpu_sweep = ::gpu_datalog_runtime::sweep::closure(
-            &#state, &#rows, &[#(#key_fields),*], #point_field, #edges, &[#(#guards),*],
+            &#state, &#rows, &[#(#key_fields),*], #point_field, #graph.as_ref(), &[#(#guards),*], &mut __cq_gpu_sweep_trace,
         )?;
-    )))
+    ), edges))
 }

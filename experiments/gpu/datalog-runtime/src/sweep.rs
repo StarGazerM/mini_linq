@@ -16,26 +16,46 @@
 //! The fresh rows (closure minus seeds) are emitted once, sorted in the
 //! relation's canonical packing, for the ordinary publication path.
 use crate::{
-    capture::RowSource, Buffer, DeviceRadixRun, PackedField, Pool, RadixLayout, Result, SortedBatch,
+    Buffer, DeviceRadixRun, PackedField, Pool, RadixLayout, Result, SortedBatch,
     Word,
 };
 use cuda_core::LaunchConfig1D;
 use std::sync::Arc;
 
-/// The propagation edges: a row `(…, from, …, to, …)` of `rows` lets a key
-/// that holds at point `from` reach point `to`. Field indices are in the
-/// layout's packed field order.
-pub struct Edges<'a> {
-    pub rows: &'a dyn RowSource,
-    pub from: usize,
-    pub to: usize,
+mod graph;
+pub use graph::prepare_derived;
+
+pub struct PreparedGraph {
+    nodes: usize,
+    live_nodes: Option<Buffer<u64>>,
+    _source: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    order: Buffer<u32>,
+    offsets: Buffer<u32>,
+    predecessors: Buffer<u32>,
+    codes: Buffer<u32>,
+    edges: usize,
+}
+
+/// Called while packing the original EDB, before admission or SCC entry.
+/// Do not evaluate the source expression a second time to construct a CFG.
+pub fn prepare<W: Word>(pool: &Arc<Pool>, words: &[W], packing: &crate::Packing, from: usize, to: usize)
+    -> Result<Option<PreparedGraph>>
+{
+    let _range = cq_gpu_runtime::nvtx::range(c"sweep/prepare-edb");
+    let fields: Vec<_> = packing.packed_fields().collect();
+    let (a, b) = (&fields[from], &fields[to]);
+    if [a, b].iter().any(|f| f.signed != 0 || f.bits > 32) { return Ok(None); }
+    let mut pairs: Vec<_> = words.iter().map(|w| (w.extract(a.shift, a.bits) as u32, w.extract(b.shift, b.bits) as u32)).collect();
+    pairs.sort_unstable();
+    pairs.dedup();
+    build_graph(pool, &pairs)
 }
 
 /// A guard on the entered point: `keys[m]` is the field of `rows` holding the
 /// closed relation's `m`-th key field, `point` the field holding the point.
 pub struct Guard<'a> {
-    pub rows: &'a dyn RowSource,
-    pub keys: Vec<usize>,
+    pub rows: &'a dyn SweepRows,
+    pub keys: &'a [usize],
     pub point: usize,
     pub positive: bool,
 }
@@ -43,16 +63,6 @@ pub struct Guard<'a> {
 /// Matrices larger than this fall back to semi-naive rounds.
 const MAX_MATRIX_BYTES: usize = 6 << 30;
 
-fn rows_u32(rows: &dyn RowSource) -> Result<(Vec<u32>, usize)> {
-    let columns = rows.columns();
-    let mut bytes = Vec::with_capacity(rows.len() * columns * 4);
-    rows.write_u32_le(&mut bytes)?;
-    let values = bytes
-        .chunks_exact(4)
-        .map(|chunk| u32::from_le_bytes(chunk.try_into().expect("4-byte chunk")))
-        .collect();
-    Ok((values, columns))
-}
 
 fn trace() -> bool {
     crate::trace_kernels() || std::env::var_os("GPU_DATALOG_TRACE_ROUNDS").is_some()
@@ -75,84 +85,15 @@ fn decline<T>(reason: &str, started: std::time::Instant) -> Result<Option<T>> {
     Ok(None)
 }
 
-/// Fresh rows of the closure of `relation` (whose committed rows are exactly
-/// the seeds), sorted in `relation`'s packing, or `None` when this shape or
-/// size is not supported and the caller must run its rounds instead.
-///
-/// `keys` and `point` are field indices of `relation`'s packing.
-pub fn closure<K: 'static, W: Word + 'static>(
-    state: &DeviceRadixRun<W, u64, ()>,
-    relation: &RadixLayout<K, (), W, u64, ()>,
-    keys: &[usize],
-    point: usize,
-    edges: Edges<'_>,
-    guards: &[Guard<'_>],
-) -> Result<Option<SortedBatch<W>>> {
-    let started = std::time::Instant::now();
-    if std::env::var_os("GPU_DATALOG_SWEEP").as_deref() == Some(std::ffi::OsStr::new("0")) {
-        return decline("disabled", started);
-    }
-    let packing = relation.packing();
-    let fields: Vec<PackedField> = packing.packed_fields().collect();
-    if W::BITS != 64
-        || fields.iter().any(|field| field.signed != 0 || field.bits > 32)
-        || keys.len() + 1 != fields.len()
-        || guards.iter().filter(|guard| guard.positive).count() > 1
-    {
-        return decline("packing or guard shape", started);
-    }
-    if edges.rows.len() == 0 {
-        // No propagation edge: the closure is the seeds and nothing is fresh.
-        if trace() {
-            eprintln!("gpu_datalog_sweep\tnodes=0\tedges=0\tkeys=0\tseeds={}\tpasses=0\tfresh=0\tsorted=true\tms={:.3}",
-                relation.len(), started.elapsed().as_secs_f64() * 1e3);
-        }
-        // SAFETY: an empty batch reads no row of its one-word buffer.
-        let output = unsafe { Buffer::<W>::uninitialized(state.pool().clone(), 1)? };
-        return Ok(Some(unsafe { SortedBatch::from_sorted(output, 0)? }));
-    }
-    // Emission walks keys in key-word order, then points in code order: that is
-    // the packed order exactly when the point is the least significant field.
-    let sorted = fields[point].shift == 0;
-    let key_word = |row: &[u32], at: &[usize]| -> u64 {
-        keys.iter()
-            .zip(at)
-            .map(|(&field, &column)| (row[column] as u64) << fields[field].shift)
-            .fold(0, |word, part| word | part)
-    };
-
-    let (seed_rows, arity) = rows_u32(relation)?;
-    let seeds: Vec<(u64, u32)> = seed_rows
-        .chunks_exact(arity)
-        .map(|row| (key_word(row, keys), row[point]))
-        .collect();
-    let mut key_words: Vec<u64> = seeds.iter().map(|&(key, _)| key).collect();
-    key_words.sort_unstable();
-    key_words.dedup();
-    if key_words.is_empty() {
-        return decline("no seeds", started);
-    }
-    let (edge_rows, edge_arity) = rows_u32(edges.rows)?;
-    let pairs: Vec<(u32, u32)> = edge_rows
-        .chunks_exact(edge_arity)
-        .map(|row| (row[edges.from], row[edges.to]))
-        .collect();
-    let mut points: Vec<u32> = pairs
-        .iter()
-        .flat_map(|&(from, to)| [from, to])
-        .chain(seeds.iter().map(|&(_, point)| point))
-        .collect();
+fn build_graph(pool: &Arc<Pool>, pairs: &[(u32, u32)]) -> Result<Option<PreparedGraph>> {
+    if pairs.len() > u32::MAX as usize / 2 { return Ok(None); }
+    // A seed outside the edge endpoints can never produce a fresh row.
+    // It is already in FULL. Excluding it does not change the closure.
+    let mut points: Vec<_> = pairs.iter().flat_map(|&(a, b)| [a, b]).collect();
     points.sort_unstable();
     points.dedup();
     let nodes = points.len();
-    let words = key_words.len().div_ceil(32);
-    let cells = nodes.checked_mul(words).ok_or("sweep matrix overflow")?;
-    if cells.saturating_mul(12) > MAX_MATRIX_BYTES || nodes > u32::MAX as usize / 2 {
-        return decline("matrix budget", started);
-    }
-    let node = |code: u32| points.binary_search(&code).ok().map(|index| index as u32);
-    let key = |word: u64| key_words.binary_search(&word).ok().map(|index| index as u32);
-
+    let node = |code: u32| points.binary_search(&code).ok().map(|i| i as u32);
     // Reverse postorder of the propagation graph: roots first, then the rest.
     let mut successor_offsets = vec![0u32; nodes + 1];
     let mut indegree = vec![0u32; nodes];
@@ -219,116 +160,120 @@ pub fn closure<K: 'static, W: Word + 'static>(
         predecessors[*slot as usize] = rpo[from as usize];
         *slot += 1;
     }
+    // Empty pointers are never dereferenced; leave a valid sentinel in
+    // each allocation so all parameter bindings remain valid.
+    predecessors.push(0);
+    Ok(Some(PreparedGraph {
+        order: Buffer::from_host_async(pool.clone(), &rpo)?,
+        offsets: Buffer::from_host_async(pool.clone(), &predecessor_offsets)?,
+        predecessors: Buffer::from_host_async(pool.clone(), &predecessors)?,
+        codes: Buffer::from_host_async(pool.clone(), &points)?,
+        nodes, live_nodes: None, _source: None, edges: pairs.len(),
+    }))
+}
 
-    // (key, RPO node) pairs of the seeds and of every guard.
-    let collect = |rows: &[u32], arity: usize, at: &[usize], point: usize| -> (Vec<u32>, Vec<u32>) {
-        let (mut key_list, mut node_list) = (Vec::new(), Vec::new());
-        for row in rows.chunks_exact(arity) {
-            if let (Some(k), Some(n)) = (key(key_word(row, at)), node(row[point])) {
-                key_list.push(k);
-                node_list.push(rpo[n as usize]);
-            }
-        }
-        (key_list, node_list)
-    };
-    let seed_pairs = collect(&seed_rows, arity, keys, point);
-    let mut kill = (Vec::new(), Vec::new());
-    let mut positive = None;
-    for guard in guards {
-        let (rows, guard_arity) = rows_u32(guard.rows)?;
-        let pairs = collect(&rows, guard_arity, &guard.keys, guard.point);
-        if guard.positive {
-            positive = Some(pairs);
-        } else {
-            kill.0.extend(pairs.0);
-            kill.1.extend(pairs.1);
-        }
-    }
+/// Compute only fresh closure rows; the committed relation already owns the seeds.
+pub fn closure<K: 'static, W: Word + 'static>(
+    state: &DeviceRadixRun<W, u64, ()>, relation: &RadixLayout<K, (), W, u64, ()>,
+    keys: &[usize], point: usize, graph: Option<&PreparedGraph>, guards: &[Guard<'_>], diagnostics: &mut Option<SweepTrace>,
+) -> Result<Option<SortedBatch<W>>> {
+    closure_with_budget(state, relation, keys, point, graph, guards, diagnostics, MAX_MATRIX_BYTES)
+}
 
+fn closure_with_budget<K: 'static, W: Word + 'static>(
+    state: &DeviceRadixRun<W, u64, ()>, relation: &RadixLayout<K, (), W, u64, ()>,
+    keys: &[usize], point: usize, graph: Option<&PreparedGraph>, guards: &[Guard<'_>],
+    diagnostics: &mut Option<SweepTrace>, matrix_bytes: usize,
+) -> Result<Option<SortedBatch<W>>> {
+    let started = std::time::Instant::now();
+    let fields: Vec<PackedField> = relation.packing().packed_fields().collect();
+    if W::BITS != 64 || fields.iter().any(|f| f.signed != 0 || f.bits > 32)
+        || keys.len() + 1 != fields.len() || guards.iter().filter(|g| g.positive).count() > 1
+    { return decline("packing or guard shape", started); }
     let pool = state.pool().clone();
+    let Some(graph) = graph else { return decline("graph bounds", started); };
+    let nodes = graph.nodes;
+    if nodes == 0 || relation.len() == 0 {
+        return Ok(Some(unsafe { SortedBatch::from_sorted(Buffer::uninitialized(pool, 0)?, 0)? }));
+    }
+    let sorted = fields[point].shift == 0;
+    let n = relation.len();
+    if n > u32::MAX as usize { return decline("seed positions", started); }
     let module = module(&pool)?;
     let stream = pool.stream();
-    let launch = |items: usize| LaunchConfig1D::new(items.div_ceil(256).clamp(1, 142 * 32) as u32, 256, 0);
-    let scatter = |pairs: &(Vec<u32>, Vec<u32>), matrix: &Buffer<u32>| -> Result<()> {
-        if pairs.0.is_empty() {
-            return Ok(());
-        }
-        let key_list = Buffer::from_host_async(pool.clone(), &pairs.0)?;
-        let node_list = Buffer::from_host_async(pool.clone(), &pairs.1)?;
-        module.scatter_bits(
-            stream, &module.prepare_scatter_bits(launch(pairs.0.len()))?,
-            key_list.ptr(), node_list.ptr(), pairs.0.len() as u32, words as u32, matrix.ptr(),
-        )?;
-        Ok(())
+    let launch = launch_rows(n);
+    let p = fields[point];
+    // Rotate the point field to the least significant bits, an injective
+    // permutation. A single run already sorted in this order needs no radix sort.
+    let projected = unsafe { Buffer::<W>::uninitialized(pool.clone(), n)? };
+    module.seed_order::<W>(stream, &module.prepare_seed_order::<W>(launch)?,
+        relation.view_on(&pool)?, p, n, projected.ptr().cast())?;
+    let seeds = if sorted && relation.run_count() == 1 {
+        unsafe { SortedBatch::from_sorted(projected, n)? }
+    } else {
+        unsafe { state.sort_known_unique(&projected, n)? }
     };
-    let allowed = match &positive {
-        Some(pairs) => {
-            let allowed = Buffer::<u32>::zeroed(pool.clone(), cells)?;
-            scatter(pairs, &allowed)?;
-            allowed
-        }
-        None => {
-            // SAFETY: the memset below initializes every word.
-            let allowed = unsafe { Buffer::<u32>::uninitialized(pool.clone(), cells)? };
-            unsafe {
-                cuda_core::simt::memory::memset_d8_async(allowed.cu_deviceptr(), 0xff, cells * 4, stream.cu_stream())?;
-            }
-            allowed
-        }
-    };
-    let seed_matrix = Buffer::<u32>::zeroed(pool.clone(), cells)?;
-    if !kill.0.is_empty() {
-        scatter(&kill, &seed_matrix)?;
-        module.clear_killed(stream, &module.prepare_clear_killed(launch(cells))?, allowed.ptr(), seed_matrix.ptr(), cells as u64)?;
-        unsafe {
-            cuda_core::simt::memory::memset_d8_async(seed_matrix.cu_deviceptr(), 0, cells * 4, stream.cu_stream())?;
+    let flags = unsafe { Buffer::<u32>::uninitialized(pool.clone(), n)? };
+    module.key_heads(stream, &module.prepare_key_heads(launch)?, seeds.buffer().ptr().cast(), n, p.bits, flags.ptr())?;
+    let (ranks, live) = crate::interval::exclusive_scan(&pool, &flags, n)?;
+    let key_list = unsafe { Buffer::<u64>::uninitialized(pool.clone(), n)? };
+    module.key_dictionary(stream, &module.prepare_key_dictionary(launch)?, seeds.buffer().ptr().cast(),
+        flags.ptr(), ranks.ptr(), n, p, key_list.ptr())?;
+    drop((flags, ranks));
+
+    // Capacity is not a live length: no matrix or output kernel traverses
+    // the padded word columns. Decline only when the actual dictionary misses.
+    let words = n.div_ceil(32);
+    let cells = nodes.saturating_mul(words).min(matrix_bytes / 12);
+    let dims = Dimensions { keys: live.ptr(), nodes: graph.live_nodes.as_ref().map_or(std::ptr::null(), |v| v.ptr()),
+        node_cap: nodes as u32, cell_cap: cells as u64 };
+    let allowed = unsafe { Buffer::<u32>::uninitialized(pool.clone(), cells)? };
+    let seed_matrix = unsafe { Buffer::<u32>::uninitialized(pool.clone(), cells)? };
+    let reached = unsafe { Buffer::<u32>::uninitialized(pool.clone(), cells)? };
+    let positive = guards.iter().any(|g| g.positive);
+    module.init_matrix(stream, &module.prepare_init_matrix(launch_rows(cells))?, dims,
+        (!positive) as u32, allowed.ptr(), seed_matrix.ptr(), reached.ptr())?;
+    for polarity in [true, false] {
+        for guard in guards.iter().filter(|g| g.positive == polarity) {
+            let shape = Projection::new(guard.keys, keys, &fields, guard.point)?;
+            guard.rows.scatter(&pool, &Scatter { shape, graph, keys: &key_list, dims,
+                mode: u32::from(polarity), matrix: &allowed, mirror: None })?;
         }
     }
-    scatter(&seed_pairs, &seed_matrix)?;
-    let reached = Buffer::<u32>::zeroed(pool.clone(), cells)?;
-    unsafe {
-        cuda_core::simt::memory::memcpy_dtod_async(reached.cu_deviceptr(), seed_matrix.cu_deviceptr(), cells * 4, stream.cu_stream())?;
-    }
-    let offsets = Buffer::from_host_async(pool.clone(), &predecessor_offsets)?;
-    let preds = Buffer::from_host_async(pool.clone(), &predecessors.iter().copied().chain([0]).collect::<Vec<_>>())?;
-    let passes = Buffer::<u32>::zeroed(pool.clone(), 1)?;
-    module.sweep(
-        stream, &module.prepare_sweep(LaunchConfig1D::new(words.div_ceil(32) as u32, 32, 0))?,
-        allowed.ptr(), reached.ptr(), offsets.ptr(), preds.ptr(), nodes as u32, words as u32, passes.ptr(),
-    )?;
+    let seed_shape = Projection::new(keys, keys, &fields, point)?;
+    relation.scatter(&pool, &Scatter {shape: seed_shape, graph, keys: &key_list, dims,
+        mode: 1, matrix: &seed_matrix, mirror: Some(&reached)})?;
+    let passes = if trace() { Some(Buffer::<u32>::zeroed(pool.clone(), 3)?) } else { None };
+    let cfg = LaunchConfig1D::new(words.div_ceil(32).min(142*4) as u32, 32, 0);
+    module.sweep(stream, &module.prepare_sweep(cfg)?, allowed.ptr(), reached.ptr(), graph.offsets.ptr(),
+        graph.predecessors.ptr(), dims,
+        passes.as_ref().map_or(std::ptr::null_mut(), Buffer::ptr))?;
     drop(allowed);
 
-    // Emission: one block per (key, 1024-point chunk) in key-major order.
     let chunks = nodes.div_ceil(1024);
-    let blocks = key_words.len() * chunks;
-    let order = Buffer::from_host_async(pool.clone(), &rpo)?;
-    let point_words: Vec<u64> = points.iter().map(|&code| (code as u64) << fields[point].shift).collect();
-    let point_words = Buffer::from_host_async(pool.clone(), &point_words)?;
-    let key_list = Buffer::from_host_async(pool.clone(), &key_words)?;
-    let counts = Buffer::<u32>::zeroed(pool.clone(), blocks)?;
-    let grid = blocks.clamp(1, 142 * 64) as u32;
-    module.emit_count(
-        stream, &module.prepare_emit_count(LaunchConfig1D::new(grid, 256, 4))?,
-        reached.ptr(), seed_matrix.ptr(), order.ptr(), nodes as u32, key_words.len() as u32,
-        words as u32, chunks as u32, counts.ptr(),
-    )?;
-    let (starts, total) = crate::interval::exclusive_scan(&pool, &counts, blocks)?;
-    let mut readback = [0u64; 1];
-    let mut swept = [0u32; 1];
-    unsafe {
-        cuda_core::simt::memory::memcpy_dtoh_async(readback.as_mut_ptr(), total.cu_deviceptr(), 8, stream.cu_stream())?;
-        cuda_core::simt::memory::memcpy_dtoh_async(swept.as_mut_ptr(), passes.cu_deviceptr(), 4, stream.cu_stream())?;
+    let grid = n.saturating_mul(chunks).clamp(1, 142 * 64) as u32;
+    let counts = unsafe { Buffer::<u32>::uninitialized(pool.clone(), grid as usize)? };
+    module.emit_count(stream, &module.prepare_emit_count(LaunchConfig1D::new(grid, 256, 4))?,
+        reached.ptr(), seed_matrix.ptr(), graph.order.ptr(), dims, counts.ptr())?;
+    let (starts, total) = crate::interval::exclusive_scan(&pool, &counts, grid as usize)?;
+    // Until the stage-6 counted publisher lands, SortedBatch needs one
+    // host size. A declined sweep has no fresh rows and the same bridge
+    // selects the exact ordinary rounds; it is not a resident publication.
+    if nodes.saturating_mul(words) > cells {
+        module.validate_count(stream, &module.prepare_validate_count(LaunchConfig1D::new(1, 1, 0))?,
+            dims, total.ptr())?;
     }
+    let result = total.to_host()?[0];
     crate::record_readback();
-    stream.synchronize()?;
-    let fresh = usize::try_from(readback[0])?;
+    if result == u64::MAX { return decline("matrix budget", started); }
+    let fresh = usize::try_from(result)?;
     // SAFETY: emit_write initializes exactly `fresh` rows.
     let output = unsafe { Buffer::<W>::uninitialized(pool.clone(), fresh.max(1))? };
     if fresh != 0 {
         module.emit_write(
             stream, &module.prepare_emit_write(LaunchConfig1D::new(grid, 256, 64))?,
-            reached.ptr(), seed_matrix.ptr(), order.ptr(), nodes as u32, key_words.len() as u32,
-            words as u32, chunks as u32, starts.ptr(), key_list.ptr(), point_words.ptr(),
+            reached.ptr(), seed_matrix.ptr(), graph.order.ptr(), dims,
+            starts.ptr(), key_list.ptr(), graph.codes.ptr(), p.shift,
             output.ptr().cast::<u64>(),
         )?;
     }
@@ -341,14 +286,24 @@ pub fn closure<K: 'static, W: Word + 'static>(
         // SAFETY: distinct (key, point) cells pack to distinct words.
         unsafe { state.sort_known_unique(&output, fresh)? }
     };
-    if trace() {
-        stream.synchronize()?;
-        eprintln!(
-            "gpu_datalog_sweep\tnodes={nodes}\tedges={}\tkeys={}\tseeds={}\tpasses={}\tfresh={fresh}\tsorted={sorted}\tms={:.3}",
-            edge_nodes.len(), key_words.len(), seeds.len(), swept[0], started.elapsed().as_secs_f64() * 1e3,
-        );
+    if let Some(counters) = passes {
+        *diagnostics = Some(SweepTrace { counters, edges: graph.edges, seeds: n, fresh, sorted, started });
     }
     Ok(Some(batch))
+}
+
+pub struct SweepTrace {
+    counters: Buffer<u32>, edges: usize, seeds: usize,
+    fresh: usize, sorted: bool, started: std::time::Instant,
+}
+impl SweepTrace {
+    /// Diagnostic copy, strictly after the generated SCC exit.
+    pub fn finish(self) -> Result<()> {
+        let h = self.counters.to_host()?;
+        eprintln!("gpu_datalog_sweep\tnodes={}\tedges={}\tkeys={}\tseeds={}\tpasses={}\tfresh={}\tsorted={}\tthrough_exit_ms={:.3}",
+            h[2], self.edges, h[1], self.seeds, h[0], self.fresh, self.sorted, self.started.elapsed().as_secs_f64()*1e3);
+        Ok(())
+    }
 }
 
 static LINKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -370,13 +325,12 @@ pub extern "C" fn linked() {
 /// fixpoint 0.023 → 0.050 s with the load on first use), and executables
 /// without a swept program (DOOP, ddisasm) pay nothing.
 pub fn preload(pool: &Pool) -> Result<()> {
-    if !LINKED.load(std::sync::atomic::Ordering::Relaxed)
-        || std::env::var_os("GPU_DATALOG_SWEEP").as_deref() == Some(std::ffi::OsStr::new("0"))
-    {
+    if !LINKED.load(std::sync::atomic::Ordering::Relaxed) {
         return Ok(());
     }
     let started = std::time::Instant::now();
     module(pool)?;
+    graph::preload(pool)?;
     crate::interval::preload(pool)?;
     if trace() {
         eprintln!("gpu_datalog_sweep_preload\tms={:.3}", started.elapsed().as_secs_f64() * 1e3);
@@ -401,45 +355,185 @@ fn module(pool: &Pool) -> Result<std::rc::Rc<sweep_kernels::LoadedModule>> {
         Ok(module)
     })
 }
+fn launch_rows(n: usize) -> LaunchConfig1D {
+    LaunchConfig1D::new(n.div_ceil(256).clamp(1, 142*32) as u32, 256, 0)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Dimensions {
+    keys: *const u64, nodes: *const u64, node_cap: u32, cell_cap: u64,
+}
+unsafe impl cuda_core::DeviceCopy for Dimensions {}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Projection {
+    n: u32, point: u32, at: [u32; 8], shift: [u32; 8], bits: [u32; 8],
+}
+unsafe impl cuda_core::DeviceCopy for Projection {}
+impl Projection {
+    fn new(at: &[usize], keys: &[usize], fields: &[PackedField], point: usize) -> Result<Self> {
+        if at.len() != keys.len() || keys.len() > 8 { return Err("invalid sweep projection".into()); }
+        let mut p = Self {n: keys.len() as u32, point: point.try_into()?, at: [0;8], shift: [0;8], bits: [0;8]};
+        for (i, (&a, &k)) in at.iter().zip(keys).enumerate() {
+            p.at[i] = a.try_into()?;
+            p.shift[i] = fields[k].shift;
+            p.bits[i] = fields[k].bits;
+        }
+        Ok(p)
+    }
+}
+/// Erases the input word type only at host kernel submission. The device
+/// still reads the typed radix view, never serializes the relation into rows.
+pub trait SweepRows {
+    fn scatter(&self, pool: &Arc<Pool>, spec: &Scatter<'_>) -> Result<()>;
+}
+pub struct Scatter<'a> {
+    shape: Projection, graph: &'a PreparedGraph, keys: &'a Buffer<u64>, dims: Dimensions,
+    mode: u32, matrix: &'a Buffer<u32>, mirror: Option<&'a Buffer<u32>>,
+}
+impl<K: 'static, W: Word + 'static> SweepRows for RadixLayout<K, (), W, u64, ()> {
+    fn scatter(&self, pool: &Arc<Pool>, s: &Scatter<'_>) -> Result<()> {
+        let module = module(pool)?;
+        module.scatter_rows::<W>(pool.stream(), &module.prepare_scatter_rows::<W>(launch_rows(self.len()))?,
+            self.view_on(pool)?, self.len(), s.shape, s.keys.ptr(), s.dims, s.graph.codes.ptr(),
+            s.graph.order.ptr(), s.mode, s.matrix.ptr(),
+            s.mirror.map_or(std::ptr::null_mut(), Buffer::ptr))?;
+        Ok(())
+    }
+}
+
 
 #[cuda_host::cuda_module]
 mod sweep_kernels {
+    use super::{Dimensions, PackedField, Projection, Word};
+    use crate::radix_run::{RadixLayoutView, device::{locate_key, decode_key}};
     use cuda_device::{
         atomic::{AtomicOrdering::Relaxed, DeviceAtomicU32},
         device, kernel, launch_bounds, launch_contract, thread, warp, DynamicSharedArray,
     };
 
-    /// OR bit `key % 32` into `matrix[node][key / 32]` for every pair.
+
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain = 1, block = (256, 1, 1))]
-    pub fn scatter_bits(keys: *const u32, nodes: *const u32, n: u32, words: u32, matrix: *mut u32) {
+    pub fn seed_order<W: Copy + Word>(v: RadixLayoutView<W,u64>, p: PackedField, n: usize, out: *mut u64) {
         let mut i = thread::index_1d().get() as usize;
-        let stride = thread::gridDim_x() as usize * 256;
-        while i < n as usize {
+        while i < n {
             unsafe {
-                let key = *keys.add(i);
-                let node = *nodes.add(i) as usize;
-                let cell = matrix.add(node * words as usize + (key / 32) as usize);
-                DeviceAtomicU32::from_ptr(cell).fetch_or(1u32 << (key % 32), Relaxed);
+                let (r,slot) = locate_key(v.keys,i as u64);
+                let mut field=0; let mut packed=0u64;
+                while field<v.field_count {
+                    let f=*v.fields.add(field as usize);
+                    let shift=if f.shift==p.shift {0} else if f.shift<p.shift {f.shift+p.bits} else {f.shift};
+                    packed |= (decode_key(v,r,slot,field) as u64)<<shift;
+                    field+=1;
+                }
+                *out.add(i)=packed;
             }
-            i += stride;
+            i+=thread::gridDim_x() as usize*256;
         }
     }
 
-    /// `allowed &= !killed`, elementwise.
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain = 1, block = (256, 1, 1))]
-    pub fn clear_killed(allowed: *mut u32, killed: *const u32, cells: u64) {
-        let mut i = thread::index_1d().get() as u64;
-        let stride = thread::gridDim_x() as u64 * 256;
-        while i < cells {
-            unsafe {
-                *allowed.add(i as usize) &= !*killed.add(i as usize);
-            }
-            i += stride;
+    pub fn key_heads(input: *const u64, n: usize, bits: u32, flags: *mut u32) {
+        let mut i=thread::index_1d().get() as usize;
+        while i<n {
+            unsafe { *flags.add(i)=(i==0 || (*input.add(i)>>bits)!=(*input.add(i-1)>>bits)) as u32; }
+            i+=thread::gridDim_x() as usize*256;
         }
+    }
+
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(domain = 1, block = (256, 1, 1))]
+    pub fn key_dictionary(input: *const u64, flags: *const u32, ranks: *const u64, n: usize, p: PackedField, keys: *mut u64) {
+        let mut i=thread::index_1d().get() as usize;
+        while i<n {
+            unsafe {
+                if *flags.add(i)!=0 {
+                    let key=*input.add(i)>>p.bits;
+                    let low=(1u64<<p.shift)-1;
+                    *keys.add(*ranks.add(i) as usize)=(key&low)|((key&!low)<<p.bits);
+                }
+            }
+            i+=thread::gridDim_x() as usize*256;
+        }
+    }
+
+    #[device]
+    unsafe fn dimensions(d: Dimensions) -> (u32, u32) {
+        let nodes = if d.nodes.is_null() { d.node_cap } else { (unsafe { *d.nodes }) as u32 };
+        let keys = unsafe { *d.keys } as u32;
+        if u64::from(nodes)*u64::from(keys.div_ceil(32)) > d.cell_cap { (0,0) } else { (nodes,keys) }
+    }
+
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(domain = 1, block = (256, 1, 1))]
+    pub fn init_matrix(d: Dimensions, open: u32, allowed: *mut u32, seeds: *mut u32, reached: *mut u32) {
+        let (nodes, keys) = unsafe { dimensions(d) };
+        let words = keys.div_ceil(32);
+        let mut i=thread::index_1d().get() as usize;
+        while i<(words as usize)*(nodes as usize) {
+            unsafe { *allowed.add(i)=0u32.wrapping_sub(open); *seeds.add(i)=0; *reached.add(i)=0; }
+            i+=thread::gridDim_x() as usize*256;
+        }
+    }
+
+    #[device]
+    unsafe fn rank<T: Copy+Ord>(xs: *const T, n: u32, x: T) -> u32 {
+        let (mut a,mut b)=(0,n);
+        while a<b {
+            let m=a+(b-a)/2;
+            if unsafe {*xs.add(m as usize)}<x {a=m+1;} else {b=m;}
+        }
+        if a<n && unsafe {*xs.add(a as usize)}==x {a} else {n}
+    }
+
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(domain = 1, block = (256, 1, 1))]
+    pub fn scatter_rows<W: Copy+Word>(v: RadixLayoutView<W,u64>, n: usize, p: Projection,
+        keys: *const u64, d: Dimensions, codes: *const u32, order: *const u32,
+        set: u32, matrix: *mut u32, mirror: *mut u32) {
+        let (nodes,count)=unsafe { dimensions(d) };
+        if count==0 {return;}
+        let mut i=thread::index_1d().get() as usize;
+        while i<n {
+            unsafe {
+                let (r,row)=locate_key(v.keys,i as u64);
+                let mut k=0; let mut at=0; let mut valid=true;
+                while at<p.n as usize {
+                    let val=decode_key(v,r,row,p.at[at]) as u64;
+                    valid &= val < (1u64<<p.bits[at]);
+                    k |= val << p.shift[at]; at+=1;
+                }
+                let point=decode_key(v,r,row,p.point) as u64;
+                if valid && point<=u32::MAX as u64 {
+                    let key=rank(keys,count,k);
+                    let node=rank(codes,nodes,point as u32);
+                    if key<count && node<nodes {
+                        let i=*order.add(node as usize) as usize*count.div_ceil(32) as usize+(key/32) as usize;
+                        let bit=1u32<<(key%32);
+                        let cell=DeviceAtomicU32::from_ptr(matrix.add(i));
+                        if set==0 {cell.fetch_and(!bit,Relaxed);} else {cell.fetch_or(bit,Relaxed);}
+                        if !mirror.is_null(){DeviceAtomicU32::from_ptr(mirror.add(i)).fetch_or(bit,Relaxed);}
+                    }
+                }
+            }
+            i+=thread::gridDim_x() as usize*256;
+        }
+    }
+
+    #[kernel]
+    #[launch_bounds(1)]
+    #[launch_contract(domain = 1, block = (1, 1, 1))]
+    pub fn validate_count(d: Dimensions, total: *mut u64) {
+        if unsafe {dimensions(d)} == (0,0) { unsafe {*total=u64::MAX}; }
     }
 
     /// One thread per 32-key column: Gauss-Seidel passes over the points in
@@ -453,14 +547,13 @@ mod sweep_kernels {
         reached: *mut u32,
         offsets: *const u32,
         preds: *const u32,
-        nodes: u32,
-        words: u32,
+        d: Dimensions,
         passes: *mut u32,
     ) {
-        let column = thread::index_1d().get() as usize;
-        if column >= words as usize {
-            return;
-        }
+        let mut column = thread::index_1d().get() as usize;
+        let (nodes,keys)=unsafe { dimensions(d) };
+        let words=keys.div_ceil(32);
+        while column < words as usize {
         let width = words as usize;
         let count = nodes as usize;
         let mut pass = 0u32;
@@ -508,7 +601,12 @@ mod sweep_kernels {
                 break;
             }
         }
-        unsafe { DeviceAtomicU32::from_ptr(passes) }.fetch_max(pass, Relaxed);
+        if !passes.is_null() { unsafe {
+            DeviceAtomicU32::from_ptr(passes).fetch_max(pass, Relaxed);
+            if column==0 {*passes.add(1)=keys; *passes.add(2)=nodes;}
+        }}
+        column += thread::gridDim_x() as usize*32;
+        }
     }
 
     #[device]
@@ -530,14 +628,19 @@ mod sweep_kernels {
     #[launch_bounds(256)]
     #[launch_contract(domain = 1, block = (256, 1, 1), dynamic_shared_range = (4, 4))]
     pub fn emit_count(
-        reached: *const u32, seeds: *const u32, order: *const u32, points: u32, keys: u32,
-        words: u32, chunks: u32, counts: *mut u32,
+        reached: *const u32, seeds: *const u32, order: *const u32, d: Dimensions, counts: *mut u32,
     ) {
         let shared = DynamicSharedArray::<u32>::get();
         let tid = thread::threadIdx_x();
+        let (points,keys)=unsafe { dimensions(d) };
+        let chunks=points.div_ceil(1024);
+        let words=keys.div_ceil(32);
         let total = keys as u64 * chunks as u64;
-        let mut block = thread::blockIdx_x() as u64;
-        while block < total {
+        let span = total.div_ceil(thread::gridDim_x() as u64);
+        let mut block = thread::blockIdx_x() as u64 * span;
+        let end = (block + span).min(total);
+        let mut sum = 0;
+        while block < end {
             let key = (block / chunks as u64) as u32;
             let chunk = (block % chunks as u64) as u32;
             if tid == 0 {
@@ -557,11 +660,12 @@ mod sweep_kernels {
             }
             thread::sync_threads();
             if tid == 0 {
-                unsafe { *counts.add(block as usize) = *shared };
+                sum += unsafe { *shared };
             }
             thread::sync_threads();
-            block += thread::gridDim_x() as u64;
+            block += 1;
         }
+        if tid == 0 { unsafe { *counts.add(thread::blockIdx_x() as usize) = sum }; }
     }
 
     /// Write each fresh cell's packed word at its ordered position.
@@ -569,21 +673,26 @@ mod sweep_kernels {
     #[launch_bounds(256)]
     #[launch_contract(domain = 1, block = (256, 1, 1), dynamic_shared_range = (64, 64))]
     pub fn emit_write(
-        reached: *const u32, seeds: *const u32, order: *const u32, points: u32, keys: u32,
-        words: u32, chunks: u32, starts: *const u64, key_words: *const u64,
-        point_words: *const u64, output: *mut u64,
+        reached: *const u32, seeds: *const u32, order: *const u32, d: Dimensions,
+        starts: *const u64, key_words: *const u64,
+        point_codes: *const u32, point_shift: u32, output: *mut u64,
     ) {
         let warp_counts = DynamicSharedArray::<u32>::get();
         let tid = thread::threadIdx_x();
         let (warp_id, lane) = (tid / 32, warp::lane_id());
+        let (points,keys)=unsafe { dimensions(d) };
+        let chunks=points.div_ceil(1024);
+        let words=keys.div_ceil(32);
         let total = keys as u64 * chunks as u64;
-        let mut block = thread::blockIdx_x() as u64;
-        while block < total {
+        let span = total.div_ceil(thread::gridDim_x() as u64);
+        let mut block = thread::blockIdx_x() as u64 * span;
+        let end = (block + span).min(total);
+        let mut position = unsafe { *starts.add(thread::blockIdx_x() as usize) };
+        while block < end {
             let key = (block / chunks as u64) as u32;
             let chunk = (block % chunks as u64) as u32;
             let (word, bit) = ((key / 32) as usize, 1u32 << (key % 32));
             let base = unsafe { *key_words.add(key as usize) };
-            let mut position = unsafe { *starts.add(block as usize) };
             let mut round = 0u32;
             while round < 4 {
                 let j = chunk * 1024 + round * 256 + tid;
@@ -606,14 +715,68 @@ mod sweep_kernels {
                 }
                 if fresh {
                     let at = position + (before + (ballot & warp::lanemask_lt()).count_ones()) as u64;
-                    unsafe { *output.add(at as usize) = base | *point_words.add(j as usize) };
+                    unsafe { *output.add(at as usize) = base | ((*point_codes.add(j as usize) as u64) << point_shift) };
                 }
                 position += all as u64;
                 thread::sync_threads();
                 round += 1;
             }
-            block += thread::gridDim_x() as u64;
+            block += 1;
         }
     }
 
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    type Layout = RadixLayout<(u32,u32), (), u64, u64, ()>;
+
+    fn layout(pool: &Arc<Pool>, rows: &[(u32,u32)]) -> Result<(DeviceRadixRun<u64,u64,()>,Layout)> {
+        let packing = Layout::derive_packing()?;
+        let params = crate::RadixRunParams {ratio: 2, radix_bits: 0, merge_tile_rows: 32, block_threads: 256};
+        let mut state = DeviceRadixRun::new_set(pool.clone(), params, packing.bits())?;
+        let mut words: Vec<_> = rows.iter().map(|&(x,y)| u64::from(x)<<32 | u64::from(y)).collect();
+        words.sort_unstable();
+        words.dedup();
+        let buffer = Buffer::from_host_async(pool.clone(), &words)?;
+        unsafe { state.append_sorted(SortedBatch::from_sorted(buffer, words.len())?)?; }
+        let view = Layout::publish(&state, packing)?;
+        Ok((state, view))
+    }
+
+    #[test]
+    fn cyclic_sweep_keeps_seeds_and_guards_on_device() -> Result<()> {
+        let pool = Pool::new(0,0,0)?;
+        let packing = Layout::derive_packing()?;
+        let word = |x:u32,y:u32| u64::from(x)<<32 | u64::from(y);
+        let arcs = [word(1,2),word(2,3),word(3,2),word(2,4),word(9,9),word(1,2)];
+        let graph = prepare(&pool,&arcs,&packing,0,1)?.unwrap();
+        let keys: Vec<_> = (20..60u32).chain([u32::MAX]).collect();
+        for point in [0,1] {
+            let pack = |key,loc| if point==0 {(loc,key)} else {(key,loc)};
+            let seeds: Vec<_> = keys.iter().flat_map(|&k| [pack(k,1),pack(k,80)]).collect();
+            let (state,view) = layout(&pool,&seeds)?;
+            // Different physical column order in guards; kill wins over allow.
+            let (_,allow) = layout(&pool,&keys.iter().flat_map(|&k| [(2,k),(3,k),(4,k)]).collect::<Vec<_>>())?;
+            let (_,kill) = layout(&pool,&[(3,20),(4,u32::MAX)])?;
+            let guards = [Guard {rows:&allow,keys:&[1],point:0,positive:true},
+                          Guard {rows:&kill,keys:&[1],point:0,positive:false}];
+            let mut diagnostic = None;
+            let fresh = closure(&state,&view,&[1-point],point,Some(&graph),&guards,&mut diagnostic)?.unwrap();
+            let mut expected = Vec::new();
+            for &k in &keys {
+                for loc in [2,3,4] {
+                    if (k,loc)!=(20,3) && (k,loc)!=(u32::MAX,4) {
+                        let (a,b)=pack(k,loc); expected.push(word(a,b));
+                    }
+                }
+            }
+            expected.sort_unstable();
+            assert_eq!(fresh.buffer().to_host()?,expected);
+            // No partial rows are published when the real device dimensions miss.
+            assert!(closure_with_budget(&state,&view,&[1-point],point,Some(&graph),&guards,&mut diagnostic,12)?.is_none());
+        }
+        Ok(())
+    }
 }
