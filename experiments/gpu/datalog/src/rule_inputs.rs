@@ -11,6 +11,20 @@ use quote::{ToTokens, quote, quote_spanned};
 use std::collections::{BTreeMap, BTreeSet};
 use syn::{Expr, Ident, Type, parse_quote, spanned::Spanned};
 
+// Resident scalar whitelist. Adding a carrier or operation is a row here.
+/// Identity primitive carriers with device arithmetic, comparison and casts.
+const PRIMITIVES: &[&str] = &["u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "bool"];
+/// `DeviceWords` codec calls: method, argument carrier, result carrier.
+const WORD_METHODS: &[(&str, &str, &str)] = &[
+    ("dec_u", "u32", "u64"), ("dec_n", "i32", "i64"),
+    ("lookup_u", "u64", "u32"), ("intern_u", "u64", "u32"),
+    ("lookup_n", "i64", "i32"), ("intern_n", "i64", "i32"),
+];
+/// One-argument methods lowered to `::core::primitive::<carrier>::<method>`
+/// (`min`/`max` through `Ord`) on a primitive carrier.
+const PRIMITIVE_METHODS: &[&str] = &["wrapping_add", "wrapping_sub", "wrapping_mul",
+    "saturating_add", "saturating_sub", "saturating_mul", "min", "max"];
+
 #[derive(Clone, PartialEq, Eq)]
 struct Carrier { ty: Type, codec: Option<Type> }
 impl Carrier {
@@ -21,8 +35,7 @@ impl Carrier {
     fn primitive(&self) -> Option<Ident> {
         let Type::Path(p) = &self.ty else { return None };
         let id = p.path.get_ident()?;
-        (p.qself.is_none() && self.codec.is_none() && matches!(id.to_string().as_str(),
-            "u8"|"u16"|"u32"|"u64"|"usize"|"i8"|"i16"|"i32"|"i64"|"isize"|"bool"))
+        (p.qself.is_none() && self.codec.is_none() && PRIMITIVES.contains(&id.to_string().as_str()))
             .then(|| id.clone())
     }
 }
@@ -322,14 +335,11 @@ impl Scope<'_> {
             }
             Expr::MethodCall(m) if m.turbofish.is_none() && m.args.len() == 1 => {
                 let method = &m.method;
-                let word: Option<(Type, Type)> = match method.to_string().as_str() {
-                    "dec_u" => Some((parse_quote!(u32), parse_quote!(u64))),
-                    "dec_n" => Some((parse_quote!(i32), parse_quote!(i64))),
-                    "lookup_u" | "intern_u" => Some((parse_quote!(u64), parse_quote!(u32))),
-                    "lookup_n" | "intern_n" => Some((parse_quote!(i64), parse_quote!(i32))),
-                    _ => None,
-                };
+                let name = method.to_string();
+                let word = WORD_METHODS.iter().find(|(m, ..)| *m == name)
+                    .map(|(_, input, out)| (syn::parse_str::<Type>(input), syn::parse_str::<Type>(out)));
                 if let Some((input, out)) = word {
+                    let (input, out) = (input?, out?);
                     if !self.external(&m.receiver) { return Err(error(self.label, &*e, "expected a closed DeviceWords handle")); }
                     let ty: Type = parse_quote!(::gpu_datalog_runtime::word::DeviceWords);
                     let slot = self.slot(&m.receiver, &Carrier::identity(ty.clone()), &*m);
@@ -341,12 +351,13 @@ impl Scope<'_> {
                     let (handle, arg) = (&m.receiver, &m.args[0]);
                     // Borrow the transported handle *in device code*. Borrowing
                     // a closed host place would put a host pointer in the kernel.
+                    // Parenthesized: as the first operand of a comparison or cast
+                    // in statement position, a bare block would end the expression.
                     let local = self.inputs.fresh.id("device_words");
-                    *e = parse_quote!({ let #local = #handle; <#ty>::#method(&#local, #arg) });
+                    *e = parse_quote!(({ let #local = #handle; <#ty>::#method(&#local, #arg) }));
                     return Ok(val(out, true));
                 }
-                if !matches!(method.to_string().as_str(), "wrapping_add" | "wrapping_sub" | "wrapping_mul" |
-                        "saturating_add" | "saturating_sub" | "saturating_mul" | "min" | "max") {
+                if !PRIMITIVE_METHODS.contains(&name.as_str()) {
                     return Err(error(self.label, &*e, "method has no resident operation"));
                 }
                 let borrowed = rust::variable(rust::unparen(&m.receiver))
@@ -411,6 +422,29 @@ mod tests {
         assert!(body.contains("DeviceWords > :: dec_u") && body.contains("DeviceWords > :: intern_u"), "{body}");
         assert!(body.contains("Ord > :: max") && body.contains("u64 :: wrapping_add"), "{body}");
         assert!(!body.contains("codec") && !body.contains(". dec_u"));
+    }
+
+    // ddisasm-full shapes: a lowered word call is the left operand of a
+    // comparison or a cast. Generated code may print such an operand first in
+    // a block, where an unparenthesized `{ … } < …` or `{ … } as i64` is a
+    // block statement followed by a parse error.
+    #[test]
+    fn lowered_word_calls_reparse_as_comparison_and_cast_operands() {
+        let mut inputs = inputs();
+        let mut q = query(parse_quote! {
+            Path(*x, codec.intern_u((codec.dec_u(*y) as i64).wrapping_add(1) as u64)) :-
+                Edge(x,y), if codec.dec_u(*x) < codec.dec_u(*y), if codec.dec_u(*y) as i64 == 2;
+        });
+        inputs.lower(&mut q).unwrap();
+        let filters = q.query.body.iter().filter_map(|item| match item {
+            BodyItem::Filter(f) => Some(&f.condition), _ => None,
+        });
+        let exprs: Vec<&Expr> = filters.chain(&q.query.head.args).collect();
+        assert_eq!(exprs.len(), 4);
+        for e in exprs {
+            let block: syn::Block = syn::parse2(quote!({ #e })).unwrap_or_else(|err| panic!("{err}: {}", quote!(#e)));
+            assert!(matches!(&block.stmts[..], [syn::Stmt::Expr(reparsed, None)] if reparsed == e), "{}", quote!(#e));
+        }
     }
 
     #[test]

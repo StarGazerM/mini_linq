@@ -949,7 +949,10 @@ fn frontier_prefixes_only_its_terminal_and_preserves_the_arena_abi() {
         let mut hooks = print::HoleHooks::default();
         hooks.frontier.insert("FirstA@seed".into(), 2);
         let source = print::compile_with(&bound, &hooks).unwrap().to_token_stream().to_string();
-        let expected = if head && std::env::var_os("CQ_EXPANSION_COUNTERS").is_none() {
+        // Without the removed observer hook, the replay-safe non-head writer is private.
+        let expected = if !head {
+            quote!(frontier; private; &mut *__cq_gpu_arena)
+        } else if std::env::var_os("CQ_EXPANSION_COUNTERS").is_none() {
             quote!(frontier; head; &mut *__cq_gpu_arena)
         } else {
             quote!(frontier; &mut *__cq_gpu_arena)
