@@ -419,6 +419,7 @@ impl Rows {
             .collect()
     }
 
+    #[cfg(test)]
     pub fn new(
         physical: &cq_lang_structures::physical::Program,
         structures: &cq_lang_structures::Program,
@@ -426,7 +427,7 @@ impl Rows {
         structure_analysis: &cq_lang_structures::Analysis,
         analysis: &Analysis,
     ) -> syn::Result<Self> {
-        Self::with_capture_bindings(physical, structures, program, structure_analysis, analysis, None)
+        Self::with_capture_bindings(physical, structures, program, structure_analysis, analysis, None, None)
     }
 
     pub fn with_capture_bindings(
@@ -436,6 +437,7 @@ impl Rows {
         structure_analysis: &cq_lang_structures::Analysis,
         analysis: &Analysis,
         device_bindings: Option<&crate::DeviceCaptureBindings>,
+        rule: Option<&crate::DatalogRule>,
     ) -> syn::Result<Self> {
         if let Some(bindings) = device_bindings {
             bindings.check(&analysis.gpu_bindings.realization.captures.captures)?;
@@ -493,7 +495,7 @@ impl Rows {
         // Source: doc/formal/CONFORMANCE.md BE-RustRepresentation and GPU-Capture.
         // DO NOT admit encoded row reads to opaque Rust or infer identity from a scalar Rust type.
         // Encoded predicates belong to `where`; unsupported Rust placement stays at host, not rewritten.
-        let captures = crate::capture::print(&realization.captures.captures, device_bindings);
+        let captures = crate::capture::print(&realization.captures, device_bindings, rule)?;
         let capture_count = realization.captures.captures.len();
         let mut type_witnesses = captures.rust_functions;
         let mut parameter_witnesses: BTreeMap<_, _> = type_witnesses.iter()
@@ -518,12 +520,17 @@ impl Rows {
                         "T-Gpu: a capture answer column needs a recorded type",
                     ));
                 }
-                let (value, carrier): (TokenStream, Type) = match codecs.column(&column) {
-                    Some(codec) => (
+                let (value, carrier): (TokenStream, Type) = match (rule, codecs.column(&column)) {
+                    (Some(rule), Some(codec)) => {
+                        let operand = syn::parse_quote!(#binder);
+                        let code = rule.code(&realization.captures.query, &operand, &ty, codec)?;
+                        (quote!(i64::from(#code)), syn::parse_quote!(u32))
+                    }
+                    (None, Some(codec)) => (
                         quote!((<#codec as ::gpu_datalog_runtime::SymbolCodec<#ty>>::code(#binder) as i64)),
                         syn::parse_quote!(u32),
                     ),
-                    None => (
+                    (_, None) => (
                         quote!(::gpu_datalog_runtime::encode_scalar::<#ty>(#binder)),
                         ty.clone(),
                     ),

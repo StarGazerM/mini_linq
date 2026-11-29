@@ -2853,7 +2853,7 @@ pub fn translate_with_origins(
     }
     translate_with_metadata(
         physical, structures, program, analysis, Terminal::Columns,
-        std::env::var_os("CQ_EXPANSION_COUNTERS").is_some(), computed_inputs, Some(device_captures),
+        std::env::var_os("CQ_EXPANSION_COUNTERS").is_some(), computed_inputs, Some(device_captures), None,
     )
 }
 
@@ -2888,10 +2888,10 @@ pub(crate) fn translate_observed(
     terminal: Terminal<'_>,
     expansion_counters: bool,
 ) -> syn::Result<syn::Expr> {
-    translate_with_metadata(physical, structures, program, analysis, terminal, expansion_counters, &BTreeSet::new(), None)
+    translate_with_metadata(physical, structures, program, analysis, terminal, expansion_counters, &BTreeSet::new(), None, None)
 }
 
-fn translate_with_metadata(
+pub(crate) fn translate_with_metadata(
     physical: &cq_lang_structures::physical::Program,
     structures: &cq_lang_structures::Program,
     program: &Program,
@@ -2900,6 +2900,7 @@ fn translate_with_metadata(
     expansion_counters: bool,
     computed_inputs: &BTreeSet<(String, usize)>,
     device_captures: Option<&crate::DeviceCaptureBindings>,
+    rule: Option<&crate::DatalogRule>,
 ) -> syn::Result<syn::Expr> {
     let (arena, private) = match terminal {
         Terminal::Columns => (None, false),
@@ -2946,10 +2947,10 @@ fn translate_with_metadata(
             ))
         })?;
     }
-    let rows = match device_captures {
-        Some(bindings) => Rows::with_capture_bindings(physical, structures, program, structure_analysis, analysis, Some(bindings))?,
-        None => Rows::new(physical, structures, program, structure_analysis, analysis)?,
-    };
+    if let Some(rule) = rule {
+        rule.check_rows(physical, analysis)?;
+    }
+    let rows = Rows::with_capture_bindings(physical, structures, program, structure_analysis, analysis, device_captures, rule)?;
     let codecs =
         crate::runs::Codecs::check(physical, structures, &structure_analysis.physical.rows)?;
     let mut compiler = Compiler {
@@ -5852,6 +5853,15 @@ mod tests {
                 assert_eq!(cq_lang_sequence::gpu::check(&program, &supplied).is_ok(), legal);
             }
         }
+    }
+
+    #[test]
+    fn datalog_allows_resident_inputs_even_when_their_stores_are_host_graded() {
+        let Stack { physical, structures, program } = arena_program(false);
+        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let rule = syn::parse_quote!("Join@0", encoded []);
+        crate::translate_arena_mode(&physical, &structures, &program, analysis, &syn::parse_quote!(arena),
+            crate::ArenaMode::Batch, Some(&rule)).unwrap();
     }
 
     #[test]

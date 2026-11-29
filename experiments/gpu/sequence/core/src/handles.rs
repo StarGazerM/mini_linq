@@ -166,8 +166,11 @@ mod tests {
     fn no_handles_preserve_capture_code_byte_for_byte() {
         let (records, _) = fixture();
         let bindings = DeviceCaptureBindings::bind(&records, Vec::new()).unwrap();
-        let before = crate::capture::print(&records, None);
-        let after = crate::capture::print(&records, Some(&bindings));
+        let captures = cq_lang_sequence::gpu::realization::Captures {
+            captures: records, ..Default::default()
+        };
+        let before = crate::capture::print(&captures, None, None).unwrap();
+        let after = crate::capture::print(&captures, Some(&bindings), None).unwrap();
         assert_eq!(before.setup.to_string(), after.setup.to_string());
         assert_eq!(before.parameters.iter().map(|(_, ty, value)| quote!(#ty #value).to_string()).collect::<Vec<_>>(),
             after.parameters.iter().map(|(_, ty, value)| quote!(#ty #value).to_string()).collect::<Vec<_>>());

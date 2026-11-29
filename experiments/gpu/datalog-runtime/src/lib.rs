@@ -18,6 +18,7 @@ pub mod packed_run;
 pub mod phases;
 mod publish;
 pub mod radix_run;
+pub mod resident;
 mod runs;
 pub mod shared_prefix;
 mod stats;

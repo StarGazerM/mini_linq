@@ -59,27 +59,24 @@ fn value_carrier(expression: &Expr, logical: &Type, codec: Option<&Type>) -> (Ty
     }
 }
 
-/// Host value of a recorded closed capture, shared by every invocation use.
-fn host_value(
-    index: usize,
-    expression: &Expr,
-    logical: &Type,
-    codec: Option<&Type>,
-) -> TokenStream {
-    let cache = format_ident!("__cq_capture_cache_{index}");
-    let (_, value) = value_carrier(expression, logical, codec);
-    quote!(*#cache.get_or_init(|| #value))
+/// Bounds, provider construction and kernel arguments read the same binding.
+/// Its definition owns the choice of pre-encoded vs invocation-local storage.
+fn host_value(index: usize) -> TokenStream {
+    let read = format_ident!("__cq_capture_value_{index}");
+    quote!(#read!())
 }
 
 /// Print recorded captures in parameter order.
-pub(crate) fn print(records: &[Capture], device_bindings: Option<&crate::DeviceCaptureBindings>) -> Printed {
+pub(crate) fn print(records: &cq_lang_sequence::gpu::realization::Captures,
+    device_bindings: Option<&crate::DeviceCaptureBindings>, rule: Option<&crate::DatalogRule>,
+) -> syn::Result<Printed> {
     let mut printed = Printed {
         setup: TokenStream::new(),
         parameters: Vec::new(),
         rust_functions: Vec::new(),
         disabled: BTreeMap::new(),
     };
-    for (index, capture) in records.iter().enumerate() {
+    for (index, capture) in records.captures.iter().enumerate() {
         match capture {
             Capture::Value {
                 expression,
@@ -88,16 +85,25 @@ pub(crate) fn print(records: &[Capture], device_bindings: Option<&crate::DeviceC
                 ..
             } => {
                 let name = format_ident!("__cq_capture_{index}");
-                let cache = format_ident!("__cq_capture_cache_{index}");
-                let (ty, _) = value_carrier(expression, logical, codec.as_ref());
-                printed
-                    .setup
-                    .extend(quote!(let #cache = ::std::cell::OnceCell::<#ty>::new();));
-                printed.parameters.push((
-                    name,
-                    ty,
-                    host_value(index, expression, logical, codec.as_ref()),
-                ));
+                let read = format_ident!("__cq_capture_value_{index}");
+                let (ty, body) = match (rule, codec) {
+                    (Some(rule), Some(codec)) => {
+                        let saved = rule.code(&records.query, expression, logical, codec)?;
+                        (syn::parse_quote!(u32), quote!(#saved))
+                    }
+                    (Some(_), None) => (logical.clone(), quote!({
+                        let value: &#logical = &(#expression);
+                        *value
+                    })),
+                    (None, codec) => {
+                        let cache = format_ident!("__cq_capture_cache_{index}");
+                        let (ty, value) = value_carrier(expression, logical, codec.as_ref());
+                        printed.setup.extend(quote!(let #cache = ::std::cell::OnceCell::<#ty>::new();));
+                        (ty, quote!(*#cache.get_or_init(|| #value)))
+                    }
+                };
+                printed.setup.extend(quote!(macro_rules! #read { () => { #body } }));
+                printed.parameters.push((name, ty, host_value(index)));
             }
             Capture::Callable {
                 reads,
@@ -151,7 +157,7 @@ pub(crate) fn print(records: &[Capture], device_bindings: Option<&crate::DeviceC
             }
         }
     }
-    printed
+    Ok(printed)
 }
 
 /// Print checked query captures in source order. A failed answer gate returns
@@ -653,16 +659,11 @@ impl Captures {
         ) {
             let index =
                 captures.value_index(value, ty, logical_type_id, Some(logical_column), codecs);
-            let Some(Capture::Value {
-                expression,
-                logical,
-                codec,
-                ..
-            }) = captures.records.get(index)
+            let Some(Capture::Value { .. }) = captures.records.get(index)
             else {
                 return;
             };
-            let host = host_value(index, expression, logical, codec.as_ref());
+            let host = host_value(index);
             *value = syn::parse_quote!(#host);
         }
         fn term(
@@ -695,14 +696,9 @@ impl Captures {
                 let expression = syn::parse_quote!(#tokens);
                 let index =
                     captures.value_index(&expression, &syn::parse_quote!(bool), None, None, codecs);
-                if let Some(Capture::Value {
-                    expression,
-                    logical,
-                    codec,
-                    ..
-                }) = captures.records.get(index)
+                if let Some(Capture::Value { .. }) = captures.records.get(index)
                 {
-                    let host = host_value(index, expression, logical, codec.as_ref());
+                    let host = host_value(index);
                     *value = Constraint::Compare {
                         left: Term::Closed(syn::parse_quote!(#host)),
                         comparison: Comparison::Eq(Default::default()),
@@ -827,16 +823,10 @@ impl Captures {
             let Some(record) = self.records.get(index) else {
                 continue;
             };
-            let Capture::Value {
-                expression,
-                logical,
-                codec,
-                ..
-            } = record
-            else {
+            let Capture::Value { .. } = record else {
                 unreachable!("value_index records Value captures")
             };
-            let host = host_value(index, expression, logical, codec.as_ref());
+            let host = host_value(index);
             theta.push_constraint(cq_lang_structures::syntax::Constraint::Compare {
                 left: Term::Variable(binding.column.clone()),
                 comparison: Comparison::Eq(Default::default()),
@@ -1216,14 +1206,25 @@ mod tests {
             Some("x"),
             &codecs,
         );
-        let printed = print(&captures.records, None);
+        let records = cq_lang_sequence::gpu::realization::Captures {
+            captures: captures.records, ..Default::default()
+        };
+        let printed = print(&records, None, None).unwrap();
         assert_eq!(printed.parameters[0].1, syn::parse_quote!(u32));
         assert!(
-            printed.parameters[0]
-                .2
+            printed.setup
                 .to_string()
                 .contains("SymbolCodec < TestSymbol >")
         );
+
+        let mut bound = records;
+        let Capture::Value { expression, .. } = &mut bound.captures[0] else { unreachable!() };
+        *expression = syn::parse_quote!(inputs.0);
+        let rule = syn::parse_quote!("Seed@seed", encoded [(inputs.0, TestSymbol, TestCodec, inputs.1)]);
+        let printed = print(&bound, None, Some(&rule)).unwrap();
+        let setup = printed.setup.to_string();
+        assert!(setup.contains(&quote!(inputs.1).to_string()));
+        assert!(!setup.contains("SymbolCodec") && !setup.contains("Clone"), "{setup}");
     }
 
     #[test]
@@ -1373,7 +1374,9 @@ mod tests {
             "result",
             &crate::runs::Codecs::default(),
         );
-        let printed = print(&captures.records, None);
+        let printed = print(&cq_lang_sequence::gpu::realization::Captures {
+            captures: captures.records, ..Default::default()
+        }, None, None).unwrap();
         let setup = printed.setup.to_string();
         assert!(setup.contains("opaque (* x)"), "{setup}");
         assert!(

@@ -179,14 +179,10 @@ pub fn translate(input: TokenStream) -> TokenStream {
     .into()
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum ArenaMode {
-    Batch,
-    Head,
-    Private,
-}
+use cq_gpu_sequence_core::{ArenaMode, DatalogRule};
 
 struct ArenaArgument {
+    rule: Option<DatalogRule>,
     /// GPU-FactorRoot: `factor;` marks a hole whose plan factors its delta root.
     factor: bool,
     /// Frontier pass count: `frontier;` = 2, `frontier(N);` = N.
@@ -202,7 +198,18 @@ impl syn::parse::Parse for ArenaArgument {
             syn::custom_keyword!(frontier);
             syn::custom_keyword!(head);
             syn::custom_keyword!(private);
+            syn::custom_keyword!(datalog_rule);
         }
+        let rule = if input.peek(keyword::datalog_rule) && input.peek2(syn::token::Paren) && input.peek3(syn::Token![;]) {
+            input.parse::<keyword::datalog_rule>()?;
+            let content;
+            syn::parenthesized!(content in input);
+            let rule = content.parse()?;
+            input.parse::<syn::Token![;]>()?;
+            Some(rule)
+        } else {
+            None
+        };
         let factor = input.peek(keyword::factor) && input.peek2(syn::Token![;]);
         if factor {
             input.parse::<keyword::factor>()?;
@@ -241,7 +248,8 @@ impl syn::parse::Parse for ArenaArgument {
         } else {
             ArenaMode::Batch
         };
-        Ok(Self { factor, frontier, mode, arena: input.parse()? })
+        // A Datalog origin changes legality, never the frontier or result ABI.
+        Ok(Self { rule, factor, frontier, mode, arena: input.parse()? })
     }
 }
 
@@ -253,8 +261,8 @@ impl syn::parse::Parse for ArenaArgument {
 /// `Option<CandidateBatch>`: `None` for append, `Some` for legacy publication.
 /// `translate_arena(private; &mut arena)` returns `None` for a parked private
 /// lease, `Some` for a ready batch (including a closed gate).
-/// Prefix with `factor;` (before any frontier prefix) for a hole whose plan
-/// factors its delta root (GPU-FactorRoot).
+/// Prefix with `factor;` (after any `datalog_rule(…);` origin, before any
+/// frontier prefix) for a hole whose plan factors its delta root (GPU-FactorRoot).
 /// Prefix any arena terminal with `frontier;` (two passes) or `frontier(N);`
 /// to require checked N-pass expansion. An ineligible terminal is an error,
 /// not a scheduling fallback.
@@ -267,20 +275,22 @@ pub fn translate_arena(input: TokenStream) -> TokenStream {
                 "GPU Sequence translate_arena requires an explicit arena expression",
             ));
         }
-        let ArenaArgument { factor, frontier, mode, arena } = syn::parse2(arguments)?;
-        let source = cq_gpu_sequence_core::runs::record_representation(physical, structures, source)?;
-        let mut analysis = cq_lang_sequence::check_grading(physical, structures, &source, &cq_gpu_sequence_core::machine())?;
-        if let Some(passes) = frontier {
-            cq_lang_sequence::gpu::request_frontier(&source, &mut analysis, passes)?;
-        }
-        if factor {
-            cq_lang_sequence::gpu::request_factor_roots(&mut analysis);
-        }
-        match mode {
-            ArenaMode::Head => cq_gpu_sequence_core::translate_arena_head(physical, structures, &source, analysis, &arena),
-            ArenaMode::Private => cq_gpu_sequence_core::translate_arena_private(physical, structures, &source, &analysis, &arena),
-            ArenaMode::Batch => cq_gpu_sequence_core::translate_arena(physical, structures, &source, &analysis, &arena),
-        }
+        let ArenaArgument { rule, factor, frontier, mode, arena } = syn::parse2(arguments)?;
+        let translate = || {
+            let source = cq_gpu_sequence_core::runs::record_representation(physical, structures, source)?;
+            let mut analysis = cq_lang_sequence::check_grading(physical, structures, &source, &cq_gpu_sequence_core::machine())?;
+            if let Some(passes) = frontier {
+                cq_lang_sequence::gpu::request_frontier(&source, &mut analysis, passes)?;
+            }
+            if factor {
+                cq_lang_sequence::gpu::request_factor_roots(&mut analysis);
+            }
+            cq_gpu_sequence_core::translate_arena_mode(physical, structures, &source, analysis, &arena, mode, rule.as_ref())
+        };
+        translate().map_err(|err| match &rule {
+            Some(rule) => rule.diagnostic(err),
+            None => err,
+        })
     })
     .into()
 }
@@ -331,6 +341,20 @@ mod tests {
     use super::*;
     use cq_lang_structures::provider::CodecId;
     use quote::quote;
+
+    #[test]
+    fn rule_origin_precedes_frontier_and_publication_abi() {
+        let request: ArenaArgument = syn::parse_quote!(
+            datalog_rule("Seed@seed", encoded [(inputs.0, Symbol, Codec, inputs.1)]);
+            factor; frontier(3); private; &mut arena
+        );
+        assert!(request.rule.is_some());
+        assert!(request.factor);
+        assert_eq!(request.frontier, Some(3));
+        assert_eq!(request.mode, ArenaMode::Private);
+        let ordinary: ArenaArgument = syn::parse_quote!(datalog_rule("an arena expression"));
+        assert!(ordinary.rule.is_none());
+    }
 
     #[test]
     fn arena_modes_require_a_marker_and_an_expression() {

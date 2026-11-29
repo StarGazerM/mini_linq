@@ -32,6 +32,7 @@ type Answers = (
 macro_rules! engine {
     ($name:ident, {$($pipeline:tt)*}) => {
         fn $name(labels: Vec<(TestSymbol, TestSymbol)>, wide: Vec<(TestSymbol, TestSymbol, TestSymbol, TestSymbol, TestSymbol)>) -> Answers {
+            let chosen = (sym("x"),);
             let (guarded, selected, copied, constant) = cq_datalog::datalog! {
                 pipeline { $($pipeline)* }
                 struct Symbols;
@@ -42,10 +43,10 @@ macro_rules! engine {
                 relation Copied(a: TestSymbol, b: TestSymbol, c: TestSymbol, d: TestSymbol, e: TestSymbol);
                 relation Constant(t: TestSymbol, value: TestSymbol);
                 output Guarded, Selected, Copied, Constant;
-                Guarded(*value) :- Label(t, value), where t == sym("x");
-                Selected(*value) :- Label(sym("x"), value);
+                Guarded(*value) :- Label(t, value), where t == chosen.0;
+                Selected(*value) :- Label(chosen.0, value);
                 Copied(*a, *b, *c, *d, *e) :- Wide(a, b, c, d, e);
-                Constant(*t, sym("x")) :- Label(t, value);
+                Constant(*t, chosen.0) :- Label(t, value);
             };
             (guarded.collect(), selected.collect(), copied.collect(), constant.collect())
         }

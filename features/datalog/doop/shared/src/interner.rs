@@ -62,18 +62,70 @@ fn interner() -> &'static Mutex<Interner> {
     &INTERNER
 }
 
-pub fn sym(value: &str) -> IStr {
-    let mut interner = interner().lock().expect("string interner poisoned");
-    if let Some(&id) = interner.ids.get(value) {
-        return id;
+impl Interner {
+    fn intern(&mut self, value: &str) -> IStr {
+        if let Some(&id) = self.ids.get(value) {
+            return id;
+        }
+        let id = IStr(u32::try_from(self.strings.len()).expect("u32 symbol space exhausted"));
+        // One allocation per distinct string, shared by both lookup directions.
+        let value: Arc<str> = Arc::from(value);
+        self.strings.push(Arc::clone(&value));
+        INTERNED.store(self.strings.len(), Ordering::Release);
+        self.ids.insert(value, id);
+        id
     }
-    let id = IStr(u32::try_from(interner.strings.len()).expect("u32 symbol space exhausted"));
-    // One allocation per distinct string, shared by both lookup directions.
-    let value: Arc<str> = Arc::from(value);
-    interner.strings.push(Arc::clone(&value));
-    INTERNED.store(interner.strings.len(), Ordering::Release);
-    interner.ids.insert(value, id);
-    id
+}
+
+pub fn sym(value: &str) -> IStr {
+    interner().lock().expect("string interner poisoned").intern(value)
+}
+
+/// Prepared after loading facts, before Datalog enters its first component.
+/// Fields are public because `doop_engine!` expands in the caller's crate.
+#[doc(hidden)]
+pub struct RuleLiterals {
+    pub string: IStr,
+    pub abstract_modifier: IStr,
+    pub base64_main: IStr,
+    pub primitive_mgr_main: IStr,
+    pub policy_parser_main: IStr,
+    pub main_name: IStr,
+    pub main_descriptor: IStr,
+    pub public_modifier: IStr,
+    pub static_modifier: IStr,
+    pub object: IStr,
+    pub cloneable: IStr,
+    pub serializable: IStr,
+    pub clinit: IStr,
+    pub void_descriptor: IStr,
+}
+
+impl RuleLiterals {
+    pub fn prepare() -> &'static Self {
+        static LITERALS: LazyLock<RuleLiterals> = LazyLock::new(|| {
+            let mut ids = interner().lock().expect("string interner poisoned");
+            // First occurrence in the authored rules. Preserve input IDs; append
+            // only missing literals, even when the seed which uses one is empty.
+            RuleLiterals {
+                string: ids.intern("java.lang.String"),
+                abstract_modifier: ids.intern("abstract"),
+                base64_main: ids.intern("<java.util.prefs.Base64: void main(java.lang.String[])>"),
+                primitive_mgr_main: ids.intern("<sun.java2d.loops.GraphicsPrimitiveMgr: void main(java.lang.String[])>"),
+                policy_parser_main: ids.intern("<sun.security.provider.PolicyParser: void main(java.lang.String[])>"),
+                main_name: ids.intern("main"),
+                main_descriptor: ids.intern("void(java.lang.String[])"),
+                public_modifier: ids.intern("public"),
+                static_modifier: ids.intern("static"),
+                object: ids.intern("java.lang.Object"),
+                cloneable: ids.intern("java.lang.Cloneable"),
+                serializable: ids.intern("java.io.Serializable"),
+                clinit: ids.intern("<clinit>"),
+                void_descriptor: ids.intern("void()"),
+            }
+        });
+        &LITERALS
+    }
 }
 
 // DECODE ?: res resolves dictionary strings for opaque descriptor computations and diagnostics; generic callers have no single boundary.

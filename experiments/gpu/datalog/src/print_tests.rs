@@ -63,6 +63,19 @@ fn program_with_orders(
     crate::bindings::compile_with(&round, quote!(binding = #binding)).unwrap()
 }
 #[test]
+fn arena_provenance_preserves_the_source_query_for_seeds_and_steps() {
+    let p = program();
+    let printed = print::compile(&p).unwrap().to_token_stream().to_string();
+    for rule in p.context.strata.iter().flat_map(|s| s.seeds.iter().chain(&s.steps)) {
+        let label = print::version_label(&p, rule.variant, rule.head);
+        let variant = &p.storage.incremental.variants[rule.variant];
+        let source = &p.storage.incremental.strata.source.rules[variant.rule];
+        let origin = format!("rule `{label}`: `{}`", source.to_token_stream());
+        assert!(printed.contains(&quote!(#origin).to_string()), "missing {origin}");
+    }
+}
+
+#[test]
 fn union_project_certificate_is_bound_to_the_rule_and_its_head_positions() {
     let mut p = program();
     let inputs = crate::bindings::input_providers(&p).unwrap();
@@ -851,28 +864,19 @@ fn hooked_version_keeps_its_whole_head_legacy_without_disabling_other_heads_or_p
     let mut hooks = print::HoleHooks::default();
     if enabled {
         let wrong = compile_with(&round, quote!(binding = #binding, head_cursor)).unwrap();
-        for manual in [true, false] {
-            let mut hook = print::HoleHooks::default();
-            if manual {
-                hook.manual.insert("FirstA@seed".into(), manual_hook(syn::parse_quote!(my_hook), &["E[0, 1]"]));
-            } else {
-                hook.observe.insert("FirstA@seed".into(), syn::parse_quote!(my_hook));
-            }
-            assert!(print::compile_with(&wrong, &hook).unwrap_err().to_string().contains("requires a legacy batch"));
-        }
+        let mut hook = print::HoleHooks::default();
+        hook.manual.insert("FirstA@seed".into(), manual_hook(syn::parse_quote!(my_hook), &["E[0, 1]"]));
+        assert!(print::compile_with(&wrong, &hook).unwrap_err().to_string().contains("requires a legacy batch"));
     }
     hooks.manual.insert("FirstA@seed".into(), manual_hook(syn::parse_quote!(first_manual), &["E[0, 1]"]));
-    hooks.observe.insert("FirstA@seed".into(), syn::parse_quote!(first_observer));
     let printed = print::compile_with(&bound, &hooks).unwrap();
     let source = printed.to_token_stream().to_string();
     assert_eq!(source.matches("first_manual (").count(), 1);
-    assert_eq!(source.matches("first_observer (").count(), 1);
-    assert_eq!(source.matches("done (batch . len ())").count(), 1);
     if enabled {
-        // Both hooks are on the initial legacy launch, outside all retry loops.
+        // The hook is on the initial launch, outside all retry loops.
         let (initial, replay) = source.split_once("__cq_gpu_seed_group_0 . read ()").unwrap();
-        assert!(initial.contains("first_manual (") && initial.contains("first_observer ("));
-        assert!(!replay.contains("first_manual (") && !replay.contains("first_observer ("));
+        assert!(initial.contains("first_manual ("));
+        assert!(!replay.contains("first_manual ("));
     }
 
     let syn::Expr::Block(block) = printed else { panic!("expected generated block") };
@@ -910,10 +914,10 @@ fn grouped_abi_rejects_cross_epoch_replay_and_arbitrary_expressions() {
     ];
     waves.extend(round.schedule.strata[0].waves.iter().filter(|w| w.phase == "step").cloned());
     round.schedule = round.schedule.with_stratum_waves(0, waves, &round.context);
-    for (source, binding) in [
-        (round, binding),
-        multihead_round(syn::parse_quote!(next_id(*y))),
-        multihead_round(syn::parse_quote!(*y + local_offset)),
+    for (source, binding, opaque) in [
+        (round, binding, false),
+        { let (p, b) = multihead_round(syn::parse_quote!(next_id(*y))); (p, b, true) },
+        { let (p, b) = multihead_round(syn::parse_quote!(*y + local_offset)); (p, b, false) },
     ] {
         let bound = compile_with(&source, quote!(binding = #binding, head_cursor)).unwrap();
         let mut forged = bound.clone();
@@ -927,7 +931,12 @@ fn grouped_abi_rejects_cross_epoch_replay_and_arbitrary_expressions() {
         for rule in &bound.context.strata[0].steps {
             assert_eq!(head_argument(&bound.holes[rule.hole]), enabled);
         }
-        print::compile(&bound).unwrap();
+        if opaque {
+            let error = print::compile(&bound).unwrap_err().to_string();
+            assert!(error.contains("next_id") && error.contains("rule `A`"), "{error}");
+        } else {
+            print::compile(&bound).unwrap();
+        }
     }
 }
 
@@ -939,20 +948,17 @@ fn frontier_prefixes_only_its_terminal_and_preserves_the_arena_abi() {
         let bound = crate::bindings::compile_with(&round, args).unwrap();
         let mut hooks = print::HoleHooks::default();
         hooks.frontier.insert("FirstA@seed".into(), 2);
-        if !head {
-            hooks.observe.insert("FirstA@seed".into(), syn::parse_quote!(watch));
-        }
         let source = print::compile_with(&bound, &hooks).unwrap().to_token_stream().to_string();
-        let expected = if head && std::env::var_os("CQ_EXPANSION_COUNTERS").is_none() {
+        // Without the removed observer hook, the replay-safe non-head writer is private.
+        let expected = if !head {
+            quote!(frontier; private; &mut *__cq_gpu_arena)
+        } else if std::env::var_os("CQ_EXPANSION_COUNTERS").is_none() {
             quote!(frontier; head; &mut *__cq_gpu_arena)
         } else {
             quote!(frontier; &mut *__cq_gpu_arena)
         };
         assert_eq!(source.matches("frontier ;").count(), 1);
         assert!(source.contains(&expected.to_string()));
-        if !head {
-            assert!(source.contains("watch ("));
-        }
     }
     let bound = crate::bindings::compile_with(&round, quote!(binding = #binding)).unwrap();
     let mut hooks = print::HoleHooks::default();

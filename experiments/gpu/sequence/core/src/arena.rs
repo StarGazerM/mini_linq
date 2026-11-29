@@ -6,6 +6,13 @@ use cq_lang_sequence::{Analysis, Program};
 use proc_macro2::TokenStream;
 use quote::quote;
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum ArenaMode {
+    Batch,
+    Head,
+    Private,
+}
+
 /// Translate a raw candidate terminal into caller-owned arena storage.
 ///
 /// The arena expression is evaluated once and mutably borrowed. Intermediate
@@ -22,8 +29,7 @@ pub fn translate_arena(
     crate::emit::translate_impl(physical, structures, program, analysis, Terminal::Arena(arena))
 }
 
-/// Translate a `private; arena` terminal: return a ready batch in `Some`,
-/// or park a resident terminal in the active private cut and return `None`.
+/// Standalone Sequence private publication.
 pub fn translate_arena_private(
     physical: &cq_lang_structures::physical::Program,
     structures: &cq_lang_structures::Program,
@@ -34,22 +40,36 @@ pub fn translate_arena_private(
     crate::emit::translate_impl(physical, structures, program, analysis, Terminal::Private(arena))
 }
 
-/// Translate a `head; arena` terminal. A successful refinement appends to
-/// the caller's current head and returns `None`; otherwise keep the ordinary
-/// arena publication, including its empty gate, and return it in `Some`.
+/// Standalone Sequence grouped head publication.
 pub fn translate_arena_head(
+    physical: &cq_lang_structures::physical::Program,
+    structures: &cq_lang_structures::Program,
+    program: &Program,
+    analysis: Analysis,
+    arena: &syn::Expr,
+) -> syn::Result<syn::Expr> {
+    translate_arena_mode(physical, structures, program, analysis, arena, ArenaMode::Head, None)
+}
+
+/// Translate the selected publication ABI with its caller's placement contract.
+pub fn translate_arena_mode(
     physical: &cq_lang_structures::physical::Program,
     structures: &cq_lang_structures::Program,
     program: &Program,
     mut analysis: Analysis,
     arena: &syn::Expr,
+    mode: ArenaMode,
+    rule: Option<&crate::DatalogRule>,
 ) -> syn::Result<syn::Expr> {
+    // Refine the selected publication ABI before checking its realization.
     let counters = std::env::var_os("CQ_EXPANSION_COUNTERS").is_some();
-    let append = !counters && cq_lang_sequence::gpu::request_head_cursor(program, &mut analysis);
-    let expression = crate::emit::translate_observed(
-        physical, structures, program, &analysis, Terminal::Arena(arena), counters,
+    let append = mode == ArenaMode::Head && !counters
+        && cq_lang_sequence::gpu::request_head_cursor(program, &mut analysis);
+    let terminal = if mode == ArenaMode::Private { Terminal::Private(arena) } else { Terminal::Arena(arena) };
+    let expression = crate::emit::translate_with_metadata(
+        physical, structures, program, &analysis, terminal, counters, &Default::default(), None, rule,
     )?;
-    if append {
+    if mode != ArenaMode::Head || append {
         Ok(expression)
     } else {
         Ok(syn::Expr::Call(syn::ExprCall {

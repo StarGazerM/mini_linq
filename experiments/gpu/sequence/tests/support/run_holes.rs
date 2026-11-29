@@ -178,6 +178,40 @@ pub fn fixture(name: &str) -> StructuresStack {
                 e host scan = @radix_relation input { keys 2; columns [i32 => i32, u32 => u32] } radix { word u64; offset u64; ratio 4; radix_bits 0; merge_tile 32 } as ::gpu_datalog_runtime::RadixLayout<(i32,u32),(),u64,u64,()> [];
             }
         },
+        "filtered_whole" | "encoded_filtered_whole" => {
+            let (tag, carrier, codec) = if name == "encoded_filtered_whole" {
+                (quote::quote!(Tag), quote::quote!(::gpu_datalog_runtime::Symbol<Tag, TagCodec>), quote::quote!(codec [0] TagCodec))
+            } else {
+                (quote::quote!(u32), quote::quote!(u32), quote::quote!())
+            };
+            let edge = quote::quote!(@radix_relation input {
+                keys 2; columns [[1] #tag => #carrier #codec, [2] u16 => u16]
+            } radix { word u64; offset u64; ratio 4; radix_bits 0; merge_tile 32 }
+                as ::gpu_datalog_runtime::RadixLayout<(#carrier,u16),(),u64,u64,()>);
+            syn::parse_quote! {
+                physical {
+                    relation Driver(v:i32 [0]) = (&driver);
+                    relation Edge(tag:#tag [1],id:u16 [2]) = (&edge);
+                    consumer canonical;
+                    d = pipe rename Driver {v -> v};
+                    e = pipe rename Edge {tag -> tag,id -> id};
+                    selected = let point select e if (tag = @(wanted));
+                    joined = pipe probe first [] d,selected;
+                    result = pipe project joined keep {v,tag};
+                    return result as answer(v,tag);
+                }
+                structures {
+                    providers {
+                        radix_relation = ::gpu_datalog_runtime::RadixLayout<_, (), _, u64, ()> { reads [exact, range, membership, resident, distinct], build typed, abi radix_relation };
+                        range_provider = ::cq_gpu_sequence_runtime::RangeProvider { reads [exact, range, membership], build inferred, abi range, contiguous_range };
+                    }
+                    d host scan = @radix_relation input { keys 1; columns [[0] i32 => i32] } radix { word u64; offset u64; ratio 4; radix_bits 0; merge_tile 32 } as ::gpu_datalog_runtime::RadixLayout<(i32,),(),u64,u64,()> [];
+                    e host scan = #edge [];
+                    e host result(selected) = #edge [tag];
+                    selected rows = @range_provider as ::cq_gpu_sequence_runtime::RangeProvider;
+                }
+            }
+        },
         "constant_atom" => syn::parse_quote! {
             physical {
                 relation Edge(x:i32,y:u32) = (&edge);
