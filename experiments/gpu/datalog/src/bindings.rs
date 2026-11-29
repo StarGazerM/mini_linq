@@ -287,13 +287,20 @@ pub(crate) fn replay_safe(cq: &round::cq::Program) -> bool {
     }
     for item in &cq.query.body {
         let checked = match item {
+            // A positive atom reads a snapshot published before the epoch, so
+            // a lookup binder it joins on is pinned to a code interned before
+            // the epoch: every surviving row sees the same code in any attempt.
             BodyItem::Positive { atom } => atom.args.iter().all(|arg| {
                 match rust::variable(arg) {
                     Some(id) if scope.variable(arg).is_none() => {
                         scope.bound.insert(cq_syntax::symbol_name(id));
                         true
                     }
-                    _ => scope.value(arg).is_some(),
+                    Some(id) => {
+                        scope.lookups.remove(&cq_syntax::symbol_name(id));
+                        true
+                    }
+                    None => scope.value(arg).is_some(),
                 }
             }),
             BodyItem::Negation(n) => n.atom.args.iter().all(|arg| scope.value(arg).is_some()),
