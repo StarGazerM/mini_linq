@@ -4670,18 +4670,20 @@ fn translate_with_metadata(
             // exceed the grid, exactly as before.
             let slots = share.slots;
             let tiles = match &entry_tile {
-                Some(tile) => quote!((__roots as u64).div_ceil((#tile) as u64)),
-                None => quote!(__roots as u64),
+                Some(tile) => quote!(__roots.div_ceil((#tile) as u32)),
+                None => quote!(__roots),
             };
             // Both counts are read unconditionally and selected, so the pass
             // index does not split the kernel's control flow (a pass-0 resume
             // pool is the zeroed pool the next pass offers into: count 0,
-            // `prefix[0] == 0`).
+            // `prefix[0] == 0`). The batch prefix is the u32 block scan of
+            // `frontier_close`, so its low word is exact; u32 arithmetic keeps
+            // the cohort in one register for the launch.
             quote! {
                 let __roots: u32 = #roots;
-                let __resumed: u64 = *__cq_resume_pool.add(2 + #slots).cast::<u64>().add(*__cq_resume_pool as usize);
-                let __units: u64 = if __cq_frontier_pass != 0 { __resumed } else { #tiles };
-                let __blocks = (__blocks as u64).min(__units.max(1)) as u32;
+                let __resumed: u32 = *__cq_resume_pool.add(2 + #slots).cast::<u64>().add(*__cq_resume_pool as usize) as u32;
+                let __units: u32 = if __cq_frontier_pass != 0 { __resumed } else { #tiles };
+                let __blocks = __blocks.min(__units.max(1));
                 if ::cuda_device::thread::blockIdx_x() >= __blocks { return; }
             }
         });
