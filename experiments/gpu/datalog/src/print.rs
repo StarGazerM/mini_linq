@@ -1406,8 +1406,10 @@ fn head_attempts(
         }
     } else if let Some(submit) = small_cut {
         quote! {
-            let __cq_cut_output = #submit;
-            let __cq_gpu_words = if __cq_cut_output.is_some() { #group.read_admitted()? } else { #group.read()? };
+            let (__cq_cut_output, __cq_gpu_words) = match #submit {
+                Some((output, words)) => (Some(output), words),
+                None => (None, #group.read()?),
+            };
             let mut retry = false;
         }
     } else {

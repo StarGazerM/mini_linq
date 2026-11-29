@@ -1416,18 +1416,17 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
         self.set_ops().pending_small(input, rows, &self.accepted_views(), group).map(Some)
     }
 
-    /// Submit admission from the producer's device cursor before the writer
-    /// is validated. A capacity miss or sticky failure reads no lease keys.
-    /// The returned allocation is *not* a sorted run until the caller checks
-    /// the producer and the two admission counts from this same cut.
+    /// Admit from the producer's device cursor and observe writer status and
+    /// admission counts together. A capacity miss or sticky failure reads
+    /// no lease keys. Only a successful validated cut yields a sorted prefix.
     ///
     /// # Safety
-    /// The cut owns this arena's sole active writer. All its producing lanes
-    /// are joined; keep the cut and lease alive through cut observation.
+    /// The cut owns this arena's sole active writer, and its producing lanes
+    /// have been joined into the cut stream.
     pub unsafe fn try_admit_writer(
         &self, cut: &crate::EpochCut, arena: &crate::CandidateArena, packing: &Packing,
         order: Option<&[usize]>,
-    ) -> Result<Option<Buffer<W>>> {
+    ) -> Result<Option<(Buffer<W>, Vec<u32>)>> {
         if !self.full_key_set { return Err("admission requires a full-key set".into()); }
         if !cut.active(0) || !self.plain_subtraction() { return Ok(None); }
         let lease = arena.admission_lease(cut, packing)?;
@@ -1438,9 +1437,10 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
             return Ok(None);
         }
         let Some(moves) = runs::FieldMoves::new(packing, order) else { return Ok(None); };
-        let (live, failed, pair) = cut.small_record()?;
-        self.set_ops().small_launch(lease.buffer().ptr().cast(), n, &self.accepted_views(), pair,
-            Some((live, failed, moves))).map(Some)
+        let (live, failed, pair) = cut.small_record(&self.pool)?;
+        let output = self.set_ops().small_launch(lease.buffer().ptr().cast(), n, &self.accepted_views(), pair,
+            Some((live, failed, moves)))?;
+        Ok(Some((output, cut.read_admitted(lease)?)))
     }
 
     /// [`Self::fresh`] over one publication's candidate batches, packed in

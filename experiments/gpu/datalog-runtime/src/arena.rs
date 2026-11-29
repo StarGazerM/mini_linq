@@ -169,8 +169,10 @@ impl EpochCut {
 
     pub fn shared_enabled(&self) -> bool { !self.small_summary && self.shared_start < self.words.len() }
 
-    pub(crate) fn small_record(&self) -> Result<(*const u32, *const u32, *mut u64)> {
-        if !self.small_summary || !self.active(0) { return Err("no active small-admission record".into()); }
+    pub(crate) fn small_record(&self, pool: &Arc<Pool>) -> Result<(*const u32, *const u32, *mut u64)> {
+        if !self.small_summary || !self.active(0) || !Arc::ptr_eq(self.words.pool().stream(), pool.stream()) {
+            return Err("small admission requires an active record on the cut stream".into());
+        }
         let slot = &self.slots[0];
         let record = self.words.ptr().wrapping_add(slot.start);
         let failure = match slot.member { EpochMember::Head => 1, EpochMember::Private => 2 };
@@ -179,9 +181,19 @@ impl EpochCut {
 
     /// Producer status and the admission pair, in one observation *after*
     /// admission. A failed attempt's output and counts must be discarded.
-    pub fn read_admitted(&self) -> Result<Vec<u32>> {
-        self.small_record()?;
-        let words = self.words.to_host()?;
+    pub(crate) fn read_admitted(&self, lease: &CandidateLease) -> Result<Vec<u32>> {
+        let pool = self.words.pool();
+        let words = self.words.to_host().inspect_err(|_| {
+            // The producer lane will recycle its lease independently. If
+            // the download failed before establishing completion, finish
+            // the owner's read first, or quarantine the lease on CUDA loss.
+            if !Arc::ptr_eq(lease.buffer.pool().stream(), pool.stream()) {
+                if let Err(sync) = pool.stream().synchronize() {
+                    pool.context().record_err::<()>(Err(sync));
+                    std::mem::forget(lease.buffer.clone());
+                }
+            }
+        })?;
         crate::record_readback();
         Ok(words)
     }
@@ -195,7 +207,7 @@ impl EpochCut {
     }
 
     pub(crate) fn shared_cursor(&self, index: usize, pool: &Arc<Pool>) -> Result<*mut u64> {
-        if !Arc::ptr_eq(self.words.pool(), pool) || index >= (self.words.len() - self.shared_start) / 2 {
+        if !self.shared_enabled() || !Arc::ptr_eq(self.words.pool(), pool) || index >= (self.words.len() - self.shared_start) / 2 {
             return Err("invalid RoundShared cursor pool or slot".into());
         }
         Ok(self.words.ptr().wrapping_add(self.shared_start + 2 * index).cast())
@@ -204,6 +216,7 @@ impl EpochCut {
     /// Read all active writers and shared counters at a single stream cut.
     /// Reset only the latter: a HEAD head retry still owns its original pair.
     pub fn read_shared(&self) -> Result<Vec<u32>> {
+        if self.small_summary { return Err("small admission has no RoundShared counters".into()); }
         let words = self.words.to_host()?;
         crate::record_readback();
         unsafe {
@@ -1042,12 +1055,13 @@ mod tests {
         let run = unsafe { full.sort_known_unique(&committed, 1)? };
         unsafe { full.append_sorted(run)?; }
         let old = full.snapshot()?;
+        let lanes = Lanes::new(&pool, 1)?;
         for (rows, failed, expected, distinct) in [
             (5, false, &[0x0403, 0xffff][..], 3), (0, false, &[], 0),
             (513, false, &[], 0), (3, true, &[], 0),
         ] {
             let cut = EpochCut::with_small_admission(pool.clone(), EpochMember::Head)?;
-            let mut arena = CandidateArena::new(pool.clone());
+            let mut arena = CandidateArena::new(lanes.pool(0));
             drop(arena.reserve(packing.clone(), 512)?);
             arena.begin_head(&cut, 0, packing.clone(), 1)?;
             assert_eq!(arena.head_capacity(), 512);
@@ -1061,10 +1075,9 @@ mod tests {
                 }
                 cut.words.write_async(&record)?;
             }
+            lanes.join()?;
             let before = crate::readback_count();
-            let out = unsafe { full.try_admit_writer(&cut, &arena, &packing, Some(&[1,0]))? }.unwrap();
-            assert_eq!(crate::readback_count(), before);
-            let summary = cut.read_admitted()?;
+            let (out, summary) = unsafe { full.try_admit_writer(&cut, &arena, &packing, Some(&[1,0]))? }.unwrap();
             assert_eq!(crate::readback_count(), before + 1);
             assert_eq!(cut.record(&summary, 0), (rows as usize, failed));
             assert_eq!(cut.admitted_counts(&summary)?, (expected.len(), distinct));
