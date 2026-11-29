@@ -223,12 +223,16 @@ fn admitted_orders(program: &Program, index: usize, fresh: &Ident) -> TokenStrea
 /// Formal rule DL-DeviceSharedOrder: append and publish once per checked
 /// physical full state (the owner of each admitted order), then refresh all
 /// logical prefix-read hosts with Arc-backed clones of that publication.
+/// `extrema`: the site bound this relation's generation (admission or
+/// publication); a sweep's install folds no pairs, so its append leaves the
+/// FULL state unsummarized.
 fn full_layouts(
     program: &Program,
     full_states: &FullStates,
     context: &RoundContext,
     index: usize,
     layouts: &[usize],
+    extrema: bool,
 ) -> syn::Result<TokenStream> {
     for &layout in layouts {
         ensure(
@@ -242,13 +246,14 @@ fn full_layouts(
         let state = local("layout", j);
         let host = &layout.host;
         let run = admitted_name(index, device(program).layouts[j].admitted_order.expect("checked admitted order"));
+        // Every physical order of the relation shares the FULL pairs.
+        let set_extrema = extrema.then(|| quote!(#state.set_extrema(&#generation);));
         quote!({
             let run = #run.clone();
             // SAFETY: fresh rows are absent from the canonical layout, and every
             // full layout holds exactly the canonical rows in its own order.
             unsafe { #state.append_sorted(run)?; }
-            // Every physical order of the relation shares the FULL pairs.
-            #state.set_extrema(&#generation);
+            #set_extrema
             #host = #host.republish(&#state)?;
         })
     });
@@ -299,7 +304,7 @@ fn publication_code(
     let mut operations = Vec::new();
     for operation in &transaction.operations {
         operations.push(match operation.kind.to_string().as_str() {
-            "full_layouts" => full_layouts(program, full_states, context, i, &operation.layouts)?,
+            "full_layouts" => full_layouts(program, full_states, context, i, &operation.layouts, true)?,
             "delta_swap" => {
                 let delta = relation.delta_host.as_ref().expect("checked delta");
                 let next = &relation.next;
@@ -1046,7 +1051,7 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             .filter(|(_, layout)| layout.relation == index)
             .map(|(j, _)| j)
             .collect::<Vec<_>>();
-        let publish = full_layouts(program, &full_states, context, index, &layouts)?;
+        let publish = full_layouts(program, &full_states, context, index, &layouts, true)?;
         let runner = program_runner();
         initialize.push(quote!(
             #runner(#[inline] || -> ::gpu_datalog_runtime::Result<()> {
@@ -1148,7 +1153,7 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                 let orders = admitted_orders(program, relation, &fresh);
                 let layouts = context.layouts.iter().enumerate()
                     .filter(|(_, layout)| layout.relation == relation).map(|(j, _)| j).collect::<Vec<_>>();
-                let publish = full_layouts(program, &full_states, context, relation, &layouts)?;
+                let publish = full_layouts(program, &full_states, context, relation, &layouts, false)?;
                 quote!(
                     {
                         // Link-time registration (`sweep::linked`): only
