@@ -198,6 +198,7 @@ impl syn::parse::Parse for ArenaArgument {
             syn::custom_keyword!(frontier);
             syn::custom_keyword!(head);
             syn::custom_keyword!(private);
+            syn::custom_keyword!(counted);
             syn::custom_keyword!(datalog_rule);
         }
         let rule = if input.peek(keyword::datalog_rule) && input.peek2(syn::token::Paren) && input.peek3(syn::Token![;]) {
@@ -245,6 +246,10 @@ impl syn::parse::Parse for ArenaArgument {
             input.parse::<keyword::private>()?;
             input.parse::<syn::Token![;]>()?;
             ArenaMode::Private
+        } else if input.peek(keyword::counted) && input.peek2(syn::Token![;]) {
+            input.parse::<keyword::counted>()?;
+            input.parse::<syn::Token![;]>()?;
+            ArenaMode::Counted
         } else {
             ArenaMode::Batch
         };
@@ -261,6 +266,10 @@ impl syn::parse::Parse for ArenaArgument {
 /// `Option<CandidateBatch>`: `None` for append, `Some` for legacy publication.
 /// `translate_arena(private; &mut arena)` returns `None` for a parked private
 /// lease, `Some` for a ready batch (including a closed gate).
+/// `translate_arena(counted; &mut arena)` emits the capturable counted launch
+/// (GPU-CountedLaunch, R11Stage6 §3a): it reads its root count and appends to
+/// the `resident::Counted` bag bound by `CandidateArena::bind_counted`, and
+/// returns `()`; no host length, readback or allocation.
 /// Prefix with `factor;` (after any `datalog_rule(…);` origin, before any
 /// frontier prefix) for a hole whose plan factors its delta root (GPU-FactorRoot).
 /// Prefix any arena terminal with `frontier;` (two passes) or `frontier(N);`

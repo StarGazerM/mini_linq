@@ -788,3 +788,88 @@ fn wide_domain_key_is_refused_but_wide_computed_canonical_field_is_exact() -> Re
     assert_eq!(actual, vec![vec![1, (1i128 << 50) + 1], vec![7, (1i128 << 50) + 7], vec![31, (1i128 << 50) + 31]]);
     Ok(())
 }
+
+/// GPU-CountedLaunch (R11Stage6 §3a): a head-eligible join captured inside a
+/// conditional graph body (where allocation nodes are illegal) reads its root
+/// count from a device word and appends to a `resident::Counted` bag. The
+/// same captured launch then serves every count and lease: full and prefix
+/// domains, an empty domain, a capacity miss whose replay after a lease swap
+/// is exact, and an invalid (paged) lease. The graph launches read nothing back.
+#[test]
+fn counted_launch_appends_to_a_device_bag_inside_a_graph() -> Result {
+    use gpu_datalog_runtime::resident::{Counted, Failure, Lease, SccGraph};
+    use gpu_datalog_runtime::{CandidateArena, CountedTarget};
+    let pool = Pool::new(0, 0, 0)?;
+    cq_gpu_runtime::enable_arena_timing(false);
+    let dp = Packing::with_columns(&[Column::I32, Column::I32])?;
+    let ep = Packing::with_columns(&[Column::I32, Column::U32])?;
+    let out = Packing::with_columns(&[Column::I32, Column::U32])?;
+    let fan = 5000usize;
+    let mut edges = vec![vec![-7, 3], vec![5, 1], vec![5, 2]];
+    edges.extend((0..fan as i128).map(|z| vec![9, z]));
+    let edge_rows = vec![edges];
+    // One sorted run: its root positions are these rows in this order.
+    let all = vec![vec![-13, 9], vec![-2, -7], vec![4, 5], vec![8, 100]];
+    let delta = relation::<(i32, i32), u64>(pool.clone(), dp.clone(), runs(&pool, &dp, &[all.clone()])?)?;
+    let edge = relation::<(i32, u32), u64>(pool.clone(), ep.clone(), runs(&pool, &ep, &edge_rows)?)?;
+    let record = Buffer::<Counted>::zeroed(pool.clone(), 1)?;
+    let domain = Buffer::<u64>::zeroed(pool.clone(), 1)?;
+    let taken = Buffer::<u64>::from_host(pool.clone(), &[1])?;
+    let big = Buffer::<u64>::zeroed(pool.clone(), fan + 16)?;
+    let small = Buffer::<u64>::zeroed(pool.clone(), 2)?;
+    let mut arena = CandidateArena::new(pool.clone());
+    arena.bind_counted(Some(CountedTarget { bag: record.ptr(), domain: domain.ptr(), packing: out.clone() }));
+    let publish = true;
+    let set = |rows: &Buffer<u64>, capacity: usize, page_rows: u32, count: u64| -> Result {
+        let lease = Lease { base: rows.ptr() as u64, capacity: capacity as u64, page_rows, layout: 0 };
+        // SAFETY: host setup between launches on the launch stream.
+        unsafe {
+            record.write_async(&[Counted { lease, ..Counted::default() }])?;
+            domain.write_async(&[count])?;
+        }
+        Ok(())
+    };
+    // Setup before capture: module load, launch caches and resident words.
+    set(&big, fan + 16, 0, 0)?;
+    cq_gpu_sequence_test_macros::planned_counted_hole!(reserve_previous gated_native_linear);
+    assert_eq!(record.to_host()?[0].live, 0);
+    let before = gpu_datalog_runtime::readback_count();
+    let graph = SccGraph::build(&pool, 1, |scope| {
+        let condition = scope.condition()?;
+        scope.set(&condition, taken.ptr(), std::ptr::null(), std::ptr::null())?;
+        scope.when(&condition, |body| {
+            let (fork, join) = (pool.context().new_event(None)?, pool.context().new_event(None)?);
+            fork.record(body.stream())?;
+            pool.stream().wait(&fork)?;
+            cq_gpu_sequence_test_macros::planned_counted_hole!(reserve_previous gated_native_linear);
+            join.record(pool.stream())?;
+            body.stream().wait(&join)?;
+            Ok(())
+        })
+    })?;
+    assert_eq!(gpu_datalog_runtime::readback_count(), before, "capture read nothing back");
+    let run = |rows: &Buffer<u64>, capacity: usize, page_rows: u32, count: u64| -> Result<Counted> {
+        set(rows, capacity, page_rows, count)?;
+        graph.launch(pool.stream())?;
+        Ok(record.to_host()?[0])
+    };
+    for count in [4usize, 2, 0] {
+        let expected = join(&[all[..count].to_vec()], &edge_rows);
+        let result = run(&big, fan + 16, 0, count as u64)?;
+        assert_eq!((result.live as usize, result.status), (expected.len(), 0), "count {count}");
+        assert_eq!(bag(&big, expected.len(), &out)?, expected, "count {count}");
+    }
+    // A capacity miss requests every row and writes only below the capacity.
+    let expected = join(&[all.clone()], &edge_rows);
+    let missed = run(&small, 2, 0, 4)?;
+    assert_eq!((missed.live as usize, missed.status), (expected.len(), 0));
+    assert!(bag(&small, 2, &out)?.iter().all(|row| expected.contains(row)));
+    // The cut's exact retry swaps the lease; the same captured launch replays.
+    let replayed = run(&big, expected.len(), 0, 4)?;
+    assert_eq!((replayed.live as usize, replayed.status), (expected.len(), 0));
+    assert_eq!(bag(&big, expected.len(), &out)?, expected);
+    // A paged lease is not a writer's: the bag fails, sticky.
+    assert_eq!(run(&big, fan, 512, 4)?.status, Failure::InvalidLease as u32);
+    assert_eq!(gpu_datalog_runtime::readback_count(), before, "graph launches read nothing back");
+    Ok(())
+}

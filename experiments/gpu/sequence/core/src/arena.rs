@@ -11,6 +11,9 @@ pub enum ArenaMode {
     Batch,
     Head,
     Private,
+    /// GPU-CountedLaunch (R11Stage6 §3a): a capturable head writer whose root
+    /// count and output bag are device records bound to the arena.
+    Counted,
 }
 
 /// Translate a raw candidate terminal into caller-owned arena storage.
@@ -63,9 +66,17 @@ pub fn translate_arena_mode(
 ) -> syn::Result<syn::Expr> {
     // Refine the selected publication ABI before checking its realization.
     let counters = std::env::var_os("CQ_EXPANSION_COUNTERS").is_some();
-    let append = mode == ArenaMode::Head && !counters
+    let append = matches!(mode, ArenaMode::Head | ArenaMode::Counted) && !counters
         && cq_lang_sequence::gpu::request_head_cursor(program, &mut analysis);
-    let terminal = if mode == ArenaMode::Private { Terminal::Private(arena) } else { Terminal::Arena(arena) };
+    if mode == ArenaMode::Counted && !append {
+        return Err(syn::Error::new(proc_macro2::Span::call_site(),
+            "GPU-CountedLaunch: the hole is not an append (head-cursor) writer"));
+    }
+    let terminal = match mode {
+        ArenaMode::Private => Terminal::Private(arena),
+        ArenaMode::Counted => Terminal::Counted(arena),
+        ArenaMode::Batch | ArenaMode::Head => Terminal::Arena(arena),
+    };
     let expression = crate::emit::translate_with_metadata(
         physical, structures, program, &analysis, terminal, counters, &Default::default(), None, rule,
     )?;

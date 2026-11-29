@@ -327,7 +327,24 @@ pub struct CandidateArena {
     /// state, and whether the replay must first locate a poisoning store.
     replay: Option<(usize, Box<dyn Any>, bool)>,
     set_collector: Option<crate::radix_run::chunked_set::Collector>,
+    counted: Option<CountedTarget>,
 }
+
+/// GPU-CountedLaunch (R11Stage6 §3a): the device records a counted hole
+/// launch reads instead of host lengths and leases. `bag` is the writer's
+/// `resident::Counted` bag (its rows use `packing`), `domain` the device
+/// count word of the hole's root (a delta slot's `Relation::live`). Both are
+/// stable addresses reserved before SCC entry; the cut may swap the bag's
+/// lease between launches, and the hole reads it at run time.
+#[derive(Clone)]
+pub struct CountedTarget {
+    pub bag: *mut crate::resident::Counted,
+    pub domain: *const u64,
+    pub packing: Packing,
+}
+// SAFETY: device addresses only; the host never dereferences them.
+unsafe impl Send for CountedTarget {}
+unsafe impl Sync for CountedTarget {}
 impl CandidateArena {
     pub fn new(pool: Arc<Pool>) -> Self {
         Self {
@@ -343,7 +360,23 @@ impl CandidateArena {
             set_collector: None,
             private_attempts: VecDeque::new(),
             replay: None,
+            counted: None,
         }
+    }
+
+    /// Bind (or with `None` unbind) the records of the counted holes launched
+    /// on this arena next. Binding is setup before capture, never per round.
+    pub fn bind_counted(&mut self, target: Option<CountedTarget>) {
+        self.counted = target;
+    }
+
+    /// The bound counted target of a counted hole with this row packing.
+    pub fn counted_target(&self, packing: &Packing) -> Result<(*mut crate::resident::Counted, *const u64)> {
+        let target = self.counted.as_ref().ok_or("GPU-CountedLaunch: no counted bag bound to the arena")?;
+        if &target.packing != packing {
+            return Err("GPU-CountedLaunch: counted bag packing differs from the hole's".into());
+        }
+        Ok((target.bag, target.domain))
     }
 
     /// Single-writer cut only. The caller must join its producer lane before

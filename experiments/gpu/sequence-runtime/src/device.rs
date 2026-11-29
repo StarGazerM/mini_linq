@@ -68,6 +68,83 @@ pub unsafe fn checked_scan(value: u32, scratch: *mut u32, overflow: *mut u32) ->
     (exclusive, aggregate)
 }
 
+/// GPU-CountedLaunch (R11Stage6 §3a): a counted hole appends to a stage-6
+/// `resident::Counted` bag. `live` is the cursor of requested rows (it may
+/// exceed `lease.capacity`); rows at or past the capacity are never written;
+/// a failure sets the sticky `status` once (first failure wins).
+pub use gpu_datalog_runtime::resident::{Counted, Failure};
+
+/// Record the first failure of a counted bag.
+///
+/// # Safety
+/// `bag` addresses a live `Counted` record on this stream.
+#[device]
+#[inline(always)]
+pub unsafe fn counted_fail(bag: *mut Counted, code: u32) {
+    let status = unsafe { core::ptr::addr_of_mut!((*bag).status) };
+    let _ = unsafe { DeviceAtomicU32::from_ptr(status) }.compare_exchange_relaxed(0, code);
+}
+
+/// The rows a counted root scans: the device count word, read once per block.
+/// A count past u32 positions fails the bag and scans nothing.
+///
+/// # Safety
+/// `count` is a live device word that no writer changes during the launch.
+#[device]
+#[inline(always)]
+pub unsafe fn counted_domain(count: *const u64, bag: *mut Counted) -> u32 {
+    let rows = unsafe { core::ptr::read_volatile(count) };
+    if rows > u32::MAX as u64 {
+        if thread::threadIdx_x() == 0 && thread::blockIdx_x() == 0 {
+            unsafe { counted_fail(bag, Failure::ArithmeticOverflow as u32) };
+        }
+        return 0;
+    }
+    rows as u32
+}
+
+/// The bag's current lease, read at run time so that a cut may swap it before
+/// a replay of the same captured launch: contiguous row base and capacity in
+/// u32 positions. A paged lease is invalid for a writer and has no capacity.
+///
+/// # Safety
+/// `bag` addresses a live `Counted` record on this stream.
+#[device]
+#[inline(always)]
+pub unsafe fn counted_lease(bag: *mut Counted) -> (*mut u64, u32) {
+    let lease = unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*bag).lease)) };
+    if lease.page_rows != 0 || (lease.capacity != 0 && lease.base == 0) {
+        if thread::threadIdx_x() == 0 && thread::blockIdx_x() == 0 {
+            unsafe { counted_fail(bag, Failure::InvalidLease as u32) };
+        }
+        return (core::ptr::null_mut(), 0);
+    }
+    (lease.base as *mut u64, lease.capacity.min(u32::MAX as u64) as u32)
+}
+
+/// Reserve `rows` positions at the bag's u64 cursor. A reservation that ends
+/// past u32 positions fails the bag (sticky, so the attempt is never
+/// published) and sets `overflow`, the dispatch's failure word, which stops
+/// its work; the returned base is `u32::MAX - rows`, past any smaller lease.
+///
+/// # Safety
+/// `bag` addresses a live `Counted` record; `overflow` meets `flag_overflow`'s contract.
+#[device]
+#[inline(always)]
+pub unsafe fn counted_reserve(bag: *mut Counted, rows: u32, overflow: *mut u32) -> u32 {
+    let live = unsafe { core::ptr::addr_of_mut!((*bag).live) };
+    let base = unsafe { cuda_device::atomic::DeviceAtomicU64::from_ptr(live) }
+        .fetch_add(rows as u64, AtomicOrdering::Relaxed);
+    if base + rows as u64 > u32::MAX as u64 {
+        unsafe {
+            counted_fail(bag, Failure::ArithmeticOverflow as u32);
+            flag_overflow(overflow);
+        }
+        return u32::MAX - rows;
+    }
+    base as u32
+}
+
 pub use gpu_tiles::owner;
 
 /// Read adjacent native endpoints of the half-open range for a dense key.

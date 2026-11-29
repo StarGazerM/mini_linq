@@ -1537,6 +1537,8 @@ struct Kernel<'c, 'p> {
     sink: Option<TokenStream>,
     combine: Option<TokenStream>,
     expansion_counters: bool,
+    /// GPU-CountedLaunch: appends reserve at the bound bag's u64 cursor.
+    counted: bool,
     expansion_stages: usize,
     /// The current chain's recorded strips, consumed in pre-order.
     strips: std::collections::VecDeque<Strip>,
@@ -1800,7 +1802,7 @@ impl Kernel<'_, '_> {
                     &factor.source, quote!(__fk_at), quote!(__row), Some(&written))?)?;
                 let write = product.rewrite(self.output_write()?)?;
                 let found_group = format_ident!("__found_code_{group}");
-                emit = Self::reserve(
+                emit = self.reserve(
                     quote!(__found_count),
                     quote! {
                         let mut __fk_next = (*__reservation).wrapping_add(__prefix);
@@ -1839,7 +1841,7 @@ impl Kernel<'_, '_> {
                     __found[__item] = __live;
                     if __live { #collect __found_count += 1; }
                 });
-                emit = Self::reserve(
+                emit = self.reserve(
                     quote!(__found_count),
                     quote! {
                         let mut __destination = (*__reservation).wrapping_add(__prefix);
@@ -2593,7 +2595,7 @@ impl Kernel<'_, '_> {
             return Err(error("GPU-FactorRoot: a factored root's product needs the gathered terminal"));
         }
         let write = self.output_write()?;
-        Ok(Self::reserve(
+        Ok(self.reserve(
             quote!(__live as u32),
             quote! {
                 let __destination=(*__reservation).wrapping_add(__prefix);
@@ -2663,16 +2665,23 @@ impl Kernel<'_, '_> {
         Ok(write)
     }
 
-    fn reserve(count: TokenStream, emit: TokenStream) -> TokenStream {
-        quote! {
-            let (__prefix,__total) = ::cq_gpu_sequence_runtime::device::checked_scan(#count, __scratch, __meta.add(2));
-            if __tid == 0 {
-                let __base = if __total == 0 { 0 } else {
-                    ::cuda_device::atomic::DeviceAtomicU32::from_ptr(__output_cursor).fetch_add(__total, ::cuda_device::atomic::AtomicOrdering::Relaxed)
-                };
+    fn reserve(&self, count: TokenStream, emit: TokenStream) -> TokenStream {
+        // GPU-CountedLaunch: a counted head appends at its bag's u64 cursor.
+        let base = if self.counted {
+            quote!(::cq_gpu_sequence_runtime::device::counted_reserve(__cq_counted_bag, __total, __meta.add(2)))
+        } else {
+            quote! {{
+                let __base = ::cuda_device::atomic::DeviceAtomicU32::from_ptr(__output_cursor).fetch_add(__total, ::cuda_device::atomic::AtomicOrdering::Relaxed);
                 if __base.checked_add(__total).is_none() {
                     ::cq_gpu_sequence_runtime::device::flag_overflow(__meta.add(2));
                 }
+                __base
+            }}
+        };
+        quote! {
+            let (__prefix,__total) = ::cq_gpu_sequence_runtime::device::checked_scan(#count, __scratch, __meta.add(2));
+            if __tid == 0 {
+                let __base = if __total == 0 { 0 } else { #base };
                 *__reservation = __base;
             }
             ::cuda_device::thread::sync_threads();
@@ -2871,6 +2880,9 @@ pub(crate) enum Terminal<'a> {
     Columns,
     Arena(&'a syn::Expr),
     Private(&'a syn::Expr),
+    /// GPU-CountedLaunch (R11Stage6 §3a): an append writer whose root count
+    /// and output bag are the arena's bound device records.
+    Counted(&'a syn::Expr),
 }
 
 pub(crate) fn translate_impl(
@@ -2912,9 +2924,10 @@ pub(crate) fn translate_with_metadata(
     device_captures: Option<&crate::DeviceCaptureBindings>,
     rule: Option<&crate::DatalogRule>,
 ) -> syn::Result<syn::Expr> {
+    let counted_launch = matches!(terminal, Terminal::Counted(_));
     let (arena, private) = match terminal {
         Terminal::Columns => (None, false),
-        Terminal::Arena(arena) => (Some(arena), false),
+        Terminal::Arena(arena) | Terminal::Counted(arena) => (Some(arena), false),
         Terminal::Private(arena) => (Some(arena), true),
     };
     if program
@@ -3787,6 +3800,14 @@ pub(crate) fn translate_with_metadata(
             }
             head_terminal = true;
         }
+        // GPU-CountedLaunch: one dispatch, its root count a device word, its
+        // output the bound bag. Intermediate stores would need host-sized
+        // allocations (stage 6 slab scratch is not wired here yet).
+        if counted_launch && !(head && final_output && chains.len() == 1
+            && matches!(execution.partition, cq_lang_sequence::gpu::Partition::Spread { .. }))
+        {
+            return Err(error("GPU-CountedLaunch: only a single-dispatch, single-chain spread append hole is counted"));
+        }
         let launch = realization.launches[dispatch_index];
         if execution.block_threads != 256 {
             return Err(error(
@@ -3922,6 +3943,7 @@ pub(crate) fn translate_with_metadata(
             sink: None,
             combine: None,
             expansion_counters,
+            counted: counted_launch,
             expansion_stages: 0,
             strips: Default::default(),
             parents: Default::default(),
@@ -3962,10 +3984,21 @@ pub(crate) fn translate_with_metadata(
             let count_shadow = count.as_ref().map(|count| quote!(let #domain: u32 = *#count;));
             parameters.extend([abi_parameter(domain.clone(), syn::parse_quote!(u32)), abi_parameter(enabled.clone(), syn::parse_quote!(bool))]);
             arguments.extend([abi_argument(domain.clone(), quote!(#domain)), abi_argument(enabled.clone(), quote!(#enabled))]);
-            host_domains.push(quote! {
-                let #domain=u32::try_from(#source_length).map_err(|_|"Sequence source exceeds u32 positions")?;
-                let #enabled=#condition;
-            });
+            if counted_launch {
+                // The launch is sized for any count (the grid is the resident
+                // cap); the kernel's domain is the device word.
+                parameters.push(abi_parameter(format_ident!("__counted_domain"), syn::parse_quote!(*const u64)));
+                arguments.push(abi_argument(format_ident!("__counted_domain"), quote!(__cq_counted_domain)));
+                host_domains.push(quote! {
+                    let #domain = u32::MAX;
+                    let #enabled=#condition;
+                });
+            } else {
+                host_domains.push(quote! {
+                    let #domain=u32::try_from(#source_length).map_err(|_|"Sequence source exceeds u32 positions")?;
+                    let #enabled=#condition;
+                });
+            }
             let source = if let Some(prior) = chain.stored {
                 compiler.use_stored(prior);
                 let rows = format_ident!("__cq_store_rows_{prior}");
@@ -4070,8 +4103,10 @@ pub(crate) fn translate_with_metadata(
             // a radix/run lookup keyed by root columns first runs a select
             // kernel that keeps the root positions with at least one match;
             // the dispatch's root reads those positions only.
+            // A counted launch has no host-sized selection (GPU-CountedLaunch).
             let select_test = if chains.len() == 1
                 && chain.stored.is_none()
+                && !counted_launch
                 && matches!(execution.partition, cq_lang_sequence::gpu::Partition::Spread { .. })
             {
                 // The select kernel's uses are the row planner's facts for its
@@ -4442,7 +4477,7 @@ pub(crate) fn translate_with_metadata(
                         let #tile: u32 = ((#domain as u64).div_ceil((__blocks as u64).max(1)).clamp(1, #max_rows)) as u32;
                     }
                 }
-                (None, cq_lang_sequence::gpu::Partition::Spread { max_rows }) if count.is_some() => {
+                (None, cq_lang_sequence::gpu::Partition::Spread { max_rows }) if count.is_some() || counted_launch => {
                     let max_rows = *max_rows as u64;
                     quote! {
                         let #tile: u32 = ((#domain as u64).div_ceil((__blocks as u64).max(1)).clamp(1, #max_rows)) as u32;
@@ -4491,6 +4526,11 @@ pub(crate) fn translate_with_metadata(
                 "GPU-ResidentMeta: resident metadata requires a final GPU arena dispatch",
             ));
         }
+        // GPU-CountedLaunch: per-launch metadata buffers would be allocations
+        // inside the captured round; block partials are not counted.
+        if counted_launch && (!resident || matches!(execution.fold, cq_lang_sequence::gpu::FoldCompletion::BlockPartials { .. })) {
+            return Err(error("GPU-CountedLaunch: a counted hole needs resident metadata and no block partials"));
+        }
         let (resident_parameter, resident_epilogue) = if resident {
             let used_words = 4 + chains.len();
             let share_used = dispatch_share.as_ref().map(|share| {
@@ -4499,7 +4539,16 @@ pub(crate) fn translate_with_metadata(
             });
             let finished = RESIDENT_FINISHED;
             let result_words = RESIDENT_RESULT;
-            let publish = if head {
+            let publish = if head && counted_launch {
+                // GPU-CountedLaunch: a dispatch failure is the bag's sticky status.
+                quote! {
+                    if __tid == 0 && ::cuda_device::atomic::DeviceAtomicU32::from_ptr(__meta.add(2))
+                        .load(::cuda_device::atomic::AtomicOrdering::Relaxed) != 0 {
+                        ::cq_gpu_sequence_runtime::device::counted_fail(__cq_counted_bag,
+                            ::cq_gpu_sequence_runtime::device::Failure::ArithmeticOverflow as u32);
+                    }
+                }
+            } else if head {
                 // Every failing scan, reservation, or fold sets dispatch word 2.
                 // Only the last block forwards it. Success must never clear
                 // a sticky failure from an earlier dispatch at this head.
@@ -4697,8 +4746,25 @@ pub(crate) fn translate_with_metadata(
             #bounds
             #[launch_contract(domain=1,block=(256,1,1),dynamic_shared_range=(#shared_u32,#shared_u32))]
         };
+        // GPU-CountedLaunch: the root count and the bag's lease are read at
+        // run time (a cut may swap the lease before a replay of the same
+        // captured launch). An empty or small count keeps excess blocks out
+        // of every block-count-dependent atomic, as the share cohort does.
+        let counted_prologue = counted_launch.then(|| {
+            let cohort = share_cohort.is_none().then(|| quote! {
+                let __blocks = __blocks.min(if __cq_domain_0 == 0 { 1 } else { __cq_domain_0.saturating_add(32) });
+                if ::cuda_device::thread::blockIdx_x() >= __blocks { return; }
+            });
+            quote! {
+                let __cq_counted_bag = __output_cursor.cast::<::cq_gpu_sequence_runtime::device::Counted>();
+                let __cq_domain_0: u32 = ::cq_gpu_sequence_runtime::device::counted_domain(__counted_domain, __cq_counted_bag);
+                let (__output_keys, __capacity) = ::cq_gpu_sequence_runtime::device::counted_lease(__cq_counted_bag);
+                #cohort
+            }
+        });
         let dispatch_body = quote! {
                 unsafe {
+                    #counted_prologue
                     #share_cohort
                     #private_cursor
                     #prologue
@@ -5285,13 +5351,22 @@ pub(crate) fn translate_with_metadata(
             #dispatch_calls
             #combine_launch
         };
-        let head_target = head.then(|| {
-            quote! {
+        let head_target = if counted_launch {
+            // GPU-CountedLaunch: the kernel reads the bag's lease and cursor.
+            Some(quote! {
+                let (__cq_counted_bag, __cq_counted_domain) = __cq_arena.counted_target(&__cq_arena_packing)?;
                 let (#output_keys, __cq_capacity, __cq_head_cursor) =
-                    __cq_arena.head_target(&__cq_arena_packing)?;
-                if __cq_capacity > u32::MAX as usize { return Err("Sequence output exceeds u32 positions".into()); }
-            }
-        });
+                    (::core::ptr::null_mut::<u64>(), 0usize, __cq_counted_bag.cast::<u32>());
+            })
+        } else {
+            head.then(|| {
+                quote! {
+                    let (#output_keys, __cq_capacity, __cq_head_cursor) =
+                        __cq_arena.head_target(&__cq_arena_packing)?;
+                    if __cq_capacity > u32::MAX as usize { return Err("Sequence output exceeds u32 positions".into()); }
+                }
+            })
+        };
         // The replay frame (`replay_frame`) substitutes its placeholders:
         // `__cq_frame_resume` is the retained state a cut replay resumes from,
         // `__cq_frame_poison` replays from the first short counted store,
@@ -5400,7 +5475,14 @@ pub(crate) fn translate_with_metadata(
                 drop((#store_begin, #store_offsets, #output_keys));
             }));
         if final_output {
-            output = Some(if head {
+            output = Some(if counted_launch {
+                // No host result: the bag's record is the output (§3a.7).
+                // The caller owns the inputs for the captured launch's life.
+                quote! {
+                    drop(__cq_run_owners);
+                    let __cq_result = ();
+                }
+            } else if head {
                 quote! {
                     __cq_arena.retain_head_owners(__cq_run_owners);
                     let __cq_result = ::core::option::Option::<::gpu_datalog_runtime::CandidateBatch>::None;
@@ -5530,6 +5612,7 @@ pub(crate) fn translate_with_metadata(
                 sink: None,
                 combine: None,
                 expansion_counters: false,
+                counted: false,
                 expansion_stages: 0,
                 strips: Default::default(),
                 parents: Default::default(),
@@ -5634,7 +5717,9 @@ pub(crate) fn translate_with_metadata(
     };
     let empty = arena
         .zip(arena_packing.as_ref())
-        .map(|(expression, packing)| if head_terminal {
+        .map(|(expression, packing)| if counted_launch {
+            quote!(Ok(()))
+        } else if head_terminal {
             quote!(Ok(::core::option::Option::None))
         } else {
             let empty = packing.empty(expression);
@@ -6091,6 +6176,7 @@ mod tests {
             sink: None,
             combine: None,
             expansion_counters: false,
+            counted: false,
             expansion_stages: 0,
             strips: Default::default(),
             parents: Default::default(),
@@ -7659,6 +7745,7 @@ mod tests {
                         sink: None,
                         combine: None,
                         expansion_counters: false,
+                        counted: false,
                         expansion_stages: 0,
                         strips: Default::default(),
                         parents: Default::default(),

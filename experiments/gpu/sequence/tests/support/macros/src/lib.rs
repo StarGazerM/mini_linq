@@ -122,6 +122,7 @@ mod run_holes;
 enum Terminal {
     Arena,
     Head { frontier: bool },
+    Counted,
 }
 
 fn arena_hole(
@@ -186,7 +187,7 @@ fn arena_hole(
         *capacity = Some(1);
     }
     planned.program.sequence.output = Some(output);
-    if matches!(request, Terminal::Head { .. }) {
+    if matches!(request, Terminal::Head { .. } | Terminal::Counted) {
         // Exercise the head request with the same root selection and shared
         // expansion that a spread arena dispatch uses without the request.
         planned.program.sequence.roots = cq_lang_sequence::Roots::Spread;
@@ -198,6 +199,12 @@ fn arena_hole(
         }
         return cq_gpu_sequence_core::translate_arena_head(
             &planned.physical, &planned.structures, &planned.program, analysis, &syn::parse_quote!(&mut arena),
+        );
+    }
+    if let Terminal::Counted = request {
+        return cq_gpu_sequence_core::translate_arena_mode(
+            &planned.physical, &planned.structures, &planned.program, analysis, &syn::parse_quote!(&mut arena),
+            cq_gpu_sequence_core::ArenaMode::Counted, None,
         );
     }
     cq_gpu_sequence_core::translate_arena(
@@ -271,6 +278,21 @@ pub fn planned_head_hole(input: TokenStream) -> TokenStream {
         let output = tokens.parse::<cq_lang_sequence::OutputProtocol>()?;
         let name = tokens.parse::<syn::Ident>()?;
         arena_hole(&name, output, Terminal::Head { frontier })
+    };
+    match parse.parse(input) {
+        Ok(expression) => expression.into_token_stream().into(),
+        Err(error) => error.into_compile_error().into(),
+    }
+}
+
+/// Exercise the counted launch (GPU-CountedLaunch) of a head-eligible hole.
+#[proc_macro]
+pub fn planned_counted_hole(input: TokenStream) -> TokenStream {
+    use syn::parse::Parser;
+    let parse = |tokens: syn::parse::ParseStream<'_>| {
+        let output = tokens.parse::<cq_lang_sequence::OutputProtocol>()?;
+        let name = tokens.parse::<syn::Ident>()?;
+        arena_hole(&name, output, Terminal::Counted)
     };
     match parse.parse(input) {
         Ok(expression) => expression.into_token_stream().into(),
