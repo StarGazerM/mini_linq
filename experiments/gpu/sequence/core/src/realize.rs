@@ -2730,7 +2730,7 @@ fn publishes(facts: &Facts, source: &BoundSource, column: &str) -> bool {
 mod tests {
     include!("../../tests/support/stack.rs");
     use super::*;
-    use cq_lang_sequence::gpu::realization::IntervalBound;
+    use cq_lang_sequence::gpu::realization::{Capture, IntervalBound};
 
     fn resident_fold(residual: bool, keyed: bool) -> (Stack, Analysis) {
         let condition = if residual {
@@ -2819,7 +2819,8 @@ mod tests {
         let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
         analysis.gpu_bindings.realization =
             select(&physical, &structures, &program, &structure_analysis, &analysis).unwrap();
-        let source = &analysis.gpu_bindings.realization.sources["r"];
+        let realization = &analysis.gpu_bindings.realization;
+        let source = &realization.sources["r"];
         let SourceAccess::Tiles(tile) = &source.access else { panic!("admitted tile fixture") };
         let rows = crate::rows::Rows::new(&physical, &structures, &program, &structure_analysis, &analysis).unwrap();
         let printed = crate::tiles::print(&rows, "r", source, tile,
@@ -2827,10 +2828,17 @@ mod tests {
         let length = rows.source_len("r").unwrap();
         let bounds: Vec<_> = tile.tests.iter().flat_map(|test| &test.bounds).collect();
         assert_eq!(printed.arguments.len(), bounds.len());
-        assert!(bounds.iter().any(|bound| {
-            let value = &bound.value;
-            quote::quote!(#value).to_string().contains("source_bound")
-        }));
+        // Follow the authored operand through its recorded host binding. A
+        // tile bound reads that binding; it need not inline source_bound().
+        let call: syn::Expr = syn::parse_quote!(source_bound());
+        let capture = realization.captures.captures.iter().position(|capture| {
+            matches!(capture, Capture::Value { expression, .. } if expression == &call)
+        }).expect("source_bound() is a recorded value capture");
+        let host_read = &rows.parameters[capture].2;
+        let lower = bounds.iter().find(|bound| bound.definition == "zdate" && bound.side == Side::Lower)
+            .expect("zdate has a lower bound");
+        let encoded: syn::Expr = syn::parse_quote!(::gpu_datalog_runtime::encode_scalar(&(#host_read)));
+        assert_eq!(lower.value, encoded);
         for ((_, argument), bound) in printed.arguments.iter().zip(bounds) {
             let value = &bound.value;
             // The emitted Rust evaluates the capture only in the nonempty arm;
