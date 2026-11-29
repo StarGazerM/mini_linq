@@ -4479,6 +4479,10 @@ fn translate_with_metadata(
                 "GPU-ResidentMeta: resident metadata requires a final GPU arena dispatch",
             ));
         }
+        let whole_reduction = matches!(
+            execution.fold,
+            cq_lang_sequence::gpu::FoldCompletion::BlockPartials { .. }
+        );
         let (resident_parameter, resident_epilogue) = if resident {
             let used_words = 4 + chains.len();
             let share_used = dispatch_share.as_ref().map(|share| {
@@ -4606,10 +4610,6 @@ fn translate_with_metadata(
             abi_parameter(format_ident!("__blocks"), syn::parse_quote!(u32)),
         ];
         uses.insert("__blocks".into());
-        let whole_reduction = matches!(
-            execution.fold,
-            cq_lang_sequence::gpu::FoldCompletion::BlockPartials { .. }
-        );
         if whole_reduction {
             uses.insert("__partials".into());
         }
