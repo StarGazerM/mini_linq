@@ -922,15 +922,20 @@ pub struct PublicationView {
     pub len: u32,
 }
 
-pub struct PublishedRange(RangeProvider);
+pub struct PublishedRange(Option<RangeProvider>);
 impl PublishedRange {
+    /// No index, count upload, or payload-view table for an empty prefix.
+    pub const EMPTY: Self = Self(None);
     /// # Safety
     /// Keep this owner alive on its build stream for every user of the view.
     pub unsafe fn view(&self) -> PublicationView {
+        let Some(provider) = &self.0 else {
+            return PublicationView { index: std::ptr::null(), payload: std::ptr::null(), len: 0 };
+        };
         PublicationView {
-            index: self.0.offsets.ptr(),
-            payload: self.0.payload_views.ptr(),
-            len: self.0.len,
+            index: provider.offsets.ptr(),
+            payload: provider.payload_views.ptr(),
+            len: provider.len,
         }
     }
 }
@@ -1251,10 +1256,11 @@ impl<'pool> RangeBuilder<'pool> {
                 return Err("range publication columns must share a pool and live prefix".into());
             }
         }
+        if rows == 0 { return Ok(PublishedRange::EMPTY); }
         validate_payload(payload, rows)?;
         let mut workspace = RangeWorkspace::for_shape(self.pool.clone(), rows, payload.len(), 0)?;
         let (offsets, order) = match keys.first() {
-            Some(first) if rows != 0 => {
+            Some(first) => {
                 let (sorted, order) = self.sorted_order(keys.iter(), rows, None)?;
                 let words = rows.checked_mul(2).ok_or("publication index size overflow")?;
                 let offsets = unsafe { Buffer::uninitialized(self.pool.clone(),
@@ -1267,10 +1273,10 @@ impl<'pool> RangeBuilder<'pool> {
                 if let Some(sorted) = sorted { release(self.pool.stream(), sorted)?; }
                 (offsets, Some(order))
             }
-            _ => (Buffer::zeroed(self.pool.clone(), 0)?, None),
+            None => (Buffer::zeroed(self.pool.clone(), 0)?, None),
         };
         let payload = range_payloads(self.pool, payload, order, rows, workspace.row_count.clone())?;
-        finish(offsets, payload, 0, 0, rows, &mut workspace).map(PublishedRange)
+        finish(offsets, payload, 0, 0, rows, &mut workspace).map(|owner| PublishedRange(Some(owner)))
     }
     pub fn build(&self, descriptor: &RangeDescriptor) -> Result<RangeProvider> {
         let mut workspace = RangeWorkspace::new(self.pool.clone(), descriptor)?;

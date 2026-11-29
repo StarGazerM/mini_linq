@@ -1431,6 +1431,11 @@ impl<'a> Compiler<'a> {
                 });
             }
         }
+        if self.rows.published_range(provider) && !membership_checks.is_empty() {
+            // The empty publication has no payload table. A missing leading
+            // key also cannot match any of the remaining tuple coordinates.
+            membership_checks = quote!(if __member_found { #membership_checks });
+        }
         let directory = if self.rows.published_range(provider) {
             quote!(::cq_gpu_sequence_runtime::device::publication_range(
                 #view.index, #view.len, __row[#slot] as i64))

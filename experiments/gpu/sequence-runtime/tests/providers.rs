@@ -93,6 +93,9 @@ fn publication_bounds_follow_only_the_live_sorted_prefix() -> Result<()> {
         }])?;
         let output = Buffer::<u32>::zeroed(pool.clone(), oracle.len())?;
         unsafe {
+            if n == 0 {
+                assert!(owner.view().index.is_null() && owner.view().payload.is_null());
+            }
             module.probe(pool.stream(), &prepared, owner.view(), queries.ptr(), probes.len() as u32, output.ptr())?;
         }
         assert_eq!(output.to_host()?, oracle);
@@ -509,7 +512,7 @@ fn providers_preserve_ranges_duplicate_rows_and_canonical_support() -> Result<()
     assert_eq!(selected.payload()[0].bounds(), Bounds::Inclusive { min: 10, max: 14 });
 
     let positions = cq_gpu_sequence_runtime::select(pool.clone(), &selection, AUX.selection)?;
-    assert_eq!(positions.len(), 3);
+    assert_eq!(positions.len()?, 3);
     let mut narrow = AUX;
     narrow.selection.block_threads = 128;
     assert!(cq_gpu_sequence_runtime::select(pool.clone(), &selection, narrow.selection).is_err());
@@ -768,7 +771,7 @@ fn stored_sources_retain_strided_rows_and_packed_fields() -> Result<()> {
     );
     let selection = descriptor.selection.as_ref().unwrap();
     assert_eq!(
-        cq_gpu_sequence_runtime::select(pool.clone(), selection, AUX.selection)?.len(),
+        cq_gpu_sequence_runtime::select(pool.clone(), selection, AUX.selection)?.len()?,
         2
     );
     // A projection is only borrowed for the build. Editing the backing rows

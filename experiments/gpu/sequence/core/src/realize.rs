@@ -2350,11 +2350,8 @@ impl CheckState {
     }
 
     /// GPU-ProviderDomain: descriptor bounds enclose each column. Every named
-    /// domain publishes the column (resident origins rename an input column
-    /// into it, uploads publish it, Scalar is its carrier); a Union names
-    /// every resident or uploaded source origin of the column; the merges are
-    /// exactly the earlier uploads publishing it, in order; only key columns
-    /// are measured.
+    /// domain publishes the column. A union names all input origins; merges
+    /// cover earlier uploads in order. Computed columns use their full carrier.
     fn provider_bounds(
         &self,
         facts: &Facts,

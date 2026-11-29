@@ -1615,8 +1615,12 @@ impl Rows {
                 );
             }
             output.extend(quote! {
-                let #owner = __cq_range_builder.build_publication(
-                    &[#(#key_descriptors),*], &[#(#payload_descriptors),*])?;
+                let #owner = if #length == 0 {
+                    ::cq_gpu_sequence_runtime::PublishedRange::EMPTY
+                } else {
+                    __cq_range_builder.build_publication(
+                        &[#(#key_descriptors),*], &[#(#payload_descriptors),*])?
+                };
             });
         }
         Ok(output)
