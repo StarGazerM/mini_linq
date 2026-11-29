@@ -511,6 +511,39 @@ pub struct RadixKeysView<W: Word, O: OffsetWord> {
 // SAFETY: this C-layout descriptor contains only device pointers and integers.
 unsafe impl<W: Word, O: OffsetWord> DeviceCopy for RadixKeysView<W, O> {}
 
+/// Immutable set generation. `relation` is the resident ABI at offset zero.
+/// Its lease addresses a plain key array for one plain run, or the run table
+/// for segmented/compressed keys; in the latter case visit each run's
+/// `[0, keys_len)` using its representation tag. `capacity` is the authorized
+/// bound, not excess physical allocation. `extrema`, when present, holds
+/// relation-column `(min,max)` pairs only for bits set in `valid`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RadixGeneration<W: Word, O: OffsetWord> {
+    pub relation: crate::resident::Relation,
+    pub runs: *const RadixRunView<W, O>,
+    pub extrema: *const i64,
+    pub run_count: u32,
+    pub columns: u32,
+    pub valid: u32,
+    reserved: u32,
+}
+// SAFETY: this C-layout descriptor contains only device pointers and integers.
+unsafe impl<W: Word, O: OffsetWord> DeviceCopy for RadixGeneration<W, O> {}
+
+const GENERATION_WORDS: usize = 10;
+const LIVE_WORD: usize = std::mem::offset_of!(crate::resident::Relation, live) / 8;
+impl<W: Word, O: OffsetWord> RadixGeneration<W, O> {
+    fn words(&self) -> &[u64; GENERATION_WORDS] {
+        const {
+            assert!(size_of::<RadixGeneration<W, O>>() == GENERATION_WORDS * 8);
+            assert!(align_of::<RadixGeneration<W, O>>() == 8);
+        }
+        // SAFETY: repr(C), padding-free, and every field (including reserved) is initialized.
+        unsafe { &*std::ptr::from_ref(self).cast() }
+    }
+}
+
 /// Item column addresses, run-major: `columns[run * column_count + column]`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -624,8 +657,8 @@ impl<W: Word> PackedPublication<W> {
 
 enum SnapshotTables<W: Word, O: OffsetWord> {
     Separate { runs: Buffer<RadixRunView<W, O>>, columns: Buffer<u64>, count: Buffer<u64> },
-    /// [one count | contiguous RadixRunView array | optional PackedView array].
-    /// All three device addresses have the same immutable publication lifetime.
+    /// [generation | contiguous RadixRunView array | optional PackedView array].
+    /// All device addresses have the same immutable publication lifetime.
     #[cfg(feature = "packed-radix")]
     FullKey { words: Buffer<u64>, runs: usize },
 }
@@ -635,7 +668,7 @@ impl<W: Word, O: OffsetWord> SnapshotTables<W, O> {
         match self {
             Self::Separate { runs, .. } => runs.ptr(),
             #[cfg(feature = "packed-radix")]
-            Self::FullKey { words, .. } => words.ptr().wrapping_add(1).cast(),
+            Self::FullKey { words, .. } => words.ptr().wrapping_add(GENERATION_WORDS).cast(),
         }
     }
     fn len(&self) -> usize {
@@ -652,7 +685,7 @@ impl<W: Word, O: OffsetWord> SnapshotTables<W, O> {
             Self::FullKey { .. } => std::ptr::null(),
         }
     }
-    fn count(&self) -> *const u64 {
+    fn metadata(&self) -> *const u64 {
         match self {
             Self::Separate { count, .. } => count.ptr(),
             #[cfg(feature = "packed-radix")]
@@ -667,7 +700,7 @@ impl<W: Word, O: OffsetWord> SnapshotTables<W, O> {
         }
     }
     #[cfg(feature = "packed-radix")]
-    fn full_key<C: DeviceItemColumns>(state: &DeviceRadixRun<W, O, C>, items: u64) -> Result<Self> {
+    fn full_key<C: DeviceItemColumns>(state: &DeviceRadixRun<W, O, C>, items: u64, id: u64) -> Result<Self> {
         let set = state.packed_set();
         let n = state.run_count();
         u32::try_from(n).map_err(|_| "radix run count exceeds u32")?;
@@ -677,14 +710,14 @@ impl<W: Word, O: OffsetWord> SnapshotTables<W, O> {
             assert!(size_of::<RadixRunView<W, O>>() == 6 * 8 && align_of::<RadixRunView<W, O>>() == 8);
             assert!(size_of::<PackedView<W>>() == 10 * 8 && align_of::<PackedView<W>>() == 8);
         }
-        let packed_at = 1 + n * 6;
+        let packed_at = GENERATION_WORDS + n * 6;
         let len = packed_at + if set.is_some() { n * 10 } else { 0 };
         // Write the two typed arrays directly into one aligned staging prefix.
         // All words are initialized below before write_async copies the prefix.
         let words = unsafe { Buffer::<u64>::uninitialized(state.pool.clone(), len)? };
         let mut host = Vec::<u64>::with_capacity(len);
-        host.push(items);
-        let runs = host.as_mut_ptr().wrapping_add(1).cast::<RadixRunView<W, O>>();
+        let runs = host.as_mut_ptr().wrapping_add(GENERATION_WORDS).cast::<RadixRunView<W, O>>();
+        let device_runs = words.ptr().wrapping_add(GENERATION_WORDS).cast();
         if let Some(set) = set {
             let packed = host.as_mut_ptr().wrapping_add(packed_at).cast::<PackedView<W>>();
             let device = words.ptr().wrapping_add(packed_at).cast::<PackedView<W>>();
@@ -708,6 +741,10 @@ impl<W: Word, O: OffsetWord> SnapshotTables<W, O> {
                 unsafe { runs.add(i).write(run.view()); }
             }
         }
+        // SAFETY: exactly n complete run descriptors were written above.
+        let single = if n == 1 { Some(unsafe { &*runs }) } else { None };
+        let generation = state.generation(items, id, device_runs, n.try_into()?, single);
+        unsafe { std::ptr::copy_nonoverlapping(generation.words().as_ptr(), host.as_mut_ptr(), GENERATION_WORDS); }
         unsafe { host.set_len(len); words.write_async(&host)?; }
         Ok(Self::FullKey { words, runs: n })
     }
@@ -818,6 +855,8 @@ pub struct DeviceRadixRun<W: Word, O: OffsetWord, C: DeviceItemColumns> {
     /// Construction witness, not inferred from C=(): set admission guarantees
     /// unit offsets and disjoint complete keys across all accepted runs.
     full_key_set: bool,
+    /// Compiler-assigned physical schema/order. Standalone states use layout zero.
+    layout_id: u32,
     pair_cache: crate::pair_bitmap::Cache,
     admission: AdmissionHistory,
     /// Caller-recorded sort window; native occurrence builders default to the full word.
@@ -825,8 +864,39 @@ pub struct DeviceRadixRun<W: Word, O: OffsetWord, C: DeviceItemColumns> {
     /// The current publication's descriptors, uploaded once on first read and
     /// replaced only when a publication changes the runs.
     published: Mutex<Option<Arc<RadixSnapshot<W, O, C>>>>,
+    /// `(min, max)` per relation column of exactly the current generation's
+    /// keys. Cleared by every mutation; set only by the publisher of a
+    /// validated generation ([`Self::set_extrema`]).
+    extrema: Option<ExtremaPairs>,
     kernels: ItemKernels,
     order: runs::run_kernels::LoadedModule,
+}
+
+/// Immutable device `(min, max)` i64 pairs, one per relation column, of one
+/// published generation (`min > max`: empty). Bit `j` of `valid` marks
+/// column `j` as summarized; other columns carry `(0, 0)` and no claim.
+#[derive(Clone)]
+pub struct ExtremaPairs {
+    pairs: Arc<Buffer<i64>>,
+    columns: u32,
+    valid: u32,
+}
+impl ExtremaPairs {
+    pub fn pairs(&self) -> &Buffer<i64> { &self.pairs }
+    pub fn columns(&self) -> u32 { self.columns }
+    pub fn valid(&self) -> u32 { self.valid }
+}
+
+/// Extrema codes folded from exactly one admission's fresh keys, in the
+/// admitted set's packing ([`DeviceRadixRun::resolve_admission`]).
+pub struct FreshExtrema(runs::ExtremaCodes);
+
+/// One publication's extrema: the new DELTA generation's pairs and the
+/// componentwise union with the previous FULL generation. `None` when the
+/// relation's columns carry no summary, or (`delta`) the delta is empty.
+pub struct GenerationExtrema {
+    pub delta: Option<ExtremaPairs>,
+    pub full: Option<ExtremaPairs>,
 }
 
 impl<W: Word, O: OffsetWord, C: DeviceItemColumns> DeviceRadixRun<W, O, C> {
@@ -847,12 +917,41 @@ impl<W: Word, O: OffsetWord, C: DeviceItemColumns> DeviceRadixRun<W, O, C> {
             #[cfg(feature = "packed-radix")]
             packed: None,
             full_key_set: false,
+            layout_id: 0,
             pair_cache: Default::default(),
             admission: AdmissionHistory::default(),
             active_bits: W::BITS,
             published: Mutex::new(None),
+            extrema: None,
             order,
         })
+    }
+
+    /// Every mutation invalidates the cached snapshot and the generation's
+    /// extrema: an unsummarized generation never publishes stale pairs.
+    fn invalidate(&mut self) {
+        *self.published.get_mut().expect("radix publication cache") = None;
+        self.extrema = None;
+    }
+
+    /// Attach a validated publication's FULL pairs to the current generation
+    /// (every physical order of one relation shares them). The caller has
+    /// installed exactly that generation's keys in this state.
+    pub fn set_extrema(&mut self, generation: &GenerationExtrema) {
+        let same = match (&self.extrema, &generation.full) {
+            (Some(old), Some(new)) => Arc::ptr_eq(&old.pairs, &new.pairs),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            *self.published.get_mut().expect("radix publication cache") = None;
+            self.extrema = generation.full.clone();
+        }
+    }
+
+    /// The current generation's extrema, if summarized.
+    pub fn extrema(&self) -> Option<&ExtremaPairs> {
+        self.extrema.as_ref()
     }
 
     /// Group `rows` occurrences: the first `rows` keys with the same positions
@@ -945,8 +1044,24 @@ impl<W: Word, O: OffsetWord, C: DeviceItemColumns> DeviceRadixRun<W, O, C> {
         self.runs.truncate(keep);
         self.runs.push(merged);
         self.full_key_set = false;
-        *self.published.get_mut().expect("radix publication cache") = None;
+        self.invalidate();
         Ok(())
+    }
+
+    fn generation(&self, live: u64, id: u64, runs: *const RadixRunView<W, O>, run_count: u32,
+        single: Option<&RadixRunView<W, O>>) -> RadixGeneration<W, O> {
+        let base = match single {
+            Some(run) if run.unit_offsets == 1 => run.keys as u64,
+            _ if run_count != 0 => runs as u64,
+            _ => 0,
+        };
+        let mut relation = crate::resident::Relation::default();
+        relation.lease = crate::resident::Lease { base, capacity: live, page_rows: 0, layout: self.layout_id };
+        relation.live = live;
+        relation.generation = id;
+        let (extrema, columns, valid) = self.extrema.as_ref().map_or((std::ptr::null(), 0, 0),
+            |e| (e.pairs.ptr().cast_const(), e.columns, e.valid));
+        RadixGeneration { relation, runs, extrema, run_count, columns, valid, reserved: 0 }
     }
 
     /// The current publication's immutable snapshot. Descriptors, the item
@@ -959,30 +1074,48 @@ impl<W: Word, O: OffsetWord, C: DeviceItemColumns> DeviceRadixRun<W, O, C> {
         if let Some(snapshot) = published.as_ref() {
             return Ok(snapshot.clone());
         }
-        crate::phases::admission_scope!(c"admit/snapshot", self.item_count());
-        let items = self.item_count() as u64;
+        let plain_items = || self.runs.iter().try_fold(0u64, |n, run| n.checked_add(run.item_count as u64));
+        #[cfg(feature = "packed-radix")]
+        let total = self.packed_set().map_or_else(plain_items,
+            |set| set.runs().iter().try_fold(0u64, |n, r| n.checked_add(r.len() as u64)));
+        #[cfg(not(feature = "packed-radix"))]
+        let total = plain_items();
+        let items = total.ok_or("radix publication exceeds u64")?;
+        crate::phases::admission_scope!(c"admit/snapshot", items as usize);
+        let id = NEXT_SNAPSHOT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .map_err(|_| "radix generation exhausted")?;
         let separate = || -> Result<_> {
-            u32::try_from(self.runs.len()).map_err(|_| "radix run count exceeds u32")?;
+            let run_count = u32::try_from(self.runs.len()).map_err(|_| "radix run count exceeds u32")?;
             let views: Vec<_> = self.runs.iter().map(|run| run.view()).collect();
             let mut columns = Vec::with_capacity(views.len() * C::COLUMNS);
             for run in &self.runs { run.items.column_pointers(&mut columns); }
+            let runs = Buffer::from_host_async(self.pool.clone(), &views)?;
+            let count = if self.full_key_set {
+                let record = self.generation(items, id, runs.ptr(), run_count, if run_count == 1 { views.first() } else { None });
+                Buffer::from_host_async(self.pool.clone(), record.words())?
+            } else {
+                // Occurrence layouts need only their item count, not a set lease.
+                Buffer::from_host_async(self.pool.clone(), &[items])?
+            };
             Ok(SnapshotTables::Separate {
-                runs: Buffer::from_host_async(self.pool.clone(), &views)?,
+                runs,
                 columns: Buffer::from_host_async(self.pool.clone(), &columns)?,
-                count: Buffer::from_host_async(self.pool.clone(), &[items])?,
+                count,
             })
         };
         #[cfg(not(feature = "packed-radix"))]
         let tables = separate()?;
         #[cfg(feature = "packed-radix")]
-        let tables = if self.full_key_set { SnapshotTables::full_key(self, items)? } else { separate()? };
+        let tables = if self.full_key_set { SnapshotTables::full_key(self, items, id)? } else { separate()? };
         let snapshot = Arc::new(RadixSnapshot {
-            id: NEXT_SNAPSHOT.fetch_add(1, Ordering::Relaxed),
+            id,
             tables,
             items,
             full_key_set: self.full_key_set,
+            layout_id: self.layout_id,
             active_bits: self.active_bits,
             runs: self.runs.clone(),
+            extrema: self.extrema.clone(),
             #[cfg(feature = "packed-radix")]
             packed: self.packed_set().map(|set| Box::new(PackedPublication { runs: set.runs().to_vec() })),
             module: self.kernels.module.clone(),
@@ -1314,6 +1447,13 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
         Ok(state)
     }
 
+    /// Bind the compiler's physical schema/order once, before initial publication.
+    pub fn with_layout_id(mut self, layout_id: u32) -> Self {
+        self.layout_id = layout_id;
+        self.published = Mutex::new(None);
+        self
+    }
+
     fn set_ops(&self) -> runs::SetOps<'_> {
         runs::SetOps {
             pool: &self.pool, module: &self.order, params: self.params,
@@ -1435,7 +1575,7 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
         if !runs::small_admission_fits::<W>(rows) || !self.runs_authoritative() {
             return Ok(None);
         }
-        self.set_ops().pending_small(input, rows, &self.accepted_views(), group).map(Some)
+        self.set_ops().pending_small(input, rows, &self.accepted_views(), group, None).map(Some)
     }
 
     /// Admit from the producer's device cursor and observe writer status and
@@ -1465,8 +1605,10 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
         }
         let Some(moves) = runs::FieldMoves::new(packing, order) else { return Ok(None); };
         let (live, failed, pair) = cut.small_record(&self.pool)?;
+        // The bridged batch is resolved as host-known: its extrema are folded
+        // over the validated fresh rows by `resolve_admission`.
         let output = self.set_ops().small_launch(lease.buffer().ptr().cast(), bound, &self.accepted_views(), pair,
-            Some((live, failed, moves)))?;
+            Some((live, failed, moves)), runs::NO_EXTREMA)?;
         Ok(Some((output, cut.read_admitted(lease)?)))
     }
 
@@ -1521,7 +1663,8 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
             }));
         }
         if self.active_bits == 0 && self.runs_authoritative() {
-            // All candidates encode the same key; subtract it if already committed.
+            // A zero-width key has one value: fresh iff nothing is committed.
+            // Host-known from the bag and set lengths; no sort and no count.
             let rows = usize::from(self.is_empty());
             self.record_admission(packing, order, n, 1);
             // SAFETY: the zeroed word is the only key of this packing.
@@ -1535,9 +1678,11 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
         }
         let accepted = self.accepted_views();
         let set_ops = self.set_ops();
+        let fields = || self.extrema_codes(packing, order);
         if runs::small_admission_fits::<W>(n) {
             let rows = self.gathered(packing, batches, order)?;
-            let ticket = set_ops.pending_small(&rows, n, &accepted, Some(group))?;
+            let extrema = fields()?;
+            let ticket = set_ops.pending_small(&rows, n, &accepted, Some(group), Some(extrema))?;
             return Ok(Admission::Pending { ticket, candidates: n, replay: None });
         }
         if let Some(slots) = if W::BITS > 64 { self.admission.slots(n) } else { None } {
@@ -1546,8 +1691,14 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
         }
         let rows = self.gathered(packing, batches, order)?;
         let index = if W::BITS == 64 { self.pair_cache.index.as_deref() } else { None };
-        let ticket = set_ops.pending_counted(rows.ptr(), n, &accepted, index, group)?;
+        let extrema = fields()?;
+        let ticket = set_ops.pending_counted(rows.ptr(), n, &accepted, index, group, Some(extrema))?;
         Ok(Admission::Pending { ticket, candidates: n, replay: None })
+    }
+
+    /// Zeroed extrema codes for one admission in this set's key order.
+    fn extrema_codes(&self, packing: &Packing, order: Option<(&[usize], u32)>) -> Result<runs::ExtremaCodes> {
+        runs::ExtremaCodes::new(&self.pool, runs::ExtremaFields::new(packing, order.map(|(columns, _)| columns)))
     }
 
     /// Hash claims of a nonempty bag in native order, padded so the counted
@@ -1571,23 +1722,46 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
             Some((order, threads)) => packing.permute_device(&claims, claims.len(), order, threads)?,
             None => claims,
         };
-        let ticket = set_ops.pending_counted(claims.ptr(), claims.len(), &self.accepted_views(), None, group)?;
+        // An exhausted table's folded codes are discarded with its summary.
+        let extrema = self.extrema_codes(packing, order)?;
+        let ticket = set_ops.pending_counted(claims.ptr(), claims.len(), &self.accepted_views(), None, group, Some(extrema))?;
         set_ops.mark_replay(&status, &ticket)?;
         Ok(Admission::Pending { ticket, candidates: n, replay: Some(batches.to_vec()) })
     }
 
+    /// Fold a validated exactly sized fresh prefix in its canonical key order.
+    /// `columns` maps that order back to the relation's packing.
+    pub fn sorted_extrema(&self, fresh: &runs::SortedBatch<W>, packing: &Packing,
+        columns: Option<&[usize]>) -> Result<FreshExtrema> {
+        if !self.pool.shares_memory(fresh.buffer().pool()) || packing.bits() > W::BITS
+            || columns.is_some_and(|c| c.len() != packing.len()
+                || c.iter().enumerate().any(|(i, &j)| j >= packing.len() || c[..i].contains(&j))) {
+            return Err("extrema input has incompatible memory, packing or order".into());
+        }
+        let fields = if fresh.is_empty() { Default::default() } else { runs::ExtremaFields::new(packing, columns) };
+        let codes = runs::ExtremaCodes::new(&self.pool, fields)?;
+        self.set_ops().fold_extrema(fresh.buffer().ptr().cast_const(), fresh.len(), std::ptr::null(), codes.args())?;
+        Ok(FreshExtrema(codes))
+    }
+
     /// Finish a submitted admission from its epoch's summary, recording the
-    /// representation policy. An exhausted hash table replays the retained
-    /// original batches on the exact sort path.
+    /// representation policy, with extrema codes folded from exactly the
+    /// fresh keys. An exhausted hash table replays the retained original
+    /// batches on the exact sort path; exact (host-counted) admissions fold
+    /// their codes here, over the known fresh rows.
     /// # Safety
     /// `snapshot` observed the group `admission` was submitted to, under the
     /// same packing and order; no publication to this set came in between.
     pub unsafe fn resolve_admission(
         &self, admission: Admission<W>, snapshot: &runs::AdmissionSnapshot, packing: &Packing,
         order: Option<(&[usize], u32)>,
-    ) -> Result<runs::SortedBatch<W>> {
+    ) -> Result<(runs::SortedBatch<W>, FreshExtrema)> {
+        let exact = |fresh: runs::SortedBatch<W>| -> Result<(runs::SortedBatch<W>, FreshExtrema)> {
+            let codes = self.sorted_extrema(&fresh, packing, order.map(|(columns, _)| columns))?;
+            Ok((fresh, codes))
+        };
         let (ticket, candidates, replay) = match admission {
-            Admission::Ready(fresh) => return Ok(fresh),
+            Admission::Ready(fresh) => return exact(fresh),
             Admission::Pending { ticket, candidates, replay } => (ticket, candidates, replay),
         };
         let pair = ticket.counts_in(snapshot)?;
@@ -1598,11 +1772,34 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
             // SAFETY: the retained batches keep the original candidate premises.
             let unique = unsafe { self.unique_portions(packing, &batches, order, runs::SORT_PORTION_ROWS, None)? };
             self.record_admission(packing, order, candidates, unique.len());
-            return self.uncommitted(unique);
+            return exact(self.uncommitted(unique)?);
         }
-        let (fresh, distinct) = ticket.finish(pair)?;
+        let (fresh, distinct, codes) = ticket.finish_with_extrema(pair)?;
         self.record_admission(packing, order, candidates, distinct);
-        Ok(fresh)
+        let codes = codes.ok_or("set admission folds extrema codes")?;
+        Ok((fresh, FreshExtrema(codes)))
+    }
+
+    /// One publication's generation extrema, before any of its installs:
+    /// the fresh keys' pairs, and their union with this canonical FULL
+    /// state's current pairs. A nonempty state without pairs (installed by
+    /// a path that keeps none) yields no FULL summary. No launch for an
+    /// empty delta.
+    pub fn generation_extrema(&self, fresh: &FreshExtrema, rows: usize) -> Result<GenerationExtrema> {
+        let old = self.extrema.as_ref();
+        if rows == 0 {
+            return Ok(GenerationExtrema { delta: None, full: old.cloned() });
+        }
+        let codes = &fresh.0;
+        let Some((delta, full)) = self.set_ops().finish_extrema(codes, rows, old.map(|old| &*old.pairs))? else {
+            return Ok(GenerationExtrema { delta: None, full: None });
+        };
+        let pairs = |buffer: Buffer<i64>| ExtremaPairs {
+            pairs: Arc::new(buffer), columns: codes.fields.columns(), valid: codes.fields.valid(),
+        };
+        let delta = pairs(delta);
+        let full = full.map(pairs).or_else(|| self.is_empty().then(|| delta.clone()));
+        Ok(GenerationExtrema { delta: Some(delta), full })
     }
 
     /// Update representation policy from a completed admission, before append.
@@ -1827,6 +2024,7 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
             if let Some(set) = &mut backing.set {
                 unsafe { set.append_maintained(&batch)?; }
                 *self.published.get_mut().expect("radix publication cache") = None;
+                self.extrema = None;
                 return Ok(());
             }
             if let Some(packing) = backing.packing.get().filter(|_| total > SMALL_RUN_ROWS) {
@@ -1842,6 +2040,7 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
                 backing.set = Some(set);
                 self.runs.clear();
                 *self.published.get_mut().expect("radix publication cache") = None;
+                self.extrema = None;
                 return Ok(());
             }
         }
@@ -1880,7 +2079,7 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
         }
         self.runs.truncate(keep);
         self.runs.push(segment);
-        *self.published.get_mut().expect("radix publication cache") = None;
+        self.invalidate();
         Ok(())
     }
 
@@ -1908,6 +2107,7 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
                 backing.set = Some(set);
                 self.runs.clear();
                 *self.published.get_mut().expect("radix publication cache") = None;
+                self.extrema = None;
                 return Ok(());
             }
         }
@@ -1917,7 +2117,7 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
         self.runs.clear();
         self.runs.extend(segment);
         self.full_key_set = true;
-        *self.published.get_mut().expect("radix publication cache") = None;
+        self.invalidate();
         Ok(())
     }
 }
@@ -1932,8 +2132,11 @@ pub struct RadixSnapshot<W: Word, O: OffsetWord, C> {
     tables: SnapshotTables<W, O>,
     items: u64,
     full_key_set: bool,
+    layout_id: u32,
     active_bits: u32,
     runs: Vec<Arc<Segment<W, O, C>>>,
+    /// Retains the device pairs the generation record addresses.
+    extrema: Option<ExtremaPairs>,
     #[cfg(feature = "packed-radix")]
     packed: Option<Box<PackedPublication<W>>>,
     module: radix_kernels::LoadedModule,
@@ -1975,7 +2178,15 @@ impl<W: Word, O: OffsetWord, C: DeviceItemColumns> RadixSnapshot<W, O, C> {
     /// Resident logical occurrence count (one `u64`), readable by count-gated
     /// device consumers after publication readiness, without a host download.
     pub fn count_ptr(&self) -> *const u64 {
-        self.tables.count()
+        self.tables.metadata().wrapping_add(if self.full_key_set { LIVE_WORD } else { 0 })
+    }
+    /// The immutable resident set generation; occurrence layouts have no set lease.
+    pub fn generation_ptr(&self) -> *const RadixGeneration<W, O> {
+        if self.full_key_set { self.tables.metadata().cast() } else { std::ptr::null() }
+    }
+    /// The generation's `(min, max)` pairs, when summarized.
+    pub fn extrema(&self) -> Option<&ExtremaPairs> {
+        self.extrema.as_ref()
     }
     /// Descriptor, column-table and count bytes uploaded for this snapshot.
     pub fn descriptor_bytes(&self) -> usize {
@@ -2942,11 +3153,11 @@ impl<K, V, W: Word + 'static, O: OffsetWord, C: DeviceItemColumns> RadixLayout<K
 
 impl<K: ScalarTuple, W: Word + 'static, O: OffsetWord> RadixLayout<K, (), W, O, ()> {
     /// Construct an empty set with the caller's recorded sort window.
-    pub fn empty(pool: Arc<Pool>, packing: Packing, params: RadixRunParams, active_bits: u32) -> Result<Self> {
+    pub fn empty(pool: Arc<Pool>, packing: Packing, params: RadixRunParams, active_bits: u32, layout_id: u32) -> Result<Self> {
         if active_bits < packing.bits() {
             return Err("set active bits do not cover its packing".into());
         }
-        Self::publish(&DeviceRadixRun::new_set(pool, params, active_bits)?, packing)
+        Self::publish(&DeviceRadixRun::new_set(pool, params, active_bits)?.with_layout_id(layout_id), packing)
     }
 
     /// Adopt a sorted unique full-key batch without re-sorting or group readback.
@@ -2982,7 +3193,9 @@ impl<K, W: Word + 'static, O: OffsetWord> RadixLayout<K, (), W, O, ()> {
 
     /// Replace a delta, retaining its recorded active window, kernels and field
     /// descriptors. An unchanged immutable batch returns this publication with no uploads.
-    pub fn with_sorted(&self, batch: runs::SortedBatch<W>, params: RadixRunParams) -> Result<Self> {
+    /// `extrema` are the validated delta generation's pairs (none: no summary).
+    pub fn with_sorted(&self, batch: runs::SortedBatch<W>, params: RadixRunParams,
+        extrema: Option<&ExtremaPairs>) -> Result<Self> {
         params.validate()?;
         if !self.pool().shares_memory(batch.buffer().pool()) {
             return Err("set batch memory differs".into());
@@ -2996,7 +3209,12 @@ impl<K, W: Word + 'static, O: OffsetWord> RadixLayout<K, (), W, O, ()> {
         };
         #[cfg(feature = "packed-radix")]
         let unchanged = unchanged && snapshot.packed.is_none();
-        if unchanged {
+        let same_extrema = match (snapshot.extrema.as_ref(), extrema) {
+            (Some(a), Some(b)) => Arc::ptr_eq(&a.pairs, &b.pairs),
+            (None, None) => true,
+            _ => false,
+        };
+        if unchanged && same_extrema {
             return Ok(self.clone());
         }
         let mut state = DeviceRadixRun {
@@ -3009,10 +3227,12 @@ impl<K, W: Word + 'static, O: OffsetWord> RadixLayout<K, (), W, O, ()> {
             // sealing and its stream barrier over later fixpoint iterations.
             packed: None,
             full_key_set: true,
+            layout_id: snapshot.layout_id,
             pair_cache: Default::default(),
             admission: AdmissionHistory::default(),
             active_bits: snapshot.active_bits,
             published: Mutex::new(None),
+            extrema: None,
             kernels: ItemKernels {
                 pool: self.pool().clone(),
                 module: snapshot.module.clone(),
@@ -3021,6 +3241,7 @@ impl<K, W: Word + 'static, O: OffsetWord> RadixLayout<K, (), W, O, ()> {
             order: snapshot.order.clone(),
         };
         state.replace_sorted(batch)?;
+        state.extrema = extrema.cloned();
         Ok(Self {
             publication: Arc::new(RadixPublication {
                 snapshot: state.snapshot()?,
@@ -4480,8 +4701,8 @@ mod set_representation_tests {
             assert!(matches!(&empty_bag, Admission::Ready(b) if b.is_empty()));
             assert_eq!(crate::readback_count(), reads);
             let snapshot = group.observe()?;
-            let fresh = unsafe { state.resolve_admission(first, &snapshot, &packing, None)? };
-            let single = unsafe { state.resolve_admission(second, &snapshot, &packing, None)? };
+            let (fresh, _) = unsafe { state.resolve_admission(first, &snapshot, &packing, None)? };
+            let (single, _) = unsafe { state.resolve_admission(second, &snapshot, &packing, None)? };
             assert_eq!(crate::readback_count(), reads + 1);
             assert_eq!(fresh.buffer().to_host()?, fused_rows);
             assert_eq!(single.len(), usize::from(!committed.contains(&key(301))));
@@ -4515,6 +4736,130 @@ mod set_representation_tests {
         check(&[wide[..1700].to_vec(), wide[1700..].to_vec()], 1100)?;
         // Every candidate already committed: nothing is fresh.
         check(&[vec![key(5), key(201), key(5), key(107)]], 3)?;
+        Ok(())
+    }
+
+    #[test]
+    #[allow(irrefutable_let_patterns)] // one table variant without packed-radix
+    fn generations_publish_exact_column_extrema() -> Result<()> {
+        use std::collections::BTreeSet;
+        let pool = Pool::new(0, 0, 0)?;
+        // Relation order (I32, U16, U64), admitted as (U16, I32, U64): the
+        // set decodes permuted fields; the U64 column carries no summary.
+        let packing = Packing::with_columns(&[crate::Column::I32, crate::Column::U16, crate::Column::U64])?;
+        let order = Some((&[1usize, 0, 2][..], 256u32));
+        let mut state = DeviceRadixRun::<u128, u32, ()>::new_set(pool.clone(), PARAMS, packing.bits())?.with_layout_id(37);
+        let mut arena = crate::CandidateArena::new(pool.clone());
+        let span = |set: &BTreeSet<[i128; 3]>| -> Vec<i64> {
+            (0..3).flat_map(|j| match (j, set.iter().map(|t| t[j] as i64).min(), set.iter().map(|t| t[j] as i64).max()) {
+                (2, ..) => [0, 0],
+                (_, Some(low), Some(high)) => [low, high],
+                _ => [i64::MAX, i64::MIN],
+            }).collect()
+        };
+        let rounds: Vec<Vec<[i128; 3]>> = vec![
+            // One block against nothing committed, with a duplicate.
+            vec![[-5, 7, u64::MAX as i128], [3, 0, 1], [-5, 7, u64::MAX as i128], [i32::MAX as i128, 65535, 0]],
+            // One block against committed runs: only absent keys count.
+            vec![[i32::MIN as i128, 1, 5], [3, 0, 1], [0, 9, 2]],
+            // Counted radix path: sort, absent flags and select on device.
+            (0..3000).map(|i| [i * 7 % 2000 - 1000, i % 300, i]).collect(),
+            // Nothing fresh: no delta pairs, the FULL pairs are reused as is.
+            vec![[3, 0, 1]],
+        ];
+        let mut committed = BTreeSet::new();
+        let mut previous: Option<ExtremaPairs> = None;
+        for tuples in rounds {
+            let lanes = tuples.iter().map(|t| packing.pack::<u128>(t)).collect::<Result<Vec<_>>>()?
+                .into_iter().flat_map(|w| [w as u64, (w >> 64) as u64]).collect::<Vec<_>>();
+            let lease = arena.reserve(packing.clone(), tuples.len())?;
+            // SAFETY: the lease's only writer initializes the published prefix.
+            let batch = unsafe {
+                lease.buffer().write_async(&lanes)?;
+                lease.finish(tuples.len(), vec![])?
+            };
+            let mut group = crate::AdmissionCounts::new(pool.clone(), 1)?;
+            let admission = unsafe { state.admit_batches_in(&packing, &[batch], order, &mut group)? };
+            let summary = group.observe()?;
+            let (fresh, codes) = unsafe { state.resolve_admission(admission, &summary, &packing, order)? };
+            let new = tuples.iter().copied().filter(|t| !committed.contains(t)).collect::<BTreeSet<_>>();
+            assert_eq!(fresh.len(), new.len());
+            let generation = state.generation_extrema(&codes, fresh.len())?;
+            match &generation.delta {
+                Some(delta) => {
+                    assert_eq!(delta.pairs().to_host()?, span(&new));
+                    assert_eq!((delta.columns(), delta.valid()), (3, 0b011));
+                }
+                None => assert!(new.is_empty()),
+            }
+            committed.extend(new.iter().copied());
+            let full = generation.full.clone().expect("a chain started on an empty state stays summarized");
+            assert_eq!(full.pairs().to_host()?, span(&committed));
+            if new.is_empty() {
+                assert!(Arc::ptr_eq(&full.pairs, &previous.as_ref().unwrap().pairs));
+            }
+            unsafe { state.append_sorted(fresh)?; }
+            state.set_extrema(&generation);
+            let snapshot = state.snapshot()?;
+            // The packed and separate tables expose the same resident ABI, including
+            // a real generation pointer and the embedded live word.
+            let metadata = match &snapshot.tables {
+                SnapshotTables::Separate { count, .. } => count,
+                #[cfg(feature = "packed-radix")]
+                SnapshotTables::FullKey { words, .. } => words,
+            };
+            assert_eq!(snapshot.generation_ptr().cast::<u64>(), metadata.ptr().cast_const());
+            assert_eq!(snapshot.count_ptr(), metadata.ptr().wrapping_add(LIVE_WORD));
+            let header = metadata.to_host()?;
+            assert_eq!(&header[1..GENERATION_WORDS], &[
+                committed.len() as u64, 37 << 32, committed.len() as u64, snapshot.id, 0,
+                snapshot.tables.runs() as u64, full.pairs().cu_deviceptr(), snapshot.run_count() as u64 | 3 << 32, 0b011,
+            ]);
+            assert_ne!(header[0], 0);
+            previous = Some(full);
+        }
+        // A mutation without a validated summary publishes no pairs.
+        let other = Buffer::from_host(pool.clone(), &[packing.pack::<u128>(&[1, 1, 1])?])?;
+        unsafe {
+            let run = state.sort_known_unique(&other, 1)?;
+            state.append_sorted(run)?;
+        }
+        assert!(state.extrema().is_none());
+        let snapshot = state.snapshot()?;
+        let metadata = match &snapshot.tables {
+            SnapshotTables::Separate { count, .. } => count,
+            #[cfg(feature = "packed-radix")]
+            SnapshotTables::FullKey { words, .. } => words,
+        };
+        assert_eq!(&metadata.to_host()?[7..GENERATION_WORDS], &[0, snapshot.run_count() as u64, 0]);
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(feature = "packed-radix")]
+    fn packed_generation_retains_its_ordered_runs_and_extrema() -> Result<()> {
+        let pool = Pool::new(0, 0, 0)?;
+        let packing = Packing::new(&[16, 16])?;
+        let mut state = DeviceRadixRun::<u64, u64, ()>::new_set(pool.clone(), PARAMS, 32)?.with_layout_id(17);
+        state.bind_packing(&packing)?;
+        let n = SMALL_RUN_ROWS + 1;
+        let keys: Vec<_> = (0..n as u64).collect();
+        let batch = unsafe { runs::SortedBatch::from_sorted(Buffer::from_host(pool, &keys)?, n)? };
+        let codes = state.sorted_extrema(&batch, &packing, None)?;
+        let generation = state.generation_extrema(&codes, n)?;
+        unsafe { state.append_sorted(batch)?; }
+        state.set_extrema(&generation);
+        assert!(state.packed_set().is_some());
+        let snapshot = state.snapshot()?;
+        drop(state);
+        let SnapshotTables::FullKey { words, runs } = &snapshot.tables else { panic!("missing full-key generation"); };
+        let header = words.to_host()?;
+        assert_eq!(*runs, 1);
+        assert_eq!(snapshot.generation_ptr().cast::<u64>(), words.ptr());
+        assert_eq!(header[1..7], [n as u64, 17 << 32, n as u64, snapshot.id(), 0, snapshot.tables.runs() as u64]);
+        let pairs = snapshot.extrema().expect("packed generation pairs");
+        assert_eq!(header[7], pairs.pairs().cu_deviceptr());
+        assert_eq!(pairs.pairs().to_host()?, [0, 0, 0, (n - 1) as i64]);
         Ok(())
     }
 
@@ -4576,7 +4921,7 @@ mod set_representation_tests {
             assert_eq!(crate::readback_count(), reads);
             let snapshot = group.observe()?;
             assert_eq!(crate::readback_count(), reads + 1);
-            let fresh = unsafe { state.resolve_admission(admission, &snapshot, &packing, order)? };
+            let (fresh, _) = unsafe { state.resolve_admission(admission, &snapshot, &packing, order)? };
             assert_eq!(fresh.buffer().to_host()?, expected[3..]);
             // Only the exhausted table's exact replay reads further counts.
             assert_eq!(crate::readback_count() == reads + 1, slots == 2048);
