@@ -7,7 +7,7 @@
 //! layout keyed by all columns is a payload-free hash set; the others are
 //! grouped hash maps. Every negation projection records the default `hash_set`
 //! Fx key-set provider; Storage rewrites may select another and fork copies it.
-use cq_datalog_support::{ensure, key_columns};
+use cq_datalog_support::ensure;
 use cq_lang_datalog_incremental as incremental;
 use cq_lang_datalog_storage::{
     BodyItem, Hasher, Layout, Policy, Program, Provider, Providers, provider,
@@ -126,16 +126,16 @@ fn choose_layouts(
     ordered.sort_by_key(|variant| (variant.rule, variant.delta));
     for variant in ordered {
         let mut bound = BTreeSet::new();
-        let order =
-            incremental::variant_order(&source.strata.source.rules[variant.rule], &variant.order)
-                .expect("checked occurrence order");
+        let order = incremental::variant_order(&source.strata.source.rules[variant.rule], variant)
+            .expect("checked occurrence order");
         for (position, item) in variant.query.body.iter().enumerate() {
             let BodyItem::Positive { atom } = item else {
                 continue;
             };
-            let (keys, key) = key_columns(atom, &bound);
-            let source_position = order[position];
-            let is_delta = Some(source_position) == variant.delta;
+            let (keys, key, factored) =
+                cq_lang_datalog_storage::read_columns(variant, position, atom, &bound);
+            let source_position = variant.source_occurrence(order[position]);
+            let is_delta = variant.reads_delta(order[position]);
             let relation = if is_delta {
                 let BodyItem::Positive { atom: base } =
                     &source.strata.source.rules[variant.rule].body[source_position]
@@ -146,7 +146,7 @@ fn choose_layouts(
             } else {
                 &atom.relation
             };
-            if (!is_delta || key != 0 || position != 0)
+            if (!is_delta || key != 0 || position != 0 || factored)
                 && seen.insert((is_delta, symbol_name(relation), keys.clone(), key))
             {
                 let selected = if is_delta {

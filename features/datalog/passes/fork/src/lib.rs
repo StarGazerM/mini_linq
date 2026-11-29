@@ -188,11 +188,19 @@ fn scan_source(query: &round::cq::Query, context: &RoundContext) -> Option<Input
     {
         return Some(InputSource::Delta(index));
     }
-    context
+    if let Some(index) = context
         .layouts
         .iter()
         .position(|layout| layout.name == atom.relation && layout.key == 0)
-        .map(InputSource::Layout)
+    {
+        return Some(InputSource::Layout(index));
+    }
+    // DL-FactorRoot: the factored delta root's unkeyed J ++ P delta layout.
+    context
+        .delta_layouts
+        .iter()
+        .position(|layout| layout.name == atom.relation && layout.key == 0)
+        .map(InputSource::DeltaLayout)
 }
 
 /// Formal rule FK-Known: decide where a rule hole discharges its head's
@@ -247,6 +255,10 @@ fn scan_input(
         InputSource::Delta(index) => (index, None),
         InputSource::Layout(index) => {
             let layout = &context.layouts[index];
+            (layout.relation, Some(&layout.columns))
+        }
+        InputSource::DeltaLayout(index) => {
+            let layout = &context.delta_layouts[index];
             (layout.relation, Some(&layout.columns))
         }
     };

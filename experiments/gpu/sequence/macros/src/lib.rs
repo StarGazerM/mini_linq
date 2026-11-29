@@ -187,6 +187,8 @@ enum ArenaMode {
 }
 
 struct ArenaArgument {
+    /// GPU-FactorRoot: `factor;` marks a hole whose plan factors its delta root.
+    factor: bool,
     /// Frontier pass count: `frontier;` = 2, `frontier(N);` = N.
     frontier: Option<u32>,
     mode: ArenaMode,
@@ -196,9 +198,15 @@ struct ArenaArgument {
 impl syn::parse::Parse for ArenaArgument {
     fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
         mod keyword {
+            syn::custom_keyword!(factor);
             syn::custom_keyword!(frontier);
             syn::custom_keyword!(head);
             syn::custom_keyword!(private);
+        }
+        let factor = input.peek(keyword::factor) && input.peek2(syn::Token![;]);
+        if factor {
+            input.parse::<keyword::factor>()?;
+            input.parse::<syn::Token![;]>()?;
         }
         let fork = input.fork();
         let passes = (|| -> syn::Result<u32> {
@@ -233,7 +241,7 @@ impl syn::parse::Parse for ArenaArgument {
         } else {
             ArenaMode::Batch
         };
-        Ok(Self { frontier, mode, arena: input.parse()? })
+        Ok(Self { factor, frontier, mode, arena: input.parse()? })
     }
 }
 
@@ -245,6 +253,8 @@ impl syn::parse::Parse for ArenaArgument {
 /// `Option<CandidateBatch>`: `None` for append, `Some` for legacy publication.
 /// `translate_arena(private; &mut arena)` returns `None` for a parked private
 /// lease, `Some` for a ready batch (including a closed gate).
+/// Prefix with `factor;` (before any frontier prefix) for a hole whose plan
+/// factors its delta root (GPU-FactorRoot).
 /// Prefix any arena terminal with `frontier;` (two passes) or `frontier(N);`
 /// to require checked N-pass expansion. An ineligible terminal is an error,
 /// not a scheduling fallback.
@@ -257,11 +267,14 @@ pub fn translate_arena(input: TokenStream) -> TokenStream {
                 "GPU Sequence translate_arena requires an explicit arena expression",
             ));
         }
-        let ArenaArgument { frontier, mode, arena } = syn::parse2(arguments)?;
+        let ArenaArgument { factor, frontier, mode, arena } = syn::parse2(arguments)?;
         let source = cq_gpu_sequence_core::runs::record_representation(physical, structures, source)?;
         let mut analysis = cq_lang_sequence::check_grading(physical, structures, &source, &cq_gpu_sequence_core::machine())?;
         if let Some(passes) = frontier {
             cq_lang_sequence::gpu::request_frontier(&source, &mut analysis, passes)?;
+        }
+        if factor {
+            cq_lang_sequence::gpu::request_factor_roots(&mut analysis);
         }
         match mode {
             ArenaMode::Head => cq_gpu_sequence_core::translate_arena_head(physical, structures, &source, analysis, &arena),

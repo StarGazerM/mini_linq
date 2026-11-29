@@ -901,6 +901,7 @@ pub fn evaluate(
                     .as_ref()
                     .expect("checked delta host"),
                 InputSource::Layout(i) => &context.layouts[i].host,
+                InputSource::DeltaLayout(i) => &context.delta_layouts[i].host,
             };
             let consume = if materialize {
                 quote!(::std::vec![#consume])

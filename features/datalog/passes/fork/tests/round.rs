@@ -915,6 +915,10 @@ fn scan_correspondence_accepts_an_unwrapped_read_and_rejects_wrong_sources() {
                 relation.delta_host.clone().unwrap(),
             )
         }
+        round::InputSource::DeltaLayout(index) => {
+            let layout = &original.context.delta_layouts[index];
+            (layout.name.clone(), layout.host.clone())
+        }
     };
     let mut alternative = original.clone();
     alternative.context.strata[component].seeds[0].scan = None;

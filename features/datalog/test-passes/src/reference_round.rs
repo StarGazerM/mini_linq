@@ -228,6 +228,7 @@ fn schedule(
                     .as_ref()
                     .expect("checked scan delta"),
                 InputSource::Layout(index) => &context.layouts[index].host,
+                InputSource::DeltaLayout(index) => &context.delta_layouts[index].host,
             };
             let binding = &scan.binding;
             scan_bindings.push(quote!(let #binding = &#host;));

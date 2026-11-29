@@ -84,6 +84,8 @@ pub struct KeySet {
 pub enum InputSource {
     Delta(usize),
     Layout(usize),
+    /// DL-FactorRoot: an unkeyed delta layout, the delta in its J ++ P order.
+    DeltaLayout(usize),
 }
 
 /// A named, whole-input scan view consumed by one CQ occurrence.
@@ -697,7 +699,8 @@ impl Text for InputSource {
         match kind.to_string().as_str() {
             "delta" => Ok(Self::Delta(index)),
             "layout" => Ok(Self::Layout(index)),
-            _ => Err(syn::Error::new_spanned(kind, "expected delta or layout")),
+            "delta_layout" => Ok(Self::DeltaLayout(index)),
+            _ => Err(syn::Error::new_spanned(kind, "expected delta, layout or delta_layout")),
         }
     }
     fn text(&self) -> TokenStream {
@@ -709,6 +712,10 @@ impl Text for InputSource {
             Self::Layout(i) => {
                 let i = i.text();
                 quote!(layout #i)
+            }
+            Self::DeltaLayout(i) => {
+                let i = i.text();
+                quote!(delta_layout #i)
             }
         }
     }
