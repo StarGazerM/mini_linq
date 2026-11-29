@@ -402,3 +402,24 @@ fn resident_fixed_costs() -> Result<()> {
     }
     Ok(())
 }
+
+/// A body that fails inside a conditional, after joining a second (pool)
+/// stream into the capture, must return the capture error, not crash the
+/// process in graph destruction (R11Counted4 segv-gdb, counted-launch test).
+#[test]
+fn failed_nested_capture_reports_instead_of_crashing() -> Result<()> {
+    let pool = thread_pool()?;
+    let flag = Buffer::from_host(pool.clone(), &[1u64])?;
+    let error = SccGraph::build(&pool, 1, |scope| {
+        let condition = scope.condition()?;
+        scope.set(&condition, flag.ptr(), std::ptr::null(), std::ptr::null())?;
+        scope.when(&condition, |body| {
+            let fork = pool.context().new_event(None)?;
+            fork.record(body.stream())?;
+            pool.stream().wait(&fork)?;
+            Err("injected body failure".into())
+        })
+    }).err().ok_or("a failed body must not build")?;
+    assert!(error.to_string().contains("capture failed"), "{error}");
+    Ok(())
+}

@@ -218,21 +218,24 @@ impl SccGraph {
         // SAFETY: the function handle lives as long as `module`, held below.
         let builder = Builder { streams, ctx: context.cu_ctx(), setter: unsafe { setter.cu_function() } };
         let mut graph = ptr::null_mut();
-        // SAFETY: plain graph creation; destroyed on every exit path.
+        // SAFETY: plain graph creation; destroyed on every exit path but one (below).
         unsafe { cu::cuGraphCreate(&mut graph, 0).result()?; }
-        let built = capture_into(&builder.streams[0], graph, || body(&Scope { builder: &builder, depth: 0 }))
-            .and_then(|()| {
-                let mut exec = ptr::null_mut();
-                // SAFETY: a complete graph from a finished capture.
-                unsafe { cu::cuGraphInstantiateWithFlags(&mut exec, graph, 0).result()?; }
-                Ok(exec)
-            });
-        match built {
-            Ok(exec) => Ok(Self { graph, exec, _setter: module }),
+        let captured = capture_into(&builder.streams[0], graph, || body(&Scope { builder: &builder, depth: 0 }));
+        if let Err(e) = captured {
+            // A failed or invalidated capture (also of a nested conditional
+            // body) leaves the graph in a state the driver does not define:
+            // destroying it crashed in libcuda (R11Counted4, segv-gdb). Leak
+            // this one setup-time graph and report the capture error.
+            return Err(format!("resident graph capture failed (graph not destroyed): {e}").into());
+        }
+        let mut exec = ptr::null_mut();
+        // SAFETY: a complete graph from a finished capture.
+        match unsafe { cu::cuGraphInstantiateWithFlags(&mut exec, graph, 0).result() } {
+            Ok(()) => Ok(Self { graph, exec, _setter: module }),
             Err(e) => {
-                // SAFETY: no exec references the graph.
+                // SAFETY: a complete graph that no exec references.
                 unsafe { cu::cuGraphDestroy(graph); }
-                Err(e)
+                Err(e.into())
             }
         }
     }
