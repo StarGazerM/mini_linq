@@ -21,6 +21,13 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
   rows on the device. Whole-relation lookups read that bag directly rather
   than downloading, filtering, and uploading the input.
 
+- GPU Datalog rejects, at macro expansion and before anything runs, any rule
+  scalar the device cannot evaluate (opaque Rust calls, `for` generators, host
+  observers, host row adapters at hole terminals). The diagnostic names the
+  authored rule and expression. Closed captures are bound once before entry,
+  and `DeviceWords` codec calls and primitive arithmetic are lowered to device
+  code. There is no fallback mode.
+
 - Round 10 GPU Datalog stack (`r10/integ`, gated on RTX 6000 Ada with
   DOOP xalan 26/26 and 4 digests in both configs, the ddisasm slice 11/11 exact
   on cvc5/lean4/coqidetop plus z3 counts, and 7 Polonius bodies).
