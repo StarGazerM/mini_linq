@@ -80,6 +80,12 @@ pub(crate) fn input_providers(
                         &device.layouts[index].word,
                         &device.layouts[index],
                     ),
+                    InputSource::DeltaLayout(index) => provider(
+                        &context.delta_layouts[index].provider,
+                        &device.delta_layouts[index].input,
+                        &device.delta_layouts[index].word,
+                        &device.delta_layouts[index],
+                    ),
                 }?;
                 inputs.insert(scan.binding.to_string(), input);
             }

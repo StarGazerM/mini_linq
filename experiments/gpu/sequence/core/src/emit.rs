@@ -1521,7 +1521,27 @@ struct Kernel<'c, 'p> {
     share: Option<ShareSites>,
     /// Unconsumed strips after the expansion selected by GPU-ChildSlice.
     split_remaining: Option<usize>,
+    /// GPU-FactorRoot (D1): the current chain's key-factored root, if any.
+    factor: Option<FactorRoot>,
 }
+
+/// GPU-FactorRoot (D1, distinct-key level-wise execution): a root source whose
+/// physical field order begins with every root column the chain reads (J) and
+/// ends with columns nothing but the output reads (P). Root lanes live only on
+/// the first row of each J group. With an output-read P (product mode) the
+/// group's row interval travels packed `(begin << 32) | end` in the first P
+/// slot, so the suffix runs once per group and the terminal writes the product
+/// of each leaf row with the group's rows. With no P column read at all
+/// (distinct mode, `group == None`, DL-FanBack roots) the root is the distinct
+/// J projection under the set terminal and the ordinary terminal writes.
+#[derive(Clone)]
+struct FactorRoot {
+    source: String,
+    keys: BTreeSet<usize>,
+    payload: BTreeSet<usize>,
+    group: Option<usize>,
+}
+
 
 /// GPU-ExpansionShare: the dispatch's pool words and the expansion sites.
 struct ShareSites {
@@ -1709,25 +1729,105 @@ impl Kernel<'_, '_> {
                     let __end = __found_end[__item];
                 };
             }
-            self.sink = Some(quote! {
-                __found[__item] = __live;
-                if __live { #collect __found_count += 1; }
-            });
             let write = gathered.rewrite(self.output_write()?)?;
-            emit = Self::reserve(
-                quote!(__found_count),
-                quote! {
-                    let mut __destination = (*__reservation).wrapping_add(__prefix);
-                    let mut __item = 0usize;
-                    while __item < #items {
-                        if __found[__item] {
-                            if __destination < __capacity { #range_load #write }
-                            __destination = __destination.wrapping_add(1);
-                        }
-                        __item += 1;
+            if let Some(factor) = self.factor.clone().filter(|factor| factor.group.is_some()) {
+                // GPU-FactorRoot: a leaf row stands for every row of its root
+                // group; it reserves their count and writes one row per group
+                // row, reading only P from the sorted root. Past capacity it
+                // skips the products, so a short attempt costs O(leaf rows).
+                let group = factor.group.expect("product mode");
+                self.sink = Some(quote! {
+                    __found[__item] = __live;
+                    if __live {
+                        #collect
+                        let __fk_group = __row[#group] as u64;
+                        __found_count += ((__fk_group & 0xffff_ffff) - (__fk_group >> 32)) as u32;
                     }
-                },
-            );
+                });
+                // The warp writes each lane's product in turn: 32 consecutive
+                // group rows per step, so P loads and row stores coalesce and a
+                // large group does not serialize one lane. The leaf's other
+                // output values are broadcast from the owning lane.
+                let mut product = DeviceRow::default();
+                let mut decoded = DeviceRow::default();
+                let mut declare = TokenStream::new();
+                let mut broadcast = TokenStream::new();
+                for slot in self.output_slots()? {
+                    if factor.payload.contains(&slot) {
+                        let id = format_ident!("__fk_payload_{slot}");
+                        declare.extend(quote!(let mut #id: i64 = 0;));
+                        product.0.insert(slot, quote!(#id));
+                        decoded.0.insert(slot, quote!(#id));
+                    } else {
+                        let id = format_ident!("__fk_leaf_{slot}");
+                        let found = format_ident!("__found_code_{slot}");
+                        broadcast.extend(quote! {
+                            let #id = ::cuda_device::warp::shuffle_u64_sync(
+                                u32::MAX, #found[__item] as u64, __fk_source) as i64;
+                        });
+                        product.0.insert(slot, quote!(#id));
+                    }
+                }
+                // Only output-read P are decoded; unread P (wildcards) stay dead.
+                let written: BTreeSet<usize> = decoded.0.keys().copied().collect();
+                let decode = decoded.rewrite(self.compiler.rows.source_columns(
+                    &factor.source, quote!(__fk_at), quote!(__row), Some(&written))?)?;
+                let write = product.rewrite(self.output_write()?)?;
+                let found_group = format_ident!("__found_code_{group}");
+                emit = Self::reserve(
+                    quote!(__found_count),
+                    quote! {
+                        let mut __fk_next = (*__reservation).wrapping_add(__prefix);
+                        let __fk_lane = ::cuda_device::warp::lane_id();
+                        let mut __item = 0usize;
+                        while __item < #items {
+                            let __fk_mine = if __found[__item] { #found_group[__item] as u64 } else { 0u64 };
+                            let __fk_rows = ((__fk_mine & 0xffff_ffff) - (__fk_mine >> 32)) as u32;
+                            let mut __fk_pending = ::cuda_device::warp::ballot_sync(u32::MAX, __fk_rows != 0);
+                            while __fk_pending != 0 {
+                                let __fk_source = __fk_pending.trailing_zeros();
+                                __fk_pending &= __fk_pending - 1;
+                                let __fk_group = ::cuda_device::warp::shuffle_u64_sync(u32::MAX, __fk_mine, __fk_source);
+                                let __fk_base = ::cuda_device::warp::shuffle_sync(u32::MAX, __fk_next, __fk_source);
+                                #broadcast
+                                let __fk_begin = __fk_group >> 32;
+                                let __fk_count = (__fk_group & 0xffff_ffff) - __fk_begin;
+                                let mut __fk_offset = __fk_lane as u64;
+                                while __fk_offset < __fk_count {
+                                    let __destination = __fk_base.wrapping_add(__fk_offset as u32);
+                                    if __destination >= __capacity { break; }
+                                    let __fk_at = __fk_begin + __fk_offset;
+                                    #declare
+                                    #decode
+                                    #write
+                                    __fk_offset += 32;
+                                }
+                            }
+                            __fk_next = __fk_next.wrapping_add(__fk_rows);
+                            __item += 1;
+                        }
+                    },
+                );
+            } else {
+                self.sink = Some(quote! {
+                    __found[__item] = __live;
+                    if __live { #collect __found_count += 1; }
+                });
+                emit = Self::reserve(
+                    quote!(__found_count),
+                    quote! {
+                        let mut __destination = (*__reservation).wrapping_add(__prefix);
+                        let mut __item = 0usize;
+                        while __item < #items {
+                            if __found[__item] {
+                                if __destination < __capacity { #range_load #write }
+                                __destination = __destination.wrapping_add(1);
+                            }
+                            __item += 1;
+                        }
+                    },
+                );
+            }
             gather_declare.extend(quote! {
                 let mut __found = [false; #items];
                 let mut __found_count = 0u32;
@@ -1788,6 +1888,10 @@ impl Kernel<'_, '_> {
         for key in keys {
             live.insert(self.compiler.slot(key)?);
         }
+        // GPU-FactorRoot: only a group's first row is selected.
+        if let Some(factor) = &self.factor {
+            live.extend(factor.keys.iter().copied());
+        }
         for &slot in &live {
             let id = format_ident!("__code_{slot}");
             let ty = self.code_type(slot);
@@ -1797,11 +1901,128 @@ impl Kernel<'_, '_> {
         let load = self.compiler.rows.source_columns(source, quote!(__position), quote!(__row), Some(&live))?;
         let load = row.rewrite(load)?;
         let lookup = row.rewrite(self.compiler.lookup(provider, keys, true)?)?;
+        let first = match self.factor.clone() {
+            Some(factor) => {
+                let previous = row.rewrite(self.factor_same(&factor, quote!(__position - 1))?)?;
+                quote! { if __live && __position != 0 && #previous { __member_found = false; } }
+            }
+            None => TokenStream::new(),
+        };
         Ok(Some(quote! {
             #declarations
             if __live { #load }
             #lookup
+            #first
         }))
+    }
+
+    /// GPU-FactorRoot eligibility, structural and per chain: a sorted run
+    /// source whose physical fields `0..|J|` are exactly the root columns any
+    /// operation reads and at least one other root column nothing but the
+    /// output reads, with no store, fold or canonicalization (the terminal is
+    /// a set). Product mode also needs a plain gathered terminal (no sink or
+    /// virtual range); distinct mode keeps the ordinary terminal.
+    fn factor_root(&self, operations: &[Operation], source: &str) -> syn::Result<Option<FactorRoot>> {
+        if !self.compiler.analysis.factor_roots || self.sink.is_some() || self.virtual_range.is_some() {
+            return Ok(None);
+        }
+        if operations.iter().any(|op| matches!(op, Operation::Store | Operation::Fold(_) | Operation::Canon)) {
+            return Ok(None);
+        }
+        let Some(fields) = self.compiler.rows.run_source_fields(source) else {
+            return Ok(None);
+        };
+        let mut reads = BTreeSet::new();
+        for operation in operations {
+            match operation {
+                Operation::Lookup { keys, smallest, .. } => {
+                    for key in keys {
+                        reads.insert(self.compiler.slot(key)?);
+                    }
+                    if let Some(probe) = smallest {
+                        reads.extend(self.compiler.smallest_carried(probe)?);
+                    }
+                }
+                Operation::Map(name, input) => {
+                    self.compiler.rows.map_live_columns(name, input, &mut reads)?;
+                }
+                _ => {}
+            }
+        }
+        let mut ordered = fields.to_vec();
+        ordered.sort_by_key(|&(_, field)| field);
+        let split = ordered.iter().take_while(|(slot, _)| reads.contains(slot)).count();
+        let keys: BTreeSet<usize> = ordered[..split].iter().map(|&(slot, _)| slot).collect();
+        let payload: BTreeSet<usize> = ordered[split..].iter().map(|&(slot, _)| slot).collect();
+        let output = self.output_slots()?;
+        if keys.is_empty() || payload.is_empty() || payload.iter().any(|slot| reads.contains(slot)) {
+            return Ok(None);
+        }
+        // Product mode carries the group interval in an output-read P slot,
+        // which the gathered terminal keeps per leaf row.
+        let group = payload.iter().copied().find(|slot| output.contains(slot));
+        Ok(Some(FactorRoot {
+            source: source.to_owned(),
+            group,
+            keys,
+            payload,
+        }))
+    }
+
+    /// Whether the root row at `position` has the current row's J values.
+    fn factor_same(&self, factor: &FactorRoot, position: TokenStream) -> syn::Result<TokenStream> {
+        let mut other = DeviceRow::default();
+        let mut declare = TokenStream::new();
+        let mut equal = Vec::new();
+        for &slot in &factor.keys {
+            let id = format_ident!("__fk_other_{slot}");
+            declare.extend(quote!(let mut #id: i64 = 0;));
+            other.0.insert(slot, quote!(#id));
+            equal.push(quote!(#id == __row[#slot]));
+        }
+        let load = other.rewrite(self.compiler.rows.source_columns(
+            &factor.source, position, quote!(__row), Some(&factor.keys))?)?;
+        Ok(quote!(({ #declare #load #(#equal)&&* })))
+    }
+
+    /// The factored root's row load: J, the first-row test, and the group's
+    /// end by galloping then binary search over the sorted run (O(log |group|)
+    /// key decodes), packed into the group slot.
+    fn factor_load(&self, factor: &FactorRoot) -> syn::Result<TokenStream> {
+        let load = self.compiler.rows.source_columns(
+            &factor.source, quote!(__position), quote!(__row), Some(&factor.keys))?;
+        let previous = self.factor_same(factor, quote!(__position - 1))?;
+        let probe = self.factor_same(factor, quote!(__fk_probe))?;
+        let middle = self.factor_same(factor, quote!(__fk_middle))?;
+        let Some(group) = factor.group else {
+            // Distinct mode: leader rows only.
+            return Ok(quote! {
+                #load
+                if __position != 0 && #previous { __live = false; }
+            });
+        };
+        Ok(quote! {
+            #load
+            if __position != 0 && #previous {
+                __live = false;
+            } else {
+                let mut __fk_low = __position + 1;
+                let mut __fk_step = 1u64;
+                let mut __fk_high;
+                loop {
+                    let __fk_probe = __fk_low + __fk_step - 1;
+                    if __fk_probe >= __cq_factor_rows { __fk_high = __cq_factor_rows; break; }
+                    if !#probe { __fk_high = __fk_probe; break; }
+                    __fk_low = __fk_probe + 1;
+                    __fk_step *= 2;
+                }
+                while __fk_low < __fk_high {
+                    let __fk_middle = __fk_low + (__fk_high - __fk_low) / 2;
+                    if #middle { __fk_low = __fk_middle + 1; } else { __fk_high = __fk_middle; }
+                }
+                __row[#group] = ((__position as i64) << 32) | (__fk_low as i64);
+            }
+        })
     }
 
     fn scalar_operations(
@@ -2341,6 +2562,9 @@ impl Kernel<'_, '_> {
     fn finish(&self) -> syn::Result<TokenStream> {
         if let Some(sink) = &self.sink {
             return Ok(sink.clone());
+        }
+        if self.factor.as_ref().is_some_and(|factor| factor.group.is_some()) {
+            return Err(error("GPU-FactorRoot: a factored root's product needs the gathered terminal"));
         }
         let write = self.output_write()?;
         Ok(Self::reserve(
@@ -3675,6 +3899,7 @@ pub(crate) fn translate_with_metadata(
             parents: Default::default(),
             share: None,
             split_remaining: None,
+            factor: None,
         };
         let mut bodies = Vec::new();
         let mut host_domains = Vec::new();
@@ -3784,10 +4009,34 @@ pub(crate) fn translate_with_metadata(
                     quote!(#(#copy)*)
                 }
             } else {
-                let live = generator.live_columns(&chain.operations)?;
-                compiler
-                    .rows
-                    .source_columns(&chain.source, quote!(__position), quote!(__row), Some(&live))?
+                // GPU-FactorRoot: decided per chain before the select test,
+                // which then keeps only each group's first row.
+                generator.factor = if chains.len() == 1 {
+                    generator.factor_root(&chain.operations, &chain.source)?
+                } else {
+                    None
+                };
+                match generator.factor.clone() {
+                    Some(factor) => {
+                        // Diagnostic record of each factored dispatch (build time).
+                        if let Some(path) = std::env::var_os("CQ_FACTOR_ROOTS_LOG") {
+                            use std::io::Write;
+                            let names = |slots: &BTreeSet<usize>| slots.iter()
+                                .filter_map(|slot| compiler.rows.columns.iter().find(|(_, s)| *s == slot).map(|(c, _)| c.clone()))
+                                .collect::<Vec<_>>().join(",");
+                            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                                let _ = writeln!(file, "{kernel_name}\t{}\tJ={}\tP={}", factor.source, names(&factor.keys), names(&factor.payload));
+                            }
+                        }
+                        generator.factor_load(&factor)?
+                    }
+                    None => {
+                        let live = generator.live_columns(&chain.operations)?;
+                        compiler
+                            .rows
+                            .source_columns(&chain.source, quote!(__position), quote!(__row), Some(&live))?
+                    }
+                }
             };
             // GPU-RootSelect: a spread single chain whose first step expands
             // a radix/run lookup keyed by root columns first runs a select
@@ -4176,8 +4425,12 @@ pub(crate) fn translate_with_metadata(
             let chunk_domain = chunkable.then(|| quote! {
                 let #domain = #domain.min(__cq_chunk_last).saturating_sub(__cq_chunk_first);
             });
+            // GPU-FactorRoot: group ends search the root's own (absolute,
+            // unchunked) rows, not a selected count or a chunk domain.
+            let factor_rows = generator.factor.take().map(|_| quote!(let __cq_factor_rows: u64 = #domain as u64;));
             bodies.push(quote! {
                 if #enabled {
+                    #factor_rows
                     #count_shadow
                     #select_shadow
                     #chunk_domain
@@ -5168,6 +5421,7 @@ pub(crate) fn translate_with_metadata(
                 parents: Default::default(),
                 share: None,
                 split_remaining: None,
+                factor: None,
             };
             let write = row.rewrite(generator.output_write()?)?;
             let kernel = format_ident!("__cq_host_output_{module_name}");
@@ -5503,6 +5757,7 @@ mod tests {
             parents: Default::default(),
             share: None,
             split_remaining: None,
+            factor: None,
         };
         let write = kernel.output_write().unwrap();
         assert_eq!(
@@ -7070,6 +7325,7 @@ mod tests {
                         parents: Default::default(),
                         share: None,
                         split_remaining: None,
+                        factor: None,
                     };
                     let strip = Strip {
                         rows: None,

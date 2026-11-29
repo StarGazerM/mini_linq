@@ -1409,6 +1409,12 @@ impl Rows {
         Ok(view.clone())
     }
 
+    /// GPU-FactorRoot: a sorted run source's `(slot, physical field)` reads,
+    /// every field of its supplied layout; `None` for any other source.
+    pub(crate) fn run_source_fields(&self, name: &str) -> Option<&[(usize, usize)]> {
+        self.run_sources.get(name).map(|source| source.reads.as_slice())
+    }
+
     pub fn source_len(&self, name: &str) -> syn::Result<TokenStream> {
         if let Some(source) = self.run_sources.get(name) {
             return Ok(source.length.clone());

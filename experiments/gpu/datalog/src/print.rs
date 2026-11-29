@@ -696,6 +696,10 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                     let layout = &context.layouts[layout];
                     format!("{}{:?}", relation_name(layout.relation), layout.columns)
                 }
+                InputSource::DeltaLayout(layout) => {
+                    let layout = &context.delta_layouts[layout];
+                    format!("delta {}{:?}", relation_name(layout.relation), layout.columns)
+                }
             });
             let label = version_label(program, rule.variant, rule.head);
             let manual = hooks.manual.get(&label);
@@ -717,6 +721,7 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                 let ty = match scan.source {
                     InputSource::Delta(relation) => &context.relations[relation].providers.delta.ty,
                     InputSource::Layout(layout) => &context.layouts[layout].provider.ty,
+                    InputSource::DeltaLayout(layout) => &context.delta_layouts[layout].provider.ty,
                 };
                 scans.insert(rule.hole, (&scan.binding, ty));
             }
@@ -742,6 +747,11 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
     }
     // Only final rule writers are members: a key-set hole has an immediate
     // consumer, and a shared sink publishes without a Sequence result header.
+    // GPU-FactorRoot: holes whose Incremental version factors its delta root
+    // (DL-FactorRoot) carry `factor;` on their terminal; nothing else does.
+    let factored: BTreeSet<_> = context.strata.iter().flat_map(|s| s.seeds.iter().chain(&s.steps))
+        .filter(|rule| program.storage.incremental.variants[rule.variant].factor)
+        .map(|rule| rule.hole).collect();
     let private: BTreeSet<_> = context.strata.iter().flat_map(|s| s.seeds.iter().chain(&s.steps))
         .map(|rule| rule.hole).filter(|i| {
             let h = &program.holes[*i];
@@ -803,6 +813,10 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                     let passes = proc_macro2::Literal::u32_unsuffixed(passes);
                     quote!(frontier(#passes); #arena)
                 };
+            }
+            if factored.contains(&index) {
+                let arena = &terminal.arguments;
+                terminal.arguments = quote!(factor; #arena);
             }
             let origin = origins[index].ok_or_else(|| syn::Error::new_spanned(
                 &hole.cq.query, "GPU Datalog hole has no originating rule"))?;
@@ -1498,6 +1512,7 @@ fn phase(
                         .as_ref()
                         .expect("checked delta"),
                     InputSource::Layout(i) => &context.layouts[i].host,
+                    InputSource::DeltaLayout(i) => &context.delta_layouts[i].host,
                 };
                 quote!(let #binding = &#source;)
             });
