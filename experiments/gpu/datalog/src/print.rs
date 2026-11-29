@@ -759,6 +759,11 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
     }
     // Only final rule writers are members: a key-set hole has an immediate
     // consumer, and a shared sink publishes without a Sequence result header.
+    // GPU-FactorRoot: holes whose Incremental version factors its delta root
+    // (DL-FactorRoot) carry `factor;` on their terminal; nothing else does.
+    let factored: BTreeSet<_> = context.strata.iter().flat_map(|s| s.seeds.iter().chain(&s.steps))
+        .filter(|rule| program.storage.incremental.variants[rule.variant].factor)
+        .map(|rule| rule.hole).collect();
     let private: BTreeSet<_> = context.strata.iter().flat_map(|s| s.seeds.iter().chain(&s.steps))
         .map(|rule| rule.hole).filter(|i| {
             let h = &program.holes[*i];
@@ -818,6 +823,10 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                     let passes = proc_macro2::Literal::u32_unsuffixed(passes);
                     quote!(frontier(#passes); #arena)
                 };
+            }
+            if factored.contains(&index) {
+                let arena = &terminal.arguments;
+                terminal.arguments = quote!(factor; #arena);
             }
             let ordinary = pipeline.start(cq.to_token_stream())?;
             // Input observers also receive the unadmitted candidate count.

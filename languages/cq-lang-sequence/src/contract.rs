@@ -339,6 +339,7 @@ fn analyze_in(
             host_tiles: BTreeMap::new(),
             routed_providers: BTreeMap::new(),
             capabilities: BTreeMap::new(),
+            factor_roots: false,
             lookup_capabilities: BTreeMap::new(),
             lookup_readers: BTreeMap::new(),
             provider_reads: BTreeMap::new(),

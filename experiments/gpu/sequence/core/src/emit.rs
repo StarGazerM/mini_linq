@@ -1542,11 +1542,6 @@ struct FactorRoot {
     group: Option<usize>,
 }
 
-/// GPU-FactorRoot is opt-in at build time (`CQ_FACTOR_ROOTS`), like the
-/// diagnostic expansion counters; it changes no recorded ABI or resource.
-fn factor_roots_enabled() -> bool {
-    std::env::var_os("CQ_FACTOR_ROOTS").is_some()
-}
 
 /// GPU-ExpansionShare: the dispatch's pool words and the expansion sites.
 struct ShareSites {
@@ -1928,7 +1923,7 @@ impl Kernel<'_, '_> {
     /// a set). Product mode also needs a plain gathered terminal (no sink or
     /// virtual range); distinct mode keeps the ordinary terminal.
     fn factor_root(&self, operations: &[Operation], source: &str) -> syn::Result<Option<FactorRoot>> {
-        if !factor_roots_enabled() || self.sink.is_some() || self.virtual_range.is_some() {
+        if !self.compiler.analysis.factor_roots || self.sink.is_some() || self.virtual_range.is_some() {
             return Ok(None);
         }
         if operations.iter().any(|op| matches!(op, Operation::Store | Operation::Fold(_) | Operation::Canon)) {

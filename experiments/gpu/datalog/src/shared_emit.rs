@@ -41,23 +41,27 @@ fn loops(atoms: &[Atom], start: usize, mut body: TokenStream) -> TokenStream {
         body = match a.access {
             Access::Scan => {
                 let load = load(quote!(i as u64));
-                // GPU-FactorRoot distinct mode: rows sorted by the read prefix
-                // run only on the first row of each prefix group in their run.
-                let first = if a.leaders {
+                if a.leaders {
+                    // GPU-FactorRoot distinct mode: rows sorted by the read prefix
+                    // run only on the first row of each prefix group in their run.
                     let columns = (0..cols as u32).map(|c| {
                         quote!(decode_key(#src, r, (i - 1) as u64, #c) == decode_key(#src, r, i as u64, #c))
                     });
-                    quote!(i == 0 || !(#(#columns)&&*))
+                    quote! { let mut r = 0; while r < #src.keys.run_count {
+                        let n = run(#src.keys,r).keys_len as usize;
+                        let mut i = shared_tid(); while i < n {
+                            if i == 0 || !(#(#columns)&&*) { #load #body }
+                            i += shared_stride();
+                        } r += 1;
+                    }}
                 } else {
-                    quote!(true)
-                };
-                quote! { let mut r = 0; while r < #src.keys.run_count {
-                    let n = run(#src.keys,r).keys_len as usize;
-                    let mut i = shared_tid(); while i < n {
-                        if #first { #load #body }
-                        i += shared_stride();
-                    } r += 1;
-                }}
+                    quote! { let mut r = 0; while r < #src.keys.run_count {
+                        let n = run(#src.keys,r).keys_len as usize;
+                        let mut i = shared_tid(); while i < n {
+                            #load #body i += shared_stride();
+                        } r += 1;
+                    }}
+                }
             }
             Access::Radix => {
                 let fields = vars[..keys].iter();

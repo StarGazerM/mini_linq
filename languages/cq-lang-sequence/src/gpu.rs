@@ -742,6 +742,12 @@ fn admits_frontier(program: &Program, analysis: &Analysis, dispatch: &crate::Dis
 
 /// Refine the graded terminal's expansion share at an explicit arena request.
 /// Unlike grouped append, an unsupported frontier is a translation error.
+/// GPU-FactorRoot: the hole's plan factors its delta root (DL-FactorRoot), so
+/// an eligible root chain is emitted factored. Translation-time only.
+pub fn request_factor_roots(analysis: &mut Analysis) {
+    analysis.factor_roots = true;
+}
+
 pub fn request_frontier(program: &Program, analysis: &mut Analysis, passes: u32) -> syn::Result<()> {
     if passes < 2 {
         return Err(syn::Error::new(
