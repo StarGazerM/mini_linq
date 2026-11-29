@@ -216,6 +216,37 @@ pub(crate) fn small_admission_fits<W: Word>(rows: usize) -> bool {
         && small_shared_bytes::<W>(small_block_keys(rows)) <= SMALL_SHARED_BYTES
 }
 
+/// Inline field permutation for a counted lease. No descriptor upload or
+/// intermediate permutation allocation in the small path.
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+pub(crate) struct FieldMoves {
+    count: u32,
+    fields: [u32; 8],
+}
+unsafe impl DeviceCopy for FieldMoves {}
+impl FieldMoves {
+    pub(crate) fn new(packing: &crate::Packing, columns: Option<&[usize]>) -> Option<Self> {
+        let mut moves = Self::default();
+        if let Some(columns) = columns {
+            if columns.len() != packing.len() || columns.len() > moves.fields.len() || packing.bits() > 256 {
+                return None;
+            }
+            let mut seen = 0u32;
+            let mut dst = packing.bits();
+            for (i, &j) in columns.iter().enumerate() {
+                let f = packing.packed_fields().nth(j)?;
+                if seen & (1 << j) != 0 { return None; }
+                seen |= 1 << j;
+                dst -= f.bits;
+                moves.fields[i] = f.shift | dst << 8 | f.bits << 16;
+            }
+            moves.count = columns.len() as u32;
+        }
+        Some(moves)
+    }
+}
+
 /// Shared stateless full-key sorting, compaction, subtraction and merge kernels.
 /// Accepted state belongs exclusively to DeviceRadixRun.
 pub(crate) struct SetOps<'a> {
@@ -489,6 +520,13 @@ impl SetOps<'_> {
         &self, input: *const W, rows: usize, accepted: &[RunView<W>],
         counts: *mut u64,
     ) -> Result<Buffer<W>> {
+        self.small_launch(input, rows, accepted, counts, None)
+    }
+
+    pub(crate) fn small_launch<W: Word>(
+        &self, input: *const W, rows: usize, accepted: &[RunView<W>], counts: *mut u64,
+        cut: Option<(*const u32, *const u32, FieldMoves)>,
+    ) -> Result<Buffer<W>> {
         if !small_admission_fits::<W>(rows) {
             return Err("small admission exceeds its block".into());
         }
@@ -513,18 +551,19 @@ impl SetOps<'_> {
         // SAFETY: one block of at most 512 threads within the kernel's launch
         // bounds; `size` keys plus scan words fit the static shared-memory
         // limit; input and descriptors are ready on this stream.
+        let views = descriptors.as_ref().map_or(std::ptr::null(), |views| views.ptr().cast_const());
         unsafe {
-            self.module.small_fresh::<W>(
-                self.pool.stream(),
-                config,
-                input,
-                rows as u32,
-                size as u32,
-                descriptors.as_ref().map_or(std::ptr::null(), |views| views.ptr().cast_const()),
-                accepted.len() as u32,
-                output.ptr(),
-                counts,
-            )?;
+            if let Some((live, failed, moves)) = cut {
+                self.module.small_fresh_cut::<W>(
+                    self.pool.stream(), config, input, rows as u32, live, failed, moves,
+                    size as u32, views, accepted.len() as u32, output.ptr(), counts,
+                )?;
+            } else {
+                self.module.small_fresh::<W>(
+                    self.pool.stream(), config, input, rows as u32, size as u32, views,
+                    accepted.len() as u32, output.ptr(), counts,
+                )?;
+            }
         }
         Ok(output)
     }
@@ -578,13 +617,16 @@ impl SetOps<'_> {
         Ok(flags)
     }
 
-    pub(crate) fn subtract_indexed<W: Word>(&self, unique: &SortedBatch<W>, index: &crate::pair_bitmap::Index) -> Result<SortedBatch<W>> {
+    pub(crate) fn subtract_indexed<W: Word>(&self, unique: &SortedBatch<W>, index: &crate::pair_bitmap::Index,
+        accepted: &[RunView<W>]) -> Result<SortedBatch<W>> {
         let rows = unique.len();
         crate::stats::trace_step(self.pool, "subtract/bitmap", rows, std::mem::size_of::<W>() + 4);
         crate::phases::admission_scope!(c"admit/bitmap-subtract", rows);
         let flags = unsafe { Buffer::<u32>::uninitialized(self.pool.clone(), rows)? };
         let output = unsafe { Buffer::<W>::uninitialized(self.pool.clone(), rows)? };
-        index.absent(unique.buffer.ptr().cast(), rows, flags.ptr())?;
+        if W::BITS != 64 { return Err("pair membership needs a single-lane key".into()); }
+        let runs = Buffer::from_host_async(self.pool.clone(), accepted)?;
+        index.absent(unique.buffer.ptr().cast(), rows, flags.ptr(), runs.ptr().cast(), accepted.len().try_into()?)?;
         self.select_flagged(unique, &flags, output)
     }
 
@@ -1356,6 +1398,33 @@ pub(crate) mod run_kernels {
         output: *mut W,
         counts: *mut u64,
     ) {
+        unsafe { admit_block(input, rows, size, runs, count, output, counts, None); }
+    }
+
+    #[kernel]
+    #[launch_bounds(512)]
+    pub fn small_fresh_cut<W: Word>(
+        input: *const W, capacity: u32, live: *const u32, failed: *const u32,
+        moves: super::FieldMoves, size: u32, runs: *const RunView<W>, count: u32,
+        output: *mut W, counts: *mut u64,
+    ) {
+        let n = unsafe { *live };
+        // A truncated producer need not initialize even the in-bounds prefix.
+        if n > capacity || unsafe { *failed != 0 } || n == 0 {
+            if thread::threadIdx_x() == 0 {
+                unsafe { *counts = 0; *counts.add(1) = 0; }
+            }
+            return;
+        }
+        let active_size = n.next_power_of_two().max(32);
+        unsafe { admit_block(input, n, active_size.min(size), runs, count, output, counts, Some(moves)); }
+    }
+
+    #[inline(always)]
+    unsafe fn admit_block<W: Word>(
+        input: *const W, rows: u32, size: u32, runs: *const RunView<W>, count: u32,
+        output: *mut W, counts: *mut u64, moves: Option<super::FieldMoves>,
+    ) {
         let keys = DynamicSharedArray::<W>::get();
         let threads = thread::blockDim_x();
         let tid = thread::threadIdx_x();
@@ -1367,6 +1436,18 @@ pub(crate) mod run_kernels {
                 let mut key = W::zero();
                 if i < rows {
                     key = *input.add(i as usize);
+                    if let Some(m) = moves {
+                        if m.count != 0 {
+                            let source = key;
+                            key = W::zero();
+                            let mut field = 0;
+                            while field < m.count {
+                                let f = *m.fields.as_ptr().add(field as usize);
+                                key.insert((f >> 8) & 255, f >> 16, source.extract(f & 255, f >> 16));
+                                field += 1;
+                            }
+                        }
+                    }
                 } else {
                     let mut lane = 0;
                     while lane < W::BITS / 64 {

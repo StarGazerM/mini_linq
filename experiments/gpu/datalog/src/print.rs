@@ -256,23 +256,13 @@ struct AdmissionCode {
     publish: TokenStream,
 }
 
-/// One member's admission and recorded publication transaction.
-fn admit_publish(
-    program: &Program,
-    full_states: &FullStates,
-    index_in_stratum: usize,
-    transaction: &round::Publication,
-    phase: &str,
-) -> syn::Result<TokenStream> {
-    Ok(publication_code(program, full_states, index_in_stratum, transaction, phase)?.serial)
-}
-
 fn publication_code(
     program: &Program,
     full_states: &FullStates,
     index_in_stratum: usize,
     transaction: &round::Publication,
     phase: &str,
+    small_cut: bool,
 ) -> syn::Result<AdmissionCode> {
     let context = &program.context;
     let i = transaction.relation;
@@ -350,10 +340,17 @@ fn publication_code(
     // SAFETY: every candidate uses this relation's checked packing. Both
     // paths gather at most one radix portion at a time.
     let pending = local("pending_admission", i);
+    let ordinary = quote!(unsafe { #canonical.fresh_batches(&#packing, &#candidates, #permutation)? });
+    let serial_fresh = if small_cut {
+        quote!(if let Some((fresh, distinct)) = __cq_cut_fresh {
+            #canonical.record_admission(&#packing, #permutation, #size, distinct);
+            fresh
+        } else { #ordinary })
+    } else { ordinary };
     Ok(AdmissionCode {
         serial: quote!({
             #start
-            let #fresh = unsafe { #canonical.fresh_batches(&#packing, &#candidates, #permutation)? };
+            let #fresh = #serial_fresh;
             ::std::mem::drop(#candidates);
             #publish
         }),
@@ -1329,6 +1326,7 @@ fn head_attempts(
     functions: &[TokenStream], launches: &[TokenStream], replays: &[TokenStream],
     publish: &[TokenStream], lanes_used: bool,
     shared: Option<&SharedEpoch>, shared_heads: &[TokenStream], shared_owner_arenas: &TokenStream,
+    small_cut: Option<&TokenStream>,
 ) -> TokenStream {
     let phase_index = usize::from(phase == round::schedule::STEP);
     let mut begin = TokenStream::new();
@@ -1406,9 +1404,27 @@ fn head_attempts(
             } else { #group.read()? };
             let mut retry = __cq_gpu_shared_pending;
         }
+    } else if let Some(submit) = small_cut {
+        quote! {
+            let __cq_cut_output = #submit;
+            let __cq_gpu_words = if __cq_cut_output.is_some() { #group.read_admitted()? } else { #group.read()? };
+            let mut retry = false;
+        }
     } else {
         quote! { let __cq_gpu_words = #group.read()?; let mut retry = false; }
     };
+    let finish_small = small_cut.map(|_| quote! {
+        if let Some(output) = __cq_cut_output {
+            let (rows, failed) = #group.record(&__cq_gpu_words, 0);
+            if !failed && rows <= output.len() {
+                let (fresh, distinct) = #group.admitted_counts(&__cq_gpu_words)?;
+                if fresh > distinct || distinct > rows { return Err("invalid small-admission summary".into()); }
+                // SAFETY: the validated writer fed this same-cut, same-stream
+                // stable sort and absent compaction. No consumer saw padding.
+                __cq_cut_fresh = Some((unsafe { ::gpu_datalog_runtime::SortedBatch::from_sorted(output, fresh)? }, distinct));
+            }
+        }
+    });
     // Insert later holes first: positions exclude earlier deferred outputs.
     let shared_heads = shared_heads.iter().rev();
     let fork = lanes_used.then(|| quote!(__cq_gpu_lanes.fork()?;));
@@ -1420,6 +1436,7 @@ fn head_attempts(
             #join
             #snapshot
             #validate
+            #finish_small
             if !retry { break; }
             #fork
             #(#replays)*
@@ -1487,6 +1504,17 @@ fn phase(
         // Formal rule GPU-EmptyInputSkip: evaluated on this epoch's host views.
         let mut checks = Vec::new();
         let mut head_live: BTreeMap<usize, Vec<Ident>> = BTreeMap::new();
+        // The bridge can consume a single published relation's one shared
+        // cursor (possibly multiple head writers), or one private writer. An
+        // immediate/detached sibling could contribute another batch.
+        let cut_relation = epoch.publications.first().map(|p| p.relation).filter(|&rel|
+            round_shared.is_none() && epoch.publications.len() == 1 && !epoch.rules.is_empty() &&
+            epoch.rules.iter().all(|&r| {
+                let rule = &rules[r];
+                rule.head == rel && (crate::bindings::head_argument(&program.holes[rule.hole])
+                    || epoch.rules.len() == 1 && private.contains(&rule.hole))
+            })
+        );
         for rule_index in epoch.rules {
             let rule = &rules[rule_index];
             let candidates = local("candidates", rule.head);
@@ -1702,11 +1730,28 @@ fn phase(
             if let Some(epoch) = round_shared {
                 let n = epoch.slots;
                 groups.extend(quote!(let #group = ::gpu_datalog_runtime::EpochCut::with_shared(__cq_gpu_pool.clone(), &[#(#slots),*], #n)?;));
+            } else if cut_relation.is_some() {
+                let kind = &slots[0];
+                groups.extend(quote!(let #group = ::gpu_datalog_runtime::EpochCut::with_small_admission(__cq_gpu_pool.clone(), #kind)?;));
             } else {
                 groups.extend(quote!(let #group = ::gpu_datalog_runtime::EpochCut::new(__cq_gpu_pool.clone(), &[#(#slots),*])?;));
             }
+            let small = cut_relation.map(|rel| {
+                let arena = local("arena", rel);
+                let candidates = local("candidates", rel);
+                let packing = local("packing", rel);
+                let canonical = local("layout", context.relations[rel].providers.canonical);
+                let record = &device.relations[rel];
+                let order = &record.admitted_orders[0].columns;
+                let permutation = if record.candidate_order == "canonical" { quote!(None) }
+                    else { quote!(Some(&[#(#order),*][..])) };
+                steps.push(quote!(let mut __cq_cut_fresh = None;));
+                quote!(if #candidates.is_empty() {
+                    unsafe { #canonical.try_admit_writer(&#group, &#arena, &#packing, #permutation)? }
+                } else { None })
+            });
             let attempts = head_attempts(&group, &members, &head_live, phase, &functions, &launches,
-                &replays, &publish, lanes_used, round_shared, &shared_heads, &shared_owner_arenas);
+                &replays, &publish, lanes_used, round_shared, &shared_heads, &shared_owner_arenas, small.as_ref());
             steps.push(quote!({ #shared_prepare #attempts }));
         }
         // Publications in one cut admit disjoint canonical relations from
@@ -1720,11 +1765,11 @@ fn phase(
             let distinct = txns.iter().map(canon).collect::<BTreeSet<_>>().len() == txns.len();
             if txns.len() == 1 || !distinct {
                 for txn in txns {
-                    steps.push(admit_publish(program, full_states, index, txn, phase)?);
+                    steps.push(publication_code(program, full_states, index, txn, phase, cut_relation.is_some())?.serial);
                 }
                 continue;
             }
-            let code = txns.iter().map(|p| publication_code(program, full_states, index, p, phase))
+            let code = txns.iter().map(|p| publication_code(program, full_states, index, p, phase, false))
                 .collect::<syn::Result<Vec<_>>>()?;
             let width = code.len();
             let prepare = code.iter().map(|p| &p.prepare);

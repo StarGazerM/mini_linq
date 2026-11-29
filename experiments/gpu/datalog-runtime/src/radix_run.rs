@@ -1365,7 +1365,7 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
             return unsafe { set.subtract_batch(unique, views) };
         }
         if let Some(index) = &self.pair_cache.index {
-            return self.set_ops().subtract_indexed(&unique, index);
+            return self.set_ops().subtract_indexed(&unique, index, &self.accepted_views());
         }
         self.set_ops().subtract(&unique, &self.accepted_views())
     }
@@ -1414,6 +1414,33 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
             return Ok(None);
         }
         self.set_ops().pending_small(input, rows, &self.accepted_views(), group).map(Some)
+    }
+
+    /// Submit admission from the producer's device cursor before the writer
+    /// is validated. A capacity miss or sticky failure reads no lease keys.
+    /// The returned allocation is *not* a sorted run until the caller checks
+    /// the producer and the two admission counts from this same cut.
+    ///
+    /// # Safety
+    /// The cut owns this arena's sole active writer. All its producing lanes
+    /// are joined; keep the cut and lease alive through cut observation.
+    pub unsafe fn try_admit_writer(
+        &self, cut: &crate::EpochCut, arena: &crate::CandidateArena, packing: &Packing,
+        order: Option<&[usize]>,
+    ) -> Result<Option<Buffer<W>>> {
+        if !self.full_key_set { return Err("admission requires a full-key set".into()); }
+        if !cut.active(0) || !self.plain_subtraction() { return Ok(None); }
+        let lease = arena.admission_lease(cut, packing)?;
+        let n = lease.capacity();
+        if !runs::small_admission_fits::<W>(n) || W::BITS != packing.word_bits()
+            || W::BITS == 128 && W::MS_FIRST
+            || !lease.buffer().cu_deviceptr().is_multiple_of(align_of::<W>() as u64) {
+            return Ok(None);
+        }
+        let Some(moves) = runs::FieldMoves::new(packing, order) else { return Ok(None); };
+        let (live, failed, pair) = cut.small_record()?;
+        self.set_ops().small_launch(lease.buffer().ptr().cast(), n, &self.accepted_views(), pair,
+            Some((live, failed, moves))).map(Some)
     }
 
     /// [`Self::fresh`] over one publication's candidate batches, packed in
@@ -1729,7 +1756,7 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
             };
             if let Some(index) = index {
                 index.insert(delta.buffer().ptr().cast(), delta.len())?;
-                if index.complete()? { self.pair_cache.index = Some(index); }
+                self.pair_cache.index = Some(index);
             }
         }
         self.runs.truncate(keep);
@@ -4185,7 +4212,9 @@ mod set_representation_tests {
             }
             assert!(state.pair_cache.index.is_some());
             unsafe { state.append_sorted(sorted(&[overflow])?)?; }
-            assert!(state.pair_cache.index.is_none());
+            // Overflow is sticky on device; the next lookup must reject the
+            // committed overflow key even though the cache is incomplete.
+            assert!(state.pair_cache.index.is_some());
             assert!(state.uncommitted(sorted(&[overflow])?)?.is_empty());
             let probe = Buffer::from_host(pool.clone(), &[overflow])?;
             assert_eq!(snapshot.probe_keys(&pool, &probe, 1)?.to_host()?[0].count, 0);

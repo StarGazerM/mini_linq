@@ -45,7 +45,7 @@ impl Cache {
         }
         self.plan.get_or_init(|| {
             let mut widths = packing.widths();
-            if widths.len() != 2 || std::env::var_os("GPU_DATALOG_PAIR_BITMAP").as_deref() == Some(std::ffi::OsStr::new("0")) {
+            if widths.len() != 2 {
                 return None;
             }
             let (a, b) = (widths.next()?, widths.next()?);
@@ -129,26 +129,16 @@ impl Index {
         }
         Ok(())
     }
-    /// Only complete caches may be used for subtraction. Overflow never means absent.
-    pub(crate) fn complete(&self) -> Result<bool> {
-        let pool = self.meta.pool();
-        let mut overflow = 0u32;
-        // SAFETY: meta[2] is initialized; the stack target lives through sync.
-        unsafe {
-            cuda_core::simt::memory::memcpy_dtoh_async(
-                &mut overflow, self.meta.cu_deviceptr() + 8, 4, pool.stream().cu_stream(),
-            )?;
-        }
-        crate::record_readback();
-        pool.stream().synchronize()?;
-        Ok(overflow == 0)
-    }
-    pub(crate) fn absent(&self, keys: *const u64, n: usize, flags: *mut u32) -> Result<()> {
+    /// On overflow a miss is not evidence of absence. The same lookup kernel
+    /// consults the authoritative committed generation, never the partial
+    /// cache alone. No completion flag or page cursor leaves the device.
+    pub(crate) fn absent(&self, keys: *const u64, n: usize, flags: *mut u32,
+        runs: *const crate::runs::RunView<u64>, count_runs: u32) -> Result<()> {
         for off in (0..n).step_by(u32::MAX as usize) {
             let count = (n - off).min(u32::MAX as usize) as u32;
             let cfg = LaunchConfig1D::new(count.div_ceil(256), 256, 0);
             self.module.pair_absent(self.meta.pool().stream(), &self.module.prepare_pair_absent(cfg)?,
-                keys.wrapping_add(off), count, self.view(), flags.wrapping_add(off))?;
+                keys.wrapping_add(off), count, self.view(), runs, count_runs, flags.wrapping_add(off))?;
         }
         Ok(())
     }
@@ -183,6 +173,7 @@ pub mod kernels {
         if i >= n as usize { return; }
         // Sorted input: only the start of each high-code group assigns a rank.
         unsafe {
+            if DeviceAtomicU32::from_ptr(t.meta.add(2)).load(Relaxed) != 0 { return; }
             let hi = *keys.add(i) >> t.s.shift;
             if i != 0 && *keys.add(i - 1) >> t.s.shift == hi { return; }
             if hi >= t.s.major as u64 { overflow(t); return; }
@@ -198,6 +189,7 @@ pub mod kernels {
         let i = tid();
         if i >= n as usize { return; }
         unsafe {
+            if DeviceAtomicU32::from_ptr(t.meta.add(2)).load(Relaxed) != 0 { return; }
             let Some((slot, _)) = location(*keys.add(i), t) else { overflow(t); return; };
             let p = DeviceAtomicU32::from_ptr(t.dir.add(slot));
             // The winner allocates. No other thread waits for it: the next
@@ -220,6 +212,7 @@ pub mod kernels {
         let i = tid();
         if i < n as usize {
             unsafe {
+                if *t.meta.add(2) != 0 { return; }
                 if let Some((p, mask)) = word(*keys.add(i), t) {
                     DeviceAtomicU32::from_ptr(p).fetch_or(mask, Relaxed);
                 }
@@ -227,14 +220,27 @@ pub mod kernels {
         }
     }
     #[kernel] #[launch_bounds(256)] #[launch_contract(domain = 1, block = (256, 1, 1))]
-    pub fn pair_absent(keys: *const u64, n: u32, t: View, flags: *mut u32) {
+    pub fn pair_absent(keys: *const u64, n: u32, t: View,
+        runs: *const crate::runs::RunView<u64>, count: u32, flags: *mut u32) {
         let i = tid();
         if i < n as usize {
             unsafe {
-                let found = match word(*keys.add(i), t) {
-                    Some((p, mask)) => *p & mask != 0,
-                    None => false,
-                };
+                let key = *keys.add(i);
+                let mut found = false;
+                if *t.meta.add(2) == 0 {
+                    if let Some((p, mask)) = word(key, t) { found = *p & mask != 0; }
+                } else {
+                    for r in 0..count as usize {
+                        let view = &*runs.add(r);
+                        let mut lo = 0;
+                        let mut hi = view.len;
+                        while lo < hi {
+                            let mid = lo + (hi - lo) / 2;
+                            if *view.ptr.add(mid) < key { lo = mid + 1; } else { hi = mid; }
+                        }
+                        if lo < view.len && *view.ptr.add(lo) == key { found = true; break; }
+                    }
+                }
                 *flags.add(i) = (!found) as u32;
             }
         }

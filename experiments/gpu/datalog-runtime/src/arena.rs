@@ -107,6 +107,7 @@ pub struct EpochCut {
     slots: Box<[Slot]>,
     private_enabled: bool,
     shared_start: usize,
+    small_summary: bool,
 }
 
 impl EpochCut {
@@ -117,6 +118,16 @@ impl EpochCut {
     /// Append optional RoundShared u64 counters *after* HEAD's unchanged
     /// head/private layout. Unused counters never enlarge an ordinary read.
     pub fn with_shared(pool: Arc<Pool>, members: &[EpochMember], shared: usize) -> Result<Self> {
+        Self::allocate(pool, members, shared, false)
+    }
+
+    /// A sole writer and its small admission can finish at the same cut.
+    /// Reserve two aligned u64s after the writer record, not in its scratch.
+    pub fn with_small_admission(pool: Arc<Pool>, member: EpochMember) -> Result<Self> {
+        Self::allocate(pool, &[member], 0, true)
+    }
+
+    fn allocate(pool: Arc<Pool>, members: &[EpochMember], shared: usize, small_summary: bool) -> Result<Self> {
         use EpochMember::*;
         // Per-hole diagnostics require immediate counts, even for private writers.
         let private_enabled = std::env::var_os("GPU_DATALOG_TRACE_MEMORY").is_none()
@@ -139,7 +150,8 @@ impl EpochCut {
         let shared_start = tail;
         let shared = if private_enabled { shared } else { 0 };
         let words = shared.checked_mul(2).and_then(|n| tail.checked_add(n)).ok_or("shared metadata too large")?;
-        Ok(Self { words: Arc::new(Buffer::zeroed(pool, words)?), slots, private_enabled, shared_start })
+        let words = words.checked_add(if small_summary { 4 } else { 0 }).ok_or("epoch summary too large")?;
+        Ok(Self { words: Arc::new(Buffer::zeroed(pool, words)?), slots, private_enabled, shared_start, small_summary })
     }
 
     fn begin(&self, pool: &Arc<Pool>, index: usize, kind: EpochMember) -> Result<usize> {
@@ -155,7 +167,32 @@ impl EpochCut {
     pub fn active(&self, index: usize) -> bool { self.slots[index].active.get() }
     pub fn complete(&self, index: usize) { self.slots[index].active.set(false); }
 
-    pub fn shared_enabled(&self) -> bool { self.shared_start < self.words.len() }
+    pub fn shared_enabled(&self) -> bool { !self.small_summary && self.shared_start < self.words.len() }
+
+    pub(crate) fn small_record(&self) -> Result<(*const u32, *const u32, *mut u64)> {
+        if !self.small_summary || !self.active(0) { return Err("no active small-admission record".into()); }
+        let slot = &self.slots[0];
+        let record = self.words.ptr().wrapping_add(slot.start);
+        let failure = match slot.member { EpochMember::Head => 1, EpochMember::Private => 2 };
+        Ok((record, record.wrapping_add(failure), self.words.ptr().wrapping_add(self.shared_start).cast()))
+    }
+
+    /// Producer status and the admission pair, in one observation *after*
+    /// admission. A failed attempt's output and counts must be discarded.
+    pub fn read_admitted(&self) -> Result<Vec<u32>> {
+        self.small_record()?;
+        let words = self.words.to_host()?;
+        crate::record_readback();
+        Ok(words)
+    }
+
+    pub fn admitted_counts(&self, words: &[u32]) -> Result<(usize, usize)> {
+        let [f0, f1, d0, d1] = words.get(self.shared_start..).ok_or("missing small-admission summary")? else {
+            return Err("wrong small-admission summary".into());
+        };
+        Ok((usize::try_from(u64::from(*f0) | (u64::from(*f1) << 32))?,
+            usize::try_from(u64::from(*d0) | (u64::from(*d1) << 32))?))
+    }
 
     pub(crate) fn shared_cursor(&self, index: usize, pool: &Arc<Pool>) -> Result<*mut u64> {
         if !Arc::ptr_eq(self.words.pool(), pool) || index >= (self.words.len() - self.shared_start) / 2 {
@@ -266,6 +303,18 @@ impl CandidateArena {
             set_collector: None,
             private_attempts: VecDeque::new(),
         }
+    }
+
+    /// Single-writer cut only. The caller must join its producer lane before
+    /// submitting and observe the cut before releasing the parked lease.
+    pub(crate) fn admission_lease(&self, cut: &EpochCut, packing: &Packing) -> Result<&CandidateLease> {
+        let slot = cut.slots.first().filter(|_| cut.small_summary && cut.active(0)).ok_or("inactive admission writer")?;
+        let lease = match slot.member {
+            EpochMember::Head => &self.head.as_ref().ok_or("missing head lease")?.lease,
+            EpochMember::Private => &self.private_attempts.front().ok_or("missing private lease")?.lease,
+        };
+        if lease.packing() != packing { return Err("admission writer has different packing".into()); }
+        Ok(lease)
     }
 
     pub fn begin_private(&mut self, cut: &EpochCut, slot: usize) -> Result<()> {
@@ -979,6 +1028,55 @@ mod tests {
         assert_eq!(crate::readback_count(), before + 2);
         assert_eq!(ready.buffer().to_host()?, [11, 13]);
         assert_eq!(arena.previous_count(), words[16] as usize);
+        Ok(())
+    }
+
+    #[test]
+    fn admission_reads_only_a_successful_device_prefix_at_the_writer_cut() -> Result<()> {
+        use crate::{DeviceRadixRun, RadixRunParams};
+        let pool = Pool::new(0, 0, 0)?;
+        let packing = Packing::new(&[8, 8])?;
+        let params = RadixRunParams { ratio: 4, radix_bits: 0, merge_tile_rows: 32, block_threads: 256 };
+        let mut full = DeviceRadixRun::<u64, u32, ()>::new_set(pool.clone(), params, 16)?;
+        let committed = Buffer::from_host(pool.clone(), &[0x0201u64])?;
+        let run = unsafe { full.sort_known_unique(&committed, 1)? };
+        unsafe { full.append_sorted(run)?; }
+        let old = full.snapshot()?;
+        for (rows, failed, expected, distinct) in [
+            (5, false, &[0x0403, 0xffff][..], 3), (0, false, &[], 0),
+            (513, false, &[], 0), (3, true, &[], 0),
+        ] {
+            let cut = EpochCut::with_small_admission(pool.clone(), EpochMember::Head)?;
+            let mut arena = CandidateArena::new(pool.clone());
+            drop(arena.reserve(packing.clone(), 512)?);
+            arena.begin_head(&cut, 0, packing.clone(), 1)?;
+            assert_eq!(arena.head_capacity(), 512);
+            let mut record = [rows, u32::from(failed), 0, 0, 0, 0];
+            // A failed writer need not initialize any key; even on success
+            // only five of the 512 slots are initialized. Swapping bytes
+            // changes both the committed membership and sorted output.
+            unsafe {
+                if !failed && rows == 5 {
+                    arena.head.as_ref().unwrap().lease.buffer().write_async(&[0x0102, 0x0304, 0xffff, 0x0304, 0x0102])?;
+                }
+                cut.words.write_async(&record)?;
+            }
+            let before = crate::readback_count();
+            let out = unsafe { full.try_admit_writer(&cut, &arena, &packing, Some(&[1,0]))? }.unwrap();
+            assert_eq!(crate::readback_count(), before);
+            let summary = cut.read_admitted()?;
+            assert_eq!(crate::readback_count(), before + 1);
+            assert_eq!(cut.record(&summary, 0), (rows as usize, failed));
+            assert_eq!(cut.admitted_counts(&summary)?, (expected.len(), distinct));
+            assert_eq!(out.to_host_prefix(expected.len())?, expected);
+            // Test the high half of the summary ABI without a >32GiB lease.
+            record[3] = 1;
+            record[5] = 2;
+            assert_eq!(cut.admitted_counts(&record)?, (1usize << 32, 2usize << 32));
+        }
+        let probes = Buffer::from_host(pool.clone(), &[0x0201u64, 0x0403])?;
+        let result = old.probe_keys(&pool, &probes, 2)?.to_host()?;
+        assert_eq!((result[0].count, result[1].count), (1, 0));
         Ok(())
     }
 
