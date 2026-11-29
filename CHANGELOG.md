@@ -37,6 +37,13 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
     writer lanes.
   - Execution shape: a 3-pass frontier for #128/#132, striped root tiles,
     polled grids of min(resident, 2×SMs), and 1,024-slot pools.
+  - Key-factored delta roots (`factor_roots;`, GPU-FactorRoot). The program
+    text is now the only switch; the `CQ_FACTOR_ROOTS` build variable is
+    removed. Only DOOP's default program enables it (−18…−45% on 3 of 4
+    datasets).
+  - `GPU_DATALOG_PROFILE` separates fenced host intervals from device
+    dispatch work, keyed by kernel identity. Per-hole labels were wrong when
+    writer lanes overlapped. Code generated with profiling off is unchanged.
 
 - Datalog `hoist_invariants` now factors each filtered frozen atom of a
   recursive rule into its own once-computed helper. The filter is a closed

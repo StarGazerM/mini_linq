@@ -30,12 +30,20 @@ are historical, not a replacement for that plan.
   - theory-ordered intersection on #123/#125/#126: Blackwell +6…+27%;
   - existential tail and content dedup on #131/#132: 16/16 pairs slower;
   - CPU-weighted delta-index credit: Polonius +3…+298 ms;
-  - DL-FanBack (rule B): +49…+72%;
+  - DL-FanBack (rule B): +49…+72%. The cost is in the shared virtual-dispatch
+    prefix kernel (direct CUPTI attribution).
   - device-side bounds fusion: +2.8 s on full ddisasm.
-- Open: full ddisasm read ~930 small results back to the host per step,
-  measured on `05a0e049` before host control (range-index bounds 403, hole
-  result counts 343, dispatch counts 150, admission 26). The goal is no
-  device-to-host traffic inside an SCC's fixpoint.
+- Rule A (key-factored delta roots, `factor_roots;`, `e3c72264`) is enabled
+  only in DOOP's default (generated) program. Medians of 4 interleaved pairs vs
+  stack 2: scala −2,092 ms (−44.7%), soot −642 (−18.3%), kotlin −810
+  (−22.3%), jython −19 (noise); 15/16 pairs faster.
+  - Not enabled for `manual-joins` (+1.8…+2.4%), the ddisasm slice (cvc5
+    −21% but lean4/coqidetop/z3 +14…+18%) or full ddisasm (−0.2%). Their
+    device code is identical to stack 2.
+- Open: zero device-to-host traffic inside an SCC's fixpoint (user ruling: no
+  host-loop mode remains). Census on `77bf8752`: full ddisasm cvc5 304.8
+  reads/step, DOOP scala 11.8, Polonius syn 2.5. Fixed host time is 134–216 µs
+  per rule call. Plan: `/data/design-notes/round10/R11Resident.md`.
 - Reports: `/data/design-notes/round10/SYNTHESIS.md` and `R10*.md` there.
 
 **DOOP joins, round 3: hand-written joins into the compiler (2026-11-24, `d94a0143`, `761100aa`):**
