@@ -3908,6 +3908,7 @@ fn translate_with_metadata(
         // and the row planner's parameter uses for that test.
         let mut root_select: Option<(TokenStream, syn::Ident, syn::Ident, Option<syn::Ident>)> = None;
         let mut select_uses = BTreeSet::new();
+        let mut entry_tile: Option<TokenStream> = None;
         for (chain_index, chain) in chains.iter().enumerate() {
             let domain = format_ident!("__cq_domain_{chain_index}");
             let enabled = format_ident!("__cq_enabled_{chain_index}");
@@ -4133,6 +4134,12 @@ fn translate_with_metadata(
                     quote!(#tile)
                 }
             };
+            // A tile fixed before the kernel body (declared, or the launch's
+            // spread parameter) bounds the root tiles at entry; a selected or
+            // counted domain resizes its tile from the cohort instead.
+            if chain_index == 0 && root_select.is_none() && count.is_none() {
+                entry_tile = Some(tile.clone());
+            }
             // GPU-ExpansionShare: the busy and hungry words follow the
             // dispatch's cursor words; the pool starts at the next even word.
             // With one uncompacted expansion, distribute the original roots
@@ -4307,11 +4314,30 @@ fn translate_with_metadata(
                             __partition_begin=__tile*#tile as u64;
                             __partition_end=(__partition_begin+#tile as u64).min(#domain as u64);
                         } else {
-                            // Every thread probes its slots; thread 0 steals from
-                            // the lowest claimable one. The stolen range's batch
-                            // count travels in the reservation word, free here.
-                            if __tid==0 { *__tile_slot=u32::MAX; }
+                            // Idle: thread 0 alone waits, sleeping with backoff,
+                            // until some slot is published or the launch is
+                            // finished; the other threads hold at one barrier.
+                            // An idle block then issues no polling traffic and
+                            // takes no issue slots from a busy block on its SM.
+                            // With a slot published, every thread probes its
+                            // slots; thread 0 steals from the lowest claimable
+                            // one. The stolen range's batch count travels in the
+                            // reservation word, free here.
+                            if __tid==0 {
+                                *__tile_slot=u32::MAX;
+                                *__claim_slot=loop {
+                                    if ::cq_gpu_sequence_runtime::share::any_published(__meta.add(#headers)) { break 0u32; }
+                                    if ::cq_gpu_sequence_runtime::share::finished(__meta.add(#busy),__meta.add(2)) { break 1u32; }
+                                    if !__share_hungry {
+                                        ::cq_gpu_sequence_runtime::share::hungry(__meta.add(#hungry), 1);
+                                        __share_hungry=true;
+                                    }
+                                    ::cuda_device::barrier::nanosleep(__share_wait);
+                                    __share_wait=(__share_wait*2).min(1024);
+                                };
+                            }
                             ::cuda_device::thread::sync_threads();
+                            if *__claim_slot!=0 {break;}
                             let mut __probe=__tid as u32;
                             while __probe<#slots {
                                 if ::cq_gpu_sequence_runtime::share::claimable(__meta.add(#headers),__probe) {
@@ -4335,11 +4361,12 @@ fn translate_with_metadata(
                                     }
                                 } else {
                                     *__tile_slot=u32::MAX;
-                                    *__claim_slot=::cq_gpu_sequence_runtime::share::finished(__meta.add(#busy),__meta.add(2)) as u32;
                                     if !__share_hungry {
                                         ::cq_gpu_sequence_runtime::share::hungry(__meta.add(#hungry), 1);
                                         __share_hungry=true;
                                     }
+                                    ::cuda_device::barrier::nanosleep(__share_wait);
+                                    __share_wait=(__share_wait*2).min(1024);
                                 }
                             }
                             ::cuda_device::thread::sync_threads();
@@ -4347,12 +4374,7 @@ fn translate_with_metadata(
                             let __share_batch=*__claim_slot;
                             let __share_count=*__reservation;
                             ::cuda_device::thread::sync_threads();
-                            if __share_slot==u32::MAX {
-                                if __share_batch!=0 {break;}
-                                if __tid==0 { ::cuda_device::barrier::nanosleep(__share_wait); }
-                                __share_wait=(__share_wait*2).min(1024);
-                                continue;
-                            }
+                            if __share_slot==u32::MAX { continue; }
                             __share_wait=32;
                             // The claim's acquire made the body visible to thread
                             // 0; the fence orders every thread's loads after it.
@@ -4623,20 +4645,40 @@ fn translate_with_metadata(
         // the root-ticket, busy/hungry and last-block atomics. The count is
         // immutable for this launch, so all blocks agree on the finish count.
         // Whole reductions still need every block's partial.
-        let share_cohort = (dispatch_share.is_some() && !whole_reduction).then(|| {
+        let share_cohort = dispatch_share.as_ref().filter(|_| !whole_reduction).map(|share| {
             let roots = if root_select.is_some() {
                 quote!(*__cq_select_count)
             } else {
                 quote!(if __cq_enabled_0 { __cq_domain_0 } else { 0 })
             };
-            // A frontier's resume passes split descriptors, not roots, over
-            // the whole launched grid.
-            let frontier_resume = if frontier { quote!(__cq_frontier_pass != 0) } else { quote!(false) };
-            quote! {
-                let __roots: u32 = #roots;
-                let __blocks = if #frontier_resume { __blocks } else {
-                    __blocks.min(if __roots == 0 { 1 } else { __roots.saturating_add(32) })
+            if !share.frontier {
+                return quote! {
+                    let __roots: u32 = #roots;
+                    let __blocks = __blocks.min(if __roots == 0 { 1 } else { __roots.saturating_add(32) });
+                    if ::cuda_device::thread::blockIdx_x() >= __blocks { return; }
                 };
+            }
+            // GPU-FrontierCohort: no frontier block polls or steals. Pass 0
+            // gives block `b` root tiles `b, b + blocks, ...`; a resume pass
+            // splits its pool's batches statically over the blocks. Only
+            // blocks with a tile or a batch take part, so the cohort is the
+            // device's tile or batch count (at least the one block that
+            // publishes and closes the pass). A selected domain sizes its
+            // tile from this cohort: one root per block until the roots
+            // exceed the grid, exactly as before.
+            let slots = share.slots;
+            let tiles = match &entry_tile {
+                Some(tile) => quote!((__roots as u64).div_ceil((#tile) as u64)),
+                None => quote!(__roots as u64),
+            };
+            quote! {
+                let __units: u64 = if __cq_frontier_pass != 0 {
+                    *__cq_resume_pool.add(2 + #slots).cast::<u64>().add(*__cq_resume_pool as usize)
+                } else {
+                    let __roots: u32 = #roots;
+                    #tiles
+                };
+                let __blocks = (__blocks as u64).min(__units.max(1)) as u32;
                 if ::cuda_device::thread::blockIdx_x() >= __blocks { return; }
             }
         });

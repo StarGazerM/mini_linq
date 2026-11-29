@@ -13,7 +13,8 @@
 //! body, then stops reading. The owner frees the slot once its own claim fails
 //! and no reader remains, so a body is never overwritten while being copied.
 //! Publication starts once some block waits with nothing to steal (hungry);
-//! idle blocks probe the slots in parallel, one slot per thread. A block is
+//! an idle block waits on one thread until some slot is published, then its
+//! threads probe the slots in parallel, one slot per thread. A block is
 //! idle for good when no slot has a batch left and no block is busy with a
 //! root tile or a claimed range: only busy blocks publish.
 
@@ -118,6 +119,18 @@ pub unsafe fn release(headers: *mut u32, slot: u32) {
     }
     unsafe { state(headers, slot) }.store(FREE, AtomicOrdering::Release);
     unsafe { published(headers) }.fetch_sub(1, AtomicOrdering::Relaxed);
+}
+
+/// Whether any slot is published: an idle block's single-thread test before
+/// its threads probe the slots. A stale answer only costs a failed probe or
+/// one more backoff.
+///
+/// # Safety
+/// As for [`acquire`].
+#[device]
+#[inline(always)]
+pub unsafe fn any_published(headers: *mut u32) -> bool {
+    unsafe { published(headers) }.load(AtomicOrdering::Relaxed) != 0
 }
 
 /// Whether `slot` has a published batch left: one thread's probe of a block
