@@ -53,6 +53,11 @@ pub fn $name(facts: $crate::Facts) -> $crate::Results {
      relation StoreP(g:u32,a:u32,b:u32);
      relation StoreCB(g:u32,a:u32,c:u32);
      relation StoreC(g:u32,a:u32,c:u32,b:u32);
+     // Step unions, built once before the SCCs: local steps keep the call context (localFlowStepEx,
+     // additionalLocalFlowStep, additionalLocalStateStep), jumps reset it (jumpStepEx1,
+     // additionalJumpStep1, additionalJumpStateStep). CodeQL joins the three relations separately.
+     relation EdgeL(g:u32,a:u32,b:u32);
+     relation EdgeJ(g:u32,a:u32,b:u32);
      // ---- forward SCC (S1:524-694) ----
      relation F(g:u32,n:u32,cc:u32);
      relation FCC(g:u32,c:u32);
@@ -96,16 +101,18 @@ pub fn $name(facts: $crate::Facts) -> $crate::Results {
     F(g,n,k.t) :- SourceNode(g,n,_), HasSrcCtx(g,k.t);
     F(g,n,k.f) :- SourceNode(g,n,_), HasSrcCtx(g,k.f);
     // RA r5/r6/r11: local steps keep cc.
-    F(g,n,cc) :- F(g,m,cc), LocalStep(g,m,n);
-    F(g,n,cc) :- F(g,m,cc), AddLocal(g,m,n);
-    F(g,n,cc) :- F(g,m,cc), AddLocalState(g,m,_,n,_);
+    EdgeL(g,a,b) :- LocalStep(g,a,b);
+    EdgeL(g,a,b) :- AddLocal(g,a,b);
+    EdgeL(g,a,b) :- AddLocalState(g,a,_,b,_);
+    EdgeJ(g,a,b) :- Jump(g,a,b);
+    EdgeJ(g,a,b) :- AddJump(g,a,b);
+    EdgeJ(g,a,b) :- AddJumpState(g,a,_,b,_);
+    F(g,n,cc) :- F(g,m,cc), EdgeL(g,m,n);
     StoreP(g,a,b) :- UseFieldFlow(g,k.t), Store(g,a,_,b,_,_);
     StoreCB(g,a,c) :- UseFieldFlow(g,k.t), Store(g,a,c,b,_,_), !FullBarrier(g,b);
     StoreC(g,a,c,b) :- Store(g,a,c,b,_,_);
     // RA r7/r8/r9: jumps reset cc.
-    F(g,n,k.f) :- F(g,m,_), Jump(g,m,n);
-    F(g,n,k.f) :- F(g,m,_), AddJump(g,m,n);
-    F(g,n,k.f) :- F(g,m,_), AddJumpState(g,m,_,n,_);
+    F(g,n,k.f) :- F(g,m,_), EdgeJ(g,m,n);
     // RA r10: store (fwdFlow delta x useFieldFlow, then project#store).
     F(g,n,cc) :- F(g,m,cc), StoreP(g,m,n);
     // RA r1/r2: read through a consumed content set.
@@ -151,21 +158,18 @@ pub fn $name(facts: $crate::Facts) -> $crate::Results {
     VPAF1(g,call,p,arg) :- F(g,arg,k.t), Vpa(call,p,arg), !Reduced(call), !FullBarrier(g,p);
     VPAF1(g,call,p,arg) :- FIRV(g,call,target,arg,p), VISF(g,call,target);
 
-    // revFlow (S1:731-734) and revFlow0 (S1:737-783).
-    R(g,n,b) :- R0(g,n,b), Fp(g,n);
-    R0(g,n,k.t) :- Sink(g,n,_), HasSinkCtx(g,k.t);
-    R0(g,n,k.f) :- Sink(g,n,_), HasSinkCtx(g,k.f);
-    R0(g,n,b) :- R(g,m,b), LocalStep(g,n,m);
-    R0(g,n,b) :- R(g,m,b), AddLocal(g,n,m);
-    R0(g,n,b) :- R(g,m,b), AddLocalState(g,n,_,m,_);
-    R0(g,n,k.f) :- R(g,m,_), Jump(g,n,m);
-    R0(g,n,k.f) :- R(g,m,_), AddJump(g,n,m);
-    R0(g,n,k.f) :- R(g,m,_), AddJumpState(g,n,_,m,_);
-    R0(g,n,b) :- RS(g,c,n,b), RCC(g,c);
-    R0(g,n,b) :- R(g,m,b), ReadSet(g,n,cs,m), FCCS(g,cs,_);
-    R0(g,arg,k.f) :- R(g,p,k.f), VPAF1(g,_,p,arg);
-    R0(g,ret,k.t) :- RO(g,pos), RetPos(ret,pos);
-    R0(g,n,b) :- RIR(g,call,kd,b), RITR(g,call,dis,n), where kd != dis;
+    // revFlow (S1:731-734) = revFlow0 (S1:737-783) restricted to fwdFlow. revFlow0's arms read only
+    // revFlow and the other SCC members, so the recursion runs on revFlow directly (each arm
+    // filtered by fwdFlow/1) and revFlow0 is evaluated once over the final relations below.
+    R(g,n,k.t) :- Sink(g,n,_), HasSinkCtx(g,k.t), Fp(g,n);
+    R(g,n,k.f) :- Sink(g,n,_), HasSinkCtx(g,k.f), Fp(g,n);
+    R(g,n,b) :- R(g,m,b), EdgeL(g,n,m), Fp(g,n);
+    R(g,n,k.f) :- R(g,m,_), EdgeJ(g,n,m), Fp(g,n);
+    R(g,n,b) :- RS(g,c,n,b), RCC(g,c), Fp(g,n);
+    R(g,n,b) :- R(g,m,b), ReadSet(g,n,cs,m), FCCS(g,cs,_), Fp(g,n);
+    R(g,arg,k.f) :- R(g,p,k.f), VPAF1(g,_,p,arg), Fp(g,arg);
+    R(g,ret,k.t) :- RO(g,pos), RetPos(ret,pos), Fp(g,ret);
+    R(g,n,b) :- RIR(g,call,kd,b), RITR(g,call,dis,n), where kd != dis, Fp(g,n);
     // revFlowConsCand (S1:789-796), revFlowStore (S1:799-805).
     RCC(g,c) :- R(g,mid,_), ReadSet(g,node,cs,mid), Fp(g,node), FCCS(g,cs,c);
     RS(g,c,n,b) :- R(g,mid,b), FCC(g,c), StoreC(g,n,c,mid);
@@ -173,6 +177,16 @@ pub fn $name(facts: $crate::Facts) -> $crate::Results {
     RO(g,pos) :- R(g,out,_), VRPOF1(g,_,pos,out);
     RITR(g,call,dis,arg) :- R(g,p,k.t), VPAF1(g,call,p,arg), Disallowed(p,dis);
     RIR(g,call,kd,b) :- R(g,out,b), FOFA(g,call,kd,out);
+    // revFlow0 over the final revFlow.
+    R0(g,n,k.t) :- Sink(g,n,_), HasSinkCtx(g,k.t);
+    R0(g,n,k.f) :- Sink(g,n,_), HasSinkCtx(g,k.f);
+    R0(g,n,b) :- R(g,m,b), EdgeL(g,n,m);
+    R0(g,n,k.f) :- R(g,m,_), EdgeJ(g,n,m);
+    R0(g,n,b) :- RS(g,c,n,b), RCC(g,c);
+    R0(g,n,b) :- R(g,m,b), ReadSet(g,n,cs,m), FCCS(g,cs,_);
+    R0(g,arg,k.f) :- R(g,p,k.f), VPAF1(g,_,p,arg);
+    R0(g,ret,k.t) :- RO(g,pos), RetPos(ret,pos);
+    R0(g,n,b) :- RIR(g,call,kd,b), RITR(g,call,dis,n), where kd != dis;
 
     // After the reverse fixpoint (S1:866-960).
     Rp(g,n) :- R(g,n,_);
