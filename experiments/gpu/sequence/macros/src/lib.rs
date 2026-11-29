@@ -261,8 +261,8 @@ impl syn::parse::Parse for ArenaArgument {
 /// `Option<CandidateBatch>`: `None` for append, `Some` for legacy publication.
 /// `translate_arena(private; &mut arena)` returns `None` for a parked private
 /// lease, `Some` for a ready batch (including a closed gate).
-/// Prefix with `factor;` (before any frontier prefix) for a hole whose plan
-/// factors its delta root (GPU-FactorRoot).
+/// Prefix with `factor;` (after any `datalog_rule(…);` origin, before any
+/// frontier prefix) for a hole whose plan factors its delta root (GPU-FactorRoot).
 /// Prefix any arena terminal with `frontier;` (two passes) or `frontier(N);`
 /// to require checked N-pass expansion. An ineligible terminal is an error,
 /// not a scheduling fallback.
@@ -346,9 +346,10 @@ mod tests {
     fn rule_origin_precedes_frontier_and_publication_abi() {
         let request: ArenaArgument = syn::parse_quote!(
             datalog_rule("Seed@seed", encoded [(inputs.0, Symbol, Codec, inputs.1)]);
-            frontier(3); private; &mut arena
+            factor; frontier(3); private; &mut arena
         );
         assert!(request.rule.is_some());
+        assert!(request.factor);
         assert_eq!(request.frontier, Some(3));
         assert_eq!(request.mode, ArenaMode::Private);
         let ordinary: ArenaArgument = syn::parse_quote!(datalog_rule("an arena expression"));
