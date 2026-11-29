@@ -350,7 +350,7 @@ mod workers {
     /// interval of length > 2*pitch contains two consecutive sample anchors.
     /// Measure such intervals exactly; shorter intervals need no lookup.
     #[device]
-    pub fn up_fanout_bound<W: Copy + Word>(v: RadixLayoutView<W, u64>, pitch: usize, peak: *mut u32) {
+    pub fn worker_fanout_bound<W: Copy + Word>(v: RadixLayoutView<W, u64>, pitch: usize, peak: *mut u32) {
         unsafe {
             let (id, stride) = up_thread();
             let mut bound = 0;
@@ -430,7 +430,7 @@ mod workers {
     /// Give each high-fanout edge a warp, including when the delta has too
     /// few rows for one thread per edge to fill the device.
     #[device]
-    pub fn up_scatter<WD: Copy + Word, WR: Copy + Word>(
+    pub fn worker_scatter<WD: Copy + Word, WR: Copy + Word>(
         delta: RadixLayoutView<WD, u64>,
         rhs: RadixLayoutView<WR, u64>,
         p: Projection,
@@ -479,7 +479,7 @@ mod workers {
     /// Lanes probe adjacent roots independently, share one reservation, and
     /// cooperate on the long child spans so their writes remain coalesced.
     #[device]
-    pub fn up_direct<WD: Copy + Word, WR: Copy + Word>(
+    pub fn worker_direct<WD: Copy + Word, WR: Copy + Word>(
         delta: RadixLayoutView<WD, u64>,
         rhs: RadixLayoutView<WR, u64>,
         p: Projection,
@@ -646,7 +646,7 @@ mod workers {
 
     /// Locate every queried prefix in every run, reserving child storage per witness.
     #[device]
-    pub fn up_ranges<W: Copy + Word>(
+    pub fn worker_ranges<W: Copy + Word>(
         v: RadixLayoutView<W, u64>,
         sources: *const u32,
         n: usize,
@@ -715,7 +715,7 @@ mod workers {
 
     /// Encode windows of sorted children into sparse `(word, bits)` fragments.
     #[device]
-    pub fn up_fragments<W: Copy + Word>(
+    pub fn worker_fragments<W: Copy + Word>(
         v: RadixLayoutView<W, u64>,
         spans: *const u64,
         n: usize,
@@ -823,7 +823,7 @@ mod workers {
 
     /// One lane per edge, one ballot reservation for the live stripe references.
     #[device]
-    pub fn up_edge_jobs(edge: *const u64, n: usize, gmap: *const u32, first: usize,
+    pub fn worker_edge_jobs(edge: *const u64, n: usize, gmap: *const u32, first: usize,
                         groups: usize, jobs: *mut u64, count: *mut u32) {
         unsafe {
             let mut i = thread::blockIdx_x() as usize * 128 + thread::threadIdx_x() as usize;
@@ -844,7 +844,7 @@ mod workers {
     /// One lane per membership word: enumerate its set bits into a single
     /// warp-sized reservation, preserving representative (not catalog) IDs.
     #[device]
-    pub fn up_rep_jobs(members: *const u32, catalog: *const u32, reps: usize, width: usize,
+    pub fn worker_rep_jobs(members: *const u32, catalog: *const u32, reps: usize, width: usize,
                        jobs: *mut u64, count: *mut u32) {
         unsafe {
             let mut i = thread::blockIdx_x() as usize * 128 + thread::threadIdx_x() as usize;
@@ -871,20 +871,20 @@ mod workers {
     }
 
     #[device]
-    pub fn up_take_edge_jobs(jobs: *const u64, count: *const u32, offset: *const u64,
+    pub fn worker_take_edge_jobs(jobs: *const u64, count: *const u32, offset: *const u64,
                              length: *const u32, frag: *const u64, words: usize, bits: *mut u32) {
         unsafe { up_take_jobs(jobs, count, offset, length, frag, words, bits, 1) }
     }
 
     #[device]
-    pub fn up_take_rep_jobs(jobs: *const u64, count: *const u32, offset: *const u64,
+    pub fn worker_take_rep_jobs(jobs: *const u64, count: *const u32, offset: *const u64,
                             length: *const u32, frag: *const u64, words: usize, bits: *mut u32) {
         unsafe { up_take_jobs(jobs, count, offset, length, frag, words, bits, 4) }
     }
 
     /// Atomic bitwise union of source fragments into one stripe of groups.
     #[device]
-    pub fn up_union(
+    pub fn worker_union(
         edge: *const u64,
         n: usize,
         gmap: *const u32,
@@ -933,7 +933,7 @@ mod workers {
 
     // A row is the exact set of live source IDs of one compact head group.
     #[device]
-    pub fn up_members(edge: *const u64, n: usize, gmap: *const u32, width: usize, members: *mut u32) {
+    pub fn worker_members(edge: *const u64, n: usize, gmap: *const u32, width: usize, members: *mut u32) {
         unsafe {
             let (mut i, step) = up_thread();
             while i < n {
@@ -1016,7 +1016,7 @@ mod workers {
 
     /// Each warp handles 32 possible sources of one representative group.
     #[device]
-    pub fn up_union_reps(members: *const u32, catalog: *const u32, reps: usize, width: usize,
+    pub fn worker_union_reps(members: *const u32, catalog: *const u32, reps: usize, width: usize,
                          offset: *const u64, length: *const u32, frag: *const u64, words: usize, bits: *mut u32) {
         unsafe {
             let (id, stride) = up_thread();
@@ -1194,7 +1194,7 @@ mod union_project_kernels {
         offset: *mut u64,
         total: *mut u64,
         maxword: *mut u32) {
-        workers::up_ranges(v, sources, n, actual, map, spans, offset, total, maxword);
+        workers::worker_ranges(v, sources, n, actual, map, spans, offset, total, maxword);
     }
 
     #[kernel]
@@ -1207,7 +1207,7 @@ mod union_project_kernels {
         length: *mut u32,
         frag: *mut u64,
         wmap: *mut u32) {
-        workers::up_fragments(v, spans, n, offset, length, frag, wmap);
+        workers::worker_fragments(v, spans, n, offset, length, frag, wmap);
     }
 
     #[kernel]
@@ -1215,7 +1215,7 @@ mod union_project_kernels {
     #[launch_contract(domain=1,block=(128,1,1))]
     pub fn up_edge_jobs(edge: *const u64, n: usize, gmap: *const u32, first: usize,
                         groups: usize, jobs: *mut u64, count: *mut u32) {
-        workers::up_edge_jobs(edge, n, gmap, first, groups, jobs, count);
+        workers::worker_edge_jobs(edge, n, gmap, first, groups, jobs, count);
     }
 
     #[kernel]
@@ -1223,7 +1223,7 @@ mod union_project_kernels {
     #[launch_contract(domain=1,block=(256,1,1))]
     pub fn up_take_edge_jobs(jobs: *const u64, count: *const u32, offset: *const u64,
                              length: *const u32, frag: *const u64, words: usize, bits: *mut u32) {
-        workers::up_take_edge_jobs(jobs, count, offset, length, frag, words, bits);
+        workers::worker_take_edge_jobs(jobs, count, offset, length, frag, words, bits);
     }
 
     #[kernel]
@@ -1240,14 +1240,14 @@ mod union_project_kernels {
         words: usize,
         bits: *mut u32,
         shape: *const u32) {
-        workers::up_union(edge, n, gmap, offset, length, frag, first, groups, words, bits, shape);
+        workers::worker_union(edge, n, gmap, offset, length, frag, first, groups, words, bits, shape);
     }
 
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain=1,block=(256,1,1))]
     pub fn up_members(edge: *const u64, n: usize, gmap: *const u32, width: usize, members: *mut u32) {
-        workers::up_members(edge, n, gmap, width, members);
+        workers::worker_members(edge, n, gmap, width, members);
     }
 
     #[kernel]
@@ -1255,7 +1255,7 @@ mod union_project_kernels {
     #[launch_contract(domain=1,block=(128,1,1))]
     pub fn up_rep_jobs(members: *const u32, catalog: *const u32, reps: usize, width: usize,
                        jobs: *mut u64, count: *mut u32) {
-        workers::up_rep_jobs(members, catalog, reps, width, jobs, count);
+        workers::worker_rep_jobs(members, catalog, reps, width, jobs, count);
     }
 
     #[kernel]
@@ -1263,7 +1263,7 @@ mod union_project_kernels {
     #[launch_contract(domain=1,block=(128,1,1))]
     pub fn up_take_rep_jobs(jobs: *const u64, count: *const u32, offset: *const u64,
                             length: *const u32, frag: *const u64, words: usize, bits: *mut u32) {
-        workers::up_take_rep_jobs(jobs, count, offset, length, frag, words, bits);
+        workers::worker_take_rep_jobs(jobs, count, offset, length, frag, words, bits);
     }
 
     #[kernel]
@@ -1271,14 +1271,14 @@ mod union_project_kernels {
     #[launch_contract(domain=1,block=(256,1,1))]
     pub fn up_union_reps(members: *const u32, catalog: *const u32, reps: usize, width: usize,
                          offset: *const u64, length: *const u32, frag: *const u64, words: usize, bits: *mut u32) {
-        workers::up_union_reps(members, catalog, reps, width, offset, length, frag, words, bits);
+        workers::worker_union_reps(members, catalog, reps, width, offset, length, frag, words, bits);
     }
 
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain=1,block=(256,1,1))]
     pub fn up_fanout_bound<W: Copy + Word>(v: RadixLayoutView<W, u64>, pitch: usize, peak: *mut u32) {
-        workers::up_fanout_bound(v, pitch, peak);
+        workers::worker_fanout_bound(v, pitch, peak);
     }
 
 
@@ -1296,7 +1296,7 @@ mod union_project_kernels {
         dir: *const u64,
         low: u32,
         width: usize) {
-        workers::up_direct(delta, rhs, p, n, draws, count, out, capacity, dir, low, width);
+        workers::worker_direct(delta, rhs, p, n, draws, count, out, capacity, dir, low, width);
     }
 
     #[kernel]
@@ -1308,7 +1308,7 @@ mod union_project_kernels {
         count: *mut u64,
         out: *mut u64,
         capacity: u64) {
-        workers::up_scatter(delta, rhs, p, count, out, capacity);
+        workers::worker_scatter(delta, rhs, p, count, out, capacity);
     }
 
     #[kernel]
@@ -1318,7 +1318,7 @@ mod union_project_kernels {
         unsafe {
             let fanout = rhs.min((2 * pitch).max(*bound as usize).saturating_mul(rv.keys.run_count as usize));
             if n as u64 * (fanout as u64) >= crossover {
-                workers::up_direct(dv, rv, p, n, draws, &raw mut (*w.ctl).sample, core::ptr::null_mut(), 0, core::ptr::null(), 0, 0);
+                workers::worker_direct(dv, rv, p, n, draws, &raw mut (*w.ctl).sample, core::ptr::null_mut(), 0, core::ptr::null(), 0, 0);
             }
         }
     }
@@ -1400,7 +1400,7 @@ mod union_project_kernels {
     pub fn up_locate<WR: Copy + Word>(w: Work, rv: RadixLayoutView<WR, u64>) {
         unsafe {
             if (*w.ctl).route == BUILD {
-                workers::up_ranges(rv, region(w, SOURCES), (*w.ctl).sources as usize, core::ptr::null(), region(w, FMAP),
+                workers::worker_ranges(rv, region(w, SOURCES), (*w.ctl).sources as usize, core::ptr::null(), region(w, FMAP),
                     region(w, SPANS), region(w, OFF), &raw mut (*w.ctl).children, &raw mut (*w.ctl).peak);
             }
         }
@@ -1442,7 +1442,7 @@ mod union_project_kernels {
     pub fn up_encode<WR: Copy + Word>(w: Work, rv: RadixLayoutView<WR, u64>) {
         unsafe {
             if (*w.ctl).route == BUILD {
-                workers::up_fragments(rv, region(w, SPANS), (*w.ctl).sources as usize * rv.keys.run_count as usize,
+                workers::worker_fragments(rv, region(w, SPANS), (*w.ctl).sources as usize * rv.keys.run_count as usize,
                     region(w, OFF), region(w, LENGTH), region(w, FRAG), region(w, WMAP));
             }
         }
@@ -1513,7 +1513,7 @@ mod union_project_kernels {
     pub fn up_membership(w: Work, n: usize) {
         unsafe {
             if (*w.ctl).route == INTERN {
-                workers::up_members(region(w, EDGES), n, region(w, GMAP), ((*w.ctl).sources as usize).div_ceil(32), region(w, MEMBERS));
+                workers::worker_members(region(w, EDGES), n, region(w, GMAP), ((*w.ctl).sources as usize).div_ceil(32), region(w, MEMBERS));
             }
         }
     }
@@ -1568,7 +1568,7 @@ mod union_project_kernels {
     pub fn up_rep_queue(w: Work) {
         unsafe {
             if (*w.ctl).route == REP && (*w.ctl).compact {
-                workers::up_rep_jobs(region(w, MEMBERS), region(w, CATALOG), (*w.ctl).reps as usize, ((*w.ctl).sources as usize).div_ceil(32), region(w, JOBS), &raw mut (*w.ctl).jobs);
+                workers::worker_rep_jobs(region(w, MEMBERS), region(w, CATALOG), (*w.ctl).reps as usize, ((*w.ctl).sources as usize).div_ceil(32), region(w, JOBS), &raw mut (*w.ctl).jobs);
             }
         }
     }
@@ -1583,7 +1583,7 @@ mod union_project_kernels {
                 if (*w.ctl).compact {
                     up_take_jobs(region(w, JOBS), &raw const (*w.ctl).jobs, region(w, OFF), region(w, LENGTH), region(w, FRAG), words, region(w, BITS), 4);
                 } else {
-                    workers::up_union_reps(region(w, MEMBERS), region(w, CATALOG), (*w.ctl).reps as usize, ((*w.ctl).sources as usize).div_ceil(32),
+                    workers::worker_union_reps(region(w, MEMBERS), region(w, CATALOG), (*w.ctl).reps as usize, ((*w.ctl).sources as usize).div_ceil(32),
                         region(w, OFF), region(w, LENGTH), region(w, FRAG), words, region(w, BITS));
                 }
             }
@@ -1645,7 +1645,7 @@ mod union_project_kernels {
         unsafe {
             let s = w.ctl;
             if (*s).route == DENSE && (*s).compact {
-                workers::up_edge_jobs(region(w, EDGES), n, region(w, GMAP), 0, (*s).shape[0] as usize, region(w, JOBS), &raw mut (*s).jobs);
+                workers::worker_edge_jobs(region(w, EDGES), n, region(w, GMAP), 0, (*s).shape[0] as usize, region(w, JOBS), &raw mut (*s).jobs);
             } else if (*s).route == STRIPE {
                 let mut i = thread::blockIdx_x() as usize * 128 + thread::threadIdx_x() as usize;
                 while i < n {
@@ -1677,7 +1677,7 @@ mod union_project_kernels {
                 if (*s).compact {
                     up_take_jobs(region(w, JOBS), &raw const (*s).jobs, region(w, OFF), region(w, LENGTH), region(w, FRAG), words as usize, region(w, BITS), 1);
                 } else {
-                    workers::up_union(region(w, EDGES), n, region(w, GMAP), region(w, OFF), region(w, LENGTH), region(w, FRAG), 0,
+                    workers::worker_union(region(w, EDGES), n, region(w, GMAP), region(w, OFF), region(w, LENGTH), region(w, FRAG), 0,
                         g as usize, words as usize, region(w, BITS), core::ptr::null());
                 }
             } else if (*s).route == STRIPE && (*s).compact {
@@ -1759,10 +1759,10 @@ mod union_project_kernels {
             match (*s).route {
                 RAW => {
                     if p.witness == 0 && (n < 65536 || (*s).sample > 32 * n.min(1024) as u64) {
-                        workers::up_scatter(dv, rv, p, count, out, cap);
+                        workers::worker_scatter(dv, rv, p, count, out, cap);
                     } else {
                         let dir = if (*s).dir_width == 0 { core::ptr::null() } else { region(w, DIR) as *const u64 };
-                        workers::up_direct(dv, rv, p, n, n, count, out, cap, dir, (*s).dir_low, (*s).dir_width);
+                        workers::worker_direct(dv, rv, p, n, n, count, out, cap, dir, (*s).dir_low, (*s).dir_width);
                     }
                 }
                 DENSE => {
