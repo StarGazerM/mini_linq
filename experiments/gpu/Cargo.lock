@@ -421,6 +421,7 @@ name = "cq-gpu-datalog"
 version = "0.1.0"
 dependencies = [
  "cq-datalog",
+ "cq-datalog-canonical",
  "cq-gpu-datalog-core",
  "cq-gpu-datalog-macros",
  "cq-gpu-runtime",

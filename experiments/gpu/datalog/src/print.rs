@@ -773,26 +773,30 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
     let lane_heads = lane_reasons(false);
     let cursor_heads = lane_reasons(true);
     // A writer certified only by GPU-ReplayProof (staged scalars, codec calls,
-    // constraints) joins the cut only where that saves reads without adding
-    // replays or serialization:
-    // - only as a recursive step. A seed runs once per stratum entry with no
-    //   count hint, so a nonempty seed falls short on its only call; at the cut
-    //   that replays its whole hole instead of retrying its final dispatch, and
-    //   saves no read;
-    // - not on a head whose lane holds only private writers. It would move
-    //   from the owner stream behind them, losing the overlap, and turn its
-    //   final-dispatch retry into a whole-hole replay. A grouped cursor head
-    //   already moved its writers to the lane and re-runs whole holes on a
-    //   cut shortfall (`retry_head`), so there it only adds a member.
-    // Elsewhere it stays an immediate owner writer.
-    let private: BTreeSet<_> = context.strata.iter().enumerate()
+    // constraints) joins the cut only as a recursive step. A seed runs once
+    // per stratum entry with no count hint, so a nonempty seed falls short on
+    // its only call and saves no read. A cut shortfall resumes the hole at its
+    // final dispatch (retained counted stores and root selection), as the
+    // immediate retry would.
+    // On a head whose lane holds only private writers it stays on the owner
+    // arena (`owner_private`): moving it onto the lane behind them would lose
+    // the owner/lane overlap. A grouped cursor head already moved its writers
+    // to the lane and re-runs whole holes on a cut shortfall (`retry_head`),
+    // so there it only adds a member on the lane.
+    let replay_writers: Vec<_> = context.strata.iter().enumerate()
         .flat_map(|(index, s)| s.seeds.iter().map(move |rule| (index, rule, false))
             .chain(s.steps.iter().map(move |rule| (index, rule, true))))
-        .filter(|&(index, rule, step)| writer(rule.hole) && {
+        .filter(|&(_, rule, step)| writer(rule.hole) && {
             let cq = &program.holes[rule.hole].cq;
-            let head = (index, rule.head);
-            crate::bindings::head_replay_safe(cq) || (step && crate::bindings::replay_safe(cq)
-                && (!lane_heads.contains(&head) || cursor_heads.contains(&head)))
+            crate::bindings::head_replay_safe(cq) || (step && crate::bindings::replay_safe(cq))
+        })
+        .collect();
+    let private: BTreeSet<_> = replay_writers.iter().map(|(_, rule, _)| rule.hole).collect();
+    let owner_private: BTreeSet<_> = replay_writers.iter()
+        .filter(|(index, rule, _)| {
+            let head = (*index, rule.head);
+            !crate::bindings::head_replay_safe(&program.holes[rule.hole].cq)
+                && lane_heads.contains(&head) && !cursor_heads.contains(&head)
         })
         .map(|(_, rule, _)| rule.hole).collect();
     let set_writers: BTreeSet<_> = context.strata.iter().flat_map(|s| s.seeds.iter().chain(&s.steps))
@@ -1133,9 +1137,9 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                 lanes.insert(i, lanes.len() % 4);
             }
         }
-        let (seed_groups, seed) = phase(program, &full_states, index, round::schedule::SEED, &holes, &shared_epochs, &private, &gates, &lanes)?;
+        let (seed_groups, seed) = phase(program, &full_states, index, round::schedule::SEED, &holes, &shared_epochs, &private, &owner_private, &gates, &lanes)?;
         let seed = quote!(#seed_runner(#[inline] || -> ::gpu_datalog_runtime::Result<()> { #seed Ok(()) })?;);
-        let (step_groups, step) = phase(program, &full_states, index, round::schedule::STEP, &holes, &shared_epochs, &private, &gates, &lanes)?;
+        let (step_groups, step) = phase(program, &full_states, index, round::schedule::STEP, &holes, &shared_epochs, &private, &owner_private, &gates, &lanes)?;
         let step = quote!(#step_runner(#[inline] || -> ::gpu_datalog_runtime::Result<()> { #step Ok(()) })?;);
         let lengths = stratum
             .termination
@@ -1333,7 +1337,9 @@ pub(crate) struct SharedEpoch {
 enum Member {
     // Validation follows the original order: private writers in wave order,
     // then grouped heads by relation. Member number need not be a word offset.
-    Private { ordinal: usize, hole: usize, relation: usize },
+    // `owner`: a private writer that runs on its head's owner arena although
+    // the head has a writer lane.
+    Private { ordinal: usize, hole: usize, relation: usize, owner: bool },
     Head(usize),
 }
 
@@ -1368,14 +1374,14 @@ fn head_attempts(
     let mut begin = TokenStream::new();
     let validate = members.iter().map(|(&member, &slot)| {
         let action = match member {
-            Member::Private { hole, relation, .. } => {
-                let arena = local("arena", relation);
+            Member::Private { hole, relation, owner, .. } => {
+                let arena = local(if owner { "arena_owner" } else { "arena" }, relation);
                 let batch = local("result", hole);
                 let launch = local("launch", hole);
                 quote! {
                     // SAFETY: the arena parks only this writer's lease, and
                     // private records are consumed in launch order.
-                    #batch = unsafe { #arena.finish_private(record)? };
+                    #batch = unsafe { #arena.finish_private(#group.private_record(&__cq_gpu_words, #slot))? };
                     if #batch.is_none() { #batch = #launch(&mut #arena)?; }
                     #group.complete(#slot);
                 }
@@ -1398,7 +1404,7 @@ fn head_attempts(
                     let mut #previous = 0usize;
                 });
                 quote! {
-                    let (rows, failure) = record;
+                    let (rows, failure) = #group.record(&__cq_gpu_words, #slot);
                     if failure { return Err("Sequence device count or fold overflow".into()); }
                     if rows > #arena.head_capacity() {
                         #candidates.clear();
@@ -1417,7 +1423,6 @@ fn head_attempts(
         };
         quote! {
             if #group.active(#slot) {
-                let record = #group.record(&__cq_gpu_words, #slot);
                 #action
             }
         }
@@ -1472,6 +1477,7 @@ fn phase(
     holes: &[TokenStream],
     shared: &BTreeMap<(usize,&str,usize),SharedEpoch>,
     private: &BTreeSet<usize>,
+    owner_private: &BTreeSet<usize>,
     gates: &[Option<TokenStream>],
     lanes: &BTreeMap<usize, usize>,
 ) -> syn::Result<(TokenStream, TokenStream)> {
@@ -1526,8 +1532,11 @@ fn phase(
             let candidates = local("candidates", rule.head);
             let head = crate::bindings::head_argument(&program.holes[rule.hole]);
             let member = head || private.contains(&rule.hole);
-            let lane = if member { lanes.get(&rule.head).copied() } else { None };
-            let arena = if !member && lanes.contains_key(&rule.head) {
+            // An owner-arena private writer is a cut member that stays on its
+            // head's owner stream (no lane move, no lost owner/lane overlap).
+            let laned = member && !owner_private.contains(&rule.hole);
+            let lane = if laned { lanes.get(&rule.head).copied() } else { None };
+            let arena = if !laned && lanes.contains_key(&rule.head) {
                 local("arena_owner", rule.head)
             } else {
                 local("arena", rule.head)
@@ -1693,7 +1702,8 @@ fn phase(
                 }
             } else if private.contains(&hole) {
                 let slot = members.len();
-                members.insert(Member::Private { ordinal: slot, hole, relation: rule.head }, slot);
+                let owner = !laned && lanes.contains_key(&rule.head);
+                members.insert(Member::Private { ordinal: slot, hole, relation: rule.head, owner }, slot);
                 let batch = local("result", hole);
                 let function = local("launch", hole);
                 let arena_ty = &device.relations[rule.head].arena;

@@ -865,9 +865,12 @@ fn replay_proof_writers_join_the_cut_without_adding_lane_members() {
     let source = print::compile_with(&bound, &print::HoleHooks::default()).unwrap().to_token_stream().to_string();
     // A's pure writers lane A; B (constraint writers only) gets no lane.
     assert!(source.contains(&quote!(::gpu_datalog_runtime::Lanes::new(&__cq_gpu_pool, 1usize)).to_string()), "{source}");
-    // A's seed and pure step and B's step are private; A's constraint step
-    // (laned head) and B's constraint seed (one call, no hint) are not.
-    assert_eq!(source.matches(&quote!(private; &mut *__cq_gpu_arena).to_string()).count(), 3, "{source}");
+    // A's seed and both steps and B's step are private; B's constraint seed
+    // (one call, no hint) is not. A's constraint step joins the cut on A's
+    // owner arena: it neither moves onto the lane nor leaves the cut.
+    assert_eq!(source.matches(&quote!(private; &mut *__cq_gpu_arena).to_string()).count(), 4, "{source}");
+    assert_eq!(source.matches(&quote!(__cq_gpu_arena_owner_1.begin_private).to_string()).count(), 1, "{source}");
+    assert_eq!(source.matches(&quote!(__cq_gpu_arena_owner_1.finish_private).to_string()).count(), 1, "{source}");
 }
 
 #[test]

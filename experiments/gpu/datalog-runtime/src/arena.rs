@@ -195,14 +195,38 @@ impl EpochCut {
         let failure = match slot.member { EpochMember::Head => 1, EpochMember::Private => 2 };
         (words[slot.start] as usize, words[slot.start + failure] != 0)
     }
+
+    /// A private writer's result header: count, poison (word 1), failure.
+    pub fn private_record(&self, words: &[u32], index: usize) -> PrivateRecord {
+        let slot = &self.slots[index];
+        debug_assert!(slot.member == EpochMember::Private);
+        PrivateRecord {
+            rows: words[slot.start] as usize,
+            poisoned: words[slot.start + 1] != 0,
+            failure: words[slot.start + 2] != 0,
+        }
+    }
+}
+
+/// A parked Sequence terminal's validated result header. `poisoned`: one of
+/// the hole's counted intermediate stores missed its capacity (or failed), so
+/// the count and failure words describe an attempt over partial inputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrivateRecord {
+    pub rows: usize,
+    pub failure: bool,
+    pub poisoned: bool,
 }
 
 /// Private writers from one arena finish in the same order they launched.
+/// `resume` is the writer's retained device state (counted stores, root
+/// selection), handed back to the hole when the cut replays it.
 struct PrivateAttempt {
     hole: usize,
     lease: CandidateLease,
     owners: Vec<Arc<dyn Any + Send + Sync>>,
     set_output: bool,
+    resume: Option<Box<dyn Any>>,
 }
 
 struct HeadAttempt {
@@ -249,6 +273,9 @@ pub struct CandidateArena {
     mixed_head: [bool; 2],
     private_target: Option<(Arc<Buffer<u32>>, usize)>,
     private_attempts: VecDeque<PrivateAttempt>,
+    /// The state of a shortfall the cut is about to replay: hole, retained
+    /// state, and whether the replay must first locate a poisoning store.
+    replay: Option<(usize, Box<dyn Any>, bool)>,
     set_collector: Option<crate::radix_run::chunked_set::Collector>,
 }
 impl CandidateArena {
@@ -265,11 +292,14 @@ impl CandidateArena {
             private_target: None,
             set_collector: None,
             private_attempts: VecDeque::new(),
+            replay: None,
         }
     }
 
     pub fn begin_private(&mut self, cut: &EpochCut, slot: usize) -> Result<()> {
         if self.private_target.is_some() { return Err("private candidate writer already active".into()); }
+        // A fresh attempt never resumes an earlier attempt's state.
+        self.replay = None;
         if cut.private_enabled {
             let start = cut.begin(&self.pool, slot, EpochMember::Private)?;
             self.private_target = Some((cut.words.clone(), start));
@@ -283,9 +313,13 @@ impl CandidateArena {
 
     /// # Safety
     /// The writer targeted this slot and initialized the counted prefix if it fit.
-    pub unsafe fn park_private(&mut self, lease: CandidateLease, owners: Vec<Arc<dyn Any + Send + Sync>>) -> Result<()> {
+    pub unsafe fn park_private(&mut self, lease: CandidateLease, owners: Vec<Arc<dyn Any + Send + Sync>>,
+        resume: Option<Box<dyn Any>>) -> Result<()>
+    {
         self.private_target.take().ok_or("no active private candidate writer")?;
-        self.private_attempts.push_back(PrivateAttempt { hole: self.hole, lease, owners, set_output: self.set_collector.is_some() });
+        self.private_attempts.push_back(PrivateAttempt {
+            hole: self.hole, lease, owners, set_output: self.set_collector.is_some(), resume,
+        });
         Ok(())
     }
 
@@ -294,10 +328,22 @@ impl CandidateArena {
         if self.private_target.take().is_some() { cut.complete(slot); }
     }
 
+    /// `None` asks the caller to replay the writer at its immediate terminal.
+    /// A shortfall keeps the attempt's retained state for that replay
+    /// ([`Self::take_resume`]): it resumes at the final dispatch, or, when
+    /// poisoned, at the first counted store that missed. A poisoned count
+    /// describes partial inputs, so it is not recorded as the hole's count.
+    ///
     /// # Safety
     /// Supply each parked writer's stream-completed record in launch order.
-    pub unsafe fn finish_private(&mut self, (rows, failure): (usize, bool)) -> Result<Option<CandidateBatch>> {
-        let PrivateAttempt { hole, lease, owners, set_output } = self.private_attempts.pop_front().ok_or("no parked private writer")?;
+    pub unsafe fn finish_private(&mut self, record: PrivateRecord) -> Result<Option<CandidateBatch>> {
+        let PrivateAttempt { hole, lease, owners, set_output, resume } =
+            self.private_attempts.pop_front().ok_or("no parked private writer")?;
+        let PrivateRecord { rows, failure, poisoned } = record;
+        if poisoned {
+            self.replay = resume.map(|resume| (hole, resume, true));
+            return Ok(None);
+        }
         if failure {
             if !set_output { return Err("Sequence device count or fold overflow".into()); }
             // Retry the unchanged snapshot at the immediate terminal. Its
@@ -307,8 +353,21 @@ impl CandidateArena {
             return Ok(None);
         }
         self.hole(hole).record_count(rows);
-        if rows > lease.capacity() { return Ok(None); }
+        if rows > lease.capacity() {
+            self.replay = resume.map(|resume| (hole, resume, false));
+            return Ok(None);
+        }
         Ok(Some(unsafe { lease.finish(rows, owners)? }))
+    }
+
+    /// The retained state of the selected hole's parked attempt that the cut
+    /// is replaying, and whether that attempt was poisoned. A hole calls this
+    /// once on entry; any other call finds nothing.
+    pub fn take_resume(&mut self) -> Option<(Box<dyn Any>, bool)> {
+        match self.replay.take() {
+            Some((hole, resume, poisoned)) if hole == self.hole => Some((resume, poisoned)),
+            _ => None,
+        }
     }
     /// Scope permission to compact witness duplicates to exactly one Datalog
     /// set writer. Raw callers, observers and later invocations retain bags.
@@ -954,14 +1013,14 @@ mod tests {
         // SAFETY: the first writer initializes both counted rows before validation.
         unsafe {
             lease.buffer().write_async(&[11, 13])?;
-            arena.park_private(lease, vec![])?;
+            arena.park_private(lease, vec![], None)?;
         }
         arena.end_private(&group, 0);
         arena.begin_private(&group, 2)?;
         let lease = arena.hole(1).reserve(packing, 0)?;
         words[16] = u32::try_from(lease.capacity() + 1)?;
         // SAFETY: the second writer overflows, and its candidate is never published.
-        unsafe { arena.park_private(lease, vec![])?; }
+        unsafe { arena.park_private(lease, vec![], None)?; }
         arena.end_private(&group, 2);
         assert!(arena.begin_private(&group, 3).is_err());
         unsafe { group.words.write_async(&words)?; }
@@ -969,8 +1028,8 @@ mod tests {
         let result = group.read()?;
         assert_eq!(group.record(&result, 1), (5, false));
         assert_eq!(crate::readback_count(), before + 1);
-        let ready = unsafe { arena.finish_private(group.record(&result, 0))? }.unwrap();
-        assert!(unsafe { arena.finish_private(group.record(&result, 2))? }.is_none());
+        let ready = unsafe { arena.finish_private(group.private_record(&result, 0))? }.unwrap();
+        assert!(unsafe { arena.finish_private(group.private_record(&result, 2))? }.is_none());
         group.complete(0);
         group.complete(2);
         assert_eq!(group.read()?, [5, 0]); // head-only retry, no private headers
