@@ -134,13 +134,16 @@ impl Index {
     /// cache alone. No completion flag or page cursor leaves the device.
     /// A non-null `heads` word marks `keys` sorted with duplicates: only the
     /// first of each equal run is flagged, and their number is added to it.
+    /// Absent keys fold into `extrema` codes when given.
     pub(crate) fn absent(&self, keys: *const u64, n: usize, flags: *mut u32,
-        runs: *const crate::runs::RunView<u64>, count_runs: u32, heads: *mut u64) -> Result<()> {
+        runs: *const crate::runs::RunView<u64>, count_runs: u32, heads: *mut u64,
+        (fields, extrema): (crate::runs::ExtremaFields, *mut u64)) -> Result<()> {
         for off in (0..n).step_by(u32::MAX as usize) {
             let count = (n - off).min(u32::MAX as usize) as u32;
             let cfg = LaunchConfig1D::new(count.div_ceil(256), 256, 0);
             self.module.pair_absent(self.meta.pool().stream(), &self.module.prepare_pair_absent(cfg)?,
-                keys.wrapping_add(off), count, off as u64, heads, self.view(), runs, count_runs, flags.wrapping_add(off))?;
+                keys.wrapping_add(off), count, off as u64, heads, self.view(), runs, count_runs, flags.wrapping_add(off),
+                fields, extrema)?;
         }
         Ok(())
     }
@@ -225,39 +228,46 @@ pub mod kernels {
     }
     #[kernel] #[launch_bounds(256)] #[launch_contract(domain = 1, block = (256, 1, 1))]
     pub fn pair_absent(keys: *const u64, n: u32, first: u64, heads: *mut u64, t: View,
-        runs: *const crate::runs::RunView<u64>, count: u32, flags: *mut u32) {
+        runs: *const crate::runs::RunView<u64>, count: u32, flags: *mut u32,
+        fields: crate::runs::ExtremaFields, extrema: *mut u64) {
         let i = tid();
+        // Every lane of a full 256-thread block reaches the warp-wide folds.
         let mut head = false;
+        let mut absent = false;
+        let mut key = 0u64;
         if i < n as usize {
             unsafe {
-                let key = *keys.add(i);
+                key = *keys.add(i);
                 // Sorted occurrences: only the first of an equal run is a key.
                 head = heads.is_null() || first + i as u64 == 0 || *keys.add(i).wrapping_sub(1) != key;
-                // A repeated occurrence is never flagged; only a key is looked up.
-                let mut found = !head;
-                if head && *t.meta.add(2) == 0 {
-                    if let Some((p, mask)) = word(key, t) { found = *p & mask != 0; }
-                } else if head {
-                    for r in 0..count as usize {
-                        let view = &*runs.add(r);
-                        let mut lo = 0;
-                        let mut hi = view.len;
-                        while lo < hi {
-                            let mid = lo + (hi - lo) / 2;
-                            if *view.ptr.add(mid) < key { lo = mid + 1; } else { hi = mid; }
+                if head {
+                    let mut found = false;
+                    if *t.meta.add(2) == 0 {
+                        if let Some((p, mask)) = word(key, t) { found = *p & mask != 0; }
+                    } else {
+                        for r in 0..count as usize {
+                            let view = &*runs.add(r);
+                            let mut lo = 0;
+                            let mut hi = view.len;
+                            while lo < hi {
+                                let mid = lo + (hi - lo) / 2;
+                                if *view.ptr.add(mid) < key { lo = mid + 1; } else { hi = mid; }
+                            }
+                            if lo < view.len && *view.ptr.add(lo) == key { found = true; break; }
                         }
-                        if lo < view.len && *view.ptr.add(lo) == key { found = true; break; }
                     }
+                    absent = !found;
                 }
-                *flags.add(i) = (!found) as u32;
+                *flags.add(i) = absent as u32;
             }
         }
-        // Every lane of the block reaches here: one atomic per warp.
+        // One atomic per warp for the distinct count, then the fresh keys' extrema.
         if !heads.is_null() {
             let distinct = warp::ballot_sync(u32::MAX, head).count_ones();
             if warp::lane_id() == 0 && distinct != 0 {
                 unsafe { DeviceAtomicU64::from_ptr(heads) }.fetch_add(distinct as u64, Relaxed);
             }
         }
+        unsafe { crate::runs::warp_extrema(&key, absent, fields, extrema); }
     }
 }
