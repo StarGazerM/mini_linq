@@ -826,6 +826,49 @@ fn private_replay_proof_follows_staged_scalars_and_relational_lookups() {
     }
 }
 
+/// GPU-WriterLanes: only grouped-head and syntactically replay-safe writers
+/// fork a head's lane. A ReplayProof-only writer joins the cut where its head
+/// has no lane, and stays an immediate owner writer where it has one.
+#[test]
+fn replay_proof_writers_join_the_cut_without_adding_lane_members() {
+    let host = cq_datalog_storage::compile(&syn::parse_quote! {
+        struct Lanes;
+        relation E(x:i32,y:i32) = (edges);
+        relation A(x:i32,y:i32);
+        relation B(x:i32,y:i32);
+        output A, B;
+        A(*x,*y) :- E(x,y);
+        B(*x,*y) :- E(x,y), where x != y;
+        A(*x,*z) :- A(x,y), E(y,z);
+        A(*x,*z) :- A(x,y), E(y,z), where x != z;
+        B(*x,*z) :- B(x,y), E(y,z), where x != z;
+        strata { component [A,B]; }
+        incremental { scheme seminaive_covering;
+            delta A = RecentA;
+            delta B = RecentB;
+            variant 0 seed { A(*x,*y) :- E(x,y); }
+            variant 1 seed { B(*x,*y) :- E(x,y), where x != y; }
+            variant 2 delta 0 { A(*x,*z) :- RecentA(x,y), E(y,z); }
+            variant 3 delta 0 { A(*x,*z) :- RecentA(x,y), E(y,z), where x != z; }
+            variant 4 delta 0 { B(*x,*z) :- RecentB(x,y), E(y,z), where x != z; }
+        }
+    }).unwrap();
+    let device = storage::compile(&host).unwrap();
+    let mut pipeline = cq_datalog_fork::default_pipeline();
+    pipeline.passes.last_mut().unwrap().path = syn::parse_quote!(::consumer::output);
+    let binding = pipeline.passes.len() - 1;
+    pipeline.passes.insert(binding, syn::parse_quote!(::consumer::inputs));
+    let round = cq_datalog_fork::compile_with(&device, quote! {
+        cq = #pipeline; lower = 2; terminals = [::consumer::output => batch];
+    }).unwrap();
+    let bound = crate::bindings::compile_with(&round, quote!(binding = #binding)).unwrap();
+    let source = print::compile_with(&bound, &print::HoleHooks::default()).unwrap().to_token_stream().to_string();
+    // A's pure writers lane A; B (constraint writers only) gets no lane.
+    assert!(source.contains(&quote!(::gpu_datalog_runtime::Lanes::new(&__cq_gpu_pool, 1usize)).to_string()), "{source}");
+    // A's seed and pure step and both B writers are private; A's constraint step is not.
+    assert_eq!(source.matches(&quote!(private; &mut *__cq_gpu_arena).to_string()).count(), 4, "{source}");
+}
+
 #[test]
 fn grouped_abi_is_explicit_checked_per_head_and_per_phase() {
     use crate::bindings::{check, compile_with, head_argument};
