@@ -14,15 +14,16 @@ use syn::{Expr, Ident, Type, parse_quote, spanned::Spanned};
 // Resident scalar whitelist. Adding a carrier or operation is a row here.
 /// Identity primitive carriers with device arithmetic, comparison and casts.
 const PRIMITIVES: &[&str] = &["u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize", "bool"];
-/// `DeviceWords` codec calls: method, argument carrier, result carrier.
-const WORD_METHODS: &[(&str, &str, &str)] = &[
+/// `DeviceWords` codec calls: method, argument carrier, result carrier. The
+/// replay proof (`bindings::replay_safe`) classifies the same table.
+pub(crate) const WORD_METHODS: &[(&str, &str, &str)] = &[
     ("dec_u", "u32", "u64"), ("dec_n", "i32", "i64"),
     ("lookup_u", "u64", "u32"), ("intern_u", "u64", "u32"),
     ("lookup_n", "i64", "i32"), ("intern_n", "i64", "i32"),
 ];
 /// One-argument methods lowered to `::core::primitive::<carrier>::<method>`
 /// (`min`/`max` through `Ord`) on a primitive carrier.
-const PRIMITIVE_METHODS: &[&str] = &["wrapping_add", "wrapping_sub", "wrapping_mul",
+pub(crate) const PRIMITIVE_METHODS: &[&str] = &["wrapping_add", "wrapping_sub", "wrapping_mul",
     "saturating_add", "saturating_sub", "saturating_mul", "min", "max"];
 
 #[derive(Clone, PartialEq, Eq)]

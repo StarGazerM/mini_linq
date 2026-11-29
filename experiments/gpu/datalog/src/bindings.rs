@@ -187,15 +187,153 @@ pub(crate) fn epochs<'a>(
     epochs
 }
 
-/// A nested function may call an enclosing item, but that does not imply the
-/// call is safe to evaluate twice. Replay only ordinary relational expressions
-/// over the checked snapshot, not arbitrary Rust captures, calls or blocks.
+/// Formal rule GPU-ReplayProof: a private terminal may be validated at the
+/// epoch cut and, on a shortfall, the whole hole re-run against the same
+/// input generation. The proof is relative to the strict rule-scalar
+/// placement check (`rule_inputs`), which every compiled hole passed: its
+/// scalars are row and `let` bindings, closed places staged once before the
+/// first stratum (immutable snapshots), literals, primitive operators, casts
+/// and methods resolved to `::core::primitive`, and the `DeviceWords` codec
+/// on a staged handle. Rerunning such a hole equals one execution:
+/// - staged snapshots and primitive operations are pure (division by zero
+///   traps in every attempt alike);
+/// - `dec_*` reads permanent dictionary slots of valid input codes;
+/// - `intern_*` is idempotent: one permanent slot per word for the
+///   dictionary's lifetime. A failed attempt evaluates the same or a subset
+///   of the successful attempt's rows, so it adds no word and cannot exhaust
+///   the dictionary earlier;
+/// - `lookup_*` may observe a concurrent intern (MISSING becomes present).
+///   Its result is admitted only as a relational key, an argument of a
+///   positive or negated atom (directly or through a `let`): a word absent
+///   from the read snapshots matches no snapshot code in either outcome.
+///   Arithmetic, comparison, decoding or publishing it is rejected.
+/// Codec event counters (decodes, lookups, misses, interns) are attempt-level
+/// diagnostics; dictionary occupancy, inserts and exhaustion are not changed
+/// by a replay. Blocks, generators, aggregates, extensions, opaque calls and
+/// unresolved methods are rejected.
 pub(crate) fn replay_safe(cq: &round::cq::Program) -> bool {
+    use cq_syntax::{Capture, constraint::Term, rust};
+    use round::cq::BodyItem;
+    use syn::Expr;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Value { Pure, Lookup }
+    struct Scope { bound: BTreeSet<String>, lookups: BTreeSet<String> }
+    impl Scope {
+        fn variable(&self, e: &Expr) -> Option<Value> {
+            let name = cq_syntax::symbol_name(rust::variable(e)?);
+            self.bound.contains(&name)
+                .then(|| if self.lookups.contains(&name) { Value::Lookup } else { Value::Pure })
+        }
+        // The staged-place rule of `rule_inputs`: an unbound name or a field
+        // chain on one, with no attributes.
+        fn external(&self, e: &Expr) -> bool {
+            match e {
+                Expr::Field(f) if f.attrs.is_empty() => self.external(&f.base),
+                Expr::Path(p) if p.attrs.is_empty() => rust::variable(e)
+                    .is_some_and(|id| !self.bound.contains(&cq_syntax::symbol_name(id))),
+                _ => false,
+            }
+        }
+        fn pure(&self, e: &Expr) -> bool { self.value(e) == Some(Value::Pure) }
+        fn value(&self, e: &Expr) -> Option<Value> {
+            if let Some(value) = self.variable(e) { return Some(value); }
+            if self.external(e) { return Some(Value::Pure); }
+            match e {
+                Expr::Paren(p) if p.attrs.is_empty() => self.value(&p.expr),
+                Expr::Group(g) if g.attrs.is_empty() => self.value(&g.expr),
+                Expr::Lit(l) if l.attrs.is_empty() => Some(Value::Pure),
+                Expr::Infer(_) => Some(Value::Pure),
+                Expr::Tuple(t) if t.attrs.is_empty() && t.elems.is_empty() => Some(Value::Pure),
+                // One dereference of a row binding is a projection.
+                Expr::Unary(u) if u.attrs.is_empty() && matches!(u.op, syn::UnOp::Deref(_)) =>
+                    self.variable(rust::unparen(&u.expr)),
+                Expr::Unary(u) if u.attrs.is_empty() && matches!(u.op, syn::UnOp::Neg(_) | syn::UnOp::Not(_)) =>
+                    self.pure(&u.expr).then_some(Value::Pure),
+                Expr::Cast(c) if c.attrs.is_empty() => self.pure(&c.expr).then_some(Value::Pure),
+                Expr::Binary(b) if b.attrs.is_empty() => {
+                    use syn::BinOp::*;
+                    (matches!(b.op, Add(_) | Sub(_) | Mul(_) | Div(_) | Rem(_) | And(_) | Or(_) |
+                        BitXor(_) | BitAnd(_) | BitOr(_) | Shl(_) | Shr(_) | Eq(_) | Lt(_) | Le(_) |
+                        Ne(_) | Ge(_) | Gt(_)) && self.pure(&b.left) && self.pure(&b.right))
+                        .then_some(Value::Pure)
+                }
+                Expr::MethodCall(m) if m.attrs.is_empty() && m.turbofish.is_none() && m.args.len() == 1 => {
+                    let name = m.method.to_string();
+                    if crate::rule_inputs::WORD_METHODS.iter().any(|(method, ..)| *method == name) {
+                        (self.external(&m.receiver) && self.pure(&m.args[0])).then_some(
+                            if name.starts_with("lookup_") { Value::Lookup } else { Value::Pure })
+                    } else {
+                        (crate::rule_inputs::PRIMITIVE_METHODS.contains(&name.as_str())
+                            && self.pure(&m.receiver) && self.pure(&m.args[0])).then_some(Value::Pure)
+                    }
+                }
+                _ => None,
+            }
+        }
+        fn bind(&mut self, binding: &cq_syntax::Let) -> bool {
+            let syn::Pat::Ident(pattern) = &binding.pattern else { return false };
+            if pattern.by_ref.is_some() || pattern.subpat.is_some() { return false; }
+            let Some(value) = self.value(&binding.expression) else { return false };
+            let name = cq_syntax::symbol_name(&pattern.ident);
+            if value == Value::Lookup { self.lookups.insert(name.clone()); } else { self.lookups.remove(&name); }
+            self.bound.insert(name);
+            true
+        }
+    }
+    let mut scope = Scope { bound: BTreeSet::new(), lookups: BTreeSet::new() };
+    for capture in &cq.query.captures.items {
+        let Capture::Let(binding) = capture else { return false };
+        if !scope.bind(binding) { return false; }
+    }
+    for item in &cq.query.body {
+        let checked = match item {
+            BodyItem::Positive { atom } => atom.args.iter().all(|arg| {
+                match rust::variable(arg) {
+                    Some(id) if scope.variable(arg).is_none() => {
+                        scope.bound.insert(cq_syntax::symbol_name(id));
+                        true
+                    }
+                    _ => scope.value(arg).is_some(),
+                }
+            }),
+            BodyItem::Negation(n) => n.atom.args.iter().all(|arg| scope.value(arg).is_some()),
+            BodyItem::Constraint(c) => c.terms().into_iter().all(|term| match term {
+                Term::Variable(v) => scope.bound.contains(&cq_syntax::symbol_name(v))
+                    && !scope.lookups.contains(&cq_syntax::symbol_name(v)),
+                Term::Literal(e) => scope.pure(e),
+                Term::Closed(e) => scope.pure(e),
+            }),
+            BodyItem::Equality(eq) => {
+                let right = match &eq.right {
+                    cq_syntax::EqualityValue::Variable(v) => {
+                        let name = cq_syntax::symbol_name(v);
+                        scope.bound.contains(&name) && !scope.lookups.contains(&name)
+                    }
+                    cq_syntax::EqualityValue::Literal(e) => scope.pure(e),
+                };
+                let left = cq_syntax::symbol_name(&eq.left);
+                let checked = right && !scope.lookups.contains(&left);
+                scope.bound.insert(left);
+                checked
+            }
+            BodyItem::Filter(f) => scope.pure(&f.condition),
+            BodyItem::Let(binding) => scope.bind(binding),
+            _ => false,
+        };
+        if !checked { return false; }
+    }
+    cq.query.head.args.iter().all(|arg| scope.pure(arg))
+}
+
+/// Grouped-head (shared cursor) eligibility keeps its original syntactic
+/// proof: ordinary relational expressions over the checked snapshot, not
+/// captures, calls, blocks or constraints.
+pub(crate) fn head_replay_safe(cq: &round::cq::Program) -> bool {
     replay_safe_for(cq, false)
 }
 
 /// A bounded private lease can rerun a pure relational constraint inline.
-/// This does not grant ordinary grouped-head or private-cut eligibility.
+/// This does not grant ordinary grouped-head eligibility.
 pub(crate) fn set_replay_safe(cq: &round::cq::Program) -> bool {
     replay_safe_for(cq, true)
 }
@@ -263,7 +401,7 @@ fn eligible_heads(program: &Program) -> Vec<Vec<usize>> {
                 for publication in epoch.publications {
                     let Some(holes) = members.remove(&publication.relation) else { continue };
                     let local = epoch.rules.iter().filter(|&&i| rules[i].head == publication.relation).count();
-                    if local == holes.len() && holes.iter().all(|&i| replay_safe(&program.holes[i].cq)) {
+                    if local == holes.len() && holes.iter().all(|&i| head_replay_safe(&program.holes[i].cq)) {
                         eligible.push(holes);
                     }
                 }

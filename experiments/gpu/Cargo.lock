@@ -428,6 +428,7 @@ dependencies = [
  "cq-gpu-sequence-runtime",
  "cq-sequence-rewrites",
  "cq-storage",
+ "cq-word",
  "cuda-core",
  "cuda-device",
  "cuda-host",

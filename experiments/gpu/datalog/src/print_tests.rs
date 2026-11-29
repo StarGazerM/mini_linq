@@ -769,12 +769,59 @@ fn bounded_set_replay_accepts_relational_guards_but_not_captures() {
     let (plan, _) = multihead_round(syn::parse_quote!(*y));
     let mut cq = plan.holes[plan.context.strata[0].seeds[0].hole].cq.clone();
     cq.query = syn::parse_quote!(Out(a,c,p) :- R(a,b,p), S(b,c,p), where a != c;);
-    assert!(!crate::bindings::replay_safe(&cq)); // preserve grouped-head eligibility
+    assert!(!crate::bindings::head_replay_safe(&cq)); // preserve grouped-head eligibility
+    assert!(crate::bindings::replay_safe(&cq));
     assert!(crate::bindings::set_replay_safe(&cq));
     cq.query = syn::parse_quote!(Out(a,c,p) :- R(a,b,p), S(b,c,p), where a != captured;);
     assert!(!crate::bindings::set_replay_safe(&cq));
     cq.query = syn::parse_quote!(Out(side_effect(a),c,p) :- R(a,b,p), S(b,c,p), where a != c;);
     assert!(!crate::bindings::set_replay_safe(&cq));
+}
+
+/// GPU-ReplayProof: staged places, primitive methods and the codec are
+/// replayable; a lookup only as a relational key; opaque Rust never.
+#[test]
+fn private_replay_proof_follows_staged_scalars_and_relational_lookups() {
+    use crate::bindings::{head_replay_safe, replay_safe};
+    let (plan, _) = multihead_round(syn::parse_quote!(*y));
+    let mut cq = plan.holes[plan.context.strata[0].seeds[0].hole].cq.clone();
+    let accepted: [cq_lang_datalog_round::cq::Query; 8] = [
+        // Closed places are staged once before the first stratum.
+        syn::parse_quote!(Out(*a, consts.s_NONE) :- R(a, consts.s_LOAD, p), where a != consts.s_NONE;),
+        // Codec decode and intern on a staged handle, in filters, lets and the head.
+        syn::parse_quote!(Out(*a, words.intern_u(words.dec_u(*b).wrapping_add(4u64))) :- R(a, b, p),
+            if words.dec_u(*a) < words.dec_u(*b);),
+        syn::parse_quote!(Out(*a, *n) :- R(a, b, p), let n: u32 = words.intern_u(words.dec_u(*b)), S(n, c, p);),
+        // A lookup is a relational key of a positive or negated atom.
+        syn::parse_quote!(Out(*a, *c) :- R(a, b, p), let k: u32 = words.lookup_u(8u64.wrapping_mul(words.dec_u(*b))), S(a, c, k);),
+        syn::parse_quote!(Out(*a, *b) :- R(a, b, p), !S(a, b, words.lookup_u(words.dec_u(*p)));),
+        syn::parse_quote!(Out(*a, (1u32)) :- R(a, b, p), where b > 0u32, if (*a).max(*b) != 7u32;),
+        syn::parse_quote!(Out(*a, ((*b) as u32)) :- R(a, b, _), let c: u64 = (*b as u64).saturating_sub(1u64), if c > 0u64;),
+        syn::parse_quote!(Out(*a, *b) :- R(a, b, p), S(b, c, p), where a != c;),
+    ];
+    for query in accepted {
+        cq.query = query;
+        assert!(replay_safe(&cq), "{}", quote::ToTokens::to_token_stream(&cq.query));
+    }
+    // Grouped heads keep their original syntactic eligibility.
+    cq.query = syn::parse_quote!(Out(*a, consts.s_NONE) :- R(a, b, p););
+    assert!(!head_replay_safe(&cq));
+    let rejected: [cq_lang_datalog_round::cq::Query; 8] = [
+        // A lookup result is published, compared, decoded or computed with.
+        syn::parse_quote!(Out(*a, words.lookup_u(words.dec_u(*b))) :- R(a, b, p);),
+        syn::parse_quote!(Out(*a, *b) :- R(a, b, p), let k: u32 = words.lookup_u(words.dec_u(*b)), if k != 0u32;),
+        syn::parse_quote!(Out(*a, *b) :- R(a, b, p), let k: u32 = words.lookup_u(words.dec_u(*b)), where k != a;),
+        syn::parse_quote!(Out(*a, words.dec_u(*k)) :- R(a, b, p), let k: u32 = words.lookup_u(words.dec_u(*b)), S(a, b, k);),
+        // Opaque calls, unresolved methods and codec calls on a row value.
+        syn::parse_quote!(Out(side_effect(*a), *b) :- R(a, b, p);),
+        syn::parse_quote!(Out(*a, *b) :- R(a, b, p), if (*a).count_ones() != 0u32;),
+        syn::parse_quote!(Out(*a, *b) :- R(a, b, p), if a.dec_u(*b) != 0u64;),
+        syn::parse_quote!(Out(*a, *b) :- R(a, b, p), if words.dec_u::<u32>(*b) != 0u64;),
+    ];
+    for query in rejected {
+        cq.query = query;
+        assert!(!replay_safe(&cq), "{}", quote::ToTokens::to_token_stream(&cq.query));
+    }
 }
 
 #[test]
