@@ -4412,7 +4412,10 @@ mod set_representation_tests {
         let portion = 8192;
         let oracle = unsafe { state.unique_portions(&packing, &batches, order, portion, None)? };
         assert_eq!(oracle.len(), keys.len());
-        let expected = oracle.buffer().to_host()?;
+        let mut expected: Vec<_> = keys.iter().map(|&[a, b, c]| [c, a, b]).collect();
+        expected.sort_unstable();
+        expected.dedup();
+        assert_eq!(oracle.buffer().to_host()?, expected);
         for slots in [2048, 8] {
             let got = unsafe { state.unique_portions(&packing, &batches, order, portion, Some(slots))? };
             assert_eq!(got.buffer().to_host()?, expected);

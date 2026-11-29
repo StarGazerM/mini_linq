@@ -1087,6 +1087,29 @@ mod tests {
             record[5] = 2;
             assert_eq!(cut.admitted_counts(&record)?, (1usize << 32, 2usize << 32));
         }
+        // Private Sequence headers put failure at word 2, not word 1 as in
+        // HEAD. Poison scratch and padding; on sticky failure no input row
+        // is initialized. The parking API must retain the original lease.
+        for failed in [false, true] {
+            let cut = EpochCut::with_small_admission(pool.clone(), EpochMember::Private)?;
+            let mut arena = CandidateArena::new(lanes.pool(0));
+            arena.begin_private(&cut, 0)?;
+            let lease = arena.reserve(packing.clone(), 32)?;
+            unsafe {
+                if !failed { lease.buffer().write_async(&[0x0304, 0x0304])?; }
+                arena.park_private(lease, vec![])?;
+                cut.words.write_async(&[2, u32::MAX, failed as u32, 99, 99, 99, 99, 99])?;
+            }
+            arena.end_private(&cut, 0);
+            lanes.join()?;
+            let before = crate::readback_count();
+            let (out, summary) = unsafe { full.try_admit_writer(&cut, &arena, &packing, Some(&[1,0]))? }.unwrap();
+            assert_eq!(crate::readback_count(), before + 1);
+            let n = usize::from(!failed);
+            assert_eq!(cut.record(&summary, 0), (2, failed));
+            assert_eq!(cut.admitted_counts(&summary)?, (n, n));
+            assert_eq!(out.to_host_prefix(n)?, [0x0403u64][..n]);
+        }
         let probes = Buffer::from_host(pool.clone(), &[0x0201u64, 0x0403])?;
         let result = old.probe_keys(&pool, &probes, 2)?.to_host()?;
         assert_eq!((result[0].count, result[1].count), (1, 0));
