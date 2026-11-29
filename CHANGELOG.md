@@ -13,6 +13,31 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
 
 ## Unreleased
 
+- Round 10 GPU Datalog stack (`r10/integ`, gated on RTX 6000 Ada with
+  DOOP xalan 26/26 and 4 digests in both configs, the ddisasm slice 11/11 exact
+  on cvc5/lean4/coqidetop plus z3 counts, and 7 Polonius bodies).
+  Measurements are in `doc/STATUS.md`; reports are in `/data/design-notes/round10/`.
+  - Datalog front end: bound-column types are preserved, `for` iterator
+    cardinality is typed, `_` gets surface typing, negation can be keyed by a
+    computed `let`, and destructuring binds work. Adds an N8
+    occurrence-identity regression test.
+  - Bounded set-output leases (chunked set output) for heads whose
+    output exceeds one allocation (Polonius diesel, 5.24 G positions).
+  - `polonius-gpu` program with a per-program, per-key sweep translation
+    (preload limited via `.init_array`).
+  - Manual join hooks bind their inputs by declared description instead of
+    layout-creation order. Any layout-changing plan used to break
+    `manual-joins`.
+  - Fused admission: one readback per admission group, a device count API,
+    and grouped retry publication.
+  - Host control defaults: device-side counts and deferred free events.
+    Synchronous small readbacks are dropped. The pooled arena and zero slab
+    stay opt-in.
+  - Round-6/7 ports: empty-input skip, RoundShared first-range split, and 4
+    writer lanes.
+  - Execution shape: a 3-pass frontier for #128/#132, striped root tiles,
+    polled grids of min(resident, 2×SMs), and 1,024-slot pools.
+
 - Datalog `hoist_invariants` now factors each filtered frozen atom of a
   recursive rule into its own once-computed helper. The filter is a closed
   selection constant or a locally bound frozen negation, so a rule may carry
