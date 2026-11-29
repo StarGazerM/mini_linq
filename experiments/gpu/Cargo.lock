@@ -168,6 +168,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeql-stage1-gpu"
+version = "0.1.0"
+dependencies = [
+ "cq-datalog",
+ "cq-datalog-canonical",
+ "cq-gpu-datalog",
+ "cq-gpu-runtime",
+ "cq-gpu-sequence",
+ "cq-gpu-sequence-runtime",
+ "cq-sequence-rewrites",
+ "cq-storage",
+ "cuda-core",
+ "cuda-device",
+ "cuda-host",
+ "datalog-codeql-stage1",
+ "gpu-datalog-runtime",
+ "mini-linq",
+]
+
+[[package]]
 name = "cpufeatures"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1270,6 +1290,15 @@ dependencies = [
 name = "cuda-target-spec"
 version = "0.1.0"
 source = "git+https://github.com/StarGazerM/cuda-oxide.git?rev=57eacecc081fe1809a815ae4ca32643884dce15b#57eacecc081fe1809a815ae4ca32643884dce15b"
+
+[[package]]
+name = "datalog-codeql-stage1"
+version = "0.1.0"
+dependencies = [
+ "cq-datalog",
+ "cq-storage",
+ "mini-linq",
+]
 
 [[package]]
 name = "datalog-ddisasm"

@@ -1665,6 +1665,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "datalog-codeql-stage1"
+version = "0.1.0"
+dependencies = [
+ "cq-datalog",
+ "cq-storage",
+ "mini-linq",
+]
+
+[[package]]
 name = "datalog-ddisasm"
 version = "0.1.0"
 dependencies = [

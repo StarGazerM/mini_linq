@@ -1,0 +1,20 @@
+[package]
+name = "datalog-codeql-stage1"
+version = "0.1.0"
+edition.workspace = true
+rust-version = "1.85.1"
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "codeql-stage1"
+path = "src/main.rs"
+
+[dependencies]
+cq-datalog.workspace = true
+mini-linq.workspace = true
+cq-storage.workspace = true
+
+[[bin]]
+name = "codeql-stage1-encode"
+path = "src/bin/encode.rs"
