@@ -40,10 +40,25 @@ are historical, not a replacement for that plan.
   - Not enabled for `manual-joins` (+1.8…+2.4%), the ddisasm slice (cvc5
     −21% but lean4/coqidetop/z3 +14…+18%) or full ddisasm (−0.2%). Their
     device code is identical to stack 2.
-- Open: zero device-to-host traffic inside an SCC's fixpoint (user ruling: no
-  host-loop mode remains). Census on `77bf8752`: full ddisasm cvc5 304.8
-  reads/step, DOOP scala 11.8, Polonius syn 2.5. Fixed host time is 134–216 µs
-  per rule call. Plan: `/data/design-notes/round10/R11Resident.md`.
+- Zero device-to-host traffic inside an SCC's fixpoint (user ruling: no
+  host-loop mode, no flags; plan `/data/design-notes/round10/R11Resident.md`).
+  Census on `77bf8752`: full ddisasm cvc5 304.8 reads/step, DOOP scala 11.8,
+  Polonius syn 2.5. Landed on `dd99216d`, every stage gated and timed in 4
+  interleaved pairs against its predecessor:
+  - Stage 0 (`95d6d83b`): host-only rule code inside an SCC is a compile error;
+    DOOP literals are bound before entry; GPU relation-slot ABI; whole-SCC
+    CUPTI observer. Timing neutral (all within ±0.34%).
+  - Stage 2 (`c4b49fcd`): range-provider bounds stay on the GPU (tight
+    device min/max, device-bounded radix passes, device-chosen dense/sparse
+    directories). 146,836 readbacks (3.10 GB) per full cvc5 run are removed.
+    Full cvc5 −2,278 ms (−12.4%); DOOP, slice and Polonius within ±0.5%.
+  - Stage 3a (`dd99216d`): replay-proven rule results are validated at the
+    epoch cut instead of being read back per rule (full cvc5 final reads
+    61,808 → 27,772). Full cvc5 −677 ms (−4.2%) on top of stage 2; others
+    at noise.
+  - Full cvc5 fixpoint about 18.4 s → 15.4 s. Open: intermediate dispatch
+    counts (98/step), admission (stage 4), manual/UnionProject operators and
+    device convergence.
 - Reports: `/data/design-notes/round10/SYNTHESIS.md` and `R10*.md` there.
 
 **DOOP joins, round 3: hand-written joins into the compiler (2026-11-24, `d94a0143`, `761100aa`):**

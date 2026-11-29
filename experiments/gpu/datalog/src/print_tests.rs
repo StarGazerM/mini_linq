@@ -915,7 +915,7 @@ fn grouped_abi_is_explicit_checked_per_head_and_per_phase() {
     // The seed group's first read precedes every retry. All retry call sites
     // retain the original wave order and occur before the first admission.
     let (_, retry) = source.split_once("__cq_gpu_seed_group_0 . read ()").unwrap();
-    let (mut retry, _) = retry.split_once(". fresh_batches (").unwrap();
+    let (mut retry, _) = retry.split_once(". admit_batches_in (").unwrap();
     for wave in grouped.schedule.strata[0].waves.iter().filter(|w| w.phase == "seed") {
         for &i in &wave.holes {
             let hole = grouped.context.strata[0].seeds[i].hole;
@@ -930,7 +930,7 @@ fn grouped_abi_is_explicit_checked_per_head_and_per_phase() {
     // Private candidates are appended only after validation, at their original
     // bag positions, regardless of which writers needed an immediate replay.
     let (_, published) = mixed_source.split_once("__cq_gpu_seed_group_0 . read ()").unwrap();
-    let (published, _) = published.split_once(". fresh_batches (").unwrap();
+    let (published, _) = published.split_once(". admit_batches_in (").unwrap();
     let mut remaining = published;
     for &hole in &a_seeds {
         remaining = remaining.split_once(&format!(". push (__cq_gpu_result_{hole} . expect")).unwrap().1;

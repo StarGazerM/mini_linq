@@ -740,6 +740,22 @@ pub struct HostRadixRun<W, O, H> {
     pub items: H,
 }
 
+/// One publication's submitted admission ([`DeviceRadixRun::admit_batches_in`]),
+/// resolved after its epoch's single summary observation
+/// ([`runs::AdmissionCounts::observe`]) by [`DeviceRadixRun::resolve_admission`].
+pub enum Admission<W: Word> {
+    /// Host-known fresh keys whose policy is already recorded: an empty bag,
+    /// a bridged writer, or the exact multi-portion/packed path.
+    Ready(runs::SortedBatch<W>),
+    /// Fresh keys and `[fresh, distinct]` still on device in one group slot.
+    /// A hashed bag retains its original batches for exact replay.
+    Pending {
+        ticket: runs::PendingAdmission<W>,
+        candidates: usize,
+        replay: Option<Vec<crate::CandidateBatch>>,
+    },
+}
+
 /// Bags below this many candidates deduplicate and subtract committed keys
 /// with one count readback (`SetOps::sort_subtract`). It is the smallest bag
 /// [`AdmissionHistory::slots`] may hash, so the paths never compete; flagging
@@ -1365,7 +1381,7 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
             return unsafe { set.subtract_batch(unique, views) };
         }
         if let Some(index) = &self.pair_cache.index {
-            return self.set_ops().subtract_indexed(&unique, index);
+            return self.set_ops().subtract_indexed(&unique, index, &self.accepted_views());
         }
         self.set_ops().subtract(&unique, &self.accepted_views())
     }
@@ -1376,11 +1392,17 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
 
     /// Whether [`Self::uncommitted`] subtracts the committed runs directly.
     fn plain_subtraction(&self) -> bool {
+        self.runs_authoritative() && self.pair_cache.index.is_none()
+    }
+
+    /// Whether `self.runs` hold every committed key. A pair index is only an
+    /// accelerator over them; a packed set keeps no plain runs.
+    fn runs_authoritative(&self) -> bool {
         #[cfg(feature = "packed-radix")]
         if self.packed_set().is_some() {
             return false;
         }
-        self.pair_cache.index.is_none()
+        true
     }
 
     /// Submit a one-block admission without downloading its fresh count.
@@ -1410,10 +1432,42 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
         if !self.full_key_set {
             return Err("set admission requires a full-key set constructor".into());
         }
-        if !runs::small_admission_fits::<W>(rows) || !self.plain_subtraction() {
+        if !runs::small_admission_fits::<W>(rows) || !self.runs_authoritative() {
             return Ok(None);
         }
         self.set_ops().pending_small(input, rows, &self.accepted_views(), group).map(Some)
+    }
+
+    /// Admit from the producer's device cursor and observe writer status and
+    /// admission counts together. A capacity miss or sticky failure reads
+    /// no lease keys. Only a successful validated cut yields a sorted prefix.
+    ///
+    /// Eligibility is the attempt's *requested* rows (its count hint), not
+    /// the reused slot's capacity. The block admits at most `bound` rows; a
+    /// device count above it writes no keys, and the caller then admits the
+    /// validated batch on the ordinary path (`rows > output.len()`).
+    ///
+    /// # Safety
+    /// The cut owns this arena's sole active writer, and its producing lanes
+    /// have been joined into the cut stream.
+    pub unsafe fn try_admit_writer(
+        &self, cut: &crate::EpochCut, arena: &crate::CandidateArena, packing: &Packing,
+        order: Option<&[usize]>,
+    ) -> Result<Option<(Buffer<W>, Vec<u32>)>> {
+        if !self.full_key_set { return Err("admission requires a full-key set".into()); }
+        if !cut.active(0) || !self.runs_authoritative() { return Ok(None); }
+        let lease = arena.admission_lease(cut, packing)?;
+        let bound = runs::small_admission_rows::<W>().min(lease.capacity());
+        if bound == 0 || lease.requested() > bound || W::BITS != packing.word_bits()
+            || W::BITS == 128 && W::MS_FIRST
+            || !lease.buffer().cu_deviceptr().is_multiple_of(align_of::<W>() as u64) {
+            return Ok(None);
+        }
+        let Some(moves) = runs::FieldMoves::new(packing, order) else { return Ok(None); };
+        let (live, failed, pair) = cut.small_record(&self.pool)?;
+        let output = self.set_ops().small_launch(lease.buffer().ptr().cast(), bound, &self.accepted_views(), pair,
+            Some((live, failed, moves)))?;
+        Ok(Some((output, cut.read_admitted(lease)?)))
     }
 
     /// [`Self::fresh`] over one publication's candidate batches, packed in
@@ -1444,20 +1498,111 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
         }
     }
 
-    /// Try grouped small admission before allocating or permuting the bag.
-    /// On success, after observing the group, pass its distinct count and the
-    /// ticket's original capacity to [`Self::record_admission`].
+    /// Submit one publication's admission into its epoch's `group` without
+    /// observing any count: one block for a small bag; otherwise a counted
+    /// sort, subtraction (through the pair index when present) and selection
+    /// bounded by device counts; or, for a duplicate-heavy wide bag, hash
+    /// claims padded for the same counted path, replayed exactly from the
+    /// retained batches if the table was exhausted. Only a bag beyond one
+    /// sort portion or a packed set observes counts here (exact
+    /// [`Self::fresh_batches`]).
     /// # Safety
     /// Same candidate packing and readiness contract as [`Self::fresh_batches`].
-    pub unsafe fn try_fresh_batches_in(
+    pub unsafe fn admit_batches_in(
         &self, packing: &Packing, batches: &[crate::CandidateBatch], order: Option<(&[usize], u32)>,
         group: &mut runs::AdmissionCounts,
-    ) -> Result<Option<runs::PendingAdmission<W>>> {
+    ) -> Result<Admission<W>> {
         if !self.full_key_set { return Err("set admission requires a full-key set constructor".into()); }
-        let n = batches.iter().map(crate::CandidateBatch::len).sum();
-        if !runs::small_admission_fits::<W>(n) || !self.plain_subtraction() { return Ok(None); }
+        let n: usize = batches.iter().map(crate::CandidateBatch::len).sum();
+        if n == 0 {
+            // SAFETY: an empty prefix has nothing to initialize.
+            return Ok(Admission::Ready(unsafe {
+                runs::SortedBatch::from_sorted(Buffer::uninitialized(self.pool.clone(), 0)?, 0)?
+            }));
+        }
+        if self.active_bits == 0 && self.runs_authoritative() {
+            // All candidates encode the same key; subtract it if already committed.
+            let rows = usize::from(self.is_empty());
+            self.record_admission(packing, order, n, 1);
+            // SAFETY: the zeroed word is the only key of this packing.
+            return Ok(Admission::Ready(unsafe {
+                runs::SortedBatch::from_sorted(Buffer::zeroed(self.pool.clone(), rows)?, rows)?
+            }));
+        }
+        if !self.runs_authoritative() || n > runs::SORT_PORTION_ROWS {
+            // SAFETY: forwarded premises.
+            return Ok(Admission::Ready(unsafe { self.fresh_batches(packing, batches, order)? }));
+        }
+        let accepted = self.accepted_views();
+        let set_ops = self.set_ops();
+        if runs::small_admission_fits::<W>(n) {
+            let rows = self.gathered(packing, batches, order)?;
+            let ticket = set_ops.pending_small(&rows, n, &accepted, Some(group))?;
+            return Ok(Admission::Pending { ticket, candidates: n, replay: None });
+        }
+        if let Some(slots) = if W::BITS > 64 { self.admission.slots(n) } else { None } {
+            // SAFETY: forwarded premises.
+            return unsafe { self.admit_hashed(packing, batches, order, slots, group) };
+        }
         let rows = self.gathered(packing, batches, order)?;
-        self.set_ops().pending_small(&rows, n, &self.accepted_views(), Some(group)).map(Some)
+        let index = if W::BITS == 64 { self.pair_cache.index.as_deref() } else { None };
+        let ticket = set_ops.pending_counted(rows.ptr(), n, &accepted, index, Some(group))?;
+        Ok(Admission::Pending { ticket, candidates: n, replay: None })
+    }
+
+    /// Hash claims of a nonempty bag in native order, padded so the counted
+    /// sort of the claim slots yields exactly the claimed keys; only the
+    /// slots are permuted. Retains the batches for exact replay.
+    /// # Safety
+    /// As [`Self::admit_batches_in`].
+    unsafe fn admit_hashed(
+        &self, packing: &Packing, batches: &[crate::CandidateBatch], order: Option<(&[usize], u32)>,
+        slots: u32, group: &mut runs::AdmissionCounts,
+    ) -> Result<Admission<W>> {
+        let set_ops = self.set_ops();
+        let rows = crate::arena::gather_ranges::<W>(self.pool.clone(), packing,
+            batches.iter().map(|batch| (batch, 0, batch.len())), true)?;
+        let n = rows.len();
+        let (claims, status) = set_ops.hash_claims(&rows, slots)?;
+        let status = status.ok_or("a nonempty bag has a claim status")?;
+        drop(rows);
+        set_ops.pad_claims(&claims, &status)?;
+        let claims = match order {
+            Some((order, threads)) => packing.permute_device(&claims, claims.len(), order, threads)?,
+            None => claims,
+        };
+        let ticket = set_ops.pending_counted(claims.ptr(), claims.len(), &self.accepted_views(), None, Some(group))?;
+        set_ops.mark_replay(&status, &ticket)?;
+        Ok(Admission::Pending { ticket, candidates: n, replay: Some(batches.to_vec()) })
+    }
+
+    /// Finish a submitted admission from its epoch's summary, recording the
+    /// representation policy. An exhausted hash table replays the retained
+    /// original batches on the exact sort path.
+    /// # Safety
+    /// `snapshot` observed the group `admission` was submitted to, under the
+    /// same packing and order; no publication to this set came in between.
+    pub unsafe fn resolve_admission(
+        &self, admission: Admission<W>, snapshot: &runs::AdmissionSnapshot, packing: &Packing,
+        order: Option<(&[usize], u32)>,
+    ) -> Result<runs::SortedBatch<W>> {
+        let (ticket, candidates, replay) = match admission {
+            Admission::Ready(fresh) => return Ok(fresh),
+            Admission::Pending { ticket, candidates, replay } => (ticket, candidates, replay),
+        };
+        let pair = ticket.counts_in(snapshot)?;
+        if pair[1] == u64::MAX {
+            let batches = replay.ok_or("an unhashed admission cannot request replay")?;
+            drop(ticket);
+            crate::stats::trace_step(&self.pool, "hash/fallback", candidates, size_of::<W>());
+            // SAFETY: the retained batches keep the original candidate premises.
+            let unique = unsafe { self.unique_portions(packing, &batches, order, runs::SORT_PORTION_ROWS, None)? };
+            self.record_admission(packing, order, candidates, unique.len());
+            return self.uncommitted(unique);
+        }
+        let (fresh, distinct) = ticket.finish(pair)?;
+        self.record_admission(packing, order, candidates, distinct);
+        Ok(fresh)
     }
 
     /// Update representation policy from a completed admission, before append.
@@ -1483,7 +1628,8 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
         }
         debug_assert_ne!(portion, 0);
         let candidates = batches.iter().map(|b| b.len()).sum::<usize>();
-        if candidates < FUSED_ADMISSION_ROWS.min(portion) && self.plain_subtraction() {
+        let small = runs::small_admission_fits::<W>(candidates) && self.runs_authoritative();
+        if small || candidates < FUSED_ADMISSION_ROWS.min(portion) && self.plain_subtraction() {
             // One portion below the hash and pair-index thresholds:
             // deduplicate and subtract with a single count readback.
             let rows = self.gathered(packing, batches, order)?;
@@ -1729,7 +1875,7 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
             };
             if let Some(index) = index {
                 index.insert(delta.buffer().ptr().cast(), delta.len())?;
-                if index.complete()? { self.pair_cache.index = Some(index); }
+                self.pair_cache.index = Some(index);
             }
         }
         self.runs.truncate(keep);
@@ -4185,12 +4331,47 @@ mod set_representation_tests {
             }
             assert!(state.pair_cache.index.is_some());
             unsafe { state.append_sorted(sorted(&[overflow])?)?; }
-            assert!(state.pair_cache.index.is_none());
+            // Overflow is sticky on device; the next lookup must reject the
+            // committed overflow key even though the cache is incomplete.
+            assert!(state.pair_cache.index.is_some());
             assert!(state.uncommitted(sorted(&[overflow])?)?.is_empty());
             let probe = Buffer::from_host(pool.clone(), &[overflow])?;
             assert_eq!(snapshot.probe_keys(&pool, &probe, 1)?.to_host()?[0].count, 0);
             state.replace_sorted(sorted(&[1])?)?;
             assert_eq!(state.uncommitted(keys.clone())?.buffer().to_host()?, [0, 1 << 8 | 1]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn counted_admission_keeps_first_occurrences_with_or_without_a_pair_index() -> Result<()> {
+        let pool = Pool::new(0, 0, 0)?;
+        let sorted = |xs: &[u64]| -> Result<runs::SortedBatch<u64>> {
+            unsafe { runs::SortedBatch::from_sorted(Buffer::from_host(pool.clone(), xs)?, xs.len()) }
+        };
+        // 3,000 unordered occurrences of 32 keys: past one block, duplicate-heavy.
+        let bag = (0..3000u64).map(|i| ((i * 7) % 4) << 8 | (i * 3 + i / 5) % 8).collect::<Vec<_>>();
+        let input = Buffer::from_host(pool.clone(), &bag)?;
+        let distinct = bag.iter().copied().collect::<std::collections::BTreeSet<_>>();
+        // Plain runs; a complete pair index; an overflowed one (a key outside
+        // the tiny index's major domain), which must fall back to the runs.
+        for case in 0..3 {
+            let mut state = DeviceRadixRun::<u64, u32, ()>::new_set(pool.clone(), PARAMS, 16)?;
+            let mut committed = vec![0u64, 3, 1 << 8 | 1, 1 << 8 | 5];
+            if case == 2 { committed.push(8 << 8); }
+            let index = crate::pair_bitmap::Index::tiny(&pool)?;
+            let run = sorted(&committed)?;
+            index.insert(run.buffer().ptr().cast_const(), committed.len())?;
+            unsafe { state.append_sorted(run)?; }
+            let expected = distinct.iter().copied().filter(|k| !committed.contains(k)).collect::<Vec<_>>();
+            let mut group = crate::AdmissionCounts::new(pool.clone(), 1)?;
+            let reads = crate::readback_count();
+            let ticket = state.set_ops().pending_counted(input.ptr().cast_const(), bag.len(),
+                &state.accepted_views(), (case != 0).then_some(&*index), Some(&mut group))?;
+            let snapshot = group.observe()?;
+            let (fresh, count) = ticket.resolve_in(&snapshot)?;
+            assert_eq!(crate::readback_count(), reads + 1);
+            assert_eq!((fresh.buffer().to_host()?, count), (expected, distinct.len()));
         }
         Ok(())
     }
@@ -4320,9 +4501,26 @@ mod set_representation_tests {
             let rows = crate::concatenate_batches::<[u64; 3]>(pool.clone(), &packing, &batches)?;
             let (fresh, unique) = state.set_ops().sort_subtract(&rows, rows.len(), &state.accepted_views())?;
             assert_eq!((fresh.len(), unique), (expected.len(), distinct.len()));
+            // Every path of one epoch resolves from a single observation:
+            // this bag (one block or counted radix), a one-row bag, and an
+            // empty bag that needs no slot.
+            let mut group = crate::AdmissionCounts::new(pool.clone(), 3)?;
+            let one = batch(&[key(301)])?;
+            let reads = crate::readback_count();
+            let first = unsafe { state.admit_batches_in(&packing, &batches, None, &mut group)? };
+            let second = unsafe { state.admit_batches_in(&packing, std::slice::from_ref(&one), None, &mut group)? };
+            let empty_bag = unsafe { state.admit_batches_in(&packing, &[], None, &mut group)? };
+            assert!(matches!(&empty_bag, Admission::Ready(b) if b.is_empty()));
+            assert_eq!(crate::readback_count(), reads);
+            let snapshot = group.observe()?;
+            let fresh = unsafe { state.resolve_admission(first, &snapshot, &packing, None)? };
+            let single = unsafe { state.resolve_admission(second, &snapshot, &packing, None)? };
+            assert_eq!(crate::readback_count(), reads + 1);
+            assert_eq!(fresh.buffer().to_host()?, fused_rows);
+            assert_eq!(single.len(), usize::from(!committed.contains(&key(301))));
             if runs::small_admission_fits::<[u64; 3]>(rows.len()) {
                 let mut group = crate::AdmissionCounts::new(pool.clone(), 2)?;
-                let first = unsafe { state.try_fresh_batches_in(&packing, &batches, None, &mut group)? }.unwrap();
+                let first = unsafe { state.try_fresh_small_in(&rows, rows.len(), &mut group)? }.unwrap();
                 let second = unsafe { state.try_fresh_small_in(&rows, 1, &mut group)? }.unwrap();
                 assert!(unsafe { state.try_fresh_small_in(&rows, 1, &mut group) }.is_err());
                 let reads = crate::readback_count();
@@ -4357,7 +4555,7 @@ mod set_representation_tests {
     fn hash_admission_matches_sort_or_replays_entire_bag() -> Result<()> {
         let pool = Pool::new(0, 0, 0)?;
         let packing = Packing::with_columns(&[crate::Column::U64; 3])?;
-        let state = DeviceRadixRun::<[u64; 3], u32, ()>::new_set(pool.clone(), PARAMS, 192)?;
+        let mut state = DeviceRadixRun::<[u64; 3], u32, ()>::new_set(pool.clone(), PARAMS, 192)?;
         let mut arena = crate::CandidateArena::new(pool.clone());
         // The two middle lanes below cancel the low-lane difference in the
         // FNV fold. Identical bucket AND fingerprint must not erase either key.
@@ -4383,16 +4581,40 @@ mod set_representation_tests {
         let portion = 8192;
         let oracle = unsafe { state.unique_portions(&packing, &batches, order, portion, None)? };
         assert_eq!(oracle.len(), keys.len());
-        let expected = oracle.buffer().to_host()?;
+        let mut expected: Vec<_> = keys.iter().map(|&[a, b, c]| [c, a, b]).collect();
+        expected.sort_unstable();
+        expected.dedup();
+        assert_eq!(oracle.buffer().to_host()?, expected);
         for slots in [2048, 8] {
             let got = unsafe { state.unique_portions(&packing, &batches, order, portion, Some(slots))? };
             assert_eq!(got.buffer().to_host()?, expected);
         }
-        let rows = crate::concatenate_batches::<[u64; 3]>(pool, &packing, &batches)?;
+        let rows = crate::concatenate_batches::<[u64; 3]>(pool.clone(), &packing, &batches)?;
         assert!(state.set_ops().hash_unique(&rows, 8)?.is_none());
         assert!(state.set_ops().hash_unique(&rows, 2048)?.is_some());
         let empty = unsafe { state.unique_portions(&packing, &[], order, portion, Some(2))? };
         assert!(empty.is_empty());
+        // Counted hashing reads no claim status: padded claims are admitted by
+        // the counted sort against committed keys, and an exhausted table
+        // replays the retained bag exactly after the epoch's one summary.
+        let committed = Buffer::from_host(pool.clone(), &expected[..3])?;
+        unsafe {
+            let run = state.sort_known_unique(&committed, 3)?;
+            state.append_sorted(run)?;
+        }
+        // 2,048 slots admit 1,024 padded claims in one block; 4,096 sort 2,048 by radix.
+        for slots in [2048u32, 4096, 8] {
+            let mut group = crate::AdmissionCounts::new(pool.clone(), 1)?;
+            let reads = crate::readback_count();
+            let admission = unsafe { state.admit_hashed(&packing, &batches, order, slots, &mut group)? };
+            assert_eq!(crate::readback_count(), reads);
+            let snapshot = group.observe()?;
+            assert_eq!(crate::readback_count(), reads + 1);
+            let fresh = unsafe { state.resolve_admission(admission, &snapshot, &packing, order)? };
+            assert_eq!(fresh.buffer().to_host()?, expected[3..]);
+            // Only the exhausted table's exact replay reads further counts.
+            assert_eq!(crate::readback_count() == reads + 1, slots != 8);
+        }
         Ok(())
     }
 

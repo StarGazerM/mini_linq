@@ -31,7 +31,7 @@ pub use layout::{encode_scalar, PackedField, Scalar, ScalarTuple};
 pub use pack::{Column, PackedRow, Packing, Word};
 pub use publish::OutputStaging;
 pub use radix_run::{
-    DeviceItemColumns, DeviceRadixRun, ItemColumn, OffsetWord, RadixItemsView, RadixKeysView,
+    Admission, DeviceItemColumns, DeviceRadixRun, ItemColumn, OffsetWord, RadixItemsView, RadixKeysView,
     RadixLayout, RadixLayoutView, RadixMatch, RadixMatches, RadixRunParams, RadixSnapshot,
     SourceItemColumns, SourceLane,
 };
