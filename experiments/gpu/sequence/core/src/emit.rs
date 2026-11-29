@@ -1566,8 +1566,8 @@ struct ShareSites {
 }
 
 impl ShareSites {
-    /// Words of one pool: the published count and a pad, `slots` batch
-    /// counts, then the `u64` prefix (`slots + 1` entries).
+    /// Frontier pool header: descriptor count, next pass's participating block
+    /// count, `slots` batch counts, then the `u64` prefix (`slots + 1` entries).
     fn pool_words(&self) -> usize {
         2 + self.slots * 4
     }
@@ -3908,7 +3908,6 @@ fn translate_with_metadata(
         // and the row planner's parameter uses for that test.
         let mut root_select: Option<(TokenStream, syn::Ident, syn::Ident, Option<syn::Ident>)> = None;
         let mut select_uses = BTreeSet::new();
-        let mut entry_tile: Option<TokenStream> = None;
         for (chain_index, chain) in chains.iter().enumerate() {
             let domain = format_ident!("__cq_domain_{chain_index}");
             let enabled = format_ident!("__cq_enabled_{chain_index}");
@@ -4134,12 +4133,6 @@ fn translate_with_metadata(
                     quote!(#tile)
                 }
             };
-            // A tile fixed before the kernel body (declared, or the launch's
-            // spread parameter) bounds the root tiles at entry; a selected or
-            // counted domain resizes its tile from the cohort instead.
-            if chain_index == 0 && root_select.is_none() && count.is_none() {
-                entry_tile = Some(tile.clone());
-            }
             // GPU-ExpansionShare: the busy and hungry words follow the
             // dispatch's cursor words; the pool starts at the next even word.
             // With one uncompacted expansion, distribute the original roots
@@ -4514,6 +4507,22 @@ fn translate_with_metadata(
             };
             let plan = dispatch_share.as_ref().filter(|s| s.frontier).map(|s| {
                 let slots = s.slots;
+                // The next launch uses the same grid. Credit blocks that will
+                // exit at entry now, so its partition and last-block test
+                // need no extra live register. With fewer batches than blocks
+                // the original static split gives one batch to each low block.
+                let next_finished = if whole_reduction {
+                    quote!(0)
+                } else {
+                    quote!({
+                        let grid = ::cuda_device::thread::gridDim_x();
+                        let prefix = __cq_offer_pool.add(2 + #slots).cast::<u64>();
+                        let batches = *prefix.add(*__cq_offer_pool as usize);
+                        let active = batches.clamp(1, grid as u64) as u32;
+                        *__cq_offer_pool.add(1) = active;
+                        grid - active
+                    })
+                };
                 // A pass with a later pass: the whole last block closes its
                 // offer pool (clamped count, batch prefix for the next
                 // launch's static split) and thread 0 empties the pool this
@@ -4524,7 +4533,7 @@ fn translate_with_metadata(
                         if __tid == 0 {
                             *__cq_resume_pool = 0;
                             ::cuda_device::atomic::DeviceAtomicU32::from_ptr(__meta_result.add(#finished))
-                                .store(0, ::cuda_device::atomic::AtomicOrdering::Relaxed);
+                                .store(#next_finished, ::cuda_device::atomic::AtomicOrdering::Relaxed);
                         }
                         return;
                     }
@@ -4653,37 +4662,20 @@ fn translate_with_metadata(
             } else {
                 quote!(if __cq_enabled_0 { __cq_domain_0 } else { 0 })
             };
-            if !share.frontier {
-                return quote! {
-                    let __roots: u32 = #roots;
-                    let __blocks = __blocks.min(if __roots == 0 { 1 } else { __roots.saturating_add(32) });
-                    if ::cuda_device::thread::blockIdx_x() >= __blocks { return; }
-                };
-            }
-            // GPU-FrontierCohort: no frontier block polls or steals. Pass 0
-            // gives block `b` root tiles `b, b + blocks, ...`; a resume pass
-            // splits its pool's batches statically over the blocks. Only
-            // blocks with a tile or a batch take part, so the cohort is the
-            // device's tile or batch count (at least the one block that
-            // publishes and closes the pass). A selected domain sizes its
-            // tile from this cohort: one root per block until the roots
-            // exceed the grid, exactly as before.
-            let slots = share.slots;
-            let tiles = match &entry_tile {
-                Some(tile) => quote!(__roots.div_ceil((#tile) as u32)),
-                None => quote!(__roots),
-            };
-            // Both counts are read unconditionally and selected, so the pass
-            // index does not split the kernel's control flow (a pass-0 resume
-            // pool is the zeroed pool the next pass offers into: count 0,
-            // `prefix[0] == 0`). The batch prefix is the u32 block scan of
-            // `frontier_close`, so its low word is exact; u32 arithmetic keeps
-            // the cohort in one register for the launch.
+            let frontier_resume = if share.frontier { quote!(__cq_frontier_pass != 0) } else { quote!(false) };
+            let resume_guard = share.frontier.then(|| quote! {
+                // A late-arriving idle block may observe the final cleanup's
+                // atomic zero instead; that still excludes it from the cohort.
+                if __cq_frontier_pass != 0 && ::cuda_device::thread::blockIdx_x() >=
+                    ::cuda_device::atomic::DeviceAtomicU32::from_ptr(__cq_resume_pool.add(1))
+                        .load(::cuda_device::atomic::AtomicOrdering::Relaxed) { return; }
+            });
             quote! {
+                #resume_guard
                 let __roots: u32 = #roots;
-                let __resumed: u32 = *__cq_resume_pool.add(2 + #slots).cast::<u64>().add(*__cq_resume_pool as usize) as u32;
-                let __units: u32 = if __cq_frontier_pass != 0 { __resumed } else { #tiles };
-                let __blocks = __blocks.min(__units.max(1));
+                let __blocks = if #frontier_resume { __blocks } else {
+                    __blocks.min(if __roots == 0 { 1 } else { __roots.saturating_add(32) })
+                };
                 if ::cuda_device::thread::blockIdx_x() >= __blocks { return; }
             }
         });
