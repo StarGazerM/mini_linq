@@ -30,6 +30,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Band width `K` per side.
 pub const BAND: u32 = 1 << 20;
+// Reserve MISSING and at least one dynamic slot when ranking static words.
+const MAX_STATICS: usize = BAND as usize - 2;
 /// First positive band code; the window is `[-POSITIVE, POSITIVE)` as `i64`.
 pub const POSITIVE: u32 = (1 << 31) - BAND;
 /// First negative band code.
@@ -280,7 +282,7 @@ pub struct Overflow {
 }
 impl std::fmt::Display for Overflow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} static {:?} band words exceed the band capacity {}", self.words, self.side, BAND - 1)
+        write!(f, "{} static {:?} band words exceed the static capacity {}", self.words, self.side, MAX_STATICS)
     }
 }
 impl std::error::Error for Overflow {}
@@ -295,24 +297,21 @@ impl Dictionary {
             }
         }
         let mut statics = [0u32; 2];
-        let bands = [Side::Positive, Side::Negative].map(|side| {
+        for side in [Side::Positive, Side::Negative] {
             let words = &mut sides[side as usize];
             words.sort_unstable();
             words.dedup();
-            let band: Box<[AtomicU64]> = (0..BAND).map(|_| AtomicU64::new(EMPTY)).collect();
-            for (slot, &word) in words.iter().enumerate() {
-                band[slot].store(word, Relaxed);
+            if words.len() > MAX_STATICS {
+                return Err(Overflow { side, words: words.len() });
             }
-            band
-        });
-        for side in [Side::Positive, Side::Negative] {
-            let count = sides[side as usize].len();
-            // Leave at least one dynamic slot so probing always terminates.
-            if count + 2 > BAND as usize {
-                return Err(Overflow { side, words: count });
-            }
-            statics[side as usize] = count as u32;
+            statics[side as usize] = words.len() as u32;
         }
+        let bands = sides.map(|words| {
+            let mut band = Vec::with_capacity(BAND as usize);
+            band.extend(words.into_iter().map(AtomicU64::new));
+            band.resize_with(BAND as usize, || AtomicU64::new(EMPTY));
+            band.into_boxed_slice()
+        });
         Ok(Self { bands, statics, events: std::array::from_fn(|_| AtomicU64::new(0)) })
     }
 
@@ -410,6 +409,15 @@ mod tests {
         [0, 1, -1, LIMIT - 1, -LIMIT, LIMIT, LIMIT + 5, i64::MAX, -LIMIT - 1, i64::MIN, -LIMIT - 9]
             .map(|w| w as u64)
             .to_vec()
+    }
+
+    #[test]
+    fn oversized_static_bands_return_overflow() {
+        for (side, first) in [(Side::Positive, LIMIT as u64), (Side::Negative, i64::MIN as u64)] {
+            let error = Dictionary::new(first..=first + u64::from(BAND)).err().expect("overfull static band");
+            assert_eq!(error.side, side);
+            assert_eq!(error.words, BAND as usize + 1);
+        }
     }
 
     #[test]

@@ -96,6 +96,8 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
   generator now stores `u32`/`i32` codes and chooses per site: code copy,
   `lookup` for matched keys, `intern` for stores (reusing body matches),
   decoded compares for ordered predicates on dynamic-capable columns.
+  - Oversized static dictionaries return `Overflow` with the failing side
+    and its distinct word count before populating either fixed-size band.
   - cvc5 GPU: **37/37 exact full tuple sets vs the CPU codec** over one seed
     and 1,058 recursive steps; both engines insert 108 new positive words.
     Against Soufflé, compare the minimum Steps for each `value_reg` key
