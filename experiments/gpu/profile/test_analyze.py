@@ -1,4 +1,6 @@
 import importlib.util
+import csv
+import io
 from pathlib import Path
 import unittest
 
@@ -32,6 +34,17 @@ class Intervals(unittest.TestCase):
         self.assertEqual(result['avg_streams_window'], 1)
         self.assertEqual(result['kernel_overlap_pct'], 25)
         self.assertAlmostEqual(result['avg_streams_kernel_busy'], 4 / 3)
+
+    def test_overlapping_writer_retains_its_own_symbol_stream_and_device_time(self):
+        out = io.StringIO()
+        a.write_dispatches(out, [
+            {'name': 'writer', 'start': 1, 'end': 20, 'streamId': 15, 'correlationId': 21},
+            {'name': 'owner', 'start': 7, 'end': 10, 'streamId': 7, 'correlationId': 22},
+            {'name': 'outside', 'start': 15, 'end': 30, 'streamId': 7}],
+            [(3, 8), (9, 15)])
+        records = list(csv.DictReader(io.StringIO(out.getvalue()), delimiter='\t'))
+        self.assertEqual([(r['kernel'], r['stream'], r['correlation'], r['in_window_ns'])
+                          for r in records], [('writer', '15', '21', '11'), ('owner', '7', '22', '2')])
 
     def test_disjoint_windows_do_not_count_inter_window_gaps(self):
         events = [{'start': 0, 'end': 100}]

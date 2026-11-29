@@ -25,14 +25,19 @@ impl gpu_datalog_runtime::SymbolCodec<doop_shared::IStr> for DoopSymbols {
 /// The engine with its round printer: `print_rounds`, or with hand-written
 /// rule holes under the `manual-joins` feature.
 macro_rules! engine {
-    () => { engine!(@emit [] []); };
+    // D1 rule A (DL-FactorRoot) only for the generated default program: it
+    // factors VPT_LoadArray@3 (#129), −17…−45% fixpoint; with manual-joins that
+    // hole is the hand kernel and factoring the rest costs +1.8…+2.4%
+    // (R10Factor.md, r10/factor2@2254d756 vs stack 2).
+    () => { engine!(@emit [factor_roots;] [] []); };
     ($kind:ident ($($label:literal => $path:path $([$($read:literal),* $(,)?])?),+ $(,)?)) => {
-        engine!(@emit [, legacy($($label),+)] [, $kind($($label => $path $([$($read),*])?),+)]);
+        engine!(@emit [] [, legacy($($label),+)] [, $kind($($label => $path $([$($read),*])?),+)]);
     };
-    (@emit [$($legacy:tt)*] [$($hooks:tt)*]) => {
+    (@emit [$($factor:tt)*] [$($legacy:tt)*] [$($hooks:tt)*]) => {
         doop_shared::doop_engine!(run, pipeline {
             incremental = ::cq_datalog::passes::incremental(
                 driver(delta_first);
+                $($factor)*
                 plan(VPT_Cast, delta(reachable), order(reachable, assigncast, varpointsto, heapallocation_type, supertypeof));
                 plan(VPT_Cast, delta(varpointsto), order(varpointsto, assigncast, reachable, heapallocation_type, supertypeof));
                 plan(AIPT_Store, delta(varpointsto@2), order(varpointsto@2, storearrayindex, reachable, heapallocation_type@5, componenttype, varpointsto@3, heapallocation_type@4, supertypeof));

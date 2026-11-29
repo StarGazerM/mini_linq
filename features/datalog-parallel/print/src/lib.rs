@@ -206,6 +206,15 @@ fn evaluate(
                         layout.columns.clone(),
                     )
                 }
+                InputSource::DeltaLayout(index) => {
+                    let layout = &context.delta_layouts[index];
+                    let host = &layout.host;
+                    (
+                        quote!(#host.get(&()).map_or(&[][..], |#bucket| #bucket.as_slice())),
+                        &context.relations[layout.relation],
+                        layout.columns.clone(),
+                    )
+                }
             };
             let input_types = columns
                 .iter()

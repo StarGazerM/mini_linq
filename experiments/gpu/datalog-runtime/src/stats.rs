@@ -90,8 +90,9 @@ thread_local! {
 }
 
 fn profile_switch(pool: &crate::Pool, key: impl FnOnce(&ProfileKey) -> ProfileKey, rows: usize) {
-    // The breakdown charges wall time, so each boundary waits for the stream.
-    let _ = pool.stream().synchronize();
+    // A head may submit to a writer lane, not the owner pool's stream.
+    // Finish the previous interval's submissions before changing its label.
+    pool.context().synchronize().expect("GPU Datalog profile boundary failed");
     PROFILE.with(|slot| {
         let mut slot = slot.borrow_mut();
         let now = std::time::Instant::now();
@@ -112,7 +113,7 @@ fn profile_switch(pool: &crate::Pool, key: impl FnOnce(&ProfileKey) -> ProfileKe
 
 /// Opt-in profile (`GPU_DATALOG_PROFILE`): charge the wall time since the
 /// previous boundary to it and enter `phase` of `relation` in `stratum`.
-/// Boundaries synchronize the stream, so totals exceed an unprofiled run.
+/// Boundaries serialize the CUDA context. These are wall intervals, not kernel timings.
 pub fn profile_enter(pool: &crate::Pool, stratum: usize, phase: &'static str, relation: &str) {
     profile_switch(pool, |_| (stratum, phase, relation.to_owned(), ""), 0);
 }
@@ -127,7 +128,7 @@ pub fn profile_report(pool: &crate::Pool) {
     PROFILE.with(|slot| {
         if let Some(profile) = slot.borrow_mut().take() {
             for ((stratum, phase, relation, step), (seconds, count, rows)) in profile.totals {
-                eprintln!("gpu_datalog_profile\tstratum={stratum}\tphase={phase}\trelation={relation}\tstep={step}\tseconds={seconds:.6}\tcount={count}\trows={rows}");
+                eprintln!("gpu_datalog_profile\tstratum={stratum}\tphase={phase}\trelation={relation}\tstep={step}\tseconds={seconds:.6}\tcount={count}\trows={rows}\tbasis=context_wall");
             }
         }
     });

@@ -12,6 +12,22 @@ assumed fixpoint boundary. Current Datalog phase timing uses
 `GPU_DATALOG_PHASES=1`; do not equate a profiler window with its synchronized
 fixpoint timer.
 
+For device attribution use `OUTPUT_PREFIX.dispatch.tsv` (or `analyze.py TRACE.sqlite
+--dispatch-tsv FILE`). Each row is one observed CUDA kernel, with its symbol,
+stream, correlation ID and device timestamps; `in_window_ns` excludes time outside
+the selected windows. Durations of overlapping kernels are **not additive wall
+time**. Match a Sequence symbol's fingerprint and expansion ordinal to its
+generated module. A RoundShared prefix is one shared kernel, not independent
+time in each consumer.
+
+`GPU_DATALOG_PROFILE=1` instead reports **host wall intervals**
+(`basis=context_wall`). Its profiling-only context fences prevent earlier writer
+lanes from spilling into the next interval, but deliberately change concurrency.
+Intervals can include preparation, retries and joins without their own labels.
+Older executables fenced only the owner stream: even a named hole can include
+another hole's GPU work. Use a CUDA activity capture of the same ELF to attribute
+that work; do not compare host interval seconds with device kernel durations.
+
 For the latest recorded GPU Datalog performance, see
 [P6b in the planning progress record](../../../doc/PLANNING-REDESIGN.md):
 the **2026-10-31** lane experiment records `srd-doop-gpu` fixpoint times of

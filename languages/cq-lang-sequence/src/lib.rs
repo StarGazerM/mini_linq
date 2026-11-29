@@ -568,6 +568,10 @@ pub struct Analysis {
     /// recorded inner instance of its routed token (STR-Routed).
     pub routed_providers: BTreeMap<String, BTreeMap<usize, structures::Provider>>,
     pub capabilities: BTreeMap<(String, Vec<String>), Capability>,
+    /// GPU-FactorRoot (DL-FactorRoot): the terminal invocation records that
+    /// its hole's delta root is factored (`factor;`). Set only by
+    /// [`gpu::request_factor_roots`]; never by environment or runtime state.
+    pub factor_roots: bool,
     /// BE-NativeBind requirements of actually checked result readers.
     pub lookup_capabilities:
         BTreeMap<(String, structures::ReaderRef<String>, Vec<String>), Capability>,

@@ -100,6 +100,43 @@ fn delta_first_connects_the_remaining_prefix_and_checks_the_full_permutation() {
 }
 
 #[test]
+fn fan_back_reads_the_root_by_key_and_restores_its_payload_before_use() {
+    let source: source::Program = syn::parse_quote! {
+        struct Dispatch;
+        relation Seed(h:i32,v:i32) = (seed);
+        relation Base(i:i32,b:i32) = (base);
+        relation Meth(i:i32,m:i32) = (method);
+        relation Alloc(h:i32,t:i32) = (alloc);
+        relation Look(m:i32,t:i32,to:i32) = (look);
+        relation Pts(h:i32,v:i32);
+        output Pts;
+        Pts(*h,*v) :- Seed(h,v);
+        Pts(*h,*to) :- Pts(h,b), Base(i,b), Meth(i,m), Alloc(h,t), Look(m,t,to);
+    };
+    let strata = stratify::compile(&source).unwrap();
+    let mut planned =
+        seminaive::compile_with_driver(&strata, seminaive::DriverPolicy::DeltaFirst).unwrap();
+    incremental::factor_roots(&mut planned, true);
+    let variant = planned.variants.iter().find(|variant| variant.delta.is_some()).unwrap();
+    assert!(variant.fanback && variant.factor && variant.authored);
+    // Δ(_,b), Base, Meth, Δ(h,b) re-read (entry 5 = body length), Alloc, Look.
+    assert_eq!(variant.order, [0, 1, 2, 5, 3, 4]);
+    let text = variant.query.to_token_stream().to_string();
+    assert!(text.contains("(_ , b)"), "{text}");
+    assert_eq!(incremental::factored_root(variant), Some(vec![1, 0]));
+    roundtrip(&planned);
+    seminaive::check(&strata, &planned).unwrap();
+    // The re-read must restore the root's arguments.
+    let mut invalid = planned.clone();
+    let reread = invalid.variants.iter_mut().find(|v| v.fanback).unwrap();
+    let BodyItem::Positive { atom } = reread.query.body.iter_mut().nth(3).unwrap() else {
+        panic!("re-read is positive")
+    };
+    atom.args[0] = syn::parse_quote!(t);
+    assert!(seminaive::check(&strata, &invalid).is_err());
+}
+
+#[test]
 fn delta_first_does_not_cross_rust_or_negation() {
     let source: source::Program = syn::parse_quote! {
         struct Barriers;
