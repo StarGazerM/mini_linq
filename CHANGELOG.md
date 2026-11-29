@@ -13,6 +13,10 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
 
 ## Unreleased
 
+- GPU Datalog can publish a copied symbol column without decoding rows on the
+  host. The device copies its encoded value; the strict rule-placement check
+  still rejects expressions that require a host row adapter.
+
 - GPU range providers no longer read key bounds back to the host. Builders
   take sound inherited enclosures or tight min/max computed on the device in
   the first consumer, for successful non-empty outputs only. Radix passes

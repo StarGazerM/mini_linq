@@ -1,16 +1,16 @@
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
-struct TestSymbol(u32);
+struct TestSymbol(u16);
 
 struct TestCodec;
 impl gpu_datalog_runtime::SymbolCodec<TestSymbol> for TestCodec {
     fn code(value: &TestSymbol) -> u32 {
-        value.0
+        0x1_0000 + u32::from(value.0)
     }
     // DECODE P: diagnostic final datalog answers reconstruct TestSymbol handles for host assertions.
     fn decode(code: u32) -> TestSymbol {
-        TestSymbol(code)
+        TestSymbol(u16::try_from(code - 0x1_0000).expect("valid symbol code"))
     }
 }
 
@@ -45,7 +45,7 @@ macro_rules! engine {
                 output Guarded, Selected, Copied, Constant;
                 Guarded(*value) :- Label(t, value), where t == chosen.0;
                 Selected(*value) :- Label(chosen.0, value);
-                Copied(*a, *b, *c, *d, *e) :- Wide(a, b, c, d, e);
+                Copied(*a, *b, *c, *d, *last) :- Wide(a, b, c, d, e), let last: TestSymbol = *e;
                 Constant(*t, chosen.0) :- Label(t, value);
             };
             (guarded.collect(), selected.collect(), copied.collect(), constant.collect())

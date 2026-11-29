@@ -606,6 +606,37 @@ impl Analysis {
 }
 
 impl Representation {
+    /// A scalar Bind can copy a stored code without invoking Rust. Both
+    /// columns must carry the same recorded logical identity; the target
+    /// validates that identity's codec when realizing the copy.
+    pub fn encoded_copy(
+        &self,
+        physical: &structures::physical::Analysis,
+        definition: &structures::physical::Definition,
+    ) -> Option<String> {
+        if self.encoded.is_empty() { return None }
+        let structures::physical::Operator::Bind(bind) = &definition.operator else { return None };
+        let target = cq_syntax::symbol_name(bind.annotated_column()?);
+        if !self.encoded.contains(&target) { return None }
+        let source = cq_syntax::symbol_name(bind.copied_column()?);
+        if !self.encoded.contains(&source) { return None }
+        let input = physical.rows.get(&cq_syntax::symbol_name(&bind.input))?;
+        let output = physical.rows.get(&cq_syntax::symbol_name(&definition.name))?;
+        let id = input.logical_type_ids.get(&source)?;
+        (output.logical_type_ids.get(&target) == Some(id)
+            && input.types.get(&source)? == &bind.annotation.as_ref()?.ty)
+            .then_some(source)
+    }
+
+    pub fn requires_host(
+        &self,
+        physical: &structures::physical::Analysis,
+        definition: &structures::physical::Definition,
+    ) -> bool {
+        self.rust_requires_host(physical, &definition.operator)
+            && self.encoded_copy(physical, definition).is_none()
+    }
+
     fn rust_requires_host(
         &self,
         physical: &cq_lang_structures::physical::Analysis,

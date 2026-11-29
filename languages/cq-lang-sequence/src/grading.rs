@@ -977,7 +977,7 @@ impl<'a> Checker<'a> {
             };
             if self
                 .representation
-                .rust_requires_host(self.physical_facts, &definition.operator)
+                .requires_host(self.physical_facts, definition)
             {
                 return Err(syn::Error::new(
                     result.span(),

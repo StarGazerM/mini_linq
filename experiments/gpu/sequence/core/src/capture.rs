@@ -266,9 +266,22 @@ pub(crate) fn check(
             }
         }
     }
+    let mut expected_copies = 0;
     let mut expected_device = BTreeSet::new();
     let mut expected_host = BTreeSet::new();
     for (name, definition) in definitions {
+        if let Some(source) = analysis.representation.encoded_copy(&structure_analysis.physical, definition) {
+            let input = symbol_name(definition.operator.input().expect("scalar Bind input"));
+            let id = rows[&input].logical_type_ids[&source];
+            if records.code_copies.get(name) != Some(&source)
+                || codecs.get(Some(id)).is_none()
+                || records.device.contains_key(name)
+            {
+                return Err(error("code copy is not a projection of the same symbol representation"));
+            }
+            expected_copies += 1;
+            continue;
+        }
         let Some(device) = records.device.get(name) else {
             continue;
         };
@@ -353,6 +366,7 @@ pub(crate) fn check(
         .device
         .keys()
         .any(|name| !expected_device.contains(name))
+        || records.code_copies.len() != expected_copies
         || records.host.keys().cloned().collect::<BTreeSet<_>>() != expected_host
         || records
             .uses
@@ -1071,6 +1085,59 @@ impl Captures {
 mod tests {
     use super::*;
     include!("../../tests/support/stack.rs");
+
+    #[test]
+    fn encoded_bind_copies_require_matching_id_and_one_row_dereference() {
+        use cq_lang_sequence::gpu::realization::Captures as Records;
+        let Stack { physical, structures, program } = syn::parse_quote! {
+            physical {
+                relation R(a: Token [5], b: Token [6]) = (&data);
+                relation answer(value: Token [5]);
+                r = pipe rename R {a -> x, b -> y};
+                bound = pipe bind r with z: Token = (*x);
+                result = let canon project bound keep {z};
+                return result as answer(z);
+            }
+            structures { providers {
+                device_columns = ::cq_gpu_runtime::DeviceColumns<_> {
+                    reads [], build typed, abi columns, bounds resident_columns
+                };
+                packed_canon = ::cq_gpu_sequence_runtime::canon::PackedCanon {
+                    reads [distinct], build inferred, packed_bits 128
+                };
+            }
+                r host scan = @device_columns input { keys 0; columns [
+                    [5] Token => u32 codec [1] First, [6] Token => u32 codec [2] Second
+                ] } as ::cq_gpu_runtime::DeviceColumns<'static,(u32,u32)> [];
+                result rows = @packed_canon as ::cq_gpu_sequence_runtime::canon::PackedCanon;
+                result canon = rows;
+            }
+            sequence {
+                input = store rows r;
+                result_rows = store canon map result map bound flatten tile 256 input;
+                output count;
+            }
+        };
+        let program = crate::runs::record_representation(&physical, &structures, &program).unwrap();
+        let facts = cq_lang_structures::contract::check(&physical, &structures).unwrap();
+        let analysis = cq_lang_sequence::contract::check(&physical, &structures, &program).unwrap();
+        let codecs = crate::runs::Codecs::check(&physical, &structures, &facts.physical.rows).unwrap();
+        let mut bound = physical.program.definitions[1].clone();
+        assert!(!analysis.representation.requires_host(&facts.physical, &bound));
+        let defs = BTreeMap::from([("bound".into(), bound.clone())]);
+        let mut records = Records::default();
+        let validate = |records: &Records| check(records, &physical, &defs, &facts, &analysis, &codecs);
+        assert!(validate(&records).is_err());
+        records.code_copies.insert("bound".into(), "x".into());
+        assert!(validate(&records).is_ok());
+        records.code_copies.insert("bound".into(), "y".into());
+        assert!(validate(&records).is_err());
+        for expr in [syn::parse_quote!(*y), syn::parse_quote!(opaque(x)), syn::parse_quote!(**x)] {
+            let cq_lang_structures::physical::Operator::Bind(bind) = &mut bound.operator else { unreachable!() };
+            bind.expression = expr;
+            assert!(analysis.representation.requires_host(&facts.physical, &bound));
+        }
+    }
 
     #[test]
     fn closed_relational_forms_capture_only_the_host_boolean() {
