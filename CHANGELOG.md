@@ -17,6 +17,10 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
   any component. Existing dictionary IDs are unchanged. Missing literals are
   interned in authored order even for skipped or empty rules.
 
+- A retained filter over a packed GPU radix relation publishes its matching
+  rows on the device. Whole-relation lookups read that bag directly rather
+  than downloading, filtering, and uploading the input.
+
 - Round 10 GPU Datalog stack (`r10/integ`, gated on RTX 6000 Ada with
   DOOP xalan 26/26 and 4 digests in both configs, the ddisasm slice 11/11 exact
   on cvc5/lean4/coqidetop plus z3 counts, and 7 Polonius bodies).

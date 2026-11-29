@@ -592,6 +592,63 @@ fn host_captures_are_lazy_once_per_invocation_and_survive_retry() -> Result {
 }
 
 #[test]
+fn packed_filter_publishes_device_rows_for_whole_lookup() {
+    use cq_lang_sequence::gpu::realization::{SourceOrigin, Step};
+    let fixtures::StructuresStack { physical, structures } = fixtures::fixture("encoded_filtered_whole");
+    let structures = cq_gpu_sequence_core::runs::bind(&physical, &structures).unwrap();
+    let source = cq_sequence_lowering::compile(&physical, &structures).unwrap();
+    let source = cq_gpu_sequence_core::runs::record_representation(&physical, &structures, &source).unwrap();
+    assert!(source.representation.encoded.contains("tag"));
+    let machine = cq_gpu_sequence::machine();
+    let mut catalog = cq_gpu_sequence::catalog();
+    catalog.codecs.push(cq_lang_sequence::CodecToken {
+        codec_id: Some(cq_lang_structures::CodecId(0)),
+        codec: Some(syn::parse_quote!(TagCodec)),
+        ..catalog.codecs[0].clone()
+    });
+    let plan = cq_sequence_plan::decompose(&physical, &structures, &source, &machine, &catalog).unwrap();
+    let analysis = cq_lang_sequence::check_grading(&plan.physical, &plan.structures, &plan.program, &machine).unwrap();
+    let realized = &analysis.gpu_bindings.realization;
+    assert_eq!(realized.rejection, None);
+    assert!(realized.whole_lookups.contains("selected"));
+    assert!(!realized.sources.contains_key("selected"));
+    assert!(realized.sources.values().all(|s| matches!(s.origin, SourceOrigin::RadixRelation { .. })));
+    assert!(realized.steps.iter().any(|(_, step)| matches!(step, Step::Dispatch { result, .. } if result == "selected")));
+    assert!(!realized.steps.iter().any(|(_, step)| matches!(step, Step::Upload { .. })));
+    cq_gpu_sequence_core::translate_arena(&plan.physical, &plan.structures, &plan.program, &analysis, &syn::parse_quote!(&mut arena)).unwrap();
+}
+
+#[test]
+fn packed_filter_whole_lookup_preserves_projected_bags() -> Result {
+    let pool = Pool::new(0, 0, 0)?;
+    let dp = Packing::with_columns(&[Column::I32])?;
+    let ep = Packing::with_columns(&[Column::U32, Column::U16])?;
+    let mut arena = gpu_datalog_runtime::CandidateArena::new(pool.clone());
+    for (drivers, edges, wanted) in [
+        (vec![vec![vec![-3], vec![8]]],
+         vec![vec![vec![7, 1], vec![9, 3]], vec![vec![7, 1], vec![7, 2]]], 7u32),
+        (vec![vec![vec![8]]], vec![vec![vec![9, 3]]], 7),
+        (vec![vec![vec![8]]], vec![vec![]], 7),
+        (vec![vec![]], vec![vec![vec![7, 1]]], 7),
+    ] {
+        let driver = relation::<(i32,), u64>(pool.clone(), dp.clone(), runs(&pool, &dp, &drivers)?)?;
+        let edge = relation::<(u32,u16), u64>(pool.clone(), ep.clone(), runs(&pool, &ep, &edges)?)?;
+        let result = cq_gpu_sequence_test_macros::planned_arena_hole!(filtered_whole);
+        let mut expected = Vec::new();
+        for driver in distinct(&drivers) {
+            for edge in distinct(&edges) {
+                if edge[0] == i128::from(wanted) {
+                    expected.push(vec![driver[0], edge[0]]);
+                }
+            }
+        }
+        expected.sort();
+        assert_eq!(bag(result.buffer(), result.len(), result.packing())?, expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn constant_atom_filters_before_projection_exactly_like_cpu() -> Result {
     let pool = Pool::new(0, 0, 0)?;
     let packing = Packing::with_columns(&[Column::I32, Column::U32])?;

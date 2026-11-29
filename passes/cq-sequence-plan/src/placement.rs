@@ -550,15 +550,19 @@ fn has_row_work(
 // Columns already expose the descriptors consumed by source provider builds;
 // retain their host boundary instead of materializing an identity row stream.
 // Both choices use declared ABI facts, never Rust spelling or catalog levels.
+// A retained row bag is also a publication: unlike columns, a packed radix
+// relation cannot lend an interval view of a selected subset of its rows.
 fn rebuilds_native_provider(
     physical: &physical::Program,
     structures: &structures::Program,
     structures_analysis: &structures::Analysis,
     result: &str,
 ) -> bool {
-    let Some(builds) = structures_analysis.built.get(result) else {
+    let builds = structures_analysis.built.get(result);
+    if builds.is_none() && !structures_analysis.retained.contains_key(result) {
         return false;
-    };
+    }
+    let mut selected = false;
     let mut source = result.to_owned();
     loop {
         let Some(definition) = physical
@@ -584,21 +588,20 @@ fn rebuilds_native_provider(
                             .hosts
                             .get(&symbol_name(&entry.name))
                             == Some(&host)
-                        && matches!(
-                            structures_analysis.facts(&keyed.provider).abi,
-                            Some(
-                                cq_lang_sequence::structures::provider::NativeAbi::Range
-                                    | cq_lang_sequence::structures::provider::NativeAbi::Radix
-                                    | cq_lang_sequence::structures::provider::NativeAbi::RadixRelation
-                            )
-                        )
-                        && builds
-                            .iter()
-                            .any(|(_, provider)| *provider != keyed.provider)
+                        && {
+                            use structures::provider::NativeAbi;
+                            let abi = structures_analysis.facts(&keyed.provider).abi;
+                            (selected && entry.name == definition.name && abi == Some(NativeAbi::RadixRelation))
+                                || (matches!(abi, Some(NativeAbi::Range | NativeAbi::Radix | NativeAbi::RadixRelation))
+                                    && builds.is_some_and(|layouts| {
+                                        layouts.iter().any(|(_, provider)| *provider != keyed.provider)
+                                    }))
+                        }
                 });
             }
             Operator::Project(project) => source = symbol_name(&project.input),
             Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) => {
+                selected = true;
                 source = symbol_name(&select.input)
             }
             _ => return false,
