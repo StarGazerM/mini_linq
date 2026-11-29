@@ -667,6 +667,33 @@ impl Bind {
             .then_some(&pattern.ident)
     }
 
+    /// The only scalar Bind that projects an existing row value rather than
+    /// computing with it: one dereference of a binding from its lexical scope.
+    pub fn copied_column(&self) -> Option<&Ident> {
+        fn ungroup(mut e: &syn::Expr) -> &syn::Expr {
+            loop {
+                e = match e {
+                    syn::Expr::Paren(p) if p.attrs.is_empty() => &p.expr,
+                    syn::Expr::Group(g) if g.attrs.is_empty() => &g.expr,
+                    _ => return e,
+                };
+            }
+        }
+        self.annotated_column()?;
+        if self.for_token.is_some() || self.capture.is_some()
+            || !matches!(&self.pattern, syn::Pat::Ident(p) if p.attrs.is_empty())
+        {
+            return None;
+        }
+        let syn::Expr::Unary(u) = ungroup(&self.expression) else { return None };
+        if !matches!(u.op, syn::UnOp::Deref(_)) || !u.attrs.is_empty() { return None }
+        let syn::Expr::Path(p) = ungroup(&u.expr) else { return None };
+        if !p.attrs.is_empty() || p.qself.is_some() { return None }
+        let source = p.path.get_ident()?;
+        self.environment.as_ref().is_none_or(|env| env.variables.iter().any(|v| v == source))
+            .then_some(source)
+    }
+
     pub fn binding(&self) -> crate::Let {
         crate::Let {
             let_token: Default::default(),

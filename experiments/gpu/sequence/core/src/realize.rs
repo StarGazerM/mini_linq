@@ -559,6 +559,10 @@ fn captures(facts: &Facts) -> syn::Result<Captures> {
         ..Captures::default()
     };
     for (name, definition) in &facts.definitions {
+        if let Some(source) = analysis.representation.encoded_copy(&structure_analysis.physical, definition) {
+            records.code_copies.insert(name.clone(), source);
+            continue;
+        }
         captures.used.clear();
         if !analysis.rust_requires_host(&structure_analysis.physical, &definition.operator)
             && (matches!(&definition.operator, Operator::Guard(guard) if guard.capture.is_some())
@@ -897,7 +901,7 @@ fn tile_spine<'a>(
             return None;
         }
         let definition = facts.definitions.get(&current)?;
-        if facts.analysis.rust_requires_host(&facts.structure_analysis.physical, &definition.operator) {
+        if facts.analysis.representation.requires_host(&facts.structure_analysis.physical, definition) {
             return None;
         }
         spine.push(definition);
@@ -1527,7 +1531,7 @@ impl<'f, 'a> Steps<'f, 'a> {
         let mut host = shape.stored.is_none() && !self.has_source(&shape.source);
         for (map, input) in &shape.maps {
             for definition in facts.map_definitions(map, input)? {
-                host |= facts.analysis.rust_requires_host(&facts.structure_analysis.physical, &definition.operator);
+                host |= facts.analysis.representation.requires_host(&facts.structure_analysis.physical, definition);
             }
         }
         let input = if host {

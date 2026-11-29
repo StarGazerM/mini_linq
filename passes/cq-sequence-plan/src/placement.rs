@@ -871,7 +871,7 @@ fn host_operations(
         .program
         .definitions
         .iter()
-        .filter(|definition| facts.rust_requires_host(&structures_analysis.physical, &definition.operator))
+        .filter(|definition| facts.representation.requires_host(&structures_analysis.physical, definition))
         .map(|definition| symbol_name(&definition.name))
         .collect()
 }

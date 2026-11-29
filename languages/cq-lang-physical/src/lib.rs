@@ -891,14 +891,23 @@ fn analyze(module: &Program) -> syn::Result<Analysis> {
                 if let Some(environment) = &b.environment {
                     environment.check(&row.bindings.keys().cloned().collect(), &b.expression)?;
                 }
+                // A typed scalar copy preserves its source's logical identity
+                // even for an intermediate let with no declared answer slot.
+                // An explicit output identity below still takes precedence.
+                let copied_id = b.copied_column().and_then(|source| {
+                    let source = symbol_name(source);
+                    let ty = &b.annotation.as_ref()?.ty;
+                    (row.types.get(&source) == Some(ty))
+                        .then(|| row.logical_type_ids.get(&source).copied()).flatten()
+                });
                 for (ident, ty) in b.binding_types() {
                     let c = symbol_name(&ident);
                     if row.bindings.insert(c.clone(), ident).is_some() {
                         return error(b, format!("bind `{name}` repeats attribute `{c}`"));
                     }
                     row.computed.insert(c.clone());
-                    if let Some(id) = output_logical_type_ids.get(&c) {
-                        row.logical_type_ids.insert(c.clone(), *id);
+                    if let Some(id) = output_logical_type_ids.get(&c).copied().or(copied_id) {
+                        row.logical_type_ids.insert(c.clone(), id);
                     }
                     row.types.insert(c, ty);
                 }

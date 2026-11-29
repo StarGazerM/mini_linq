@@ -367,6 +367,7 @@ pub struct Rows {
     run_sources: BTreeMap<String, RunSource>,
     run_providers: BTreeSet<String>,
     expressions: BTreeMap<String, syn::Expr>,
+    code_copies: BTreeMap<String, String>,
     capture_count: usize,
     disabled_captures: BTreeMap<usize, TokenStream>,
     capture_uses: BTreeMap<String, BTreeSet<usize>>,
@@ -1271,6 +1272,7 @@ impl Rows {
             run_sources,
             run_providers,
             expressions,
+            code_copies: realization.captures.code_copies.clone(),
             capture_count,
             disabled_captures,
             capture_uses,
@@ -1761,6 +1763,12 @@ impl Rows {
                     // The Sequence Lookup constructor already executed the keyed operation.
                 }
                 Operator::Bind(bind) => {
+                    if let Some(source) = self.code_copies.get(&symbol_name(&definition.name)) {
+                        let from = self.columns[source];
+                        let to = self.columns[&symbol_name(bind.annotated_column().expect("checked code copy"))];
+                        output.extend(quote!(if #live { #row[#to] = #row[#from]; }));
+                        continue;
+                    }
                     let input = symbol_name(&bind.input);
                     let input_row = &self.physical_rows[&input];
                     let expression = self

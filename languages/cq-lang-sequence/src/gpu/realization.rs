@@ -316,6 +316,8 @@ pub struct Captures {
     pub uses: BTreeMap<String, BTreeSet<usize>>,
     /// Device expression of each row function or relational selection.
     pub device: BTreeMap<String, syn::Expr>,
+    /// Scalar Bind definitions realized as a row-slot copy, not a Rust call.
+    pub code_copies: BTreeMap<String, String>,
     /// Selection conditions with closed operands replaced by host values.
     pub host: BTreeMap<String, Theta>,
 }
