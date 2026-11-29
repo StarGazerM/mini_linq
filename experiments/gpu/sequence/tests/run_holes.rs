@@ -799,7 +799,9 @@ fn wide_domain_key_is_refused_but_wide_computed_canonical_field_is_exact() -> Re
 fn counted_launch_appends_to_a_device_bag_inside_a_graph() -> Result {
     use gpu_datalog_runtime::resident::{Counted, Failure, Lease, SccGraph};
     use gpu_datalog_runtime::{CandidateArena, CountedTarget};
-    let pool = Pool::new(0, 0, 0)?;
+    // `Pool::new` runs on the legacy default stream, which can never join a
+    // capture (CUDA 906). A resident SCC's writers run on a non-blocking lane.
+    let pool = Pool::new(0, 0, 0)?.lane()?;
     cq_gpu_runtime::enable_arena_timing(false);
     let dp = Packing::with_columns(&[Column::I32, Column::I32])?;
     let ep = Packing::with_columns(&[Column::I32, Column::U32])?;
