@@ -940,6 +940,23 @@ impl PublishedRange {
     }
 }
 
+/// Device-sorted publication keys: `keys` and `values` (source rows) each
+/// hold two pairs of `rows` entries; which pair holds the result is known
+/// only on the device (`budget_directory` settles it into the first).
+struct TightOrder {
+    keys: DeviceBuffer<u32>,
+    values: DeviceBuffer<u32>,
+    /// Lane extrema, then per-lane one-sweep counters and bins.
+    control: DeviceBuffer<u64>,
+    single: bool,
+}
+impl TightOrder {
+    /// Extrema of the leading key, which was sorted last.
+    fn lead(&self) -> *const u32 {
+        pointer(&self.control).cast::<u32>()
+    }
+}
+
 /// One shared base-row map for all immutable payload columns. The pool
 /// outlives the RCCL buffer, whose resource and stream it owns.
 struct RangeOrder {
@@ -1264,25 +1281,13 @@ impl<'pool> RangeBuilder<'pool> {
         let stream = self.pool.stream();
         let (offsets, order) = match keys.first() {
             Some(first) => {
-                let (sorted, order) = self.sorted_order(keys.iter(), rows, None)?;
-                let Bounds::Inclusive { min, max } = first.bounds() else {
-                    return Err("nonempty publication key lacks an enclosure".into());
+                let u32_span = |column: &ColumnDescriptor| match column.bounds() {
+                    Bounds::Inclusive { min, max } if min <= max && (max.wrapping_sub(min) as u64) <= u32::MAX as u64 =>
+                        Some((min, max.wrapping_sub(min) as u64)),
+                    _ => None,
                 };
-                let span = max.wrapping_sub(min) as u64;
-                let offsets = if span <= u32::MAX as u64 {
-                    // u32 keys relative to the enclosure minimum, in final order.
-                    let leading = match sorted {
-                        Some(sorted) => sorted,
-                        None => {
-                            let leading = temporary::<u32>(self.pool, rows)?;
-                            let shape = self.module.prepare_sequence_decode_column(self.range.config(1))?;
-                            let blocks = self.range.grid(shape.function(), rows)?;
-                            self.module.sequence_decode_column(stream,
-                                &self.module.prepare_sequence_decode_column(self.range.config(blocks))?,
-                                first.view(), min, pointer(&order), rows as u32, pointer(&leading), std::ptr::null_mut())?;
-                            leading
-                        }
-                    };
+                if let (Some((min, span)), true) = (u32_span(first), keys.iter().all(|key| u32_span(key).is_some())) {
+                    let sorted = self.tight_order(keys, rows)?;
                     let capacity = publication_capacity(rows, span)?;
                     let offsets = unsafe { Buffer::uninitialized(self.pool.clone(),
                         capacity as usize + device::PUBLICATION_HEADER_WORDS)? };
@@ -1290,13 +1295,21 @@ impl<'pool> RangeBuilder<'pool> {
                     // One warp per directory tile of the largest dense form.
                     let threads = (capacity as usize).div_ceil(kernels::DIRECTORY_TILE).max(rows.div_ceil(32)) * 32;
                     let blocks = self.range.grid(shape.function(), threads)?;
+                    let (keys_a, values_a) = (pointer(&sorted.keys), pointer(&sorted.values));
+                    // SAFETY: both pairs hold `rows` entries each.
+                    let (keys_b, values_b) = unsafe { (keys_a.add(rows), values_a.add(rows)) };
                     self.module.budget_directory(stream,
                         &self.module.prepare_budget_directory(self.range.config(blocks))?,
-                        pointer(&leading), rows as u32, min, capacity, offsets.ptr())?;
-                    release(stream, leading)?;
-                    offsets
+                        keys_a, keys_b, values_a, values_b, sorted.lead(), sorted.single as u32,
+                        rows as u32, min, capacity, offsets.ptr())?;
+                    release(stream, sorted.keys)?;
+                    release(stream, sorted.control)?;
+                    (offsets, Some(sorted.values))
                 } else {
-                    // Wider than u32 relative keys: exact i64 keys through the order.
+                    // A key wider than u32 relative to its enclosure: exact i64
+                    // keys through the order, two words per row.
+                    let (sorted, order) = self.sorted_order(keys.iter(), rows, None)?;
+                    if let Some(sorted) = sorted { release(stream, sorted)?; }
                     let words = rows.checked_mul(2).ok_or("publication index size overflow")?;
                     let offsets = unsafe { Buffer::uninitialized(self.pool.clone(),
                         words.checked_add(device::PUBLICATION_HEADER_WORDS).ok_or("publication header size overflow")?)? };
@@ -1305,10 +1318,8 @@ impl<'pool> RangeBuilder<'pool> {
                     self.module.adaptive_directory(stream,
                         &self.module.prepare_adaptive_directory(self.range.config(blocks))?,
                         first.view(), pointer(&order), rows as u32, words as u64, offsets.ptr())?;
-                    if let Some(sorted) = sorted { release(stream, sorted)?; }
-                    offsets
-                };
-                (offsets, Some(order))
+                    (offsets, Some(order))
+                }
             }
             None => (Buffer::zeroed(self.pool.clone(), 0)?, None),
         };
@@ -1425,6 +1436,83 @@ impl<'pool> RangeBuilder<'pool> {
         let payload = range_payloads(pool, &descriptor.payload, Some(order), rows, row_count)?;
         for buffer in std::iter::once(keys).chain(selected) { release(stream, buffer)?; }
         finish(offsets, payload, first.domain_size, key_base(first.column.bounds()), rows, workspace)
+    }
+
+    /// Stable lexicographic order of a nonempty publication whose key fields
+    /// each fit u32 relative to their enclosure minimum. Least significant
+    /// field first, each lane is gathered by its first consumer, which also
+    /// reduces the lane's exact extrema on the device; the radix passes then
+    /// cover exactly those significant bits (passes beyond return at entry).
+    /// No width, extremum or pass count crosses to the host.
+    fn tight_order(&self, fields: &[ColumnDescriptor], rows: usize) -> Result<TightOrder> {
+        use cuda_core::simt::memory::memset_d8_async;
+        let pool = self.pool;
+        let stream = pool.stream();
+        let module = &self.module;
+        let lanes = fields.len();
+        let single = rows <= 256 * kernels::TIGHT_SINGLE_ITEMS;
+        // Both pairs of each buffer: first [0, rows), second [rows, 2 rows).
+        let keys = temporary::<u32>(pool, 2 * rows)?;
+        let values = temporary::<u32>(pool, 2 * rows)?;
+        // `lanes` extrema words, then per lane four i32 tile counters (two
+        // words) and the 4 x 256 digit bins of its one-sweep passes.
+        const LANE_WORDS: usize = 2 + kernels::TIGHT_PASSES * 256;
+        let control_words = lanes + if single { 0 } else { lanes * LANE_WORDS };
+        let control = temporary::<u64>(pool, control_words)?;
+        unsafe {
+            memset_d8_async(control.cu_deviceptr(), 0xff, lanes * 8, stream.cu_stream())?;
+            if !single {
+                memset_d8_async(control.cu_deviceptr() + lanes as u64 * 8, 0,
+                    (control_words - lanes) * 8, stream.cu_stream())?;
+            }
+        }
+        let extrema = |lane: usize| unsafe { pointer(&control).add(lane).cast::<u32>() };
+        let (keys_a, values_a) = (pointer(&keys), pointer(&values));
+        // SAFETY: both buffers hold two pairs of `rows` entries.
+        let (keys_b, values_b) = unsafe { (keys_a.add(rows), values_a.add(rows)) };
+        let lane_shape = module.prepare_tight_lane(self.range.config(1))?;
+        let lane_launch = module.prepare_tight_lane(self.range.config(self.range.grid(lane_shape.function(), rows)?))?;
+        let tiles = rows.div_ceil(kernels::TIGHT_THREADS * kernels::TIGHT_ITEMS);
+        let lookback = (!single).then(|| temporary::<u32>(pool, tiles * 256)).transpose()?;
+        for lane in (0..lanes).rev() {
+            let field = &fields[lane];
+            let Bounds::Inclusive { min, .. } = field.bounds() else {
+                return Err("nonempty range sort lacks a valid enclosure".into());
+            };
+            let previous = if lane + 1 < lanes { extrema(lane + 1) as *const u32 } else { std::ptr::null() };
+            module.tight_lane(stream, &lane_launch, field.view(), min, values_a, values_b, previous,
+                single as u32, rows as u32, single as u32, keys_a, values_a, extrema(lane))?;
+            if single {
+                module.tight_single_tile(stream, &module.prepare_tight_single_tile(LaunchConfig1D::new(1, 256, 0))?,
+                    keys_b, values_b, keys_a, values_a, rows as u32, extrema(lane))?;
+                continue;
+            }
+            // SAFETY: lane control words follow the extrema of every lane.
+            let (counters, bins) = unsafe {
+                let base = pointer(&control).add(lanes + lane * LANE_WORDS);
+                (base.cast::<i32>(), base.add(2))
+            };
+            let histogram = module.prepare_tight_histogram(LaunchConfig1D::new(1, 128, 0))?;
+            let resident = cq_gpu_runtime::launch_grid_for_kernel(histogram.function(), usize::MAX, 128, 0)?;
+            module.tight_histogram(stream, &module.prepare_tight_histogram(LaunchConfig1D::new(resident, 128, 0))?,
+                keys_a, rows as u32, extrema(lane), bins)?;
+            module.tight_exclusive_sum(stream,
+                &module.prepare_tight_exclusive_sum(LaunchConfig1D::new(kernels::TIGHT_PASSES as u32, 256, 0))?, bins)?;
+            let lookback = lookback.as_ref().ok_or("radix lookback missing")?;
+            let onesweep = module.prepare_tight_onesweep(LaunchConfig1D::new(tiles as u32, kernels::TIGHT_THREADS as u32, 0))?;
+            for pass in 0..kernels::TIGHT_PASSES {
+                unsafe { memset_d8_async(lookback.cu_deviceptr(), 0, tiles * 256 * 4, stream.cu_stream())? };
+                let (keys_in, values_in, keys_out, values_out) = if pass % 2 == 0 {
+                    (keys_a, values_a, keys_b, values_b)
+                } else {
+                    (keys_b, values_b, keys_a, values_a)
+                };
+                module.tight_onesweep(stream, &onesweep, pointer(lookback).cast::<i32>(), counters, bins,
+                    keys_in, values_in, keys_out, values_out, rows as u32, pass as u32, extrema(lane))?;
+            }
+        }
+        if let Some(lookback) = lookback { release(stream, lookback)?; }
+        Ok(TightOrder { keys, values, control, single })
     }
 
     /// Sort the exact mathematical tuple, preserving duplicate occurrences.

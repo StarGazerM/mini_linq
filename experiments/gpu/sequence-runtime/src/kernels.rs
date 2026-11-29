@@ -1,8 +1,40 @@
 use cuda_device::thread;
 use gpu_device_columns::{decode_source, SourceView};
+use rccl_cub::__private::{self as radix, RadixKey};
 
 /// One warp owns this many consecutive directory entries.
 pub(crate) const DIRECTORY_TILE: usize = 256;
+
+/// RCCL's pinned u32-key/u32-value radix policy (sm_80+): single-tile items
+/// per thread, one-sweep items per thread, and its shared-memory extents.
+pub(crate) const TIGHT_SINGLE_ITEMS: usize = radix::radix_single_items(4);
+pub(crate) const TIGHT_ITEMS: usize = radix::radix_items(17, 4);
+pub(crate) const TIGHT_THREADS: usize = 384;
+const TIGHT_UNION_BYTES: usize = TIGHT_THREADS * TIGHT_ITEMS * 4;
+const TIGHT_SHARED_BYTES: usize = radix::radix_shared_bytes(TIGHT_ITEMS, 4);
+/// u32 keys take at most four 8-bit one-sweep passes.
+pub(crate) const TIGHT_PASSES: usize = 4;
+
+/// Exact extrema of one sort lane, written by its first consumer:
+/// `[min, !max]`, both initialized to `u32::MAX` and reduced by atomic min.
+/// Returns the minimum and the number of significant bits of `max - min`.
+#[cuda_device::device]
+#[inline(always)]
+unsafe fn lane_width(extrema: *const u32) -> (u32, u32) {
+    let (min, max) = unsafe { (*extrema, !*extrema.add(1)) };
+    (min, u32::BITS - max.wrapping_sub(min).leading_zeros())
+}
+
+/// Whether a lane's sorted result is in the second buffer pair: one-sweep
+/// passes alternate from the first pair and stop after the exact width.
+#[cuda_device::device]
+#[inline(always)]
+unsafe fn result_in_second(extrema: *const u32, single: u32) -> bool {
+    if extrema.is_null() || single != 0 {
+        return false;
+    }
+    unsafe { lane_width(extrema).1.div_ceil(8) % 2 == 1 }
+}
 
 #[cuda_device::device]
 #[inline(always)]
@@ -158,11 +190,27 @@ pub mod build {
     /// device chooses the representation from the exact first and last key:
     /// dense offsets when the span plus its sentinel fits `capacity` data
     /// words, otherwise the exact signed keys (`capacity` >= 2 * rows).
+    /// The sorted keys are in the second pair when the leading lane `lead`
+    /// says so; then its row order also moves to `values_a`, the provider's
+    /// order (a null `lead` means the result is already in the first pair).
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain = 1, block = (256, 1, 1))]
-    pub fn budget_directory(keys: *const u32, rows: u32, base: i64, capacity: u32, output: *mut u32) {
+    pub fn budget_directory(
+        keys_a: *const u32,
+        keys_b: *const u32,
+        values_a: *mut u32,
+        values_b: *const u32,
+        lead: *const u32,
+        single: u32,
+        rows: u32,
+        base: i64,
+        capacity: u32,
+        output: *mut u32,
+    ) {
         unsafe {
+            let second = result_in_second(lead, single);
+            let keys = if second { keys_b } else { keys_a };
             let first = *keys;
             let last = *keys.add(rows as usize - 1);
             let span = last - first;
@@ -174,17 +222,218 @@ pub mod build {
                 *output.add(2) = if dense { span + 1 } else { 0 };
                 *output.add(3) = 0;
             }
+            let stride = thread::gridDim_x() as usize * 256;
+            if second {
+                let mut i = thread::index_1d().get();
+                while i < rows as usize {
+                    *values_a.add(i) = *values_b.add(i);
+                    i += stride;
+                }
+            }
             let data = output.add(crate::device::PUBLICATION_HEADER_WORDS);
             if dense {
                 fill_dense(keys, first, rows, entries as u32, data);
             } else {
                 let mut i = thread::index_1d().get();
-                let stride = thread::gridDim_x() as usize * 256;
                 while i < rows as usize {
                     *data.cast::<i64>().add(i) = base + *keys.add(i) as i64;
                     i += stride;
                 }
             }
+        }
+    }
+
+    /// First consumer of one sort lane of a validated publication: gather
+    /// `key - base` in the previous lane's order (identity for the first lane)
+    /// and reduce the lane's exact extrema. Writes the second pair when this
+    /// lane sorts in one tile (`single`), else the first.
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(domain = 1, block = (256, 1, 1))]
+    pub fn tight_lane(
+        key: SourceView,
+        base: i64,
+        values_a: *const u32,
+        values_b: *const u32,
+        previous: *const u32,
+        previous_single: u32,
+        rows: u32,
+        single: u32,
+        keys_out: *mut u32,
+        values_out: *mut u32,
+        extrema: *mut u32,
+    ) {
+        use cuda_device::atomic::{AtomicOrdering, DeviceAtomicU32};
+        use cuda_device::warp;
+        unsafe {
+            let order = if previous.is_null() {
+                core::ptr::null()
+            } else if result_in_second(previous, previous_single) {
+                values_b
+            } else {
+                values_a
+            };
+            let (keys_out, values_out) = if single != 0 {
+                (keys_out.add(rows as usize), values_out.add(rows as usize))
+            } else {
+                (keys_out, values_out)
+            };
+            let mut low = u32::MAX;
+            let mut high = 0u32;
+            let mut i = thread::index_1d().get();
+            let stride = thread::gridDim_x() as usize * 256;
+            while i < rows as usize {
+                // Each row reads its own order slot before any lane writes it.
+                let row = if order.is_null() { i as u32 } else { *order.add(i) };
+                let value = decode_source(key, row as u64).wrapping_sub(base) as u32;
+                *keys_out.add(i) = value;
+                *values_out.add(i) = row;
+                low = low.min(value);
+                high = high.max(value);
+                i += stride;
+            }
+            low = warp::redux_sync_min_u32(u32::MAX, low);
+            high = warp::redux_sync_max_u32(u32::MAX, high);
+            if warp::lane_id() == 0 {
+                DeviceAtomicU32::from_ptr(extrema).fetch_min(low, AtomicOrdering::Relaxed);
+                DeviceAtomicU32::from_ptr(extrema.add(1)).fetch_min(!high, AtomicOrdering::Relaxed);
+            }
+        }
+    }
+
+    /// Stable single-tile sort of one lane over exactly its significant bits
+    /// (at least one, so the striped store always runs).
+    #[kernel(launch_context = launch_context)]
+    #[launch_bounds(256, 1)]
+    #[launch_contract(domain = 1, coordinates = u32, block = (256, 1, 1))]
+    pub fn tight_single_tile(
+        keys_in: *const u32,
+        values_in: *const u32,
+        keys_out: *mut u32,
+        values_out: *mut u32,
+        rows: u32,
+        extrema: *const u32,
+    ) {
+        let shared_memory = rccl_memory::static_block_shared_memory!(
+            __CQ_TIGHT_SINGLE_TILE_PAIRS,
+            33_856usize,
+            32usize
+        );
+        unsafe {
+            let (min, bits) = lane_width(extrema);
+            let rows = rows as usize;
+            radix::radix_single_tile_pairs_agent::<u32, u32, u32, _, _, _, _, 256, TIGHT_SINGLE_ITEMS, false>(
+                (core::slice::from_raw_parts(keys_in, rows), core::slice::from_raw_parts(values_in, rows)),
+                (
+                    cuda_device::DisjointSlice::from_raw_parts(keys_out, rows),
+                    cuda_device::DisjointSlice::from_raw_parts(values_out, rows),
+                ),
+                0..bits.max(1),
+                (
+                    <u32 as RadixKey>::default_ordered,
+                    move |key: u32| key.wrapping_sub(min),
+                    move |bits: u32| bits.wrapping_add(min),
+                    <u32 as RadixKey>::rank_digit,
+                ),
+                launch_context,
+                shared_memory,
+            );
+        }
+    }
+
+    /// Digit histograms of the lane's significant passes only.
+    #[kernel]
+    #[launch_bounds(128)]
+    #[launch_contract(domain = 1, coordinates = u32, block = (128, 1, 1))]
+    pub fn tight_histogram(keys: *const u32, rows: u32, extrema: *const u32, bins: *mut u64) {
+        let shared_memory = rccl_memory::static_block_shared_memory!(
+            __CQ_TIGHT_RADIX_HISTOGRAM,
+            4_096usize,
+            16usize
+        );
+        unsafe {
+            let (min, bits) = lane_width(extrema);
+            radix::radix_histogram_agent::<u32, u32, _, _, _, 128, 16, TIGHT_PASSES>(
+                core::slice::from_raw_parts(keys, rows as usize),
+                0..bits.div_ceil(8) * 8,
+                <u32 as RadixKey>::default_ordered,
+                move |key: u32| key.wrapping_sub(min),
+                <u32 as RadixKey>::digit,
+                cuda_device::DisjointSlice::from_raw_parts(bins, TIGHT_PASSES * 256),
+                shared_memory,
+            );
+        }
+    }
+
+    #[kernel(launch_context = launch_context)]
+    #[launch_bounds(256)]
+    #[launch_contract(domain = 1, coordinates = u32, block = (256, 1, 1))]
+    pub fn tight_exclusive_sum(bins: *mut u64) {
+        let shared_memory = rccl_memory::static_block_shared_memory!(
+            __CQ_TIGHT_RADIX_EXCLUSIVE_SUM,
+            2_336usize,
+            16usize
+        );
+        let bin_thread = thread::index_1d_u32(launch_context);
+        unsafe {
+            radix::radix_exclusive_sum_agent::<TIGHT_PASSES>(
+                cuda_device::DisjointSlice::from_raw_parts(bins, TIGHT_PASSES * 256),
+                bin_thread,
+                shared_memory,
+            );
+        }
+    }
+
+    /// One 8-bit one-sweep pass; passes beyond the lane's exact width return
+    /// at entry, so the result is in pair `passes % 2` (see `result_in_second`).
+    #[kernel]
+    #[launch_bounds(384)]
+    #[launch_contract(domain = 1, coordinates = u32, block = (384, 1, 1))]
+    pub fn tight_onesweep(
+        lookback: *mut i32,
+        counters: *mut i32,
+        bins: *const u64,
+        keys_in: *const u32,
+        values_in: *const u32,
+        keys_out: *mut u32,
+        values_out: *mut u32,
+        rows: u32,
+        pass: u32,
+        extrema: *const u32,
+    ) {
+        let (min, bits) = unsafe { lane_width(extrema) };
+        if pass * 8 >= bits {
+            return;
+        }
+        let shared_memory = rccl_memory::static_block_shared_memory!(
+            __CQ_TIGHT_RADIX_ONESWEEP_PAIRS,
+            TIGHT_SHARED_BYTES,
+            16usize
+        );
+        let rows = rows as usize;
+        let tiles = rows.div_ceil(TIGHT_THREADS * TIGHT_ITEMS);
+        unsafe {
+            radix::radix_onesweep_pairs_agent::<u32, u32, u32, _, _, _, _, TIGHT_THREADS, TIGHT_ITEMS, TIGHT_UNION_BYTES>(
+                (
+                    cuda_device::DisjointSlice::from_raw_parts(lookback, tiles * 256),
+                    cuda_device::DisjointSlice::from_raw_parts(counters, TIGHT_PASSES),
+                    core::slice::from_raw_parts(bins, TIGHT_PASSES * 256),
+                ),
+                (
+                    core::slice::from_raw_parts(keys_in, rows),
+                    core::slice::from_raw_parts(values_in, rows),
+                    cuda_device::DisjointSlice::from_raw_parts(keys_out, rows),
+                    cuda_device::DisjointSlice::from_raw_parts(values_out, rows),
+                ),
+                (pass as usize * 256, pass as usize, pass * 8, 8),
+                (
+                    <u32 as RadixKey>::default_ordered,
+                    move |key: u32| key.wrapping_sub(min),
+                    move |bits: u32| bits.wrapping_add(min),
+                    <u32 as RadixKey>::digit,
+                ),
+                shared_memory,
+            );
         }
     }
 

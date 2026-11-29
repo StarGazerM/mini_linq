@@ -38,8 +38,10 @@ mod publication_probe {
                 *out.add(2 * i + 1) = hi;
             }
         }
-        if i < view.len as usize {
-            unsafe { *out.add(2 * count as usize + i) = device::range_payload(*view.payload, i as u64) as u32 };
+        let mut row = i;
+        while row < view.len as usize {
+            unsafe { *out.add(2 * count as usize + row) = device::range_payload(*view.payload, row as u64) as u32 };
+            row += 256;
         }
     }
 }
@@ -135,6 +137,35 @@ fn u32_publication_directory_is_dense_or_sparse_by_exact_device_span() -> Result
         check(&pool, &builder, &with_payload(&single), 1, u32_bounds, probes)?;
         let pairs = leading.iter().enumerate().map(|(i, &k)| vec![k, (7 - i as i64) % 3]).collect::<Vec<_>>();
         check(&pool, &builder, &with_payload(&pairs), 2, u32_bounds, probes)?;
+    }
+    Ok(())
+}
+
+/// Multi-tile one-sweep sorts with every device pass count (1..4 significant
+/// bytes, odd and even, so the result lands in either buffer pair), lanes of
+/// unequal width, an all-equal lane (zero passes) and many duplicates.
+#[test]
+fn multi_tile_lanes_sort_exactly_their_significant_bytes() -> Result<()> {
+    let pool = Pool::new(0, 1 << 24, 1 << 30)?;
+    let builder = RangeBuilder::new(&pool, &AUX)?;
+    let u32_bounds = Bounds::Inclusive { min: 0, max: u32::MAX as i64 };
+    let mut seed = 0x2545f4914f6cdd1du64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for (n, spans) in [(20_000usize, [1i64 << 5, 1 << 12]), (40_000, [1 << 20, 1 << 31]), (9_000, [1, 1 << 9]),
+        (30_000, [1 << 31, 1 << 7])] {
+        let offset = 3_000_000i64;
+        let rows = (0..n).map(|_| spans.iter()
+            .map(|&span| (offset + (next() % span as u64) as i64).min(u32::MAX as i64)).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        let probes = [0, offset, offset + 1, offset + 17, offset + (spans[0] / 2), offset + spans[0] - 1, u32::MAX as i64];
+        check(&pool, &builder, &with_payload(&rows), 2, u32_bounds, &probes)?;
+        let single = rows.iter().map(|r| vec![r[0]]).collect::<Vec<_>>();
+        check(&pool, &builder, &with_payload(&single), 1, u32_bounds, &probes)?;
     }
     Ok(())
 }
