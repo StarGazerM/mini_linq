@@ -7,9 +7,9 @@ use cq_datalog_support::Fresh;
 use cq_lang_datalog_round::{Program, cq::{BodyItem, Query}};
 use cq_syntax::{ColumnDecl, RelationDecl, constraint::{Constraint, Term}, rust};
 use proc_macro2::TokenStream;
-use quote::{ToTokens, quote};
+use quote::{ToTokens, quote, quote_spanned};
 use std::collections::{BTreeMap, BTreeSet};
-use syn::{Expr, Ident, Type, parse_quote};
+use syn::{Expr, Ident, Type, parse_quote, spanned::Spanned};
 
 #[derive(Clone, PartialEq, Eq)]
 struct Carrier { ty: Type, codec: Option<Type> }
@@ -28,11 +28,18 @@ impl Carrier {
 }
 #[derive(Clone)]
 struct Value { carrier: Carrier, row: bool }
-struct Slot { name: Ident, value: Expr, carrier: Carrier }
+struct Slot {
+    name: Ident,
+    value: Expr,
+    carrier: Carrier,
+    diagnostic: String,
+    live: bool,
+}
 
 pub(crate) struct Inputs {
     symbols: Symbols,
     fresh: Fresh,
+    witness: Ident,
     slots: Vec<Slot>,
     // Even `u32` can denote an application-defined type. The check in the
     // caller's Rust scope below establishes identity without a conversion.
@@ -52,15 +59,18 @@ impl Inputs {
         if let Some((rule, path)) = hooks.observe.first_key_value() {
             return Err(error(rule, path, "host observer callback inside rule invocation"));
         }
+        let mut fresh = Fresh::new(src);
+        let witness = fresh.id("rule_carrier");
         let mut inputs = Self { symbols: Symbols::from_program(&program.storage)?,
-            fresh: Fresh::new(src), slots: Vec::new(), primitives: BTreeSet::new() };
+            fresh, witness, slots: Vec::new(), primitives: BTreeSet::new() };
         for (i, rule) in src.rules.iter().enumerate().chain(src.invariants.iter().map(|h| (h.rule, &h.source))) {
             let label = src.labels[i].as_ref().unwrap_or(&rule.head.relation).to_string();
             inputs.query(&label, &src.declarations, &mut rule.clone())?;
         }
-        // Realize only captures actually needed by a live hole. This includes
-        // key-set holes whose projected constants no longer occur in the rule.
-        inputs.slots.clear();
+        // Keep the authored rule/expression for nominal diagnostics, including
+        // constants that reappear only in a generated key-set hole. Physically
+        // bind only the slots actually used by the selected holes.
+        for slot in &mut inputs.slots { slot.live = false; }
         inputs.primitives.clear();
         Ok(inputs)
     }
@@ -118,11 +128,27 @@ impl Inputs {
 
     pub(crate) fn setup(&self) -> TokenStream {
         let types = self.primitives.iter().map(|id| quote!(let _: fn(#id) -> #id = ::core::convert::identity::<::core::primitive::#id>;));
-        let slots = self.slots.iter().map(|Slot { name, value, carrier: Carrier { ty, codec } }| {
+        let witness = &self.witness;
+        let slots = self.slots.iter().filter(|s| s.live).map(|Slot { name, value, carrier, diagnostic, .. }| {
+            let Carrier { ty, codec } = carrier;
+            let expected = carrier.primitive().map_or_else(|| quote!(#ty), |id| quote!(::core::primitive::#id));
+            // Point at the capture but resolve these two generated local names
+            // in the same hygiene context as their declarations.
+            let span = proc_macro2::Span::call_site().located_at(value.span());
+            let check = quote_spanned!(span=> require_exact(v););
             let code = codec.as_ref().map(|c| quote!(<#c as ::gpu_datalog_runtime::SymbolCodec<#ty>>::code(&v),));
             quote! { let #name = {
-                fn copy_input<T: ::core::marker::Copy>(x: T) -> T { x }
-                let v: #ty = copy_input(#value);
+                // Infer the actual place type before checking it. In particular
+                // don't coerce &Wrapper to &DeviceWords to satisfy the witness.
+                let v = #value;
+                let _ = || {
+                    #[allow(non_camel_case_types)]
+                    #[diagnostic::on_unimplemented(message = #diagnostic)]
+                    trait #witness: ::core::marker::Copy {}
+                    impl #witness for #expected {}
+                    fn require_exact<T: #witness>(_: T) {}
+                    #check
+                };
                 (v, #code)
             }; }
         });
@@ -171,12 +197,21 @@ impl Scope<'_> {
         }
     }
 
-    fn snapshot(&mut self, e: &mut Expr, carrier: Carrier) -> Value {
-        let index = self.inputs.slots.iter().position(|s| s.value == *e && s.carrier == carrier).unwrap_or_else(|| {
+    fn slot(&mut self, place: &Expr, carrier: &Carrier, origin: &impl ToTokens) -> usize {
+        let index = self.inputs.slots.iter().position(|s| s.value == *place && s.carrier == *carrier).unwrap_or_else(|| {
             let name = self.inputs.fresh.id("rule_input");
-            self.inputs.slots.push(Slot { value: e.clone(), name, carrier: carrier.clone() });
+            let diagnostic = format!("GPU Datalog rule `{}`: `{}` requires a captured `{}` (found `{{Self}}`)",
+                self.label, origin.to_token_stream().to_string().replace('{', "{{").replace('}', "}}"),
+                carrier.ty.to_token_stream());
+            self.inputs.slots.push(Slot { value: place.clone(), name, carrier: carrier.clone(), diagnostic, live: true });
             self.inputs.slots.len() - 1
         });
+        self.inputs.slots[index].live = true;
+        index
+    }
+
+    fn snapshot(&mut self, e: &mut Expr, carrier: Carrier) -> Value {
+        let index = self.slot(e, &carrier, e);
         let name = &self.inputs.slots[index].name;
         *e = parse_quote!(#name.0);
         if carrier.codec.is_some() { self.encoded.insert(index); }
@@ -296,11 +331,13 @@ impl Scope<'_> {
                 };
                 if let Some((input, out)) = word {
                     if !self.external(&m.receiver) { return Err(error(self.label, &*e, "expected a closed DeviceWords handle")); }
+                    let ty: Type = parse_quote!(::gpu_datalog_runtime::word::DeviceWords);
+                    let slot = self.slot(&m.receiver, &Carrier::identity(ty.clone()), &*m);
                     if !self.expr(&mut m.args[0], Some(&Carrier::identity(input)))?.row {
                         return Err(error(self.label, &*e, "DeviceWords operation has no device row dependency"));
                     }
-                    let ty: Type = parse_quote!(::gpu_datalog_runtime::word::DeviceWords);
-                    self.snapshot(&mut m.receiver, Carrier::identity(ty.clone()));
+                    let name = &self.inputs.slots[slot].name;
+                    *m.receiver = parse_quote!(#name.0);
                     let (handle, arg) = (&m.receiver, &m.args[0]);
                     // Borrow the transported handle *in device code*. Borrowing
                     // a closed host place would put a host pointer in the kernel.
@@ -415,6 +452,42 @@ mod tests {
         assert_eq!(encoded.to_string(), quote!([(#name.0, Token, TokenCodec, #name.1)]).to_string());
         assert_eq!(inputs.setup().to_string().matches(":: code (").count(), 1);
         assert!(!q.query.to_token_stream().to_string().contains("c . tag"));
+    }
+
+    // Exercise rustc's actual message, not just the spelling of the witness.
+    // These are the generated pre-entry statements; no CUDA or linking needed.
+    #[test]
+    fn nominal_errors_report_original_rule_and_expression() {
+        use std::{io::Write, process::{Command, Stdio}};
+        let mut inputs = inputs();
+        let mut q = query(parse_quote!(Path(words.intern_u(*x as u64), meta.tag) :- Edge(x,y);));
+        inputs.query("EncodeSeed", &q.declarations, &mut q.query.clone()).unwrap();
+        inputs.lower(&mut q).unwrap(); // a generated hole, not the diagnostic's origin
+        let setup = inputs.setup();
+        let fixture = quote! {
+            extern crate self as gpu_datalog_runtime;
+            pub mod word { #[derive(Clone, Copy)] pub struct DeviceWords; }
+            #[derive(Clone, Copy)] struct Foo;
+            impl Foo { fn intern_u(&self, _: u64) -> u32 { 0 } }
+            impl ::core::ops::Deref for Foo {
+                type Target = word::DeviceWords;
+                fn deref(&self) -> &Self::Target { panic!("host deref") }
+            }
+            struct Meta { tag: u64 }
+            fn caller(words: Foo, meta: Meta) { #setup }
+        };
+        let mut child = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+            .args(["--edition=2024", "--crate-name=carrier_fixture", "--crate-type=lib",
+                "--emit=metadata", "--color=never", "-o", "/dev/null", "-"])
+            .stdin(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+        child.stdin.take().unwrap().write_all(fixture.to_string().as_bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        for origin in ["words . intern_u (* x as u64)", "meta . tag"] {
+            let expected = format!("GPU Datalog rule `EncodeSeed`: `{origin}`");
+            assert!(stderr.lines().any(|l| l.starts_with("error") && l.contains(&expected)), "{stderr}");
+        }
     }
 
     #[test]
