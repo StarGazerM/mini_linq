@@ -8,7 +8,7 @@
 
 pub mod engine {
     datalog_ddisasm_full::ddisasm_full_engine!(evaluate, ::gpu_datalog_runtime::word::DeviceWords, pipeline {
-        incremental = ::cq_datalog::passes::incremental(driver(delta_first); factor_roots;);
+        incremental = ::cq_datalog::passes::incremental(driver(delta_first););
         storage_rewrites = [::cq_datalog_canonical::canonical(ordered), ::cq_gpu_datalog::device_storage];
         cq = pipeline {
             physical = [::cq_gpu_sequence::capture_constants];
