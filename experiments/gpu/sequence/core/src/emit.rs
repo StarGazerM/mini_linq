@@ -4314,30 +4314,28 @@ fn translate_with_metadata(
                             __partition_begin=__tile*#tile as u64;
                             __partition_end=(__partition_begin+#tile as u64).min(#domain as u64);
                         } else {
-                            // Idle: thread 0 alone waits, sleeping with backoff,
-                            // until some slot is published or the launch is
-                            // finished; the other threads hold at one barrier.
-                            // An idle block then issues no polling traffic and
-                            // takes no issue slots from a busy block on its SM.
-                            // With a slot published, every thread probes its
-                            // slots; thread 0 steals from the lowest claimable
-                            // one. The stolen range's batch count travels in the
+                            // Idle: thread 0 first waits alone, sleeping with
+                            // backoff, until some slot is published or the
+                            // launch is finished; the other threads hold at one
+                            // barrier. An idle block then issues no polling
+                            // traffic and takes no issue slots from a busy block
+                            // on its SM. Then every thread probes its slots;
+                            // thread 0 steals from the lowest claimable one. The
+                            // stolen range's batch count travels in the
                             // reservation word, free here.
                             if __tid==0 {
                                 *__tile_slot=u32::MAX;
-                                *__claim_slot=loop {
-                                    if ::cq_gpu_sequence_runtime::share::any_published(__meta.add(#headers)) { break 0u32; }
-                                    if ::cq_gpu_sequence_runtime::share::finished(__meta.add(#busy),__meta.add(2)) { break 1u32; }
+                                while !::cq_gpu_sequence_runtime::share::any_published(__meta.add(#headers))
+                                    && !::cq_gpu_sequence_runtime::share::finished(__meta.add(#busy),__meta.add(2)) {
                                     if !__share_hungry {
                                         ::cq_gpu_sequence_runtime::share::hungry(__meta.add(#hungry), 1);
                                         __share_hungry=true;
                                     }
                                     ::cuda_device::barrier::nanosleep(__share_wait);
                                     __share_wait=(__share_wait*2).min(1024);
-                                };
+                                }
                             }
                             ::cuda_device::thread::sync_threads();
-                            if *__claim_slot!=0 {break;}
                             let mut __probe=__tid as u32;
                             while __probe<#slots {
                                 if ::cq_gpu_sequence_runtime::share::claimable(__meta.add(#headers),__probe) {
@@ -4361,12 +4359,11 @@ fn translate_with_metadata(
                                     }
                                 } else {
                                     *__tile_slot=u32::MAX;
+                                    *__claim_slot=::cq_gpu_sequence_runtime::share::finished(__meta.add(#busy),__meta.add(2)) as u32;
                                     if !__share_hungry {
                                         ::cq_gpu_sequence_runtime::share::hungry(__meta.add(#hungry), 1);
                                         __share_hungry=true;
                                     }
-                                    ::cuda_device::barrier::nanosleep(__share_wait);
-                                    __share_wait=(__share_wait*2).min(1024);
                                 }
                             }
                             ::cuda_device::thread::sync_threads();
@@ -4374,7 +4371,12 @@ fn translate_with_metadata(
                             let __share_batch=*__claim_slot;
                             let __share_count=*__reservation;
                             ::cuda_device::thread::sync_threads();
-                            if __share_slot==u32::MAX { continue; }
+                            if __share_slot==u32::MAX {
+                                if __share_batch!=0 {break;}
+                                if __tid==0 { ::cuda_device::barrier::nanosleep(__share_wait); }
+                                __share_wait=(__share_wait*2).min(1024);
+                                continue;
+                            }
                             __share_wait=32;
                             // The claim's acquire made the body visible to thread
                             // 0; the fence orders every thread's loads after it.
@@ -4671,13 +4673,14 @@ fn translate_with_metadata(
                 Some(tile) => quote!((__roots as u64).div_ceil((#tile) as u64)),
                 None => quote!(__roots as u64),
             };
+            // Both counts are read unconditionally and selected, so the pass
+            // index does not split the kernel's control flow (a pass-0 resume
+            // pool is the zeroed pool the next pass offers into: count 0,
+            // `prefix[0] == 0`).
             quote! {
-                let __units: u64 = if __cq_frontier_pass != 0 {
-                    *__cq_resume_pool.add(2 + #slots).cast::<u64>().add(*__cq_resume_pool as usize)
-                } else {
-                    let __roots: u32 = #roots;
-                    #tiles
-                };
+                let __roots: u32 = #roots;
+                let __resumed: u64 = *__cq_resume_pool.add(2 + #slots).cast::<u64>().add(*__cq_resume_pool as usize);
+                let __units: u64 = if __cq_frontier_pass != 0 { __resumed } else { #tiles };
                 let __blocks = (__blocks as u64).min(__units.max(1)) as u32;
                 if ::cuda_device::thread::blockIdx_x() >= __blocks { return; }
             }
