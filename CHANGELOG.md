@@ -13,6 +13,11 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
 
 ## Unreleased
 
+- Full ddisasm sizes its W31B dictionary from distinct static input words.
+  Bands start at 2²⁰ slots per side and grow only when needed, including
+  words displaced from the direct-code window. Host and GPU use the same
+  selected width; inputs that fit the original bands keep their codes.
+
 - GPU range providers no longer read key bounds back to the host. Builders
   take sound inherited enclosures or tight min/max computed on the device in
   the first consumer, for successful non-empty outputs only. Radix passes

@@ -2,11 +2,14 @@
 //! `unsigned` and `address`) as `u32` codes with an exception dictionary.
 //!
 //! **Code function.** Let `s` be the signed view of word `w`.
+//! The dictionary selects the smallest power-of-two `K >= 2²⁰` that fits its
+//! static inputs with two spare slots per side (one dynamic slot plus
+//! [`MISSING`] on the positive side). Increasing `K` moves both window edges.
 //! * Window: `s ∈ [-(2³¹-K), 2³¹-K)` has code `low32(w)`; decoding is sign
 //!   extension, so casts between the signed and unsigned views are the identity
 //!   on codes.
 //! * Positive band `[2³¹-K, 2³¹)` holds words with `s ≥ 2³¹-K`; negative band
-//!   `[2³¹, 2³¹+K)` holds words with `s < -(2³¹-K)` (every unsigned word `≥ 2⁶³`).
+//!   `[2³¹, 2³¹+K)` holds words with `s < -(2³¹-K)`.
 //!   A band code indexes its side of one global [`Dictionary`]. Static words
 //!   (loaded inputs) occupy each side's first slots in ascending order; dynamic
 //!   words are interned into the remaining open-addressing slots, where the
@@ -26,14 +29,13 @@
 //! The generic functions read the dictionary only through [`Slots`], so the
 //! same code runs on the host ([`Dictionary`]) and inside device callables
 //! (`gpu_datalog_runtime::word::DeviceWords`). They never panic or index slices.
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-/// Band width `K` per side.
-pub const BAND: u32 = 1 << 20;
-// Reserve MISSING and at least one dynamic slot when ranking static words.
-const MAX_STATICS: usize = BAND as usize - 2;
-/// First positive band code; the window is `[-POSITIVE, POSITIVE)` as `i64`.
-pub const POSITIVE: u32 = (1 << 31) - BAND;
+const MIN_BAND: u32 = 1 << 20;
+// The largest power of two that leaves zero (the empty-slot marker) in
+// the window. Code literals in [-2³⁰, 2³⁰) are direct for every dictionary.
+const MAX_BAND: u32 = 1 << 30;
 /// First negative band code.
 pub const NEGATIVE: u32 = 1 << 31;
 /// The never-assigned code returned by a failed [`lookup`].
@@ -68,6 +70,8 @@ pub const EVENT_NAMES: [&str; EVENTS] = ["band_decodes", "lookups", "lookup_miss
 
 /// Storage behind the codec: one word per slot and side.
 pub trait Slots {
+    /// Power-of-two width of each band, at most 2³⁰.
+    fn band_width(&self) -> u32;
     /// The word at `slot` of `side`; [`EMPTY`] for an unclaimed dynamic slot.
     fn word(&self, side: Side, slot: u32) -> u64;
     /// Compare-and-swap an unclaimed slot from [`EMPTY`] to `word`, returning
@@ -78,11 +82,15 @@ pub trait Slots {
     fn count(&self, event: Event);
 }
 
-/// The window code of `word`, if it has one.
+// Reflect the negative half around -1: [-p, p) maps exactly to [0, p).
 #[inline(always)]
-pub fn window(word: u64) -> Option<u32> {
-    let signed = word as i64;
-    if signed >= -(POSITIVE as i64) && signed < POSITIVE as i64 {
+fn distance(word: u64) -> u64 {
+    word ^ ((word as i64 >> 63) as u64)
+}
+
+#[inline(always)]
+fn window(width: u32, word: u64) -> Option<u32> {
+    if distance(word) < u64::from(NEGATIVE - width) {
         Some(word as u32)
     } else {
         None
@@ -99,19 +107,19 @@ fn side_of(word: u64) -> Side {
 }
 
 #[inline(always)]
-fn base(side: Side) -> u32 {
+fn base(width: u32, side: Side) -> u32 {
     match side {
-        Side::Positive => POSITIVE,
+        Side::Positive => NEGATIVE - width,
         Side::Negative => NEGATIVE,
     }
 }
 
 /// Dynamic slots on `side` after `statics` static words.
 #[inline(always)]
-pub fn capacity(side: Side, statics: u32) -> u32 {
+fn capacity(width: u32, side: Side, statics: u32) -> u32 {
     match side {
-        Side::Positive => BAND - 1 - statics,
-        Side::Negative => BAND - statics,
+        Side::Positive => width - 1 - statics,
+        Side::Negative => width - statics,
     }
 }
 
@@ -124,7 +132,8 @@ fn home(word: u64, capacity: u32) -> u32 {
 /// Decode a code to its word. Total: an unassigned band code decodes to [`EMPTY`].
 #[inline(always)]
 pub fn decode<S: Slots + ?Sized>(slots: &S, code: u32) -> u64 {
-    if code < POSITIVE || code >= NEGATIVE + BAND {
+    let width = slots.band_width();
+    if code < NEGATIVE - width || code >= NEGATIVE + width {
         return code as i32 as i64 as u64;
     }
     slow_decode(slots, code)
@@ -134,7 +143,7 @@ pub fn decode<S: Slots + ?Sized>(slots: &S, code: u32) -> u64 {
 fn slow_decode<S: Slots + ?Sized>(slots: &S, code: u32) -> u64 {
     slots.count(Event::Decode);
     if code < NEGATIVE {
-        slots.word(Side::Positive, code - POSITIVE)
+        slots.word(Side::Positive, code - (NEGATIVE - slots.band_width()))
     } else {
         slots.word(Side::Negative, code - NEGATIVE)
     }
@@ -142,7 +151,8 @@ fn slow_decode<S: Slots + ?Sized>(slots: &S, code: u32) -> u64 {
 
 /// The code of `word` if it has one, without inserting or counting.
 pub fn find<S: Slots + ?Sized>(slots: &S, word: u64, insert: bool) -> Option<u32> {
-    if let Some(code) = window(word) {
+    let width = slots.band_width();
+    if let Some(code) = window(width, word) {
         return Some(code);
     }
     let side = side_of(word);
@@ -157,16 +167,16 @@ pub fn find<S: Slots + ?Sized>(slots: &S, word: u64, insert: bool) -> Option<u32
         }
     }
     if low < statics && slots.word(side, low) == word {
-        return Some(base(side) + low);
+        return Some(base(width, side) + low);
     }
-    let capacity = capacity(side, statics);
+    let capacity = capacity(width, side, statics);
     let mut at = home(word, capacity);
     let mut probes = 0u32;
     while probes < capacity {
         let slot = statics + at;
         let held = slots.word(side, slot);
         if held == word {
-            return Some(base(side) + slot);
+            return Some(base(width, side) + slot);
         }
         if held == EMPTY {
             if !insert {
@@ -175,10 +185,10 @@ pub fn find<S: Slots + ?Sized>(slots: &S, word: u64, insert: bool) -> Option<u32
             let previous = slots.claim(side, slot, word);
             if previous == EMPTY {
                 slots.count(Event::Insert);
-                return Some(base(side) + slot);
+                return Some(base(width, side) + slot);
             }
             if previous == word {
-                return Some(base(side) + slot);
+                return Some(base(width, side) + slot);
             }
         }
         at += 1;
@@ -197,7 +207,7 @@ pub fn find<S: Slots + ?Sized>(slots: &S, word: u64, insert: bool) -> Option<u32
 /// they map to [`MISSING`] and the matching lane drops.
 #[inline(always)]
 pub fn lookup<S: Slots + ?Sized>(slots: &S, word: u64) -> u32 {
-    match window(word) {
+    match window(slots.band_width(), word) {
         Some(code) => code,
         None => slow_lookup(slots, word),
     }
@@ -218,7 +228,7 @@ fn slow_lookup<S: Slots + ?Sized>(slots: &S, word: u64) -> u32 {
 /// Code of a stored value, inserting a dynamic word when absent.
 #[inline(always)]
 pub fn intern<S: Slots + ?Sized>(slots: &S, word: u64) -> u32 {
-    match window(word) {
+    match window(slots.band_width(), word) {
         Some(code) => code,
         None => slow_intern(slots, word),
     }
@@ -279,37 +289,81 @@ pub struct Dictionary {
 pub struct Overflow {
     pub side: Side,
     pub words: usize,
+    pub capacity: usize,
 }
 impl std::fmt::Display for Overflow {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} static {:?} band words exceed the static capacity {}", self.words, self.side, MAX_STATICS)
+        write!(f, "at least {} static {:?} band words exceed the static capacity {}", self.words, self.side, self.capacity)
     }
 }
 impl std::error::Error for Overflow {}
 
+/// Distinct exceptions seen while sizing the dictionary. Call [`Self::add`]
+/// for every numeric input on each visit; duplicates and direct codes are free
+/// of auxiliary storage.
+pub struct StaticWords {
+    sides: [HashSet<u64>; 2],
+    // Only newly displaced words need hashing after the first visit.
+    start: u64,
+    end: u64,
+    max_width: u32,
+}
+
+impl StaticWords {
+    #[inline]
+    pub fn add(&mut self, word: u64) {
+        let distance = distance(word);
+        if self.start <= distance && distance < self.end {
+            let side = &mut self.sides[side_of(word) as usize];
+            // Even an unrepresentable input cannot grow these sets without
+            // bound: width + 1 witnesses suffice for a definitive Overflow.
+            if side.len() <= self.max_width as usize {
+                side.insert(word);
+            }
+        }
+    }
+}
+
 impl Dictionary {
-    /// Rank every out-of-window word of `words` as a static word.
-    pub fn new(words: impl IntoIterator<Item = u64>) -> Result<Self, Overflow> {
-        let mut sides = [Vec::new(), Vec::new()];
-        for word in words {
-            if window(word).is_none() {
-                sides[side_of(word) as usize].push(word);
+    /// Rank the distinct exceptions of a replayable input. `visit` must
+    /// enumerate the same words on every call; it is called again only when
+    /// the previous width was insufficient.
+    pub fn new(visit: impl FnMut(&mut StaticWords)) -> Result<Self, Overflow> {
+        Self::sized(MIN_BAND, MAX_BAND, visit)
+    }
+
+    fn sized(mut width: u32, max_width: u32, mut visit: impl FnMut(&mut StaticWords)) -> Result<Self, Overflow> {
+        let mut input = StaticWords {
+            sides: Default::default(), start: u64::from(NEGATIVE - width), end: u64::MAX, max_width,
+        };
+        loop {
+            visit(&mut input);
+            let previous = width;
+            // Counts only grow as the window shrinks: widths too small for
+            // these counts can be skipped without an input visit.
+            for side in [Side::Positive, Side::Negative] {
+                let words = input.sides[side as usize].len();
+                loop {
+                    let limit = width as usize - 2;
+                    if words <= limit { break; }
+                    if width == max_width {
+                        return Err(Overflow { side, words, capacity: limit });
+                    }
+                    width *= 2;
+                }
             }
+            if previous == width { break; }
+            input.end = input.start;
+            input.start = u64::from(NEGATIVE - width);
         }
-        let mut statics = [0u32; 2];
-        for side in [Side::Positive, Side::Negative] {
-            let words = &mut sides[side as usize];
-            words.sort_unstable();
-            words.dedup();
-            if words.len() > MAX_STATICS {
-                return Err(Overflow { side, words: words.len() });
-            }
-            statics[side as usize] = words.len() as u32;
-        }
-        let bands = sides.map(|words| {
-            let mut band = Vec::with_capacity(BAND as usize);
+
+        // Both counts fit before allocating or populating either band.
+        let statics = input.sides.each_ref().map(|set| set.len() as u32);
+        let bands = input.sides.map(|words| {
+            let mut band = Vec::with_capacity(width as usize);
             band.extend(words.into_iter().map(AtomicU64::new));
-            band.resize_with(BAND as usize, || AtomicU64::new(EMPTY));
+            band.sort_unstable_by_key(|word| word.load(Relaxed));
+            band.resize_with(width as usize, || AtomicU64::new(EMPTY));
             band.into_boxed_slice()
         });
         Ok(Self { bands, statics, events: std::array::from_fn(|_| AtomicU64::new(0)) })
@@ -380,6 +434,10 @@ impl Dictionary {
 
 impl Slots for Dictionary {
     #[inline(always)]
+    fn band_width(&self) -> u32 {
+        self.bands[0].len() as u32
+    }
+    #[inline(always)]
     fn word(&self, side: Side, slot: u32) -> u64 {
         self.bands[side as usize][slot as usize].load(Relaxed)
     }
@@ -403,7 +461,11 @@ impl Slots for Dictionary {
 mod tests {
     use super::*;
 
-    const LIMIT: i64 = POSITIVE as i64;
+    const LIMIT: i64 = (NEGATIVE - MIN_BAND) as i64;
+
+    fn dictionary(words: &[u64]) -> Dictionary {
+        Dictionary::new(|set| words.iter().for_each(|&w| set.add(w))).unwrap()
+    }
 
     fn words() -> Vec<u64> {
         [0, 1, -1, LIMIT - 1, -LIMIT, LIMIT, LIMIT + 5, i64::MAX, -LIMIT - 1, i64::MIN, -LIMIT - 9]
@@ -413,31 +475,102 @@ mod tests {
 
     #[test]
     fn oversized_static_bands_return_overflow() {
-        for (side, first) in [(Side::Positive, LIMIT as u64), (Side::Negative, i64::MIN as u64)] {
-            let error = Dictionary::new(first..=first + u64::from(BAND)).err().expect("overfull static band");
+        // Fixed, tiny width; more than a whole band's actual distinct words
+        // used to panic while copying slots, before the capacity check.
+        let width = 8;
+        for (side, first) in [(Side::Positive, u64::from(NEGATIVE)), (Side::Negative, i64::MIN as u64)] {
+            let error = Dictionary::sized(width, width, |set| {
+                for word in first..=first + u64::from(width) { set.add(word); }
+            }).err().expect("overfull static band");
             assert_eq!(error.side, side);
-            assert_eq!(error.words, BAND as usize + 1);
+            assert_eq!(error.words, width as usize + 1);
+            assert_eq!(error.capacity, 6);
         }
     }
 
     #[test]
+    fn growing_bands_reclassify_both_edges_before_ranking() {
+        let center = i64::from(NEGATIVE);
+        // Eight positive outliers force 8 -> 16. Eight *newly displaced*
+        // positive words then force 16 -> 32. Rank both newly exposed edges.
+        let input: Vec<_> = (center - 16..center - 8)
+            .chain(center..center + 8)
+            .chain([center - 32, center - 33, -center + 31, -center + 32, i64::MIN, 0])
+            .map(|w| w as u64).collect();
+        let mut visits = 0;
+        let d = Dictionary::sized(8, 32, |set| {
+            visits += 1;
+            for &w in input.iter().rev() { set.add(w); set.add(w); }
+        }).unwrap();
+        assert_eq!(visits, 3);
+        assert_eq!(d.band_width(), 32);
+        assert_eq!(d.static_words(), [17, 2]);
+        assert_eq!(d.code((center - 32) as u64), Some(NEGATIVE - 32));
+        assert_eq!(d.code((-center + 31) as u64), Some(NEGATIVE + 1));
+        for &a in &input {
+            let code = d.code(a).unwrap();
+            assert_eq!(d.lookup_u(a), code);
+            assert_eq!(d.intern_u(a), code);
+            assert_eq!(d.dec_u(code), a);
+            for &b in &input {
+                let other = d.code(b).unwrap();
+                assert_eq!(code.cmp(&other), a.cmp(&b));
+                assert_eq!((code as i32).cmp(&(other as i32)), (a as i64).cmp(&(b as i64)));
+            }
+        }
+        assert_eq!(d.dynamic_words(), [0, 0]);
+        for fresh in [center - 31, -center + 30] {
+            assert_eq!(d.lookup_n(fresh), MISSING as i32);
+            let code = d.intern_n(fresh);
+            assert_ne!(code, MISSING as i32);
+            assert_eq!(d.lookup_n(fresh), code);
+            assert_eq!(d.dec_n(code), fresh);
+        }
+        assert_eq!(d.dynamic_words(), [1, 1]);
+        assert_eq!(d.dec_u(MISSING), EMPTY);
+    }
+
+    #[test]
+    fn last_dynamic_slot_and_missing_are_reserved() {
+        let d = Dictionary::sized(8, 8, |set| {
+            for i in 0..6 { set.add(u64::from(NEGATIVE) + i); }
+            for i in 0..6 { set.add(i64::MIN as u64 + i); }
+        }).unwrap();
+        assert_eq!(d.intern_u(1 << 50), MISSING - 1);
+        let mut last = [d.intern_u(i64::MIN as u64 + 8), d.intern_u(i64::MIN as u64 + 9)];
+        last.sort_unstable();
+        assert_eq!(last, [NEGATIVE + 6, NEGATIVE + 7]);
+        assert_eq!(d.intern_u(1 << 51), MISSING);
+        assert!(d.check().is_err());
+    }
+
+    #[test]
     fn window_codes_are_low_bits_and_decode_by_sign_extension() {
-        let dictionary = Dictionary::new([]).unwrap();
+        let dictionary = dictionary(&[]);
+        assert_eq!(dictionary.band_width(), MIN_BAND);
         for w in [0i64, 1, -1, LIMIT - 1, -LIMIT, 1 << 30, -(1 << 30)] {
             let code = dictionary.code(w as u64).unwrap();
             assert_eq!(code, w as u32);
             assert_eq!(dictionary.dec_n(code as i32), w);
             assert_eq!(dictionary.dec_u(code), w as u64);
         }
-        assert_eq!(window(LIMIT as u64), None);
-        assert_eq!(window((-LIMIT - 1) as u64), None);
+        assert_eq!(window(MIN_BAND, LIMIT as u64), None);
+        assert_eq!(window(MIN_BAND, (-LIMIT - 1) as u64), None);
+        assert_eq!(window(MAX_BAND, EMPTY), Some(0));
+        assert_eq!(window(MAX_BAND, (-(1i64 << 30)) as u64), Some(0xc000_0000));
+        assert_eq!(window(MAX_BAND, (1 << 30) - 1), Some(0x3fff_ffff));
     }
 
     #[test]
     fn static_codes_preserve_signed_and_unsigned_order() {
         let all = words();
-        let dictionary = Dictionary::new(all.iter().copied()).unwrap();
+        let dictionary = dictionary(&all);
         let codes: Vec<u32> = all.iter().map(|&w| dictionary.code(w).unwrap()).collect();
+        // Original K=2²⁰: exact codes, including the ranked exceptions.
+        assert_eq!(codes, [
+            0, 1, u32::MAX, 0x7fef_ffff, 0x8010_0000, 0x7ff0_0000,
+            0x7ff0_0001, 0x7ff0_0002, 0x8000_0002, 0x8000_0000, 0x8000_0001,
+        ]);
         for (i, &a) in all.iter().enumerate() {
             assert_eq!(dictionary.dec_u(codes[i]), a);
             for (j, &b) in all.iter().enumerate() {
@@ -445,11 +578,14 @@ mod tests {
                 assert_eq!(a.cmp(&b), codes[i].cmp(&codes[j]), "{a} {b}");
             }
         }
+        // The first dynamic slot chosen by the original hash on each side.
+        assert_eq!(dictionary.intern_u(1 << 32), 0x7ff7_f4a8);
+        assert_eq!(dictionary.intern_n(-(1i64 << 32)) as u32, 0x8008_0b59);
     }
 
     #[test]
     fn lookups_miss_without_inserting_and_interns_are_canonical() {
-        let dictionary = Dictionary::new(words()).unwrap();
+        let dictionary = dictionary(&words());
         let fresh = [i64::MAX - 1, LIMIT + 77, i64::MIN + 3, -LIMIT - 100];
         for w in fresh {
             assert_eq!(dictionary.lookup_n(w), MISSING as i32);
@@ -469,7 +605,7 @@ mod tests {
 
     #[test]
     fn concurrent_interns_agree_on_one_code_per_word() {
-        let dictionary = Dictionary::new([]).unwrap();
+        let dictionary = dictionary(&[]);
         let words: Vec<u64> = (0..2000u64).map(|i| (1u64 << 40) + i * 7919).collect();
         let codes: Vec<Vec<u32>> = std::thread::scope(|scope| {
             let handles: Vec<_> = (0..8)
@@ -493,8 +629,8 @@ mod tests {
 
     #[test]
     fn adopt_keeps_statics_and_takes_dynamic_slots() {
-        let source = Dictionary::new(words()).unwrap();
-        let target = Dictionary::new(words()).unwrap();
+        let source = dictionary(&words());
+        let target = dictionary(&words());
         let code = source.intern_u(u64::MAX - 12345);
         target.adopt(Side::Negative, &source.band(Side::Negative)).unwrap();
         target.adopt(Side::Positive, &source.band(Side::Positive)).unwrap();

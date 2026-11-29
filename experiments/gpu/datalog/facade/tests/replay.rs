@@ -23,7 +23,7 @@ struct Answer {
 /// below `limit`; one recursive rule takes one hop, a second takes two.
 fn evaluate(starts: u64, limit: u64) -> Answer {
     let seeds: Vec<u64> = (0..starts).map(|i| BASE + i).collect();
-    let words = cq_word::Dictionary::new(seeds.iter().copied()).expect("static words fit");
+    let words = cq_word::Dictionary::new(|set| seeds.iter().for_each(|&w| set.add(w))).expect("static words fit");
     let code = |word: u64| words.code(word).expect("static or window word");
     let start: Vec<(u32,)> = seeds.iter().map(|&w| (code(w),)).collect();
     let child: Vec<(u32,)> = (1..=4u64).map(|w| (code(w),)).collect();

@@ -31,6 +31,7 @@ pub struct DeviceWords {
     events: *mut u64,
     positive_statics: u32,
     negative_statics: u32,
+    band_width: u32,
 }
 // SAFETY: the handle is a set of device addresses; host code only copies it
 // into kernel parameters, and every device access is atomic or read-only.
@@ -54,6 +55,7 @@ impl DeviceDictionary {
             events: self.events.ptr(),
             positive_statics: self.statics[0],
             negative_statics: self.statics[1],
+            band_width: self.positive.len() as u32,
         }
     }
 
@@ -80,6 +82,10 @@ impl DeviceWords {
 }
 
 impl Slots for DeviceWords {
+    #[inline(always)]
+    fn band_width(&self) -> u32 {
+        self.band_width
+    }
     #[inline(always)]
     fn word(&self, side: Side, slot: u32) -> u64 {
         // Other lanes may be interning into this slot. The word itself is
