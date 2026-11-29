@@ -1,0 +1,27 @@
+// Souffle 2.4 (64-bit word) bit-operation edge semantics: values and counts arrive as facts (no constant folding).
+.decl V(x:number)
+.decl C(c:number)
+.decl U(x:unsigned)
+V(0). V(1). V(255). V(-1). V(-8). V(4611686018427387904). V(-9223372036854775808). V(81985529216486895).
+C(0). C(1). C(31). C(32). C(63). C(64). C(65). C(127). C(128). C(-1). C(-63). C(-64). C(-65).
+U(0). U(1). U(255). U(18446744073709551615). U(9223372036854775808). U(81985529216486895).
+.decl n_shl(x:number,c:number,r:number) .output n_shl
+.decl n_shr(x:number,c:number,r:number) .output n_shr
+.decl n_shru(x:number,c:number,r:number) .output n_shru
+.decl u_shl(x:unsigned,c:number,r:unsigned) .output u_shl
+.decl u_shr(x:unsigned,c:number,r:unsigned) .output u_shr
+.decl u_shru(x:unsigned,c:number,r:unsigned) .output u_shru
+.decl n_bits(x:number,y:number,a:number,o:number,xo:number,nx:number) .output n_bits
+.decl u_bits(x:unsigned,y:unsigned,a:unsigned,o:unsigned,xo:unsigned,nx:unsigned) .output u_bits
+.decl n_logic(x:number,y:number,la:number,lo:number,lx:number,ln:number) .output n_logic
+.decl lit(k:symbol,r:number) .output lit
+n_shl(x,c,x bshl c) :- V(x), C(c).
+n_shr(x,c,x bshr c) :- V(x), C(c).
+n_shru(x,c,x bshru c) :- V(x), C(c).
+u_shl(x,c,x bshl as(c,unsigned)) :- U(x), C(c).
+u_shr(x,c,x bshr as(c,unsigned)) :- U(x), C(c).
+u_shru(x,c,x bshru as(c,unsigned)) :- U(x), C(c).
+n_bits(x,y,x band y,x bor y,x bxor y,bnot x) :- V(x), V(y).
+u_bits(x,y,x band y,x bor y,x bxor y,bnot x) :- U(x), U(y).
+n_logic(x,y,x land y,x lor y,x lxor y,lnot x) :- V(x), V(y).
+lit("1 bshl 64", 1 bshl 64). lit("1 bshl 65", 1 bshl 65). lit("1 bshl -1", 1 bshl -1). lit("-8 bshr 64", -8 bshr 64). lit("-8 bshru 1", -8 bshru 1). lit("-8 bshru 65", -8 bshru 65). lit("bnot 0", bnot 0).

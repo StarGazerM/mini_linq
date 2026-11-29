@@ -34,6 +34,7 @@ members = [
     "passes/cq-sequence-pull",
     "runtime/cq-storage",
     "runtime/cq-word",
+    "runtime/cq-bits",
     "io/cq-load",
     "io/cq-io-macros",
     "runtime/cq-evidence",
@@ -166,6 +167,7 @@ default-members = [
     "passes/cq-sequence-pull",
     "runtime/cq-storage",
     "runtime/cq-word",
+    "runtime/cq-bits",
     "io/cq-io-macros",
     "runtime/cq-evidence",
     "testkit/cq-testkit",
@@ -285,6 +287,7 @@ cq-lang-ix = { path = "languages/cq-lang-ix", version = "0.1.0", default-feature
 cq-lang-vo = { path = "languages/cq-lang-vo", version = "0.1.0", default-features = false }
 cq-storage = { path = "runtime/cq-storage", version = "0.1.0" }
 cq-word = { path = "runtime/cq-word", version = "0.1.0" }
+cq-bits = { path = "runtime/cq-bits", version = "0.1.0" }
 cq-load = { path = "io/cq-load", version = "0.1.0" }
 cq-io-macros = { path = "io/cq-io-macros", version = "0.1.0" }
 cq-evidence = { path = "runtime/cq-evidence", version = "0.1.0" }

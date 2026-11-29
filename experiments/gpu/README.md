@@ -953,6 +953,22 @@ complete CPU output sets. Logs, runners and nsys round ledgers are in
 `/data/design-notes/ddisasm-port/hoist/` (coqidetop address SCC: median 105 → 19
 kernels per round).
 
+#### Bit operations (`cq-bits`)
+
+Rules reach device bit operations through one nominal namespace,
+`cq_datalog::Bits` (the same type as `gpu_datalog_runtime::Bits`):
+`Bits::ql_bit_shift_right(*a, *n)`, `Bits::souffle_bshru_n(*a, *n)`,
+`Bits::popc32(*x)`, `Bits::extract64(*x, pos, len)`, …. The CPU engine runs
+the same `core`-only functions, so the oracle and the device agree by
+construction. Each family pins its source language: `ql_*` is CodeQL `int`
+(counts mod 32; `bit_shift_right` zero-fills), `souffle_*_n`/`_u` is Soufflé
+2.4 on a 64-bit word (counts mod 64; `bshr` is arithmetic only on `number`),
+and the width-suffixed extras define every count (zero gives the width,
+rotation is mod width, bit fields read an infinite extension). Native
+`& | ^ << >>` on primitives mask device shift counts too, but a debug CPU
+build panics on an oversized count and Rust `>>` on a signed carrier is
+arithmetic: translators emit `Bits` for source-language shifts.
+
 #### Full extraction (`ddisasm-full-gpu`)
 
 `features/datalog/ddisasm-full/translate.py` mechanically translates the

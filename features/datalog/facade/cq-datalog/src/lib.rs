@@ -332,6 +332,8 @@
 //! Fetch published facts with `python3 doop/fetch.py cassandra` from
 //! `features/datalog`; generated facts remain outside the repository.
 
+/// Bit operations with exact QL/Soufflé semantics, shared with GPU device code.
+pub use cq_bits::Bits;
 pub use cq_datalog_configuration::DatalogConfiguration;
 pub use cq_datalog_macros::datalog;
 #[cfg(feature = "planner-calibration")]

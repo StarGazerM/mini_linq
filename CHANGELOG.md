@@ -13,6 +13,16 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
 
 ## Unreleased
 
+- `cq-bits`: `Bits` (`cq_datalog::Bits` = `gpu_datalog_runtime::Bits`), bit
+  operations with exact source semantics shared by the CPU engine and device
+  code: CodeQL `int` `bit*` built-ins (counts mod 32, `bitShiftRight`
+  zero-fills), Soufflé 64-bit `band`…`bshru`/`land`… (counts mod 64, as
+  Soufflé 2.4's `RAM_BIT_SHIFT_MASK`), and `u32`/`u64` popcount, clz/ctz, bit
+  and byte reversal, rotation, parity and bit-field extract/insert. Checked
+  against CodeQL/Java and Soufflé (interpreted and compiled) vectors on the
+  CPU and against the CPU on sm_89; every function is branch-free SASS on
+  sm_89/sm_90/sm_120 (`round10/R11Bits.md`).
+
 - Round 10 GPU Datalog stack (`r10/integ`, gated on RTX 6000 Ada with
   DOOP xalan 26/26 and 4 digests in both configs, the ddisasm slice 11/11 exact
   on cvc5/lean4/coqidetop plus z3 counts, and 7 Polonius bodies).

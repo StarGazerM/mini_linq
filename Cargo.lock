@@ -310,6 +310,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cq-bits"
+version = "0.1.0"
+
+[[package]]
 name = "cq-cost"
 version = "0.1.0"
 dependencies = [
@@ -347,6 +351,7 @@ name = "cq-datalog"
 version = "0.0.0"
 dependencies = [
  "ascent",
+ "cq-bits",
  "cq-cost",
  "cq-datalog-configuration",
  "cq-datalog-fork",

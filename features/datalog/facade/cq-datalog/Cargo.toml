@@ -15,6 +15,7 @@ hoist-invariants = ["cq-datalog-macros/hoist-invariants"]
 planner-calibration = ["cq-storage/planner-calibration", "cq-datalog-macros/planner-calibration", "dep:cq-cost", "cq-cost/planner-calibration"]
 
 [dependencies]
+cq-bits.workspace = true
 cq-datalog-configuration.workspace = true
 cq-datalog-macros.workspace = true
 cq-lang-datalog-source.workspace = true

@@ -11,6 +11,7 @@ packed-radix = ["dep:serde", "dep:serde_json"]
 admission-trace = ["cq-gpu-runtime/nvtx"]
 
 [dependencies]
+cq-bits = { path = "../../../runtime/cq-bits" }
 cq-load = { path = "../../../io/cq-load" }
 cq-word = { path = "../../../runtime/cq-word" }
 cuda-core.workspace = true
