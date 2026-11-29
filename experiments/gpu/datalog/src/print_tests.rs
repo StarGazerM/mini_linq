@@ -785,7 +785,7 @@ fn private_replay_proof_follows_staged_scalars_and_relational_lookups() {
     use crate::bindings::{head_replay_safe, replay_safe};
     let (plan, _) = multihead_round(syn::parse_quote!(*y));
     let mut cq = plan.holes[plan.context.strata[0].seeds[0].hole].cq.clone();
-    let accepted: [cq_lang_datalog_round::cq::Query; 8] = [
+    let accepted: [cq_lang_datalog_round::cq::Query; 9] = [
         // Closed places are staged once before the first stratum.
         syn::parse_quote!(Out(*a, consts.s_NONE) :- R(a, consts.s_LOAD, p), where a != consts.s_NONE;),
         // Codec decode and intern on a staged handle, in filters, lets and the head.
@@ -798,6 +798,8 @@ fn private_replay_proof_follows_staged_scalars_and_relational_lookups() {
         syn::parse_quote!(Out(*a, (1u32)) :- R(a, b, p), where b > 0u32, if (*a).max(*b) != 7u32;),
         syn::parse_quote!(Out(*a, ((*b) as u32)) :- R(a, b, _), let c: u64 = (*b as u64).saturating_sub(1u64), if c > 0u64;),
         syn::parse_quote!(Out(*a, *b) :- R(a, b, p), S(b, c, p), where a != c;),
+        // A lookup binder joined by a positive snapshot atom is pinned.
+        syn::parse_quote!(Out(*k, words.dec_u(*k)) :- R(a, b, p), let k: u32 = words.lookup_u(words.dec_u(*b)), S(k, c, p);),
     ];
     for query in accepted {
         cq.query = query;
@@ -811,7 +813,7 @@ fn private_replay_proof_follows_staged_scalars_and_relational_lookups() {
         syn::parse_quote!(Out(*a, words.lookup_u(words.dec_u(*b))) :- R(a, b, p);),
         syn::parse_quote!(Out(*a, *b) :- R(a, b, p), let k: u32 = words.lookup_u(words.dec_u(*b)), if k != 0u32;),
         syn::parse_quote!(Out(*a, *b) :- R(a, b, p), let k: u32 = words.lookup_u(words.dec_u(*b)), where k != a;),
-        syn::parse_quote!(Out(*a, words.dec_u(*k)) :- R(a, b, p), let k: u32 = words.lookup_u(words.dec_u(*b)), S(a, b, k);),
+        syn::parse_quote!(Out(*a, words.dec_u(*k)) :- R(a, b, p), let k: u32 = words.lookup_u(words.dec_u(*b)), !S(a, b, k);),
         // Opaque calls, unresolved methods and codec calls on a row value.
         syn::parse_quote!(Out(side_effect(*a), *b) :- R(a, b, p);),
         syn::parse_quote!(Out(*a, *b) :- R(a, b, p), if (*a).count_ones() != 0u32;),

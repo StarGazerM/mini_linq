@@ -203,10 +203,12 @@ pub(crate) fn epochs<'a>(
 ///   of the successful attempt's rows, so it adds no word and cannot exhaust
 ///   the dictionary earlier;
 /// - `lookup_*` may observe a concurrent intern (MISSING becomes present).
-///   Its result is admitted only as a relational key, an argument of a
-///   positive or negated atom (directly or through a `let`): a word absent
-///   from the read snapshots matches no snapshot code in either outcome.
-///   Arithmetic, comparison, decoding or publishing it is rejected.
+///   Its result is admitted as a relational key, an argument of a positive
+///   or negated atom (directly or through a `let`): a word absent from the
+///   read snapshots matches no snapshot code in either outcome. A `let`
+///   binder that a positive atom joins on is pinned to a snapshot code,
+///   interned before the epoch, and is then an ordinary value. An unpinned
+///   lookup is never computed with, compared, decoded or published.
 /// Codec event counters (decodes, lookups, misses, interns) are attempt-level
 /// diagnostics; dictionary occupancy, inserts and exhaustion are not changed
 /// by a replay. Blocks, generators, aggregates, extensions, opaque calls and
