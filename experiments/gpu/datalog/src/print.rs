@@ -158,6 +158,12 @@ fn memory_snapshot(
     })
 }
 
+fn physical_layout_id(index: usize) -> syn::Result<u32> {
+    // Zero is reserved for low-level standalone constructions outside a compiled plan.
+    u32::try_from(index).ok().and_then(|i| i.checked_add(1))
+        .ok_or_else(|| syn::Error::new(proc_macro2::Span::call_site(), "too many device layouts"))
+}
+
 /// Bind `fresh` to the sorted unique rows of `candidates` (relation order)
 /// absent from the committed canonical layout, in canonical column order.
 /// The canonical state is read, not changed: publication appends separately.
@@ -181,9 +187,13 @@ fn admission(
         ),
         _ => unreachable!("checked candidate order certificate"),
     };
+    let generation = local("generation", index);
+    let columns = if record.candidate_order == "canonical" { quote!(None) } else { quote!(Some(&[#(#order),*][..])) };
     quote!(#ordered
         // SAFETY: declared packing initializes exactly the recorded codec bit window.
         let #fresh = unsafe { #state.fresh(&#candidates, #candidates.len())? };
+        let codes = #state.sorted_extrema(&#fresh, &#packing, #columns)?;
+        let #generation = #state.generation_extrema(&codes, #fresh.len())?;
     )
 }
 
@@ -226,6 +236,7 @@ fn full_layouts(
             "full-state publication must include every referenced owner",
         )?;
     }
+    let generation = local("generation", index);
     let updates = layouts.iter().filter(|&&j| full_states.owner(j) == j).map(|&j| {
         let layout = &context.layouts[j];
         let state = local("layout", j);
@@ -236,6 +247,8 @@ fn full_layouts(
             // SAFETY: fresh rows are absent from the canonical layout, and every
             // full layout holds exactly the canonical rows in its own order.
             unsafe { #state.append_sorted(run)?; }
+            // Every physical order of the relation shares the FULL pairs.
+            #state.set_extrema(&#generation);
             #host = #host.republish(&#state)?;
         })
     });
@@ -281,6 +294,8 @@ fn publication_code(
     let orders = admitted_orders(program, i, &fresh);
     let relation_name = relation.declaration.name.to_string();
     let canonical = local("layout", relation.providers.canonical);
+    let generation = local("generation", i);
+    let fresh_extrema = local("fresh_extrema", i);
     let mut operations = Vec::new();
     for operation in &transaction.operations {
         operations.push(match operation.kind.to_string().as_str() {
@@ -293,7 +308,7 @@ fn publication_code(
                 // Recorded `fresh_run` NEW: the fresh rows in relation order,
                 // built directly; publishing it as the next delta is a move.
                 quote!(
-                    let #next: #ty = #delta.with_sorted(#run.clone(), #canonical.params())?;
+                    let #next: #ty = #delta.with_sorted(#run.clone(), #canonical.params(), #generation.delta.as_ref())?;
                     #delta = #next;
                 )
             }
@@ -303,7 +318,7 @@ fn publication_code(
                     let state = local("delta_layout", j);
                     let host = &layout.host;
                     let run = admitted_name(i, device(program).delta_layouts[j].admitted_order.expect("checked admitted order"));
-                    quote!(#host = #host.with_sorted(#run.clone(), #state.params())?;)
+                    quote!(#host = #host.with_sorted(#run.clone(), #state.params(), #generation.delta.as_ref())?;)
                 });
                 quote!(#(#rebuilds)*)
             }
@@ -325,6 +340,8 @@ fn publication_code(
     };
     let publish = quote!({
         #report
+        // The generation's extrema, from the canonical FULL state before any install.
+        let #generation = #canonical.generation_extrema(&#fresh_extrema, #fresh.len())?;
         if ::gpu_datalog_runtime::profiling() {
             ::gpu_datalog_runtime::profile_enter(&__cq_gpu_pool, #index_in_stratum, "orders", #relation_name);
         }
@@ -360,7 +377,7 @@ fn publication_code(
     };
     // SAFETY: the snapshot observed the group this admission was submitted to.
     let resolve = quote! {
-        let #fresh = unsafe {
+        let (#fresh, #fresh_extrema) = unsafe {
             #canonical.resolve_admission(#pending, &__cq_admit_snapshot, &#packing, #permutation)?
         };
     };
@@ -936,10 +953,11 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             &record.init,
         );
         let runner = program_runner();
+        let layout_id = physical_layout_id(index)?;
         initialize.push(quote!(
             let (#packing, mut #state, mut #host) = #runner(#[inline] || -> ::gpu_datalog_runtime::Result<(_, #state_ty, #ty)> {
                 let __cq_gpu_packing = #packing_init;
-                let __cq_gpu_state: #state_ty = #state_init;
+                let __cq_gpu_state: #state_ty = (#state_init).with_layout_id(#layout_id);
                 let __cq_gpu_view: #ty = #init;
                 Ok((__cq_gpu_packing, __cq_gpu_state, __cq_gpu_view))
             })?;
@@ -973,10 +991,11 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             &record.init,
         );
         let runner = program_runner();
+        let layout_id = physical_layout_id(context.layouts.len() + index)?;
         initialize.push(quote!(
             let (#packing, #state, mut #host) = #runner(#[inline] || -> ::gpu_datalog_runtime::Result<(_, #state_ty, #ty)> {
                 let __cq_gpu_packing = #packing_init;
-                let __cq_gpu_state: #state_ty = #state_init;
+                let __cq_gpu_state: #state_ty = (#state_init).with_layout_id(#layout_id);
                 let __cq_gpu_view: #ty = #init;
                 Ok((__cq_gpu_packing, __cq_gpu_state, __cq_gpu_view))
             })?;
@@ -995,9 +1014,11 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             let (ty, init) = (&relation.providers.delta.ty, &relation.providers.delta_init);
             let active_bits = &device.layouts[relation.providers.canonical].active_bits;
             let runner = program_runner();
+            let layout_id = physical_layout_id(context.layouts.len() + context.delta_layouts.len() + index)?;
             initialize.push(quote!(
                 let mut #delta: #ty = #runner(#[inline] || -> ::gpu_datalog_runtime::Result<#ty> {
                     let __cq_gpu_active_bits = #active_bits;
+                    let __cq_gpu_layout_id = #layout_id;
                     Ok(#init)
                 })?;
             ));
