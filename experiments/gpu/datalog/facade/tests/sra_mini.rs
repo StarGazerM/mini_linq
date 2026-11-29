@@ -32,8 +32,11 @@ macro_rules! check_sra {
                           -16.0, -8.0, -2.0, -1.0, 0.0, 1.0, 2.0].map(QlFloat::from_f64);
             let next: Vec<_> = bounds.windows(2).map(|w| (w[0], w[1])).collect();
             let last = vec![(*bounds.last().unwrap(),)];
+            // Group and publish actual float keys over more than 2^63 ordinals;
+            // a 32-bit key domain cannot represent even the gap from -0 to NaN.
             let probes = rows(&[(20, -0.0), (21, 0.0), (22, f64::from_bits(0x7ff8_0000_0000_0071)),
-                (23, f64::from_bits(0xfff8_0000_0000_0042))]);
+                (23, f64::from_bits(0xfff8_0000_0000_0042)), (24, -1e300), (25, 1e-300),
+                (26, 1e300), (27, f64::NEG_INFINITY), (28, f64::INFINITY)]);
             let (l, d, low, high, joined, by_value) = cq_datalog::datalog! {
                 $($pipeline)*
                 struct SraMini;
@@ -77,7 +80,8 @@ macro_rules! check_sra {
             assert_rows("float equality join", joined, matches);
             let mut groups: Vec<_> = by_value.collect();
             groups.sort_unstable();
-            assert_eq!(groups, [(-0.0, 20), (0.0, 21), (f64::NAN, 22)]
+            assert_eq!(groups, [(f64::NEG_INFINITY, 27), (-1e300, 24), (-0.0, 20), (0.0, 21),
+                (1e-300, 25), (1e300, 26), (f64::INFINITY, 28), (f64::NAN, 22)]
                 .map(|(f, id)| (QlFloat::from_f64(f), id)));
         };
 
@@ -102,7 +106,8 @@ macro_rules! check_sra {
         }, &rows(&[(1, -0.0), (1, 0.0), (2, f64::INFINITY), (2, f64::NAN), (3, 2.0)]),
            &rows(&[(10, 2.0)]), &rows(&[(1, -0.0), (2, f64::INFINITY), (3, 2.0)]),
            &rows(&[(1, 0.0), (2, f64::NAN), (3, 2.0)]),
-           &rows(&[(20, -0.0), (21, 0.0), (22, f64::NAN), (23, f64::NAN)]));
+           &rows(&[(20, -0.0), (21, 0.0), (22, f64::NAN), (23, f64::NAN),
+               (28, f64::INFINITY)]));
     }};
 }
 
@@ -131,4 +136,32 @@ fn sra_mini_gpu() {
             print = ::cq_gpu_datalog::print_rounds;
         }
     }
+}
+
+#[test]
+fn wide_float_directory_and_dense_sentinel() -> Result<(), Box<dyn std::error::Error>> {
+    use gpu_datalog_runtime::{Buffer, Pool, RadixLayout, RadixRunParams, SortedBatch};
+    use cq_gpu_sequence_runtime::{Bounds, dense_key_domain};
+    type Layout = RadixLayout<(QlFloat,), (), u64, u64, ()>;
+    let keys = [f64::NEG_INFINITY, -1e300, -0.0, 0.0, 1e-300, 1e300, f64::INFINITY, f64::NAN]
+        .map(QlFloat::from_f64);
+    let min = keys[0].lane();
+    let max = keys[7].lane();
+    assert!(i128::from(max) - i128::from(min) > i128::from(u64::MAX / 2));
+    assert!(dense_key_domain(Bounds::Inclusive { min, max }).is_err());
+    let packing = Layout::derive_packing_with_fields(&[(64, true)])?;
+    assert!(RadixLayout::<(i64,), (), u64, u64, ()>::derive_packing_with_fields(&[(64, true)]).is_err());
+    let words = keys.map(QlFloat::key);
+    let pool = Pool::new(0, 0, 0)?;
+    // SAFETY: the complete initialized prefix is unique in unsigned radix order.
+    let sorted = unsafe { SortedBatch::from_sorted(Buffer::from_host(pool.clone(), &words)?, words.len())? };
+    let params = RadixRunParams { ratio: 4, radix_bits: 4, merge_tile_rows: 32, block_threads: 256 };
+    let layout = Layout::from_sorted(pool.clone(), packing, params, sorted, 64)?;
+    let mut probes = words.to_vec();
+    probes.push(QlFloat::from_f64(42.0).key());
+    let probes = Buffer::from_host(pool.clone(), &probes)?;
+    let found = layout.probe_keys(&pool, &probes, probes.len())?.to_host()?;
+    assert_eq!(found.iter().map(|p| p.contains).collect::<Vec<_>>(), [1,1,1,1,1,1,1,1,0]);
+    assert_eq!(layout.to_rows()?, keys.map(|k| vec![i128::from(k.lane())]));
+    Ok(())
 }
