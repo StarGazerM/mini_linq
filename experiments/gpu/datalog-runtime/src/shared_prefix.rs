@@ -65,7 +65,7 @@ pub fn spread_grid() -> cuda_core::LaunchConfig1D {
     cuda_core::LaunchConfig1D::new(568, 256, 0)
 }
 
-struct Index { snapshot: u64, keys: u32, heads: Buffer<u32>, rows: Buffer<u32> }
+struct Index { snapshot: u64, packing: Packing, keys: u32, heads: Buffer<u32>, rows: Buffer<u32> }
 pub struct Directories(shared_directory_kernels::LoadedModule);
 impl Directories {
     pub fn new(pool: &Pool) -> Result<Self> { Ok(Self(unsafe { shared_directory_kernels::load(pool.context())? })) }
@@ -77,23 +77,27 @@ impl IndexSlot {
     pub fn get<K,W: Word + Copy + 'static>(&mut self, directories: &Directories, pool: &Arc<Pool>, src: &RadixLayout<K,(),W,u64,()>, keys: u32) -> Result<Directory> {
         let width = u32::try_from(src.packing().len())?;
         if keys == 0 || keys > width.min(3) { return Err("invalid shared directory key".into()); }
-        if self.0.as_ref().is_none_or(|i| i.snapshot != src.snapshot_id() || i.keys != keys) {
+        let view = src.view_on(pool)?;
+        if self.0.as_ref().is_none_or(|i| i.snapshot != src.snapshot_id() || i.keys != keys
+            || &i.packing != src.packing() || !Arc::ptr_eq(i.heads.pool(), pool)) {
             let n = u32::try_from(src.len()).map_err(|_| "shared directory position overflow")? as usize;
             let heads = Buffer::zeroed(pool.clone(), n.max(1).next_power_of_two())?;
             let rows = unsafe { Buffer::uninitialized(pool.clone(), n.checked_mul(width as usize+1).ok_or("shared directory size overflow")?)? };
             if n != 0 {
                 let dir = Directory {heads: heads.ptr(), rows: rows.ptr(), mask: (heads.len()-1) as u32};
                 let module = &directories.0;
-                module.round_shared_build(pool.stream(), &module.prepare_round_shared_build::<W>(grid(n))?, src.view_on(pool)?, width, keys, dir)?;
+                module.round_shared_build(pool.stream(), &module.prepare_round_shared_build::<W>(grid(n))?, view, width, keys, dir)?;
             }
-            self.0 = Some(Index {snapshot:src.snapshot_id(), keys, heads, rows});
+            self.0 = Some(Index {snapshot:src.snapshot_id(), packing:src.packing().clone(), keys, heads, rows});
         }
         let i = self.0.as_ref().unwrap();
         Ok(Directory {heads:i.heads.ptr(), rows:i.rows.ptr(), mask:(i.heads.len()-1) as u32})
     }
 }
 
-fn count(counter: &Buffer<u64>) -> Result<usize> {
+// The immediate printer ABI requires a host length. Keep its boundary
+// explicit: grouped projections use their cut's device cursor instead.
+fn publication_count(counter: &Buffer<u64>) -> Result<usize> {
     let n = counter.to_host()?[0];
     crate::record_readback();
     Ok(u32::try_from(n).map_err(|_| "shared candidate position overflow")? as usize)
@@ -111,23 +115,27 @@ pub struct WitnessHint(crate::arena::HoleCounts);
 /// # Safety
 /// The launcher must use `pool`'s stream, count all witnesses, and initialize
 /// every in-capacity witness (exactly `width` words) without writing past it.
+/// Replay enumerates the same immutable input snapshots and multiplicities.
 pub unsafe fn materialize(pool: &Arc<Pool>, width: usize, hint: &mut WitnessHint, empty: bool, mut launch: impl FnMut(*mut u32, u64, *mut u64) -> Result<()>) -> Result<Witnesses> {
     let row_bytes = width.max(1).checked_mul(4).ok_or("shared witness width overflow")?;
-    let mut capacity = if empty { 0 } else { hint.0.hint(row_bytes) };
-    loop {
-        let rows = unsafe { Buffer::uninitialized(pool.clone(), capacity.checked_mul(width).ok_or("shared witness size overflow")?)? };
-        let n = if empty { 0 } else {
-            let cursor = Buffer::zeroed(pool.clone(), 1)?;
-            launch(rows.ptr(), capacity as u64, cursor.ptr())?;
-            count(&cursor)?
-        };
-        if n <= capacity {
-            // A miss only changes capacity, never visibility or prefix contents.
-            hint.0.record(n);
-            return Ok(Witnesses { rows, len: n });
+    let capacity = if empty { 0 } else { hint.0.hint(row_bytes) };
+    let allocate = |n: usize| unsafe { Buffer::uninitialized(pool.clone(),
+        n.checked_mul(width).ok_or("shared witness size overflow")?) };
+    let mut rows = allocate(capacity)?;
+    let n = if empty { 0 } else {
+        let cursor = Buffer::zeroed(pool.clone(), 1)?;
+        launch(rows.ptr(), capacity as u64, cursor.ptr())?;
+        let n = publication_count(&cursor)?;
+        if n > capacity {
+            drop(rows);
+            rows = allocate(n)?;
+            let replay = Buffer::zeroed(pool.clone(), 1)?;
+            launch(rows.ptr(), n as u64, replay.ptr())?;
         }
-        capacity = n;
-    }
+        n
+    };
+    hint.0.record(n);
+    Ok(Witnesses { rows, len: n })
 }
 
 /// A projection without joins has one output per witness; only a variable
@@ -135,27 +143,28 @@ pub unsafe fn materialize(pool: &Arc<Pool>, width: usize, hint: &mut WitnessHint
 /// # Safety
 /// The launcher must write `packing` on the arena stream, respect `cap`,
 /// and initialize the entire validated prefix: exactly `n` rows when direct,
-/// otherwise as many as its complete cursor reports (up to capacity).
+/// otherwise as many as its complete cursor reports (up to capacity). A
+/// capacity replay reads the exact same validated witnesses and suffix inputs.
 pub unsafe fn project(arena: &mut CandidateArena, packing: &Packing, n: usize, direct: bool, mut launch: impl FnMut(*mut u64, u64, *mut u64) -> Result<()>) -> Result<CandidateBatch> {
-    let mut cap = if direct || n == 0 { n } else { arena.capacity_hint(packing) };
-    loop {
-        let lease = arena.reserve(packing.clone(), cap)?;
-        let rows = if n == 0 { 0 } else if direct {
-            launch(lease.buffer().ptr(), lease.capacity() as u64, std::ptr::null_mut())?;
-            n
-        } else {
-            let cursor = Buffer::zeroed(arena.pool().clone(), 1)?;
-            launch(lease.buffer().ptr(), lease.capacity() as u64, cursor.ptr())?;
-            count(&cursor)?
-        };
-        if rows <= lease.capacity() {
-            arena.record_count(rows);
-            // Inputs and frees are ordered on the same pool stream, including
-            // the known-cardinality case that needs no synchronization.
-            return unsafe { lease.finish(rows, vec![]) };
+    let cap = if direct || n == 0 { n } else { arena.capacity_hint(packing) };
+    let mut lease = arena.reserve(packing.clone(), cap)?;
+    let rows = if n == 0 { 0 } else if direct {
+        launch(lease.buffer().ptr(), lease.capacity() as u64, std::ptr::null_mut())?;
+        n
+    } else {
+        let cursor = Buffer::zeroed(arena.pool().clone(), 1)?;
+        launch(lease.buffer().ptr(), lease.capacity() as u64, cursor.ptr())?;
+        let rows = publication_count(&cursor)?;
+        if rows > lease.capacity() {
+            drop(lease);
+            lease = arena.reserve(packing.clone(), rows)?;
+            let replay = Buffer::zeroed(arena.pool().clone(), 1)?;
+            launch(lease.buffer().ptr(), lease.capacity() as u64, replay.ptr())?;
         }
-        cap = rows;
-    }
+        rows
+    };
+    arena.record_count(rows);
+    unsafe { lease.finish(rows, vec![]) }
 }
 
 // The first attempt may use the current driver extent as a small bootstrap
@@ -294,5 +303,34 @@ impl ProjectionAttempt {
         let lease = self.lease.ok_or("missing shared projection lease")?;
         arena.record_count(n);
         unsafe { lease.finish(n, vec![]) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_short_witness_prefix_cannot_validate_an_empty_suffix() -> Result<()> {
+        let mut hint = WitnessHint::default();
+        let mut witnesses = WitnessAttempt { rows: None, capacity: 7, live: None };
+        let mut projection = ProjectionAttempt::default();
+        let words = [8, 0, 0, 0];
+        witnesses.observe(&words, 0, &mut hint)?;
+        projection.observe(&words, &witnesses, Some(1))?;
+        assert!(projection.pending());
+        assert_eq!((witnesses.capacity, witnesses.live), (8, None));
+        Ok(())
+    }
+
+    #[test]
+    fn accepted_witnesses_ignore_retired_cursor_on_suffix_retry() -> Result<()> {
+        let mut hint = WitnessHint::default();
+        let mut witnesses = WitnessAttempt { rows: None, capacity: 8, live: None };
+        witnesses.observe(&[7,0], 0, &mut hint)?;
+        witnesses.observe(&[0,0], 0, &mut hint)?;
+        assert_eq!(witnesses.live, Some(7));
+        assert!(shared_position(&[0,1], 0).is_err());
+        Ok(())
     }
 }
