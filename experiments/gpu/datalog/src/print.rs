@@ -226,6 +226,7 @@ fn full_layouts(
             "full-state publication must include every referenced owner",
         )?;
     }
+    let generation = local("generation", index);
     let updates = layouts.iter().filter(|&&j| full_states.owner(j) == j).map(|&j| {
         let layout = &context.layouts[j];
         let state = local("layout", j);
@@ -236,6 +237,8 @@ fn full_layouts(
             // SAFETY: fresh rows are absent from the canonical layout, and every
             // full layout holds exactly the canonical rows in its own order.
             unsafe { #state.append_sorted(run)?; }
+            // Every physical order of the relation shares the FULL pairs.
+            #state.set_extrema(&#generation);
             #host = #host.republish(&#state)?;
         })
     });
@@ -247,8 +250,8 @@ fn full_layouts(
     Ok(quote!(#(#updates)* #(#aliases)*))
 }
 
-/// One publication's admission, either serial (one blocking count per relation)
-/// or split around a shared count observation for the whole publication cut.
+/// One publication's admission, either serial (its own one-slot summary) or
+/// split around the single summary observation of the whole publication cut.
 struct AdmissionCode {
     serial: TokenStream,
     prepare: TokenStream,
@@ -281,6 +284,8 @@ fn publication_code(
     let orders = admitted_orders(program, i, &fresh);
     let relation_name = relation.declaration.name.to_string();
     let canonical = local("layout", relation.providers.canonical);
+    let generation = local("generation", i);
+    let fresh_extrema = local("fresh_extrema", i);
     let mut operations = Vec::new();
     for operation in &transaction.operations {
         operations.push(match operation.kind.to_string().as_str() {
@@ -293,7 +298,7 @@ fn publication_code(
                 // Recorded `fresh_run` NEW: the fresh rows in relation order,
                 // built directly; publishing it as the next delta is a move.
                 quote!(
-                    let #next: #ty = #delta.with_sorted(#run.clone(), #canonical.params())?;
+                    let #next: #ty = #delta.with_sorted(#run.clone(), #canonical.params(), #generation.delta.as_ref())?;
                     #delta = #next;
                 )
             }
@@ -303,7 +308,7 @@ fn publication_code(
                     let state = local("delta_layout", j);
                     let host = &layout.host;
                     let run = admitted_name(i, device(program).delta_layouts[j].admitted_order.expect("checked admitted order"));
-                    quote!(#host = #host.with_sorted(#run.clone(), #state.params())?;)
+                    quote!(#host = #host.with_sorted(#run.clone(), #state.params(), #generation.delta.as_ref())?;)
                 });
                 quote!(#(#rebuilds)*)
             }
@@ -325,6 +330,8 @@ fn publication_code(
     };
     let publish = quote!({
         #report
+        // The generation's extrema, from the canonical FULL state before any install.
+        let #generation = #canonical.generation_extrema(&#fresh_extrema, #fresh.len())?;
         if ::gpu_datalog_runtime::profiling() {
             ::gpu_datalog_runtime::profile_enter(&__cq_gpu_pool, #index_in_stratum, "orders", #relation_name);
         }
@@ -337,45 +344,43 @@ fn publication_code(
             ::gpu_datalog_runtime::profile_enter(&__cq_gpu_pool, #index_in_stratum, "holes", "");
         }
     });
-    // SAFETY: every candidate uses this relation's checked packing. Both
-    // paths gather at most one radix portion at a time.
+    // SAFETY: every candidate uses this relation's checked packing. Each
+    // admission gathers at most one radix portion at a time and leaves its
+    // counts on device until the epoch's summary observation.
     let pending = local("pending_admission", i);
-    let ordinary = quote!(unsafe { #canonical.fresh_batches(&#packing, &#candidates, #permutation)? });
-    let serial_fresh = if small_cut {
-        quote!(if let Some((fresh, distinct)) = __cq_cut_fresh {
-            #canonical.record_admission(&#packing, #permutation, #size, distinct);
-            fresh
-        } else { #ordinary })
-    } else { ordinary };
+    let submit = quote!(unsafe {
+        #canonical.admit_batches_in(&#packing, &#candidates, #permutation, &mut __cq_admit_group)?
+    });
+    let submit = if small_cut {
+        quote!(match __cq_cut_fresh.take() {
+            Some((fresh, distinct)) => {
+                #canonical.record_admission(&#packing, #permutation, #size, distinct);
+                ::gpu_datalog_runtime::Admission::Ready(fresh)
+            }
+            None => #submit,
+        })
+    } else { submit };
+    let prepare = quote! {
+        #start
+        let #pending = #submit;
+        ::std::mem::drop(#candidates);
+    };
+    // SAFETY: the snapshot observed the group this admission was submitted to.
+    let resolve = quote! {
+        let (#fresh, #fresh_extrema) = unsafe {
+            #canonical.resolve_admission(#pending, &__cq_admit_snapshot, &#packing, #permutation)?
+        };
+    };
     Ok(AdmissionCode {
         serial: quote!({
-            #start
-            let #fresh = #serial_fresh;
-            ::std::mem::drop(#candidates);
+            let mut __cq_admit_group = ::gpu_datalog_runtime::AdmissionCounts::new(__cq_gpu_pool.clone(), 1)?;
+            #prepare
+            let __cq_admit_snapshot = __cq_admit_group.observe()?;
+            #resolve
             #publish
         }),
-        // Ineligible bags (zero, oversized, packed/indexed subtraction) take
-        // the serial path inside the cut without consuming a count slot.
-        prepare: quote! {
-            #start
-            let #pending = unsafe {
-                #canonical.try_fresh_batches_in(&#packing, &#candidates, #permutation, &mut __cq_admit_group)?
-            };
-            let #fresh = if #pending.is_none() {
-                Some(unsafe { #canonical.fresh_batches(&#packing, &#candidates, #permutation)? })
-            } else { None };
-            ::std::mem::drop(#candidates);
-        },
-        resolve: quote! {
-            let #fresh = match #pending {
-                Some(pending) => {
-                    let (fresh, distinct) = pending.resolve_in(&__cq_admit_snapshot)?;
-                    #canonical.record_admission(&#packing, #permutation, #size, distinct);
-                    fresh
-                }
-                None => #fresh.expect("serial admission inside a grouped cut"),
-            };
-        },
+        prepare,
+        resolve,
         publish,
     })
 }
@@ -1757,20 +1762,19 @@ fn phase(
             steps.push(quote!({ #shared_prepare #attempts }));
         }
         // Publications in one cut admit disjoint canonical relations from
-        // already materialized candidates: submit every eligible admission,
-        // observe all their counts with one download, then publish in the
-        // recorded order (no run is installed before that read).
-        for txns in epoch.publications.chunks(8) {
-            // Group only admissions into pairwise distinct canonical states:
-            // two snapshots of one state must serialize their publications.
-            let canon = |p: &&round::Publication| program.context.relations[p.relation].providers.canonical;
-            let distinct = txns.iter().map(canon).collect::<BTreeSet<_>>().len() == txns.len();
-            if txns.len() == 1 || !distinct {
-                for txn in txns {
-                    steps.push(publication_code(program, full_states, index, txn, phase, cut_relation.is_some())?.serial);
-                }
-                continue;
+        // already materialized candidates: submit every admission, observe
+        // all their counts with one download (the epoch's post-admission
+        // summary), then publish in the recorded order (no run is installed
+        // before that read). Two publications to one canonical state must
+        // serialize: the second subtracts the first's installed keys.
+        let txns = &epoch.publications;
+        let canon = |p: &&round::Publication| program.context.relations[p.relation].providers.canonical;
+        let distinct = txns.iter().map(canon).collect::<BTreeSet<_>>().len() == txns.len();
+        if txns.len() == 1 || !distinct {
+            for txn in txns {
+                steps.push(publication_code(program, full_states, index, txn, phase, cut_relation.is_some())?.serial);
             }
+        } else {
             let code = txns.iter().map(|p| publication_code(program, full_states, index, p, phase, false))
                 .collect::<syn::Result<Vec<_>>>()?;
             let width = code.len();

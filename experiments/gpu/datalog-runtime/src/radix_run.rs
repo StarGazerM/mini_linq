@@ -511,6 +511,30 @@ pub struct RadixKeysView<W: Word, O: OffsetWord> {
 // SAFETY: this C-layout descriptor contains only device pointers and integers.
 unsafe impl<W: Word, O: OffsetWord> DeviceCopy for RadixKeysView<W, O> {}
 
+/// One published generation of a set or delta in one physical order, read
+/// in place by range/directory consumers (R11Admit2.md, *Published version
+/// contract*). Immutable for its snapshot's lifetime; `live` is its first
+/// word, so [`RadixSnapshot::count_ptr`] addresses the same record. Run `r`
+/// holds exactly `runs[r].keys_len` initialized keys: storage capacity
+/// beyond them is never read as keys. `extrema` (null: no summary) holds
+/// `(min, max)` i64 pairs per relation column covering exactly this
+/// generation's keys, `min > max` when empty; only columns with bit `j` of
+/// `valid` carry one. `status` is zero: only validated generations publish.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RadixGeneration<W: Word, O: OffsetWord> {
+    pub live: u64,
+    pub generation: u64,
+    pub runs: *const RadixRunView<W, O>,
+    pub extrema: *const i64,
+    pub run_count: u32,
+    pub status: u32,
+    pub columns: u32,
+    pub valid: u32,
+}
+// SAFETY: this C-layout descriptor contains only device pointers and integers.
+unsafe impl<W: Word, O: OffsetWord> DeviceCopy for RadixGeneration<W, O> {}
+
 /// Item column addresses, run-major: `columns[run * column_count + column]`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -740,6 +764,22 @@ pub struct HostRadixRun<W, O, H> {
     pub items: H,
 }
 
+/// One publication's submitted admission ([`DeviceRadixRun::admit_batches_in`]),
+/// resolved after its epoch's single summary observation
+/// ([`runs::AdmissionCounts::observe`]) by [`DeviceRadixRun::resolve_admission`].
+pub enum Admission<W: Word> {
+    /// Host-known fresh keys whose policy is already recorded: an empty bag,
+    /// a bridged writer, or the exact multi-portion/packed path.
+    Ready(runs::SortedBatch<W>),
+    /// Fresh keys and `[fresh, distinct]` still on device in one group slot.
+    /// A hashed bag retains its original batches for exact replay.
+    Pending {
+        ticket: runs::PendingAdmission<W>,
+        candidates: usize,
+        replay: Option<Vec<crate::CandidateBatch>>,
+    },
+}
+
 /// Bags below this many candidates deduplicate and subtract committed keys
 /// with one count readback (`SetOps::sort_subtract`). It is the smallest bag
 /// [`AdmissionHistory::slots`] may hash, so the paths never compete; flagging
@@ -809,8 +849,39 @@ pub struct DeviceRadixRun<W: Word, O: OffsetWord, C: DeviceItemColumns> {
     /// The current publication's descriptors, uploaded once on first read and
     /// replaced only when a publication changes the runs.
     published: Mutex<Option<Arc<RadixSnapshot<W, O, C>>>>,
+    /// `(min, max)` per relation column of exactly the current generation's
+    /// keys. Cleared by every mutation; set only by the publisher of a
+    /// validated generation ([`Self::set_extrema`]).
+    extrema: Option<ExtremaPairs>,
     kernels: ItemKernels,
     order: runs::run_kernels::LoadedModule,
+}
+
+/// Immutable device `(min, max)` i64 pairs, one per relation column, of one
+/// published generation (`min > max`: empty). Bit `j` of `valid` marks
+/// column `j` as summarized; other columns carry `(0, 0)` and no claim.
+#[derive(Clone)]
+pub struct ExtremaPairs {
+    pairs: Arc<Buffer<i64>>,
+    columns: u32,
+    valid: u32,
+}
+impl ExtremaPairs {
+    pub fn pairs(&self) -> &Buffer<i64> { &self.pairs }
+    pub fn columns(&self) -> u32 { self.columns }
+    pub fn valid(&self) -> u32 { self.valid }
+}
+
+/// Extrema codes folded from exactly one admission's fresh keys, in the
+/// admitted set's packing ([`DeviceRadixRun::resolve_admission`]).
+pub struct FreshExtrema(runs::ExtremaCodes);
+
+/// One publication's extrema: the new DELTA generation's pairs and the
+/// componentwise union with the previous FULL generation. `None` when the
+/// relation's columns carry no summary, or (`delta`) the delta is empty.
+pub struct GenerationExtrema {
+    pub delta: Option<ExtremaPairs>,
+    pub full: Option<ExtremaPairs>,
 }
 
 impl<W: Word, O: OffsetWord, C: DeviceItemColumns> DeviceRadixRun<W, O, C> {
@@ -835,8 +906,36 @@ impl<W: Word, O: OffsetWord, C: DeviceItemColumns> DeviceRadixRun<W, O, C> {
             admission: AdmissionHistory::default(),
             active_bits: W::BITS,
             published: Mutex::new(None),
+            extrema: None,
             order,
         })
+    }
+
+    /// Every mutation invalidates the cached snapshot and the generation's
+    /// extrema: an unsummarized generation never publishes stale pairs.
+    fn invalidate(&mut self) {
+        *self.published.get_mut().expect("radix publication cache") = None;
+        self.extrema = None;
+    }
+
+    /// Attach a validated publication's FULL pairs to the current generation
+    /// (every physical order of one relation shares them). The caller has
+    /// installed exactly that generation's keys in this state.
+    pub fn set_extrema(&mut self, generation: &GenerationExtrema) {
+        let same = match (&self.extrema, &generation.full) {
+            (Some(old), Some(new)) => Arc::ptr_eq(&old.pairs, &new.pairs),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same {
+            *self.published.get_mut().expect("radix publication cache") = None;
+            self.extrema = generation.full.clone();
+        }
+    }
+
+    /// The current generation's extrema, if summarized.
+    pub fn extrema(&self) -> Option<&ExtremaPairs> {
+        self.extrema.as_ref()
     }
 
     /// Group `rows` occurrences: the first `rows` keys with the same positions
@@ -929,7 +1028,7 @@ impl<W: Word, O: OffsetWord, C: DeviceItemColumns> DeviceRadixRun<W, O, C> {
         self.runs.truncate(keep);
         self.runs.push(merged);
         self.full_key_set = false;
-        *self.published.get_mut().expect("radix publication cache") = None;
+        self.invalidate();
         Ok(())
     }
 
@@ -945,15 +1044,22 @@ impl<W: Word, O: OffsetWord, C: DeviceItemColumns> DeviceRadixRun<W, O, C> {
         }
         crate::phases::admission_scope!(c"admit/snapshot", self.item_count());
         let items = self.item_count() as u64;
+        let id = NEXT_SNAPSHOT.fetch_add(1, Ordering::Relaxed);
         let separate = || -> Result<_> {
-            u32::try_from(self.runs.len()).map_err(|_| "radix run count exceeds u32")?;
+            let run_count = u32::try_from(self.runs.len()).map_err(|_| "radix run count exceeds u32")?;
             let views: Vec<_> = self.runs.iter().map(|run| run.view()).collect();
             let mut columns = Vec::with_capacity(views.len() * C::COLUMNS);
             for run in &self.runs { run.items.column_pointers(&mut columns); }
+            let runs = Buffer::from_host_async(self.pool.clone(), &views)?;
+            // The count word is the generation record's `live`: one upload.
+            let (extrema, summarized, valid) = self.extrema.as_ref()
+                .map_or((0, 0, 0), |pairs| (pairs.pairs.cu_deviceptr(), pairs.columns, pairs.valid));
+            let generation = [items, id, runs.cu_deviceptr(), extrema, u64::from(run_count),
+                u64::from(summarized) | u64::from(valid) << 32];
             Ok(SnapshotTables::Separate {
-                runs: Buffer::from_host_async(self.pool.clone(), &views)?,
+                runs,
                 columns: Buffer::from_host_async(self.pool.clone(), &columns)?,
-                count: Buffer::from_host_async(self.pool.clone(), &[items])?,
+                count: Buffer::from_host_async(self.pool.clone(), &generation)?,
             })
         };
         #[cfg(not(feature = "packed-radix"))]
@@ -961,12 +1067,13 @@ impl<W: Word, O: OffsetWord, C: DeviceItemColumns> DeviceRadixRun<W, O, C> {
         #[cfg(feature = "packed-radix")]
         let tables = if self.full_key_set { SnapshotTables::full_key(self, items)? } else { separate()? };
         let snapshot = Arc::new(RadixSnapshot {
-            id: NEXT_SNAPSHOT.fetch_add(1, Ordering::Relaxed),
+            id,
             tables,
             items,
             full_key_set: self.full_key_set,
             active_bits: self.active_bits,
             runs: self.runs.clone(),
+            extrema: self.extrema.clone(),
             #[cfg(feature = "packed-radix")]
             packed: self.packed_set().map(|set| Box::new(PackedPublication { runs: set.runs().to_vec() })),
             module: self.kernels.module.clone(),
@@ -1419,7 +1526,7 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
         if !runs::small_admission_fits::<W>(rows) || !self.runs_authoritative() {
             return Ok(None);
         }
-        self.set_ops().pending_small(input, rows, &self.accepted_views(), group).map(Some)
+        self.set_ops().pending_small(input, rows, &self.accepted_views(), group, None).map(Some)
     }
 
     /// Admit from the producer's device cursor and observe writer status and
@@ -1449,8 +1556,10 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
         }
         let Some(moves) = runs::FieldMoves::new(packing, order) else { return Ok(None); };
         let (live, failed, pair) = cut.small_record(&self.pool)?;
+        // The bridged batch is resolved as host-known: its extrema are folded
+        // over the validated fresh rows by `resolve_admission`.
         let output = self.set_ops().small_launch(lease.buffer().ptr().cast(), bound, &self.accepted_views(), pair,
-            Some((live, failed, moves)))?;
+            Some((live, failed, moves)), runs::NO_EXTREMA)?;
         Ok(Some((output, cut.read_admitted(lease)?)))
     }
 
@@ -1482,20 +1591,153 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
         }
     }
 
-    /// Try grouped small admission before allocating or permuting the bag.
-    /// On success, after observing the group, pass its distinct count and the
-    /// ticket's original capacity to [`Self::record_admission`].
+    /// Submit one publication's admission into its epoch's `group` without
+    /// observing any count: one block for a small bag; otherwise a counted
+    /// sort, subtraction (through the pair index when present) and selection
+    /// bounded by device counts; or, for a duplicate-heavy wide bag, hash
+    /// claims padded for the same counted path, replayed exactly from the
+    /// retained batches if the table was exhausted. Only a bag beyond one
+    /// sort portion, a zero-width key or a packed set observes counts here
+    /// (exact [`Self::fresh_batches`]).
     /// # Safety
     /// Same candidate packing and readiness contract as [`Self::fresh_batches`].
-    pub unsafe fn try_fresh_batches_in(
+    pub unsafe fn admit_batches_in(
         &self, packing: &Packing, batches: &[crate::CandidateBatch], order: Option<(&[usize], u32)>,
         group: &mut runs::AdmissionCounts,
-    ) -> Result<Option<runs::PendingAdmission<W>>> {
+    ) -> Result<Admission<W>> {
         if !self.full_key_set { return Err("set admission requires a full-key set constructor".into()); }
-        let n = batches.iter().map(crate::CandidateBatch::len).sum();
-        if !runs::small_admission_fits::<W>(n) || !self.runs_authoritative() { return Ok(None); }
+        let n: usize = batches.iter().map(crate::CandidateBatch::len).sum();
+        if n == 0 {
+            // SAFETY: an empty prefix has nothing to initialize.
+            return Ok(Admission::Ready(unsafe {
+                runs::SortedBatch::from_sorted(Buffer::uninitialized(self.pool.clone(), 0)?, 0)?
+            }));
+        }
+        if self.active_bits == 0 && self.runs_authoritative() {
+            // A zero-width key has one value: fresh iff nothing is committed.
+            // Host-known from the bag and set lengths; no sort and no count.
+            let rows = usize::from(self.is_empty());
+            self.record_admission(packing, order, n, 1);
+            // SAFETY: the zeroed word is the only key of this packing.
+            return Ok(Admission::Ready(unsafe {
+                runs::SortedBatch::from_sorted(Buffer::zeroed(self.pool.clone(), rows)?, rows)?
+            }));
+        }
+        if !self.runs_authoritative() || n > runs::SORT_PORTION_ROWS {
+            // SAFETY: forwarded premises.
+            return Ok(Admission::Ready(unsafe { self.fresh_batches(packing, batches, order)? }));
+        }
+        let accepted = self.accepted_views();
+        let set_ops = self.set_ops();
+        let extrema = self.extrema_codes(packing, order)?;
+        if runs::small_admission_fits::<W>(n) {
+            let rows = self.gathered(packing, batches, order)?;
+            let ticket = set_ops.pending_small(&rows, n, &accepted, Some(group), Some(extrema))?;
+            return Ok(Admission::Pending { ticket, candidates: n, replay: None });
+        }
+        if let Some(slots) = if W::BITS > 64 { self.admission.slots(n) } else { None } {
+            // SAFETY: forwarded premises.
+            return unsafe { self.admit_hashed(packing, batches, order, slots, group) };
+        }
         let rows = self.gathered(packing, batches, order)?;
-        self.set_ops().pending_small(&rows, n, &self.accepted_views(), Some(group)).map(Some)
+        let index = if W::BITS == 64 { self.pair_cache.index.as_deref() } else { None };
+        let ticket = set_ops.pending_counted(rows.ptr(), n, &accepted, index, group, Some(extrema))?;
+        Ok(Admission::Pending { ticket, candidates: n, replay: None })
+    }
+
+    /// Zeroed extrema codes for one admission in this set's key order.
+    fn extrema_codes(&self, packing: &Packing, order: Option<(&[usize], u32)>) -> Result<runs::ExtremaCodes> {
+        runs::ExtremaCodes::new(&self.pool, runs::ExtremaFields::new(packing, order.map(|(columns, _)| columns)))
+    }
+
+    /// Hash claims of a nonempty bag in native order, padded so the counted
+    /// sort of the claim slots yields exactly the claimed keys; only the
+    /// slots are permuted. Retains the batches for exact replay.
+    /// # Safety
+    /// As [`Self::admit_batches_in`].
+    unsafe fn admit_hashed(
+        &self, packing: &Packing, batches: &[crate::CandidateBatch], order: Option<(&[usize], u32)>,
+        slots: u32, group: &mut runs::AdmissionCounts,
+    ) -> Result<Admission<W>> {
+        let set_ops = self.set_ops();
+        let rows = crate::arena::gather_ranges::<W>(self.pool.clone(), packing,
+            batches.iter().map(|batch| (batch, 0, batch.len())), true)?;
+        let n = rows.len();
+        let (claims, status) = set_ops.hash_claims(&rows, slots)?;
+        let status = status.ok_or("a nonempty bag has a claim status")?;
+        drop(rows);
+        set_ops.pad_claims(&claims, &status)?;
+        let claims = match order {
+            Some((order, threads)) => packing.permute_device(&claims, claims.len(), order, threads)?,
+            None => claims,
+        };
+        // An exhausted table's folded codes are discarded with its summary.
+        let extrema = self.extrema_codes(packing, order)?;
+        let ticket = set_ops.pending_counted(claims.ptr(), claims.len(), &self.accepted_views(), None, group, Some(extrema))?;
+        set_ops.mark_replay(&status, &ticket)?;
+        Ok(Admission::Pending { ticket, candidates: n, replay: Some(batches.to_vec()) })
+    }
+
+    /// Finish a submitted admission from its epoch's summary, recording the
+    /// representation policy, with extrema codes folded from exactly the
+    /// fresh keys. An exhausted hash table replays the retained original
+    /// batches on the exact sort path; exact (host-counted) admissions fold
+    /// their codes here, over the known fresh rows.
+    /// # Safety
+    /// `snapshot` observed the group `admission` was submitted to, under the
+    /// same packing and order; no publication to this set came in between.
+    pub unsafe fn resolve_admission(
+        &self, admission: Admission<W>, snapshot: &runs::AdmissionSnapshot, packing: &Packing,
+        order: Option<(&[usize], u32)>,
+    ) -> Result<(runs::SortedBatch<W>, FreshExtrema)> {
+        let exact = |fresh: runs::SortedBatch<W>| -> Result<(runs::SortedBatch<W>, FreshExtrema)> {
+            if fresh.is_empty() {
+                // Never published: no codes, no allocation.
+                return Ok((fresh, FreshExtrema(runs::ExtremaCodes::new(&self.pool, Default::default())?)));
+            }
+            let codes = self.extrema_codes(packing, order)?;
+            self.set_ops().fold_extrema(fresh.buffer().ptr().cast_const(), fresh.len(), std::ptr::null(), codes.args())?;
+            Ok((fresh, FreshExtrema(codes)))
+        };
+        let (ticket, candidates, replay) = match admission {
+            Admission::Ready(fresh) => return exact(fresh),
+            Admission::Pending { ticket, candidates, replay } => (ticket, candidates, replay),
+        };
+        let pair = ticket.counts_in(snapshot)?;
+        if pair[1] == u64::MAX {
+            let batches = replay.ok_or("an unhashed admission cannot request replay")?;
+            drop(ticket);
+            crate::stats::trace_step(&self.pool, "hash/fallback", candidates, size_of::<W>());
+            // SAFETY: the retained batches keep the original candidate premises.
+            let unique = unsafe { self.unique_portions(packing, &batches, order, runs::SORT_PORTION_ROWS, None)? };
+            self.record_admission(packing, order, candidates, unique.len());
+            return exact(self.uncommitted(unique)?);
+        }
+        let (fresh, distinct, codes) = ticket.finish_with_extrema(pair)?;
+        self.record_admission(packing, order, candidates, distinct);
+        let codes = codes.ok_or("set admission folds extrema codes")?;
+        Ok((fresh, FreshExtrema(codes)))
+    }
+
+    /// One publication's generation extrema, before any of its installs:
+    /// the fresh keys' pairs, and their union with this canonical FULL
+    /// state's current pairs. A nonempty state without pairs (installed by
+    /// a path that keeps none) yields no FULL summary. No launch for an
+    /// empty delta.
+    pub fn generation_extrema(&self, fresh: &FreshExtrema, rows: usize) -> Result<GenerationExtrema> {
+        let old = self.extrema.as_ref();
+        if rows == 0 {
+            return Ok(GenerationExtrema { delta: None, full: old.cloned() });
+        }
+        let codes = &fresh.0;
+        let summarized = old.is_some() || self.is_empty();
+        let Some((delta, full)) = self.set_ops().finish_extrema(codes, rows, old.map(|old| &*old.pairs))? else {
+            return Ok(GenerationExtrema { delta: None, full: None });
+        };
+        let pairs = |buffer: Buffer<i64>| ExtremaPairs {
+            pairs: Arc::new(buffer), columns: codes.fields.columns(), valid: codes.fields.valid(),
+        };
+        Ok(GenerationExtrema { delta: Some(pairs(delta)), full: summarized.then(|| pairs(full)) })
     }
 
     /// Update representation policy from a completed admission, before append.
@@ -1720,6 +1962,7 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
             if let Some(set) = &mut backing.set {
                 unsafe { set.append_maintained(&batch)?; }
                 *self.published.get_mut().expect("radix publication cache") = None;
+                self.extrema = None;
                 return Ok(());
             }
             if let Some(packing) = backing.packing.get().filter(|_| total > SMALL_RUN_ROWS) {
@@ -1735,6 +1978,7 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
                 backing.set = Some(set);
                 self.runs.clear();
                 *self.published.get_mut().expect("radix publication cache") = None;
+                self.extrema = None;
                 return Ok(());
             }
         }
@@ -1773,7 +2017,7 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
         }
         self.runs.truncate(keep);
         self.runs.push(segment);
-        *self.published.get_mut().expect("radix publication cache") = None;
+        self.invalidate();
         Ok(())
     }
 
@@ -1801,6 +2045,7 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
                 backing.set = Some(set);
                 self.runs.clear();
                 *self.published.get_mut().expect("radix publication cache") = None;
+                self.extrema = None;
                 return Ok(());
             }
         }
@@ -1810,7 +2055,7 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
         self.runs.clear();
         self.runs.extend(segment);
         self.full_key_set = true;
-        *self.published.get_mut().expect("radix publication cache") = None;
+        self.invalidate();
         Ok(())
     }
 }
@@ -1827,6 +2072,8 @@ pub struct RadixSnapshot<W: Word, O: OffsetWord, C> {
     full_key_set: bool,
     active_bits: u32,
     runs: Vec<Arc<Segment<W, O, C>>>,
+    /// Retains the device pairs the generation record addresses.
+    extrema: Option<ExtremaPairs>,
     #[cfg(feature = "packed-radix")]
     packed: Option<Box<PackedPublication<W>>>,
     module: radix_kernels::LoadedModule,
@@ -1869,6 +2116,19 @@ impl<W: Word, O: OffsetWord, C: DeviceItemColumns> RadixSnapshot<W, O, C> {
     /// device consumers after publication readiness, without a host download.
     pub fn count_ptr(&self) -> *const u64 {
         self.tables.count()
+    }
+    /// This generation's device record (null for a packed full-key table),
+    /// immutable for the snapshot's lifetime; `live` is its first word.
+    pub fn generation_ptr(&self) -> *const RadixGeneration<W, O> {
+        match &self.tables {
+            SnapshotTables::Separate { count, .. } => count.ptr().cast_const().cast(),
+            #[cfg(feature = "packed-radix")]
+            SnapshotTables::FullKey { .. } => std::ptr::null(),
+        }
+    }
+    /// The generation's `(min, max)` pairs, when summarized.
+    pub fn extrema(&self) -> Option<&ExtremaPairs> {
+        self.extrema.as_ref()
     }
     /// Descriptor, column-table and count bytes uploaded for this snapshot.
     pub fn descriptor_bytes(&self) -> usize {
@@ -2875,7 +3135,9 @@ impl<K, W: Word + 'static, O: OffsetWord> RadixLayout<K, (), W, O, ()> {
 
     /// Replace a delta, retaining its recorded active window, kernels and field
     /// descriptors. An unchanged immutable batch returns this publication with no uploads.
-    pub fn with_sorted(&self, batch: runs::SortedBatch<W>, params: RadixRunParams) -> Result<Self> {
+    /// `extrema` are the validated delta generation's pairs (none: no summary).
+    pub fn with_sorted(&self, batch: runs::SortedBatch<W>, params: RadixRunParams,
+        extrema: Option<&ExtremaPairs>) -> Result<Self> {
         params.validate()?;
         if !self.pool().shares_memory(batch.buffer().pool()) {
             return Err("set batch memory differs".into());
@@ -2906,6 +3168,7 @@ impl<K, W: Word + 'static, O: OffsetWord> RadixLayout<K, (), W, O, ()> {
             admission: AdmissionHistory::default(),
             active_bits: snapshot.active_bits,
             published: Mutex::new(None),
+            extrema: None,
             kernels: ItemKernels {
                 pool: self.pool().clone(),
                 module: snapshot.module.clone(),
@@ -2914,6 +3177,7 @@ impl<K, W: Word + 'static, O: OffsetWord> RadixLayout<K, (), W, O, ()> {
             order: snapshot.order.clone(),
         };
         state.replace_sorted(batch)?;
+        state.extrema = extrema.cloned();
         Ok(Self {
             publication: Arc::new(RadixPublication {
                 snapshot: state.snapshot()?,
@@ -4361,9 +4625,26 @@ mod set_representation_tests {
             let rows = crate::concatenate_batches::<[u64; 3]>(pool.clone(), &packing, &batches)?;
             let (fresh, unique) = state.set_ops().sort_subtract(&rows, rows.len(), &state.accepted_views())?;
             assert_eq!((fresh.len(), unique), (expected.len(), distinct.len()));
+            // Every path of one epoch resolves from a single observation:
+            // this bag (one block or counted radix), a one-row bag, and an
+            // empty bag that needs no slot.
+            let mut group = crate::AdmissionCounts::new(pool.clone(), 3)?;
+            let one = batch(&[key(301)])?;
+            let reads = crate::readback_count();
+            let first = unsafe { state.admit_batches_in(&packing, &batches, None, &mut group)? };
+            let second = unsafe { state.admit_batches_in(&packing, std::slice::from_ref(&one), None, &mut group)? };
+            let empty_bag = unsafe { state.admit_batches_in(&packing, &[], None, &mut group)? };
+            assert!(matches!(&empty_bag, Admission::Ready(b) if b.is_empty()));
+            assert_eq!(crate::readback_count(), reads);
+            let snapshot = group.observe()?;
+            let fresh = unsafe { state.resolve_admission(first, &snapshot, &packing, None)? };
+            let single = unsafe { state.resolve_admission(second, &snapshot, &packing, None)? };
+            assert_eq!(crate::readback_count(), reads + 1);
+            assert_eq!(fresh.buffer().to_host()?, fused_rows);
+            assert_eq!(single.len(), usize::from(!committed.contains(&key(301))));
             if runs::small_admission_fits::<[u64; 3]>(rows.len()) {
                 let mut group = crate::AdmissionCounts::new(pool.clone(), 2)?;
-                let first = unsafe { state.try_fresh_batches_in(&packing, &batches, None, &mut group)? }.unwrap();
+                let first = unsafe { state.try_fresh_small_in(&rows, rows.len(), &mut group)? }.unwrap();
                 let second = unsafe { state.try_fresh_small_in(&rows, 1, &mut group)? }.unwrap();
                 assert!(unsafe { state.try_fresh_small_in(&rows, 1, &mut group) }.is_err());
                 let reads = crate::readback_count();
@@ -4395,10 +4676,93 @@ mod set_representation_tests {
     }
 
     #[test]
+    #[allow(irrefutable_let_patterns)] // one table variant without packed-radix
+    fn generations_publish_exact_column_extrema() -> Result<()> {
+        use std::collections::BTreeSet;
+        let pool = Pool::new(0, 0, 0)?;
+        // Relation order (I32, U16, U64), admitted as (U16, I32, U64): the
+        // set decodes permuted fields; the U64 column carries no summary.
+        let packing = Packing::with_columns(&[crate::Column::I32, crate::Column::U16, crate::Column::U64])?;
+        let order = Some((&[1usize, 0, 2][..], 256u32));
+        let mut state = DeviceRadixRun::<u128, u32, ()>::new_set(pool.clone(), PARAMS, packing.bits())?;
+        let mut arena = crate::CandidateArena::new(pool.clone());
+        let span = |set: &BTreeSet<[i128; 3]>| -> Vec<i64> {
+            (0..3).flat_map(|j| match (j, set.iter().map(|t| t[j] as i64).min(), set.iter().map(|t| t[j] as i64).max()) {
+                (2, ..) => [0, 0],
+                (_, Some(low), Some(high)) => [low, high],
+                _ => [i64::MAX, i64::MIN],
+            }).collect()
+        };
+        let rounds: Vec<Vec<[i128; 3]>> = vec![
+            // One block against nothing committed, with a duplicate.
+            vec![[-5, 7, u64::MAX as i128], [3, 0, 1], [-5, 7, u64::MAX as i128], [i32::MAX as i128, 65535, 0]],
+            // One block against committed runs: only absent keys count.
+            vec![[i32::MIN as i128, 1, 5], [3, 0, 1], [0, 9, 2]],
+            // Counted radix path: sort, absent flags and select on device.
+            (0..3000).map(|i| [i * 7 % 2000 - 1000, i % 300, i]).collect(),
+            // Nothing fresh: no delta pairs, the FULL pairs are reused as is.
+            vec![[3, 0, 1]],
+        ];
+        let mut committed = BTreeSet::new();
+        let mut previous: Option<ExtremaPairs> = None;
+        for tuples in rounds {
+            let lanes = tuples.iter().map(|t| packing.pack::<u128>(t)).collect::<Result<Vec<_>>>()?
+                .into_iter().flat_map(|w| [w as u64, (w >> 64) as u64]).collect::<Vec<_>>();
+            let lease = arena.reserve(packing.clone(), tuples.len())?;
+            // SAFETY: the lease's only writer initializes the published prefix.
+            let batch = unsafe {
+                lease.buffer().write_async(&lanes)?;
+                lease.finish(tuples.len(), vec![])?
+            };
+            let mut group = crate::AdmissionCounts::new(pool.clone(), 1)?;
+            let admission = unsafe { state.admit_batches_in(&packing, &[batch], order, &mut group)? };
+            let summary = group.observe()?;
+            let (fresh, codes) = unsafe { state.resolve_admission(admission, &summary, &packing, order)? };
+            let new = tuples.iter().copied().filter(|t| !committed.contains(t)).collect::<BTreeSet<_>>();
+            assert_eq!(fresh.len(), new.len());
+            let generation = state.generation_extrema(&codes, fresh.len())?;
+            match &generation.delta {
+                Some(delta) => {
+                    assert_eq!(delta.pairs().to_host()?, span(&new));
+                    assert_eq!((delta.columns(), delta.valid()), (3, 0b011));
+                }
+                None => assert!(new.is_empty()),
+            }
+            committed.extend(new.iter().copied());
+            let full = generation.full.clone().expect("a chain started on an empty state stays summarized");
+            assert_eq!(full.pairs().to_host()?, span(&committed));
+            if new.is_empty() {
+                assert!(Arc::ptr_eq(&full.pairs, &previous.as_ref().unwrap().pairs));
+            }
+            unsafe { state.append_sorted(fresh)?; }
+            state.set_extrema(&generation);
+            let snapshot = state.snapshot()?;
+            let SnapshotTables::Separate { count, runs, .. } = &snapshot.tables else { unreachable!() };
+            assert_eq!(snapshot.generation_ptr().cast::<u64>(), count.ptr().cast_const());
+            assert_eq!(count.to_host()?, [
+                committed.len() as u64, snapshot.id, runs.cu_deviceptr(), full.pairs().cu_deviceptr(),
+                snapshot.run_count() as u64, 3 | 0b011 << 32,
+            ]);
+            previous = Some(full);
+        }
+        // A mutation without a validated summary publishes no pairs.
+        let other = Buffer::from_host(pool.clone(), &[packing.pack::<u128>(&[1, 1, 1])?])?;
+        unsafe {
+            let run = state.sort_known_unique(&other, 1)?;
+            state.append_sorted(run)?;
+        }
+        assert!(state.extrema().is_none());
+        let snapshot = state.snapshot()?;
+        let SnapshotTables::Separate { count, .. } = &snapshot.tables else { unreachable!() };
+        assert_eq!(count.to_host()?[3..], [0, 0, 0]);
+        Ok(())
+    }
+
+    #[test]
     fn hash_admission_matches_sort_or_replays_entire_bag() -> Result<()> {
         let pool = Pool::new(0, 0, 0)?;
         let packing = Packing::with_columns(&[crate::Column::U64; 3])?;
-        let state = DeviceRadixRun::<[u64; 3], u32, ()>::new_set(pool.clone(), PARAMS, 192)?;
+        let mut state = DeviceRadixRun::<[u64; 3], u32, ()>::new_set(pool.clone(), PARAMS, 192)?;
         let mut arena = crate::CandidateArena::new(pool.clone());
         // The two middle lanes below cancel the low-lane difference in the
         // FNV fold. Identical bucket AND fingerprint must not erase either key.
@@ -4432,11 +4796,31 @@ mod set_representation_tests {
             let got = unsafe { state.unique_portions(&packing, &batches, order, portion, Some(slots))? };
             assert_eq!(got.buffer().to_host()?, expected);
         }
-        let rows = crate::concatenate_batches::<[u64; 3]>(pool, &packing, &batches)?;
+        let rows = crate::concatenate_batches::<[u64; 3]>(pool.clone(), &packing, &batches)?;
         assert!(state.set_ops().hash_unique(&rows, 8)?.is_none());
         assert!(state.set_ops().hash_unique(&rows, 2048)?.is_some());
         let empty = unsafe { state.unique_portions(&packing, &[], order, portion, Some(2))? };
         assert!(empty.is_empty());
+        // Counted hashing reads no claim status: padded claims are admitted by
+        // the counted sort against committed keys, and an exhausted table
+        // replays the retained bag exactly after the epoch's one summary.
+        let committed = Buffer::from_host(pool.clone(), &expected[..3])?;
+        unsafe {
+            let run = state.sort_known_unique(&committed, 3)?;
+            state.append_sorted(run)?;
+        }
+        for slots in [2048u32, 8] {
+            let mut group = crate::AdmissionCounts::new(pool.clone(), 1)?;
+            let reads = crate::readback_count();
+            let admission = unsafe { state.admit_hashed(&packing, &batches, order, slots, &mut group)? };
+            assert_eq!(crate::readback_count(), reads);
+            let snapshot = group.observe()?;
+            assert_eq!(crate::readback_count(), reads + 1);
+            let fresh = unsafe { state.resolve_admission(admission, &snapshot, &packing, order)? };
+            assert_eq!(fresh.buffer().to_host()?, expected[3..]);
+            // Only the exhausted table's exact replay reads further counts.
+            assert_eq!(crate::readback_count() == reads + 1, slots == 2048);
+        }
         Ok(())
     }
 

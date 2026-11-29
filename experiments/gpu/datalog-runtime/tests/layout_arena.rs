@@ -40,10 +40,10 @@ fn packed_publications_survive_merge_permutation_and_delta_replacement() -> Resu
     let adopted = Layout::from_sorted(pool, Layout::derive_packing()?, PARAMS, first.clone(), 64)?;
     assert_eq!(adopted.to_host()?, values);
     assert_eq!(adopted.allocated_bytes() < values.len() * size_of::<u64>(), packed);
-    let delta = empty.with_sorted(first.clone(), PARAMS)?;
+    let delta = empty.with_sorted(first.clone(), PARAMS, None)?;
     assert_eq!(delta.to_host()?, values);
     // The replacement shares the immutable batch, even in a packed layout.
-    assert_eq!(delta.with_sorted(first, PARAMS)?.snapshot_id(), delta.snapshot_id());
+    assert_eq!(delta.with_sorted(first, PARAMS, None)?.snapshot_id(), delta.snapshot_id());
     Ok(())
 }
 
@@ -564,10 +564,10 @@ fn typed_set_layouts_preserve_recorded_narrow_and_full_word_windows() -> Result<
         assert_eq!(empty.snapshot().active_bits(), active_bits);
         let layout = Layout::from_sorted(pool.clone(), packing.clone(), PARAMS, batch.clone(), active_bits)?;
         assert_eq!(layout.snapshot().active_bits(), active_bits);
-        let successor = empty.with_sorted(batch.clone(), PARAMS)?;
+        let successor = empty.with_sorted(batch.clone(), PARAMS, None)?;
         assert_eq!(successor.snapshot().active_bits(), active_bits);
         assert_eq!(successor.to_host()?, words);
-        let unchanged = successor.with_sorted(batch.clone(), PARAMS)?;
+        let unchanged = successor.with_sorted(batch.clone(), PARAMS, None)?;
         assert_eq!(unchanged.snapshot_id(), successor.snapshot_id());
         assert_eq!(unchanged.snapshot().active_bits(), active_bits);
         gpu_datalog_runtime::reset_work_counters();
