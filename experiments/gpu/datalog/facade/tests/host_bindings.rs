@@ -21,3 +21,39 @@ fn cpu_generators_and_computed_keys_preserve_their_meaning() {
     assert_eq!(inferred.collect::<BTreeSet<_>>(), BTreeSet::from([(4, 4)]));
     assert_eq!(typed.collect::<BTreeSet<_>>(), BTreeSet::from([(1, 1), (4, 1), (4, 3), (4, 4)]));
 }
+
+#[test]
+fn gpu_macro_rejects_both_generators_at_their_origin() {
+    // As in the Datalog printer's native fixture tests, use this test's
+    // Cargo-built facades. No nested cargo build, device linking, or GPU run.
+    let executable = std::env::current_exe().unwrap();
+    let deps = executable.parent().unwrap();
+    let mut rustc = std::process::Command::new(
+        std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()),
+    );
+    rustc.args(["--edition=2024", "--crate-type=lib", "--emit=metadata",
+                "--color=never", "-o", "/dev/null", "-L"])
+        .arg(format!("dependency={}", deps.display()));
+    for name in ["cq_datalog", "cq_gpu_datalog", "cq_gpu_sequence", "mini_linq"] {
+        let prefix = format!("lib{name}-");
+        let artifact = std::fs::read_dir(deps).unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "rlib")
+                && path.file_name().unwrap().to_string_lossy().starts_with(&prefix))
+            .max_by_key(|path| path.metadata().unwrap().modified().unwrap())
+            .unwrap_or_else(|| panic!("missing Cargo artifact for {name}"));
+        rustc.arg("--extern").arg(format!("{name}={}", artifact.display()));
+    }
+    let output = rustc.arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/ui/host_generators.rs"))
+        .output().unwrap();
+    assert!(!output.status.success(), "GPU generator fixture unexpectedly compiled");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    // Match diagnostic messages, not the copy of the source in rustc's excerpt.
+    for (label, clause) in [("InferredSeed", "forxin0..*n"), ("TypedSeed", "forx:u32in0..*n")] {
+        assert!(stderr.lines().filter(|line| line.starts_with("error:")).any(|line| {
+            let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+            compact.contains(&format!("GPUDatalogrule`{label}`"))
+                && compact.contains(clause) && compact.contains("noresidentscalarlowering")
+        }), "missing diagnostic for {label}: {stderr}");
+    }
+}
