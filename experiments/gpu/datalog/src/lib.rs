@@ -1,6 +1,7 @@
 //! Device realization of the ordinary Datalog Storage and Round records.
 pub mod bindings;
 pub mod print;
+mod rule_inputs;
 mod shared;
 pub mod storage;
 mod sweep;

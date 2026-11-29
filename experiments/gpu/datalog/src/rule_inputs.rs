@@ -1,0 +1,428 @@
+//! Placement of authored scalar expressions, before CQ normalization can hide a
+//! closed Rust call behind a capture. This proves placement, not replay safety.
+//! Rustc checks nominal carrier identities; operations with method syntax are
+//! lowered to selected implementations, never dispatched by method lookup.
+use crate::{print::HoleHooks, storage::Symbols};
+use cq_datalog_support::Fresh;
+use cq_lang_datalog_round::{Program, cq::{BodyItem, Query}};
+use cq_syntax::{ColumnDecl, RelationDecl, constraint::{Constraint, Term}, rust};
+use proc_macro2::TokenStream;
+use quote::{ToTokens, quote};
+use std::collections::{BTreeMap, BTreeSet};
+use syn::{Expr, Ident, Type, parse_quote};
+
+#[derive(Clone, PartialEq, Eq)]
+struct Carrier { ty: Type, codec: Option<Type> }
+impl Carrier {
+    fn identity(ty: Type) -> Self { Self { ty, codec: None } }
+    fn column(col: &ColumnDecl, symbols: &Symbols) -> Self {
+        Self { ty: col.ty.clone(), codec: symbols.codec(col.logical_type_id).cloned() }
+    }
+    fn primitive(&self) -> Option<Ident> {
+        let Type::Path(p) = &self.ty else { return None };
+        let id = p.path.get_ident()?;
+        (p.qself.is_none() && self.codec.is_none() && matches!(id.to_string().as_str(),
+            "u8"|"u16"|"u32"|"u64"|"usize"|"i8"|"i16"|"i32"|"i64"|"isize"|"bool"))
+            .then(|| id.clone())
+    }
+}
+#[derive(Clone)]
+struct Value { carrier: Carrier, row: bool }
+struct Slot { name: Ident, value: Expr, carrier: Carrier }
+
+pub(crate) struct Inputs {
+    symbols: Symbols,
+    fresh: Fresh,
+    slots: Vec<Slot>,
+    // Even `u32` can denote an application-defined type. The check in the
+    // caller's Rust scope below establishes identity without a conversion.
+    primitives: BTreeSet<Ident>,
+}
+fn error(label: &str, e: impl ToTokens, why: &str) -> syn::Error {
+    let text = e.to_token_stream();
+    syn::Error::new_spanned(e, format!("GPU Datalog rule `{label}`: `{text}`: {why}"))
+}
+
+impl Inputs {
+    pub(crate) fn check(program: &Program, hooks: &HoleHooks) -> syn::Result<Self> {
+        let src = &program.storage.incremental.strata.source;
+        if let Some(observer) = src.observer.as_ref().or(program.context.observer.as_ref()) {
+            return Err(error(&src.name.to_string(), observer, "host observer callback before step"));
+        }
+        if let Some((rule, path)) = hooks.observe.first_key_value() {
+            return Err(error(rule, path, "host observer callback inside rule invocation"));
+        }
+        let mut inputs = Self { symbols: Symbols::from_program(&program.storage)?,
+            fresh: Fresh::new(src), slots: Vec::new(), primitives: BTreeSet::new() };
+        for (i, rule) in src.rules.iter().enumerate().chain(src.invariants.iter().map(|h| (h.rule, &h.source))) {
+            let label = src.labels[i].as_ref().unwrap_or(&rule.head.relation).to_string();
+            inputs.query(&label, &src.declarations, &mut rule.clone())?;
+        }
+        // Realize only captures actually needed by a live hole. This includes
+        // key-set holes whose projected constants no longer occur in the rule.
+        inputs.slots.clear();
+        inputs.primitives.clear();
+        Ok(inputs)
+    }
+
+    pub(crate) fn lower(&mut self, cq: &mut cq_lang_datalog_round::cq::Program) -> syn::Result<TokenStream> {
+        self.query(&cq.name.to_string(), &cq.declarations, &mut cq.query)
+    }
+
+    fn query(&mut self, label: &str, declarations: &[RelationDecl], q: &mut Query) -> syn::Result<TokenStream> {
+        let schema = |r: &Ident| declarations.iter().find(|d| d.name == *r)
+            .ok_or_else(|| error(label, r, "missing scalar schema"));
+        let mut scope = Scope { inputs: self, label, vars: BTreeMap::new(), encoded: BTreeSet::new() };
+        if q.group.is_some() { return Err(error(label, &q.group, "no resident grouping expression")); }
+        for capture in &mut q.captures.items {
+            match capture {
+                cq_syntax::Capture::Let(b) => scope.binding(b)?,
+                _ => return Err(error(label, capture, "no resident lowering for host capture guard or domain operation")),
+            }
+        }
+        for item in &mut q.body {
+            match item {
+                BodyItem::Positive { atom } | BodyItem::Negation(cq_lang_datalog_round::cq::Negation { atom, .. }) => {
+                    for (e, col) in atom.args.iter_mut().zip(&schema(&atom.relation)?.columns) {
+                        if matches!(e, Expr::Infer(_)) { continue }
+                        let carrier = Carrier::column(col, &scope.inputs.symbols);
+                        if let Some(id) = rust::variable(e) {
+                            scope.vars.entry(id.to_string()).or_insert(Value { carrier, row: true });
+                        } else { scope.expr(e, Some(&carrier))?; }
+                    }
+                }
+                BodyItem::Constraint(c) => scope.constraint(c)?,
+                BodyItem::Equality(eq) => if let cq_syntax::EqualityValue::Literal(e) = &mut eq.right {
+                    let ty = scope.vars.get(&eq.left.to_string()).map(|v| v.carrier.clone());
+                    scope.expr(e, ty.as_ref())?;
+                },
+                BodyItem::Filter(f) => {
+                    if !scope.expr(&mut f.condition, Some(&Carrier::identity(parse_quote!(bool))))?.row {
+                        return Err(error(label, &f.condition, "closed host guard controls rule execution"));
+                    }
+                }
+                BodyItem::Let(b) => scope.binding(b)?,
+                other => return Err(error(label, other, "no resident scalar lowering")),
+            }
+        }
+        for (e, col) in q.head.args.iter_mut().zip(&schema(&q.head.relation)?.columns) {
+            let carrier = Carrier::column(col, &scope.inputs.symbols);
+            scope.expr(e, Some(&carrier))?;
+        }
+        let encoded = scope.encoded.iter().map(|i| {
+            let Slot { name, carrier: Carrier { ty, codec }, .. } = &scope.inputs.slots[*i];
+            quote!((#name.0, #ty, #codec, #name.1))
+        });
+        Ok(quote!([#(#encoded),*]))
+    }
+
+    pub(crate) fn setup(&self) -> TokenStream {
+        let types = self.primitives.iter().map(|id| quote!(let _: fn(#id) -> #id = ::core::convert::identity::<::core::primitive::#id>;));
+        let slots = self.slots.iter().map(|Slot { name, value, carrier: Carrier { ty, codec } }| {
+            let code = codec.as_ref().map(|c| quote!(<#c as ::gpu_datalog_runtime::SymbolCodec<#ty>>::code(&v),));
+            quote! { let #name = {
+                fn copy_input<T: ::core::marker::Copy>(x: T) -> T { x }
+                let v: #ty = copy_input(#value);
+                (v, #code)
+            }; }
+        });
+        quote!(#(#types)* #(#slots)*)
+    }
+}
+
+struct Scope<'a> {
+    inputs: &'a mut Inputs,
+    label: &'a str,
+    vars: BTreeMap<String, Value>,
+    encoded: BTreeSet<usize>,
+}
+impl Scope<'_> {
+    fn binding(&mut self, b: &mut cq_syntax::Let) -> syn::Result<()> {
+        let syn::Pat::Ident(pat) = &b.pattern else { return Err(error(self.label, &b.pattern, "expected a scalar binder")); };
+        if pat.by_ref.is_some() || pat.subpat.is_some() { return Err(error(self.label, pat, "expected a scalar binder")); }
+        let hint = b.annotation.as_ref().map(|a| Carrier::identity(a.ty.clone()));
+        let value = self.expr(&mut b.expression, hint.as_ref())?;
+        self.vars.insert(pat.ident.to_string(), value);
+        Ok(())
+    }
+
+    fn constraint(&mut self, c: &mut Constraint) -> syn::Result<()> {
+        fn terms(scope: &mut Scope<'_>, terms: &mut [&mut Term]) -> syn::Result<()> {
+            let ty = terms.iter().find_map(|t| match &**t {
+                Term::Variable(id) => scope.vars.get(&id.to_string()).map(|v| v.carrier.clone()), _ => None,
+            }).ok_or_else(|| error(scope.label, &*terms[0], "relational filter has no row operand"))?;
+            for t in terms { match &mut **t {
+                Term::Closed(e) => { scope.expr(e, Some(&ty))?; }
+                Term::Literal(e) => { scope.expr(e, Some(&ty))?; }
+                Term::Variable(_) => {}
+            }}
+            Ok(())
+        }
+        match c {
+            Constraint::Compare { left, right, .. } => terms(self, &mut [left, right]),
+            Constraint::Between { term, low, high } => terms(self, &mut [term, low, high]),
+            Constraint::In { term, literals } => {
+                let Term::Variable(id) = term else { return Err(error(self.label, term, "membership requires a row operand")); };
+                let ty = self.vars.get(&id.to_string()).ok_or_else(|| error(self.label, &*id, "missing row operand"))?.carrier.clone();
+                for e in literals { self.expr(e, Some(&ty))?; }
+                Ok(())
+            }
+            Constraint::Or(branches) => { for c in branches.iter_mut().flatten() { self.constraint(c)?; } Ok(()) }
+        }
+    }
+
+    fn snapshot(&mut self, e: &mut Expr, carrier: Carrier) -> Value {
+        let index = self.inputs.slots.iter().position(|s| s.value == *e && s.carrier == carrier).unwrap_or_else(|| {
+            let name = self.inputs.fresh.id("rule_input");
+            self.inputs.slots.push(Slot { value: e.clone(), name, carrier: carrier.clone() });
+            self.inputs.slots.len() - 1
+        });
+        let name = &self.inputs.slots[index].name;
+        *e = parse_quote!(#name.0);
+        if carrier.codec.is_some() { self.encoded.insert(index); }
+        Value { carrier, row: false }
+    }
+
+    fn primitive(&mut self, c: &Carrier, at: &Expr) -> syn::Result<Ident> {
+        let id = c.primitive().ok_or_else(|| error(self.label, at, "no identity primitive carrier for this operation"))?;
+        self.inputs.primitives.insert(id.clone());
+        Ok(id)
+    }
+
+    // A free place can be staged. No call, index, dereference, qualified
+    // path, or other computation is justified by being query-closed.
+    fn external(&self, e: &Expr) -> bool {
+        match e {
+            Expr::Field(f) if f.attrs.is_empty() => self.external(&f.base),
+            Expr::Path(p) if p.attrs.is_empty() => rust::variable(e).is_some_and(|id| !self.vars.contains_key(&id.to_string())),
+            _ => false,
+        }
+    }
+
+    fn expr(&mut self, e: &mut Expr, want: Option<&Carrier>) -> syn::Result<Value> {
+        // Attribute macros and cfg-expressions need not preserve this tree.
+        // In particular they are not evidence that a scalar has been placed.
+        let attrs = match &*e {
+            Expr::Paren(x) => &x.attrs, Expr::Group(x) => &x.attrs,
+            Expr::Path(x) => &x.attrs, Expr::Field(x) => &x.attrs,
+            Expr::Lit(x) => &x.attrs, Expr::Tuple(x) => &x.attrs,
+            Expr::Unary(x) => &x.attrs, Expr::Cast(x) => &x.attrs,
+            Expr::Binary(x) => &x.attrs, Expr::MethodCall(x) => &x.attrs,
+            _ => return Err(error(self.label, &*e, "opaque Rust has no resident scalar lowering")),
+        };
+        if let Some(attr) = attrs.first() { return Err(error(self.label, attr, "opaque expression attribute")); }
+        let composite = matches!(e, Expr::Cast(_) | Expr::Binary(_) | Expr::MethodCall(_)
+            | Expr::Unary(syn::ExprUnary { op: syn::UnOp::Neg(_) | syn::UnOp::Not(_), .. }));
+        let result = self.scalar(e, want)?;
+        if !result.row && composite && !cq_syntax::equality::literal(e) {
+            // Don't re-evaluate even inert closed arithmetic at each launch.
+            // A query-local capture binder is not in scope in the preamble.
+            if rust::free_variables(e).names.iter().any(|name| self.vars.contains_key(name)) {
+                return Err(error(self.label, &*e, "closed computation depends on a hole-local capture"));
+            }
+            return Ok(self.snapshot(e, result.carrier));
+        }
+        Ok(result)
+    }
+
+    fn scalar(&mut self, e: &mut Expr, want: Option<&Carrier>) -> syn::Result<Value> {
+        if let Expr::Paren(p) = e { return self.expr(&mut p.expr, want); }
+        if let Expr::Group(g) = e { return self.expr(&mut g.expr, want); }
+        if let Some(v) = rust::variable(e).and_then(|id| self.vars.get(&id.to_string())) { return Ok(v.clone()); }
+        let val = |ty: Type, row| Value { carrier: Carrier::identity(ty), row };
+        if self.external(e) {
+            let carrier = want.ok_or_else(|| error(self.label, &*e, "unresolved capture: no typed input for this place"))?;
+            if carrier.codec.is_none() { self.primitive(carrier, e)?; }
+            return Ok(self.snapshot(e, carrier.clone()));
+        }
+        match e {
+            Expr::Lit(lit) => {
+                if let Some(ty) = want.filter(|c| c.codec.is_some()) { return Ok(self.snapshot(e, ty.clone())); }
+                let ty = match &lit.lit {
+                    syn::Lit::Int(n) if !n.suffix().is_empty() => syn::parse_str(n.suffix())?,
+                    syn::Lit::Int(_) => want.map_or_else(|| parse_quote!(i32), |v| v.ty.clone()),
+                    syn::Lit::Bool(_) => parse_quote!(bool),
+                    _ => return Err(error(self.label, &*e, "no resident literal carrier")),
+                };
+                Ok(val(ty, false))
+            }
+            Expr::Tuple(t) if t.elems.is_empty() => Ok(val(parse_quote!(()), false)),
+            Expr::Unary(u) if matches!(u.op, syn::UnOp::Deref(_)) => {
+                // Row bindings are references; one dereference of that binding
+                // is a projection, not arbitrary Rust Deref dispatch.
+                let id = rust::variable(rust::unparen(&u.expr));
+                id.and_then(|id| self.vars.get(&id.to_string())).cloned()
+                    .ok_or_else(|| error(self.label, &*e, "dereference is not a row/capture projection"))
+            }
+            Expr::Unary(u) if matches!(u.op, syn::UnOp::Neg(_) | syn::UnOp::Not(_)) => {
+                let v = self.expr(&mut u.expr, want)?;
+                self.primitive(&v.carrier, &u.expr)?;
+                Ok(v)
+            }
+            Expr::Cast(c) => {
+                let v = self.expr(&mut c.expr, None)?;
+                self.primitive(&v.carrier, &c.expr)?;
+                self.primitive(&Carrier::identity((*c.ty).clone()), &c.expr)?;
+                Ok(val((*c.ty).clone(), v.row))
+            }
+            Expr::Binary(b) => {
+                use syn::BinOp::*;
+                let comparison = matches!(b.op, Eq(_) | Ne(_) | Lt(_) | Le(_) | Gt(_) | Ge(_));
+                if !comparison && !matches!(b.op, Add(_) | Sub(_) | Mul(_) | Div(_) | Rem(_) | And(_) | Or(_) |
+                    BitXor(_) | BitAnd(_) | BitOr(_) | Shl(_) | Shr(_)) {
+                    return Err(error(self.label, &*e, "no resident effectful operator"));
+                }
+                let hint = if comparison { None } else { want };
+                let (left, right) = if self.external(rust::unparen(&b.left)) && hint.is_none() {
+                    let right = self.expr(&mut b.right, None)?;
+                    (self.expr(&mut b.left, Some(&right.carrier))?, right)
+                } else {
+                    let left = self.expr(&mut b.left, hint)?;
+                    let right = self.expr(&mut b.right, Some(&left.carrier))?;
+                    (left, right)
+                };
+                self.primitive(&left.carrier, &b.left)?;
+                self.primitive(&right.carrier, &b.right)?;
+                Ok(val(if comparison { parse_quote!(bool) } else { left.carrier.ty }, left.row || right.row))
+            }
+            Expr::MethodCall(m) if m.turbofish.is_none() && m.args.len() == 1 => {
+                let method = &m.method;
+                let word: Option<(Type, Type)> = match method.to_string().as_str() {
+                    "dec_u" => Some((parse_quote!(u32), parse_quote!(u64))),
+                    "dec_n" => Some((parse_quote!(i32), parse_quote!(i64))),
+                    "lookup_u" | "intern_u" => Some((parse_quote!(u64), parse_quote!(u32))),
+                    "lookup_n" | "intern_n" => Some((parse_quote!(i64), parse_quote!(i32))),
+                    _ => None,
+                };
+                if let Some((input, out)) = word {
+                    if !self.external(&m.receiver) { return Err(error(self.label, &*e, "expected a closed DeviceWords handle")); }
+                    if !self.expr(&mut m.args[0], Some(&Carrier::identity(input)))?.row {
+                        return Err(error(self.label, &*e, "DeviceWords operation has no device row dependency"));
+                    }
+                    let ty: Type = parse_quote!(::gpu_datalog_runtime::word::DeviceWords);
+                    self.snapshot(&mut m.receiver, Carrier::identity(ty.clone()));
+                    let (handle, arg) = (&m.receiver, &m.args[0]);
+                    // Borrow the transported handle *in device code*. Borrowing
+                    // a closed host place would put a host pointer in the kernel.
+                    let local = self.inputs.fresh.id("device_words");
+                    *e = parse_quote!({ let #local = #handle; <#ty>::#method(&#local, #arg) });
+                    return Ok(val(out, true));
+                }
+                if !matches!(method.to_string().as_str(), "wrapping_add" | "wrapping_sub" | "wrapping_mul" |
+                        "saturating_add" | "saturating_sub" | "saturating_mul" | "min" | "max") {
+                    return Err(error(self.label, &*e, "method has no resident operation"));
+                }
+                let borrowed = rust::variable(rust::unparen(&m.receiver))
+                    .is_some_and(|id| self.vars.contains_key(&id.to_string()));
+                let v = self.expr(&mut m.receiver, want)?;
+                let id = self.primitive(&v.carrier, &m.receiver)?;
+                let arg = self.expr(&mut m.args[0], Some(&v.carrier))?;
+                let (recv, arg_expr) = (&m.receiver, &m.args[0]);
+                let recv = if borrowed { quote!(*#recv) } else { quote!(#recv) };
+                *e = if method == "max" || method == "min" {
+                    parse_quote!(<::core::primitive::#id as ::core::cmp::Ord>::#method(#recv, #arg_expr))
+                } else { parse_quote!(::core::primitive::#id::#method(#recv, #arg_expr)) };
+                Ok(val(v.carrier.ty, v.row || arg.row))
+            }
+            _ => Err(error(self.label, &*e, "opaque Rust has no resident scalar lowering")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inputs() -> Inputs {
+        let plan = crate::print_tests::program_with_symbols(parse_quote!(u32), quote!());
+        Inputs::check(&plan, &HoleHooks::default()).unwrap()
+    }
+    fn query(rule: Query) -> cq_lang_datalog_round::cq::Program {
+        syn::parse_quote! {
+            struct PathRule;
+            relation Edge(x: u32, y: u32);
+            relation Path(x: u32, y: u32);
+            #rule
+        }
+    }
+
+    #[test]
+    fn codeql_heads_restrictions_and_filters_share_a_staged_scalar() {
+        let mut inputs = inputs();
+        let mut q = query(parse_quote!(Path(x, k.t) :- Edge(x, y), Path(y, k.t), where x != y, where x != k.t;));
+        inputs.lower(&mut q).unwrap();
+        assert_eq!(inputs.slots.len(), 1);
+        assert_eq!(inputs.slots[0].value, parse_quote!(k.t));
+        assert_eq!(inputs.slots[0].carrier.ty, parse_quote!(u32));
+        assert!(!q.query.to_token_stream().to_string().contains("k . t"));
+        let mut q = query(parse_quote!(Path(*x, *y) :- Edge(x,y), if threshold < *x && *y != threshold;));
+        inputs.lower(&mut q).unwrap();
+        assert_eq!(inputs.slots.len(), 2);
+    }
+
+    #[test]
+    fn word_and_integer_methods_use_nominal_device_implementations() {
+        let mut inputs = inputs();
+        let mut q = query(parse_quote! {
+            Path(*x, codec.intern_u(codec.dec_u(*y).max(1u64).wrapping_add(2))) :-
+                Edge(x,y), if codec.dec_u(*x) < codec.dec_u(*y);
+        });
+        inputs.lower(&mut q).unwrap();
+        assert_eq!(inputs.slots.len(), 1);
+        assert_eq!(inputs.slots[0].carrier.ty, parse_quote!(::gpu_datalog_runtime::word::DeviceWords));
+        let body = q.query.to_token_stream().to_string();
+        assert!(body.contains("DeviceWords > :: dec_u") && body.contains("DeviceWords > :: intern_u"), "{body}");
+        assert!(body.contains("Ord > :: max") && body.contains("u64 :: wrapping_add"), "{body}");
+        assert!(!body.contains("codec") && !body.contains(". dec_u"));
+    }
+
+    #[test]
+    fn opaque_effects_do_not_become_captures_or_device_calls() {
+        let mut inputs = inputs();
+        for (rule, diagnostic) in [
+            (parse_quote!(Path(*x, host(*y)) :- Edge(x,y);), "host"),
+            (parse_quote!(Path(*x,*y) :- Edge(x,y), if *y != std::env::var_os("X").is_some() as u32;), "var_os"),
+            (parse_quote!(Path(*x,*y) :- Edge(x,y), where x != settings.fetch();), "fetch"),
+            (parse_quote!(Path(*x,*y) :- Edge(x,y), !Edge(x, read_clock());), "read_clock"),
+            (parse_quote!(Path(*x,*y) :- Edge(x,y), if tap!(*x);), "tap"),
+            (parse_quote!(Path(*x,*y) :- Edge(x,y), if y.host_method(*x);), "host_method"),
+            (parse_quote!(Path(*x, codec.lookup_u(1)) :- Edge(x,y);), "device row dependency"),
+            (parse_quote!(Path(*x,*y) :- Edge(x,y), let t: u32 = hidden();), "hidden"),
+            (parse_quote!(Path(*x,*y) :- Edge(x,y) capture { let t: u32 = hidden(); };), "hidden"),
+            (parse_quote!(Path(*x,*z) :- Edge(x,y), for z in 0..*y;), "for z"),
+            (parse_quote!(Path(*x,*z) :- Edge(x,y), for z: u32 in 0..*y;), "for z"),
+            (parse_quote!(Path(*x,*z) :- Edge(x,y), for z in (match Some(*y) { Some(z) => Some(z), _ => None });), "match"),
+        ] {
+            let message = inputs.lower(&mut query(rule)).unwrap_err().to_string();
+            assert!(message.contains("rule `PathRule`") && message.contains(diagnostic), "{message}");
+        }
+    }
+
+    #[test]
+    fn symbol_fields_are_encoded_once_before_entry_for_all_operand_kinds() {
+        let plan = crate::print_tests::program_with_symbols(parse_quote!(Token),
+            quote!(symbols(Token => TokenCodec)));
+        let mut inputs = Inputs::check(&plan, &HoleHooks::default()).unwrap();
+        let mut q = parse_quote! {
+            struct Symbols;
+            relation Label(t: Token, v: Token);
+            relation Chosen(t: Token);
+            Chosen(c.tag) :- Label(c.tag, x), where x != c.tag;
+        };
+        let encoded = inputs.lower(&mut q).unwrap();
+        assert_eq!(inputs.slots.len(), 1);
+        let name = &inputs.slots[0].name;
+        assert_eq!(encoded.to_string(), quote!([(#name.0, Token, TokenCodec, #name.1)]).to_string());
+        assert_eq!(inputs.setup().to_string().matches(":: code (").count(), 1);
+        assert!(!q.query.to_token_stream().to_string().contains("c . tag"));
+    }
+
+    #[test]
+    fn observer_is_rejected_even_on_a_legacy_batch() {
+        let plan = crate::print_tests::program_with_symbols(parse_quote!(u32), quote!());
+        let mut hooks = HoleHooks::default();
+        hooks.observe.insert("Reach@seed".into(), parse_quote!(effects::watch));
+        let message = crate::print::compile_with(&plan, &hooks).unwrap_err().to_string();
+        assert!(message.contains("Reach@seed") && message.contains("effects :: watch"), "{message}");
+    }
+}

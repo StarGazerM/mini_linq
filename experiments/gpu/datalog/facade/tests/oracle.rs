@@ -75,7 +75,7 @@ fn all_oracle_programs_match_cpu_on_every_fixture() {
 }
 
 #[test]
-fn resident_if_let_preserves_declared_scalar_metadata() {
+fn resident_let_preserves_declared_scalar_metadata() {
     let edges: Vec<(i32, i32)> = vec![(1, 2)];
     let (r, s) = cq_datalog::datalog! {
         pipeline {
@@ -94,38 +94,20 @@ fn resident_if_let_preserves_declared_scalar_metadata() {
             round = [::cq_gpu_datalog::bind_round(binding = 5)];
             print = ::cq_gpu_datalog::print_rounds;
         }
-        struct ResidentIfLet;
+        struct ResidentLet;
         relation Edge(x: i32, y: i32) = (&edges);
         relation R(x: i32, y: i32);
         relation S(x: i32, y: i32);
         output R, S;
         R(*x, *y) :- Edge(x, y);
-        S(*x, z) :- R(x, y), if let Some(z) = Some(*y);
+        S(*x, *z) :- R(x, y), let z: i32 = *y;
     };
     assert_eq!(r.collect::<Vec<(i32, i32)>>(), edges);
     assert_eq!(s.collect::<Vec<(i32, i32)>>(), edges);
 }
 
 #[test]
-fn legacy_observer_runs_once_alongside_a_grouped_head() {
-    use gpu_datalog_runtime::{Result, capture::RowSource};
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static OBSERVATIONS: AtomicUsize = AtomicUsize::new(0);
-    fn observe(label: &str, _: usize, round: usize, reads: &[&str], sources: &[&dyn RowSource])
-        -> Result<impl FnOnce(usize) -> Result<()> + use<>>
-    {
-        assert_eq!(label, "Observed@seed");
-        assert_eq!(round, 0);
-        assert_eq!(reads.len(), sources.len());
-        assert_eq!(sources[0].len(), 1);
-        Ok(|candidates| {
-            assert_eq!(candidates, 1);
-            OBSERVATIONS.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-        })
-    }
-
+fn private_writer_runs_alongside_a_grouped_head() {
     let many: Vec<_> = (0..4096i32).map(|x| (x,)).collect();
     let one = vec![(4096i32,)];
     let (a, b) = cq_datalog::datalog! {
@@ -143,7 +125,7 @@ fn legacy_observer_runs_once_alongside_a_grouped_head() {
             };
             terminals = [::cq_gpu_sequence::translate_arena => batch];
             round = [::cq_gpu_datalog::bind_round(binding = 5, head_cursor, legacy("Observed@seed"))];
-            print = ::cq_gpu_datalog::print_rounds(observe("Observed@seed" => observe));
+            print = ::cq_gpu_datalog::print_rounds;
         }
         struct MixedHeads;
         relation Many(x:i32) = (&many);
@@ -156,7 +138,6 @@ fn legacy_observer_runs_once_alongside_a_grouped_head() {
         A(*x) :- B(x);
         B(*x) :- A(x);
     };
-    assert_eq!(OBSERVATIONS.load(Ordering::Relaxed), 1);
     let expected: Vec<_> = (0..=4096i32).map(|x| (x,)).collect();
     for mut rows in [a.collect::<Vec<_>>(), b.collect::<Vec<_>>()] {
         rows.sort_unstable();

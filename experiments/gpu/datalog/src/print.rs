@@ -514,9 +514,7 @@ pub struct HoleHooks {
     /// optional scan, and inputs in the hook's declared order; returns a
     /// `CandidateBatch`.
     pub manual: BTreeMap<String, ManualHook>,
-    /// Runs before the hole, with `(label, hole, iteration, reads, sources)`.
-    /// Returns `Result<impl FnOnce(usize) -> Result<()>>`; the completion
-    /// callback receives the raw candidate count before admission.
+    /// Obsolete input observer requests are diagnosed with their rule and path.
     pub observe: BTreeMap<String, syn::Path>,
     /// `recursion(sweep)`: run linear-recursion strata as per-key sweeps.
     pub sweep: bool,
@@ -583,7 +581,7 @@ pub(crate) fn version_label(program: &Program, variant: usize, head: usize) -> S
     format!("{label}@{delta}")
 }
 
-/// [`compile`] with source-selected frontier plans, manual replacements and input observers.
+/// [`compile`] with source-selected frontier plans and manual replacements.
 pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Expr> {
     // Expansion instrumentation observes Sequence child and bag-output counts;
     // like an input hook, it is a consumer in addition to the set terminal.
@@ -591,11 +589,7 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
     let packed_aliases = PackedAliases::definitions(program)?;
     crate::storage::check_device(&program.storage)?;
     round::contract::check(program)?;
-    ensure(
-        program.context.observer.is_none(),
-        program,
-        "GPU Datalog does not support observer callbacks",
-    )?;
+    let mut rule_inputs = crate::rule_inputs::Inputs::check(program, hooks)?;
     let shared = crate::bindings::checked(program)?;
     let full_states = FullStates::build(&program.storage)?;
     ensure(
@@ -687,7 +681,6 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
     let mut owners = vec![0usize; program.holes.len()];
     let mut scans = BTreeMap::new();
     let mut replaced = BTreeMap::new();
-    let mut observed = BTreeMap::new();
     let mut frontier = BTreeMap::new();
     for stratum in &context.strata {
         for key in &stratum.keys {
@@ -705,7 +698,6 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                 }
             });
             let label = version_label(program, rule.variant, rule.head);
-            let observer = hooks.observe.get(&label);
             let manual = hooks.manual.get(&label);
             if let Some(&passes) = hooks.frontier.get(&label) {
                 if manual.is_some() {
@@ -713,13 +705,10 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                 }
                 frontier.insert(rule.hole, passes);
             }
-            if (observer.is_some() || manual.is_some()) && crate::bindings::head_argument(&program.holes[rule.hole]) {
+            if manual.is_some() && crate::bindings::head_argument(&program.holes[rule.hole]) {
                 return Err(syn::Error::new_spanned(rule, format!(
                     "hole hook `{label}` requires a legacy batch; include \"{label}\" in bind_round's legacy(...) exclusions"
                 )));
-            }
-            if let Some(path) = observer {
-                observed.insert(rule.hole, (path, label.clone(), scan.clone()));
             }
             if let Some(hook) = manual {
                 replaced.insert(rule.hole, (hook, label.clone(), scan));
@@ -733,14 +722,13 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             }
         }
     }
-    if let Some(unknown) = hooks.manual.keys().chain(hooks.observe.keys()).chain(hooks.frontier.keys()).find(|key| {
+    if let Some(unknown) = hooks.manual.keys().chain(hooks.frontier.keys()).find(|key| {
         !context.strata.iter().flat_map(|stratum| stratum.seeds.iter().chain(&stratum.steps))
             .any(|rule| &version_label(program, rule.variant, rule.head) == *key)
     }) {
         return Err(syn::Error::new(proc_macro2::Span::call_site(), format!("hole hook `{unknown}` names no rule version")));
     }
-    let excluded: BTreeSet<_> = replaced.keys().chain(observed.keys()).chain(frontier.keys()).copied().collect();
-    let non_replayable: BTreeSet<_> = replaced.keys().chain(observed.keys()).copied().collect();
+    let excluded: BTreeSet<_> = replaced.keys().chain(frontier.keys()).copied().collect();
     let heads = program.holes.iter().enumerate().filter(|(_,h)| crate::bindings::head_argument(h)).map(|(i,_)| i).collect();
     let mut shared_epochs = BTreeMap::new();
     let mut shared_sinks = BTreeMap::new();
@@ -757,18 +745,18 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
     let private: BTreeSet<_> = context.strata.iter().flat_map(|s| s.seeds.iter().chain(&s.steps))
         .map(|rule| rule.hole).filter(|i| {
             let h = &program.holes[*i];
-            !observes_witnesses && !non_replayable.contains(i) && !shared_sinks.contains_key(i)
+            !observes_witnesses && !replaced.contains_key(i) && !shared_sinks.contains_key(i)
                 && !crate::bindings::head_argument(h) && crate::bindings::replay_safe(&h.cq)
         }).collect();
     let set_writers: BTreeSet<_> = context.strata.iter().flat_map(|s| s.seeds.iter().chain(&s.steps))
-        .map(|r| r.hole).filter(|i| !observes_witnesses && !non_replayable.contains(i)
+        .map(|r| r.hole).filter(|i| !observes_witnesses && !replaced.contains_key(i)
             && crate::bindings::set_replay_safe(&program.holes[*i].cq)).collect();
-    // Manual replacements may publish other heads, observers must see every
-    // call, and shared sinks consume a group producer: those stay unconditional.
+    // Manual replacements may publish other heads; shared sinks consume a
+    // group producer. Those stay unconditional.
     let required = required_inputs(program);
     let mut gates = vec![None; program.holes.len()];
     for rule in context.strata.iter().flat_map(|s| s.seeds.iter().chain(&s.steps)) {
-        if replaced.contains_key(&rule.hole) || observed.contains_key(&rule.hole) || shared_sinks.contains_key(&rule.hole) {
+        if replaced.contains_key(&rule.hole) || shared_sinks.contains_key(&rule.hole) {
             continue;
         }
         let hosts = required[rule.variant].values();
@@ -784,8 +772,9 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
         let index = hole_index;
         hole_index += 1;
         if let Some(sink) = shared_sinks.remove(&index) { return Ok(sink); }
-        let standalone = !reads_environment(&hole.cq);
         let mut cq = hole.cq.clone();
+        let encoded = rule_inputs.lower(&mut cq)?;
+        let standalone = !reads_environment(&cq);
         let mut parameters = Vec::new();
         if standalone {
             for declaration in &mut cq.declarations {
@@ -815,10 +804,7 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                 };
             }
             let ordinary = pipeline.start(cq.to_token_stream())?;
-            // Input observers also receive the unadmitted candidate count.
-            // That auxiliary consumer distinguishes witnesses, so execute the
-            // ordinary arm even though admission alone would accept the union.
-            if observes_witnesses || observed.contains_key(&index) { return Ok(ordinary); }
+            if observes_witnesses { return Ok(ordinary); }
             let Some(plan) = choice else { return Ok(ordinary) };
             // The checked roles name CQ declarations *after* the scan/host
             // substitutions. No dependency on the order parameters were printed.
@@ -848,7 +834,7 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             Ok(quote!(__cq_gpu_arena.with_set_output::<#word, _>(|__cq_gpu_arena| #invocation)))
         };
         if !standalone {
-            if replaced.contains_key(&index) || observed.contains_key(&index) {
+            if replaced.contains_key(&index) {
                 return Err(syn::Error::new(proc_macro2::Span::call_site(), "hole hooks require a standalone hole (no local variables)"));
             }
             return generate_set();
@@ -891,18 +877,7 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             ));
             quote!(#function(&mut *__cq_gpu_arena, #scan_argument #(#arguments,)*))
         };
-        if let Some((path, label, scan)) = observed.get(&index) {
-            let described = scan.iter().cloned().chain(parameters.iter().map(|(_, host, _)| reads[&host.to_string()].clone()));
-            Ok(quote!({
-                let sources: &[&dyn ::gpu_datalog_runtime::capture::RowSource] = &[#scan_argument #(#arguments,)*];
-                let done = #path(#label, #index, __cq_gpu_round, &[#(#described),*], sources)?;
-                let batch = #invocation;
-                done(batch.len())?;
-                batch
-            }))
-        } else {
-            Ok(invocation)
-        }
+        Ok(invocation)
     })?;
     // Setup and output run through the same partitioned runners as strata, so
     // the program body keeps only the owning locals rather than every
@@ -918,7 +893,7 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
     for rule in context.strata.iter().flat_map(|s| s.seeds.iter().chain(&s.steps)) {
         let terminal = program.holes[rule.hole].pipeline.passes.last().expect("checked terminal");
         let (Some(plan), _) = crate::union_project::split(&crate::shared::unpack(&terminal.arguments)?.1)? else { continue };
-        if observes_witnesses || observed.contains_key(&rule.hole) || replaced.contains_key(&rule.hole) { continue; }
+        if observes_witnesses || replaced.contains_key(&rule.hole) { continue; }
         let label = version_label(program, rule.variant, rule.head);
         union_inventory.push(format!("gpu_union_plan\t{label}#{}\tdriver={}\tlookup={}\twitness_col={}\tgroup_head_col={}",
             rule.hole, plan.driver, plan.lookup, usize::from(plan.witness_second), usize::from(!plan.group_first)));
@@ -1246,6 +1221,7 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
         let relation = context.relations[layout.relation].declaration.name.to_string();
         quote!(#host.trace_full_state(#relation, #index, #owner);)
     });
+    let input_setup = rule_inputs.setup();
     syn::parse2(quote!({
         #packed_aliases
         #(#hole_items)*
@@ -1266,6 +1242,7 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             } else { ::std::vec::Vec::new() };
             #(#initialize)*
             #initialized
+            #input_setup
             ::gpu_datalog_runtime::phases::mark(&__cq_gpu_pool, "setup")?;
             if ::gpu_datalog_runtime::profiling() {
                 ::gpu_datalog_runtime::profile_enter(&__cq_gpu_pool, 0, "holes", "");
