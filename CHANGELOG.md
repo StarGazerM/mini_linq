@@ -13,6 +13,10 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
 
 ## Unreleased
 
+- DOOP prepares rule literal IDs once after input loading, before evaluating
+  any component. Existing dictionary IDs are unchanged. Missing literals are
+  interned in authored order even for skipped or empty rules.
+
 - Round 10 GPU Datalog stack (`r10/integ`, gated on RTX 6000 Ada with
   DOOP xalan 26/26 and 4 digests in both configs, the ddisasm slice 11/11 exact
   on cvc5/lean4/coqidetop plus z3 counts, and 7 Polonius bodies).

@@ -1,5 +1,5 @@
 // Translated from flowlog-rs/flowlog-bench programs/oracle/ascent/doop/src/main.rs.
-// All 135 rules and body atom order match the upstream DOOP default.dl.
+// Method descriptors are prepared by the loader; the remaining rules are below.
 // Head variables are relational projections (Ascent's `*x` copies would be
 // opaque Rust, which must run at host on symbol-encoded GPU columns).
 #![allow(unused_variables)]
@@ -8,7 +8,8 @@
 macro_rules! doop_engine {
     ($name:ident, pipeline { $($pipeline:tt)* }) => {
 pub fn $name(facts: $crate::Facts) -> $crate::Results {
-    use $crate::{Results, interner::{IStr, sym}};
+    use $crate::{Results, interner::IStr};
+    let literals = $crate::interner::RuleLiterals::prepare();
     let (
         mainclass,
         method_simplename,
@@ -176,7 +177,7 @@ pub fn $name(facts: $crate::Facts) -> $crate::Results {
 
     istype(type_) :- _normalheap(_, type_);
     heapallocation_type(id, type_) :- _normalheap(id, type_);
-    heapallocation_type(id, sym("java.lang.String")) :- _stringconstant(id);
+    heapallocation_type(id, literals.string) :- _stringconstant(id);
 
     instruction_method(instruction, method) :-
             _assignheapallocation(instruction, index, heap, to, method, linenumber);
@@ -362,17 +363,17 @@ pub fn $name(facts: $crate::Facts) -> $crate::Results {
             method_simplename(method, simplename),
             method_descriptor(method, descriptor),
             method_declaringtype(method, type_),
-            !method_modifier(sym("abstract"), method);
+            !method_modifier(literals.abstract_modifier, method);
     mainmethoddeclaration(method) :-
             mainclass(type_),
             method_declaringtype(method, type_),
-            where method != sym("<java.util.prefs.Base64: void main(java.lang.String[])>"),
-            where method != sym("<sun.java2d.loops.GraphicsPrimitiveMgr: void main(java.lang.String[])>"),
-            where method != sym("<sun.security.provider.PolicyParser: void main(java.lang.String[])>"),
-            method_simplename(method, sym("main")),
-            method_descriptor(method, sym("void(java.lang.String[])")),
-            method_modifier(sym("public"), method),
-            method_modifier(sym("static"), method);
+            where method != literals.base64_main,
+            where method != literals.primitive_mgr_main,
+            where method != literals.policy_parser_main,
+            method_simplename(method, literals.main_name),
+            method_descriptor(method, literals.main_descriptor),
+            method_modifier(literals.public_modifier, method),
+            method_modifier(literals.static_modifier, method);
 
     directsubclass(a, c) :- directsuperclass(a, c);
     subclass(c, a) :- directsubclass(a, c);
@@ -398,11 +399,11 @@ pub fn $name(facts: $crate::Facts) -> $crate::Results {
     subtypeof(s, t) :-
             isinterfacetype(s),
             istype(t),
-            where t == sym("java.lang.Object");
+            where t == literals.object;
     subtypeof(s, t) :-
             isarraytype(s),
             istype(t),
-            where t == sym("java.lang.Object");
+            where t == literals.object;
     subtypeof(s, t) :-
             isinterfacetype(s),
             superinterface(t, s);
@@ -416,12 +417,12 @@ pub fn $name(facts: $crate::Facts) -> $crate::Results {
             isarraytype(s),
             isinterfacetype(t),
             istype(t),
-            where t == sym("java.lang.Cloneable");
+            where t == literals.cloneable;
     subtypeof(s, t) :-
             isarraytype(s),
             isinterfacetype(t),
             istype(t),
-            where t == sym("java.io.Serializable");
+            where t == literals.serializable;
 
     supertypeof(s, t) :- subtypeof(t, s);
     subtypeofdifferent(s, t) :-
@@ -430,7 +431,7 @@ pub fn $name(facts: $crate::Facts) -> $crate::Results {
 
         // class initialization
     classinitializer(type_, method) :-
-            methodimplemented(sym("<clinit>"), sym("void()"), type_, method);
+            methodimplemented(literals.clinit, literals.void_descriptor, type_, method);
     initializedclass(superclass_) :-
             initializedclass(class),
             directsuperclass(class, superclass_);
