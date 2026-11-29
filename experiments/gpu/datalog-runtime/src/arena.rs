@@ -646,6 +646,7 @@ impl CandidateArena {
                         buffer,
                         packing,
                         capacity: rows.min(u32::MAX as usize).max(capacity),
+                        requested: capacity,
                     });
                 }
                 self.slots.push(buffer);
@@ -657,6 +658,7 @@ impl CandidateArena {
             buffer: self.slots[index].clone(),
             packing,
             capacity: rows.min(u32::MAX as usize).max(capacity),
+            requested: capacity,
         })
     }
 }
@@ -675,6 +677,9 @@ pub struct CandidateLease {
     buffer: Arc<Buffer<u64>>,
     packing: Packing,
     capacity: usize,
+    /// The attempt's own demand estimate (count hint plus slack), before
+    /// rounding up to a reused slot. Never a bound on what writers append.
+    requested: usize,
 }
 impl CandidateLease {
     /// Unpublished output storage; read only the prefix initialized by a kernel.
@@ -683,6 +688,9 @@ impl CandidateLease {
     }
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+    pub(crate) fn requested(&self) -> usize {
+        self.requested
     }
     pub fn packing(&self) -> &Packing {
         &self.packing
@@ -1113,6 +1121,51 @@ mod tests {
         let probes = Buffer::from_host(pool.clone(), &[0x0201u64, 0x0403])?;
         let result = old.probe_keys(&pool, &probes, 2)?.to_host()?;
         assert_eq!((result[0].count, result[1].count), (1, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn admission_bridge_is_gated_by_requested_rows_and_declines_above_its_block() -> Result<()> {
+        use crate::{DeviceRadixRun, RadixRunParams};
+        let pool = Pool::new(0, 0, 0)?;
+        let packing = Packing::new(&[8, 8])?;
+        let params = RadixRunParams { ratio: 4, radix_bits: 0, merge_tile_rows: 32, block_threads: 256 };
+        let full = DeviceRadixRun::<u64, u32, ()>::new_set(pool.clone(), params, 16)?;
+        // A cold head (hint 0) reuses a 4096-row slot: the slot does not decide
+        // eligibility, the device count does. 1500 validated rows exceed the
+        // 1024-key block: no keys are admitted and the caller must fall back.
+        let cut = EpochCut::with_small_admission(pool.clone(), EpochMember::Head)?;
+        let mut arena = CandidateArena::new(pool.clone());
+        drop(arena.reserve(packing.clone(), 4096)?);
+        arena.begin_head(&cut, 0, packing.clone(), 1)?;
+        assert_eq!(arena.head_capacity(), 4096);
+        let keys: Vec<u64> = (0..1500u64).rev().collect();
+        unsafe {
+            arena.head.as_ref().unwrap().lease.buffer().write_async(&keys)?;
+            cut.words.write_async(&[1500, 0, 0, 0, 0, 0])?;
+        }
+        let before = crate::readback_count();
+        let (out, summary) = unsafe { full.try_admit_writer(&cut, &arena, &packing, None)? }.unwrap();
+        assert_eq!(crate::readback_count(), before + 1);
+        assert_eq!(out.len(), crate::runs::small_admission_rows::<u64>());
+        assert_eq!(cut.record(&summary, 0), (1500, false));
+        assert!(1500 > out.len());
+        assert_eq!(cut.admitted_counts(&summary)?, (0, 0));
+        // The same writer validated below the block bound is admitted exactly.
+        unsafe { cut.words.write_async(&[700, 0, 0, 0, 0, 0])?; }
+        let (out, summary) = unsafe { full.try_admit_writer(&cut, &arena, &packing, None)? }.unwrap();
+        assert_eq!(cut.admitted_counts(&summary)?, (700, 700));
+        let mut expected: Vec<u64> = keys[..700].to_vec();
+        expected.sort_unstable();
+        assert_eq!(out.to_host_prefix(700)?, expected);
+        // A hint above the block bound never launches or reads.
+        let cut = EpochCut::with_small_admission(pool.clone(), EpochMember::Head)?;
+        arena.head = None;
+        arena.head_hints[1] = 2000;
+        arena.begin_head(&cut, 0, packing.clone(), 1)?;
+        let before = crate::readback_count();
+        assert!(unsafe { full.try_admit_writer(&cut, &arena, &packing, None)? }.is_none());
+        assert_eq!(crate::readback_count(), before);
         Ok(())
     }
 

@@ -215,6 +215,12 @@ pub(crate) fn small_admission_fits<W: Word>(rows: usize) -> bool {
     rows != 0 && rows <= SMALL_ADMISSION_ROWS
         && small_shared_bytes::<W>(small_block_keys(rows)) <= SMALL_SHARED_BYTES
 }
+/// Largest row bound one admission block can sort for `W` (0 if none).
+pub(crate) fn small_admission_rows<W: Word>() -> usize {
+    let mut rows = SMALL_ADMISSION_ROWS;
+    while rows != 0 && !small_admission_fits::<W>(rows) { rows /= 2; }
+    rows
+}
 
 /// Inline field permutation for a counted lease. No descriptor upload or
 /// intermediate permutation allocation in the small path.

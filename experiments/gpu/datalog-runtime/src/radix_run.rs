@@ -1376,11 +1376,17 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
 
     /// Whether [`Self::uncommitted`] subtracts the committed runs directly.
     fn plain_subtraction(&self) -> bool {
+        self.runs_authoritative() && self.pair_cache.index.is_none()
+    }
+
+    /// Whether `self.runs` hold every committed key. A pair index is only an
+    /// accelerator over them; a packed set keeps no plain runs.
+    fn runs_authoritative(&self) -> bool {
         #[cfg(feature = "packed-radix")]
         if self.packed_set().is_some() {
             return false;
         }
-        self.pair_cache.index.is_none()
+        true
     }
 
     /// Submit a one-block admission without downloading its fresh count.
@@ -1410,7 +1416,7 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
         if !self.full_key_set {
             return Err("set admission requires a full-key set constructor".into());
         }
-        if !runs::small_admission_fits::<W>(rows) || !self.plain_subtraction() {
+        if !runs::small_admission_fits::<W>(rows) || !self.runs_authoritative() {
             return Ok(None);
         }
         self.set_ops().pending_small(input, rows, &self.accepted_views(), group).map(Some)
@@ -1420,6 +1426,11 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
     /// admission counts together. A capacity miss or sticky failure reads
     /// no lease keys. Only a successful validated cut yields a sorted prefix.
     ///
+    /// Eligibility is the attempt's *requested* rows (its count hint), not
+    /// the reused slot's capacity. The block admits at most `bound` rows; a
+    /// device count above it writes no keys, and the caller then admits the
+    /// validated batch on the ordinary path (`rows > output.len()`).
+    ///
     /// # Safety
     /// The cut owns this arena's sole active writer, and its producing lanes
     /// have been joined into the cut stream.
@@ -1428,17 +1439,17 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
         order: Option<&[usize]>,
     ) -> Result<Option<(Buffer<W>, Vec<u32>)>> {
         if !self.full_key_set { return Err("admission requires a full-key set".into()); }
-        if !cut.active(0) || !self.plain_subtraction() { return Ok(None); }
+        if !cut.active(0) || !self.runs_authoritative() { return Ok(None); }
         let lease = arena.admission_lease(cut, packing)?;
-        let n = lease.capacity();
-        if !runs::small_admission_fits::<W>(n) || W::BITS != packing.word_bits()
+        let bound = runs::small_admission_rows::<W>().min(lease.capacity());
+        if bound == 0 || lease.requested() > bound || W::BITS != packing.word_bits()
             || W::BITS == 128 && W::MS_FIRST
             || !lease.buffer().cu_deviceptr().is_multiple_of(align_of::<W>() as u64) {
             return Ok(None);
         }
         let Some(moves) = runs::FieldMoves::new(packing, order) else { return Ok(None); };
         let (live, failed, pair) = cut.small_record(&self.pool)?;
-        let output = self.set_ops().small_launch(lease.buffer().ptr().cast(), n, &self.accepted_views(), pair,
+        let output = self.set_ops().small_launch(lease.buffer().ptr().cast(), bound, &self.accepted_views(), pair,
             Some((live, failed, moves)))?;
         Ok(Some((output, cut.read_admitted(lease)?)))
     }
@@ -1482,7 +1493,7 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
     ) -> Result<Option<runs::PendingAdmission<W>>> {
         if !self.full_key_set { return Err("set admission requires a full-key set constructor".into()); }
         let n = batches.iter().map(crate::CandidateBatch::len).sum();
-        if !runs::small_admission_fits::<W>(n) || !self.plain_subtraction() { return Ok(None); }
+        if !runs::small_admission_fits::<W>(n) || !self.runs_authoritative() { return Ok(None); }
         let rows = self.gathered(packing, batches, order)?;
         self.set_ops().pending_small(&rows, n, &self.accepted_views(), Some(group)).map(Some)
     }
@@ -1510,7 +1521,8 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
         }
         debug_assert_ne!(portion, 0);
         let candidates = batches.iter().map(|b| b.len()).sum::<usize>();
-        if candidates < FUSED_ADMISSION_ROWS.min(portion) && self.plain_subtraction() {
+        let small = runs::small_admission_fits::<W>(candidates) && self.runs_authoritative();
+        if small || candidates < FUSED_ADMISSION_ROWS.min(portion) && self.plain_subtraction() {
             // One portion below the hash and pair-index thresholds:
             // deduplicate and subtract with a single count readback.
             let rows = self.gathered(packing, batches, order)?;
