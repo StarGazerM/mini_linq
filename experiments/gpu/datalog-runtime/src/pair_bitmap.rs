@@ -132,13 +132,14 @@ impl Index {
     /// On overflow a miss is not evidence of absence. The same lookup kernel
     /// consults the authoritative committed generation, never the partial
     /// cache alone. No completion flag or page cursor leaves the device.
+    /// A non-null `live` device count flags every row at or past it present.
     pub(crate) fn absent(&self, keys: *const u64, n: usize, flags: *mut u32,
-        runs: *const crate::runs::RunView<u64>, count_runs: u32) -> Result<()> {
+        runs: *const crate::runs::RunView<u64>, count_runs: u32, live: *const u64) -> Result<()> {
         for off in (0..n).step_by(u32::MAX as usize) {
             let count = (n - off).min(u32::MAX as usize) as u32;
             let cfg = LaunchConfig1D::new(count.div_ceil(256), 256, 0);
             self.module.pair_absent(self.meta.pool().stream(), &self.module.prepare_pair_absent(cfg)?,
-                keys.wrapping_add(off), count, self.view(), runs, count_runs, flags.wrapping_add(off))?;
+                keys.wrapping_add(off), count, off as u64, live, self.view(), runs, count_runs, flags.wrapping_add(off))?;
         }
         Ok(())
     }
@@ -220,11 +221,16 @@ pub mod kernels {
         }
     }
     #[kernel] #[launch_bounds(256)] #[launch_contract(domain = 1, block = (256, 1, 1))]
-    pub fn pair_absent(keys: *const u64, n: u32, t: View,
+    pub fn pair_absent(keys: *const u64, n: u32, first: u64, live: *const u64, t: View,
         runs: *const crate::runs::RunView<u64>, count: u32, flags: *mut u32) {
         let i = tid();
         if i < n as usize {
             unsafe {
+                // Rows at or past a device-resident live count are not keys.
+                if !live.is_null() && first + i as u64 >= *live {
+                    *flags.add(i) = 0;
+                    return;
+                }
                 let key = *keys.add(i);
                 let mut found = false;
                 if *t.meta.add(2) == 0 {

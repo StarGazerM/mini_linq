@@ -247,8 +247,8 @@ fn full_layouts(
     Ok(quote!(#(#updates)* #(#aliases)*))
 }
 
-/// One publication's admission, either serial (one blocking count per relation)
-/// or split around a shared count observation for the whole publication cut.
+/// One publication's admission, either serial (its own one-slot summary) or
+/// split around the single summary observation of the whole publication cut.
 struct AdmissionCode {
     serial: TokenStream,
     prepare: TokenStream,
@@ -337,45 +337,43 @@ fn publication_code(
             ::gpu_datalog_runtime::profile_enter(&__cq_gpu_pool, #index_in_stratum, "holes", "");
         }
     });
-    // SAFETY: every candidate uses this relation's checked packing. Both
-    // paths gather at most one radix portion at a time.
+    // SAFETY: every candidate uses this relation's checked packing. Each
+    // admission gathers at most one radix portion at a time and leaves its
+    // counts on device until the epoch's summary observation.
     let pending = local("pending_admission", i);
-    let ordinary = quote!(unsafe { #canonical.fresh_batches(&#packing, &#candidates, #permutation)? });
-    let serial_fresh = if small_cut {
-        quote!(if let Some((fresh, distinct)) = __cq_cut_fresh {
-            #canonical.record_admission(&#packing, #permutation, #size, distinct);
-            fresh
-        } else { #ordinary })
-    } else { ordinary };
+    let submit = quote!(unsafe {
+        #canonical.admit_batches_in(&#packing, &#candidates, #permutation, &mut __cq_admit_group)?
+    });
+    let submit = if small_cut {
+        quote!(match __cq_cut_fresh.take() {
+            Some((fresh, distinct)) => {
+                #canonical.record_admission(&#packing, #permutation, #size, distinct);
+                ::gpu_datalog_runtime::Admission::Ready(fresh)
+            }
+            None => #submit,
+        })
+    } else { submit };
+    let prepare = quote! {
+        #start
+        let #pending = #submit;
+        ::std::mem::drop(#candidates);
+    };
+    // SAFETY: the snapshot observed the group this admission was submitted to.
+    let resolve = quote! {
+        let #fresh = unsafe {
+            #canonical.resolve_admission(#pending, &__cq_admit_snapshot, &#packing, #permutation)?
+        };
+    };
     Ok(AdmissionCode {
         serial: quote!({
-            #start
-            let #fresh = #serial_fresh;
-            ::std::mem::drop(#candidates);
+            let mut __cq_admit_group = ::gpu_datalog_runtime::AdmissionCounts::new(__cq_gpu_pool.clone(), 1)?;
+            #prepare
+            let __cq_admit_snapshot = __cq_admit_group.observe()?;
+            #resolve
             #publish
         }),
-        // Ineligible bags (zero, oversized, packed/indexed subtraction) take
-        // the serial path inside the cut without consuming a count slot.
-        prepare: quote! {
-            #start
-            let #pending = unsafe {
-                #canonical.try_fresh_batches_in(&#packing, &#candidates, #permutation, &mut __cq_admit_group)?
-            };
-            let #fresh = if #pending.is_none() {
-                Some(unsafe { #canonical.fresh_batches(&#packing, &#candidates, #permutation)? })
-            } else { None };
-            ::std::mem::drop(#candidates);
-        },
-        resolve: quote! {
-            let #fresh = match #pending {
-                Some(pending) => {
-                    let (fresh, distinct) = pending.resolve_in(&__cq_admit_snapshot)?;
-                    #canonical.record_admission(&#packing, #permutation, #size, distinct);
-                    fresh
-                }
-                None => #fresh.expect("serial admission inside a grouped cut"),
-            };
-        },
+        prepare,
+        resolve,
         publish,
     })
 }
@@ -1757,20 +1755,19 @@ fn phase(
             steps.push(quote!({ #shared_prepare #attempts }));
         }
         // Publications in one cut admit disjoint canonical relations from
-        // already materialized candidates: submit every eligible admission,
-        // observe all their counts with one download, then publish in the
-        // recorded order (no run is installed before that read).
-        for txns in epoch.publications.chunks(8) {
-            // Group only admissions into pairwise distinct canonical states:
-            // two snapshots of one state must serialize their publications.
-            let canon = |p: &&round::Publication| program.context.relations[p.relation].providers.canonical;
-            let distinct = txns.iter().map(canon).collect::<BTreeSet<_>>().len() == txns.len();
-            if txns.len() == 1 || !distinct {
-                for txn in txns {
-                    steps.push(publication_code(program, full_states, index, txn, phase, cut_relation.is_some())?.serial);
-                }
-                continue;
+        // already materialized candidates: submit every admission, observe
+        // all their counts with one download (the epoch's post-admission
+        // summary), then publish in the recorded order (no run is installed
+        // before that read). Two publications to one canonical state must
+        // serialize: the second subtracts the first's installed keys.
+        let txns = &epoch.publications;
+        let canon = |p: &&round::Publication| program.context.relations[p.relation].providers.canonical;
+        let distinct = txns.iter().map(canon).collect::<BTreeSet<_>>().len() == txns.len();
+        if txns.len() == 1 || !distinct {
+            for txn in txns {
+                steps.push(publication_code(program, full_states, index, txn, phase, cut_relation.is_some())?.serial);
             }
+        } else {
             let code = txns.iter().map(|p| publication_code(program, full_states, index, p, phase, false))
                 .collect::<syn::Result<Vec<_>>>()?;
             let width = code.len();
