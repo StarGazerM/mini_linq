@@ -1187,7 +1187,9 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             &[],
             &format!("stratum={index}/released"),
         );
+        let stratum_id = u32::try_from(index).expect("stratum index exceeds marker ABI");
         strata.push(quote!({
+            let __cq_gpu_scc = ::gpu_datalog_runtime::phases::SccRange::enter(#stratum_id);
             #stratum_runner(#[inline] || -> ::gpu_datalog_runtime::Result<()> {
                 #lane_setup
                 #(#arenas)*
@@ -1203,6 +1205,7 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                 #trim
             }
             #released
+            __cq_gpu_scc.finish();
         }));
     }
     let outputs = context.outputs.iter().map(|output| {

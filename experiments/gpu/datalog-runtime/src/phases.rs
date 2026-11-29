@@ -8,6 +8,49 @@ use crate::{Pool, Result};
 use std::cell::Cell;
 use std::time::Instant;
 
+/// Optional preload hook. A marker describes the *host submission* boundary:
+/// device work may finish later and must be attributed by submission ID.
+type Marker = unsafe extern "C" fn(u32, u32);
+
+#[doc(hidden)]
+pub struct SccRange {
+    marker: Option<Marker>,
+    stratum: u32,
+}
+
+impl SccRange {
+    pub fn enter(stratum: u32) -> Self {
+        static HOOK: std::sync::LazyLock<Option<Marker>> = std::sync::LazyLock::new(|| {
+            // SAFETY: an optional observer exports this exact C ABI and remains
+            // loaded for the process lifetime. No observer => no CUDA calls.
+            unsafe {
+                let p = libc::dlsym(libc::RTLD_DEFAULT, c"r11_scc_marker".as_ptr());
+                (!p.is_null()).then(|| std::mem::transmute::<*mut libc::c_void, Marker>(p))
+            }
+        });
+        let marker = *HOOK;
+        if let Some(f) = marker {
+            unsafe { f(1, stratum) };
+        }
+        Self { marker, stratum }
+    }
+
+    pub fn finish(mut self) {
+        if let Some(f) = self.marker.take() {
+            unsafe { f(2, self.stratum) };
+        }
+    }
+}
+
+impl Drop for SccRange {
+    fn drop(&mut self) {
+        // `?` and unwinding close the same range as normal publication.
+        if let Some(f) = self.marker {
+            unsafe { f(3, self.stratum) };
+        }
+    }
+}
+
 // Scope and class are separate nested ranges so both names remain static.
 // Nsight correlates CUDA API calls to this stack on the issuing CPU thread.
 macro_rules! admission_scope {
