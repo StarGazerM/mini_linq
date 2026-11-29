@@ -827,8 +827,8 @@ fn private_replay_proof_follows_staged_scalars_and_relational_lookups() {
 }
 
 /// GPU-WriterLanes: only grouped-head and syntactically replay-safe writers
-/// fork a head's lane. A ReplayProof-only writer joins the cut where its head
-/// has no lane, and stays an immediate owner writer where it has one.
+/// fork a head's lane. A ReplayProof-only writer joins the cut only as a
+/// recursive step, and not on a head whose lane holds only private writers.
 #[test]
 fn replay_proof_writers_join_the_cut_without_adding_lane_members() {
     let host = cq_datalog_storage::compile(&syn::parse_quote! {
@@ -865,8 +865,9 @@ fn replay_proof_writers_join_the_cut_without_adding_lane_members() {
     let source = print::compile_with(&bound, &print::HoleHooks::default()).unwrap().to_token_stream().to_string();
     // A's pure writers lane A; B (constraint writers only) gets no lane.
     assert!(source.contains(&quote!(::gpu_datalog_runtime::Lanes::new(&__cq_gpu_pool, 1usize)).to_string()), "{source}");
-    // A's seed and pure step and both B writers are private; A's constraint step is not.
-    assert_eq!(source.matches(&quote!(private; &mut *__cq_gpu_arena).to_string()).count(), 4, "{source}");
+    // A's seed and pure step and B's step are private; A's constraint step
+    // (laned head) and B's constraint seed (one call, no hint) are not.
+    assert_eq!(source.matches(&quote!(private; &mut *__cq_gpu_arena).to_string()).count(), 3, "{source}");
 }
 
 #[test]
