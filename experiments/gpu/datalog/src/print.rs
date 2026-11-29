@@ -768,6 +768,7 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
     // closure form, because a function item cannot capture locals.
     let mut hole_items = Vec::new();
     let mut hole_index = 0usize;
+    let origins = crate::bindings::hole_origins(program);
     let holes = cq_datalog_print::splice_with(program, |hole| {
         let index = hole_index;
         hole_index += 1;
@@ -803,6 +804,11 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                     quote!(frontier(#passes); #arena)
                 };
             }
+            let origin = origins[index].ok_or_else(|| syn::Error::new_spanned(
+                &hole.cq.query, "GPU Datalog hole has no originating rule"))?;
+            let label = crate::bindings::source_label(program, origin);
+            let arena = &terminal.arguments;
+            terminal.arguments = quote!(datalog_rule(#label, encoded #encoded); #arena);
             let ordinary = pipeline.start(cq.to_token_stream())?;
             if observes_witnesses { return Ok(ordinary); }
             let Some(plan) = choice else { return Ok(ordinary) };

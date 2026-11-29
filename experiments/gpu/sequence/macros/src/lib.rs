@@ -179,14 +179,10 @@ pub fn translate(input: TokenStream) -> TokenStream {
     .into()
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum ArenaMode {
-    Batch,
-    Head,
-    Private,
-}
+use cq_gpu_sequence_core::{ArenaMode, DatalogRule};
 
 struct ArenaArgument {
+    rule: Option<DatalogRule>,
     /// Frontier pass count: `frontier;` = 2, `frontier(N);` = N.
     frontier: Option<u32>,
     mode: ArenaMode,
@@ -199,7 +195,18 @@ impl syn::parse::Parse for ArenaArgument {
             syn::custom_keyword!(frontier);
             syn::custom_keyword!(head);
             syn::custom_keyword!(private);
+            syn::custom_keyword!(datalog_rule);
         }
+        let rule = if input.peek(keyword::datalog_rule) && input.peek2(syn::token::Paren) && input.peek3(syn::Token![;]) {
+            input.parse::<keyword::datalog_rule>()?;
+            let content;
+            syn::parenthesized!(content in input);
+            let rule = content.parse()?;
+            input.parse::<syn::Token![;]>()?;
+            Some(rule)
+        } else {
+            None
+        };
         let fork = input.fork();
         let passes = (|| -> syn::Result<u32> {
             fork.parse::<keyword::frontier>()?;
@@ -233,7 +240,8 @@ impl syn::parse::Parse for ArenaArgument {
         } else {
             ArenaMode::Batch
         };
-        Ok(Self { frontier, mode, arena: input.parse()? })
+        // A Datalog origin changes legality, never the frontier or result ABI.
+        Ok(Self { rule, frontier, mode, arena: input.parse()? })
     }
 }
 
@@ -257,17 +265,19 @@ pub fn translate_arena(input: TokenStream) -> TokenStream {
                 "GPU Sequence translate_arena requires an explicit arena expression",
             ));
         }
-        let ArenaArgument { frontier, mode, arena } = syn::parse2(arguments)?;
-        let source = cq_gpu_sequence_core::runs::record_representation(physical, structures, source)?;
-        let mut analysis = cq_lang_sequence::check_grading(physical, structures, &source, &cq_gpu_sequence_core::machine())?;
-        if let Some(passes) = frontier {
-            cq_lang_sequence::gpu::request_frontier(&source, &mut analysis, passes)?;
-        }
-        match mode {
-            ArenaMode::Head => cq_gpu_sequence_core::translate_arena_head(physical, structures, &source, analysis, &arena),
-            ArenaMode::Private => cq_gpu_sequence_core::translate_arena_private(physical, structures, &source, &analysis, &arena),
-            ArenaMode::Batch => cq_gpu_sequence_core::translate_arena(physical, structures, &source, &analysis, &arena),
-        }
+        let ArenaArgument { rule, frontier, mode, arena } = syn::parse2(arguments)?;
+        let translate = || {
+            let source = cq_gpu_sequence_core::runs::record_representation(physical, structures, source)?;
+            let mut analysis = cq_lang_sequence::check_grading(physical, structures, &source, &cq_gpu_sequence_core::machine())?;
+            if let Some(passes) = frontier {
+                cq_lang_sequence::gpu::request_frontier(&source, &mut analysis, passes)?;
+            }
+            cq_gpu_sequence_core::translate_arena_mode(physical, structures, &source, analysis, &arena, mode, rule.as_ref())
+        };
+        translate().map_err(|err| match &rule {
+            Some(rule) => rule.diagnostic(err),
+            None => err,
+        })
     })
     .into()
 }
@@ -318,6 +328,19 @@ mod tests {
     use super::*;
     use cq_lang_structures::provider::CodecId;
     use quote::quote;
+
+    #[test]
+    fn rule_origin_precedes_frontier_and_publication_abi() {
+        let request: ArenaArgument = syn::parse_quote!(
+            datalog_rule("Seed@seed", encoded [(inputs.0, Symbol, Codec, inputs.1)]);
+            frontier(3); private; &mut arena
+        );
+        assert!(request.rule.is_some());
+        assert_eq!(request.frontier, Some(3));
+        assert_eq!(request.mode, ArenaMode::Private);
+        let ordinary: ArenaArgument = syn::parse_quote!(datalog_rule("an arena expression"));
+        assert!(ordinary.rule.is_none());
+    }
 
     #[test]
     fn arena_modes_require_a_marker_and_an_expression() {

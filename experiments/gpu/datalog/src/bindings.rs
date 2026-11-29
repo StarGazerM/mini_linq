@@ -267,6 +267,40 @@ fn eligible_heads(program: &Program) -> Vec<Vec<usize>> {
     eligible
 }
 
+/// Attribute a key producer to a rule that probes that exact checked key,
+/// rather than an arbitrary rule over the same negative relation.
+pub(crate) fn hole_origins(program: &Program) -> Vec<Option<&round::RuleHole>> {
+    let mut origins = vec![None; program.holes.len()];
+    for stratum in &program.context.strata {
+        let keys: BTreeMap<_, _> = stratum.keys.iter().map(|k| (&k.name, k.hole)).collect();
+        for rule in stratum.seeds.iter().chain(&stratum.steps) {
+            origins[rule.hole] = Some(rule);
+            for item in &program.holes[rule.hole].cq.query.body {
+                if let round::cq::BodyItem::Negation(negative) = item
+                    && let Some(&hole) = keys.get(&negative.atom.relation)
+                {
+                    origins[hole].get_or_insert(rule);
+                }
+            }
+        }
+    }
+    origins
+}
+
+pub(crate) fn source_label(program: &Program, rule: &round::RuleHole) -> syn::LitStr {
+    use quote::ToTokens;
+    let incr = &program.storage.incremental;
+    let variant = &incr.variants[rule.variant];
+    let source = &incr.strata.source;
+    let query = &source.rules[variant.rule];
+    let certificate = source.invariants.iter().find(|cert|
+        cert.rule == variant.rule || cert.helper == query.head.relation);
+    let (id, original) = certificate.map_or((variant.rule, query), |cert| (cert.rule, &cert.source));
+    let label = source.labels[id].as_ref().unwrap_or(&original.head.relation);
+    let phase = variant.delta.map_or_else(|| "seed".to_owned(), |d| d.to_string());
+    syn::LitStr::new(&format!("rule `{label}@{phase}`: `{}`", original.to_token_stream()), label.span())
+}
+
 fn arena_argument(head: bool) -> TokenStream {
     if head { quote!(head; &mut *__cq_gpu_arena) } else { quote!(&mut *__cq_gpu_arena) }
 }

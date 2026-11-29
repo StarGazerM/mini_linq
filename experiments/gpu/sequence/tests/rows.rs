@@ -73,6 +73,21 @@ fn primitive_host_provider_uploads_columns_without_tuple_reencoding() {
     assert!(generated.contains("__cq_host_column_0"));
     assert!(generated.contains("__cq_host_column_1"));
     assert!(!generated.contains("DeviceColumns :: from_rows"));
+
+    // The very same selected provider is legal for standalone Sequence but
+    // cannot be reached by a GPU Datalog seed, even on an empty relation.
+    let Stack { physical, structures, program } = program;
+    let program = cq_gpu_sequence_core::runs::record_representation(&physical, &structures, &program).unwrap();
+    let analysis = check_grading(&physical, &structures, &program, &cq_gpu_sequence::machine()).unwrap();
+    let rule: cq_gpu_sequence_core::DatalogRule = syn::parse_quote!(
+        "rule `Seed@seed`: `Out(x) :- R(x), where x != cutoff`", encoded []
+    );
+    let err = cq_gpu_sequence_core::translate_arena_mode(&physical, &structures, &program, analysis,
+        &syn::parse_quote!(arena), cq_gpu_sequence_core::ArenaMode::Batch, Some(&rule)).unwrap_err();
+    let message = rule.diagnostic(err).to_string();
+    for part in ["Seed@seed", "where x != cutoff", "requires a host row adapter", "provider"] {
+        assert!(message.contains(part), "{message}");
+    }
 }
 
 #[test]

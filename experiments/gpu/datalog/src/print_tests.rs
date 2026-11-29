@@ -63,6 +63,19 @@ fn program_with_orders(
     crate::bindings::compile_with(&round, quote!(binding = #binding)).unwrap()
 }
 #[test]
+fn arena_provenance_preserves_the_source_query_for_seeds_and_steps() {
+    let p = program();
+    let printed = print::compile(&p).unwrap().to_token_stream().to_string();
+    for rule in p.context.strata.iter().flat_map(|s| s.seeds.iter().chain(&s.steps)) {
+        let label = print::version_label(&p, rule.variant, rule.head);
+        let variant = &p.storage.incremental.variants[rule.variant];
+        let source = &p.storage.incremental.strata.source.rules[variant.rule];
+        let origin = format!("rule `{label}`: `{}`", source.to_token_stream());
+        assert!(printed.contains(&quote!(#origin).to_string()), "missing {origin}");
+    }
+}
+
+#[test]
 fn union_project_certificate_is_bound_to_the_rule_and_its_head_positions() {
     let mut p = program();
     let inputs = crate::bindings::input_providers(&p).unwrap();
