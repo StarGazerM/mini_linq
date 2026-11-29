@@ -422,6 +422,12 @@ pub(crate) fn check_storage_with_analysis(
                 let mut output = source.incremental.strata.source.declarations[rule.head].clone();
                 output.name = hole.name.clone();
                 let mut query = variant.query.clone();
+                let measures = incremental::source::extrema(&query)?;
+                incremental::source::cq_extrema_output(&mut output, &measures);
+                ensure(measures.is_empty() || ((!delta && rule.known == Admission::Admit)
+                    && (rule.scan.is_none() || target.holes[rule.hole].interface == HoleInterface::Batch)
+                    && !matches!(variant.known, Some(incremental::Known::At(_)))),
+                    source, "grouped extrema require one complete seed invocation and post-fold admission")?;
                 query.head.relation = hole.name.clone();
                 // Check the recorded bindings, independently of fork's renaming.
                 for read in source
@@ -587,6 +593,7 @@ pub(crate) fn check_storage_with_analysis(
                     Some(incremental::Known::At(_)) => Admission::InPlan,
                     Some(incremental::Known::Admit) => Admission::Admit,
                     None if source.device.is_none()
+                        && measures.is_empty()
                         && target.holes[rule.hole].plan.is_some()
                         && crate::fanout_follows(&rule.fanout, crate::head_level(&query).0) =>
                     {
@@ -676,6 +683,9 @@ pub(crate) fn check_storage_with_analysis(
                 )?;
                 expected_declarations.extend(scan_declaration);
                 expected_declarations.push(output);
+                if !measures.is_empty() {
+                    cq_syntax::intern_logical_types(&mut expected_declarations)?;
+                }
                 ensure(
                     hole.declarations == expected_declarations,
                     source,

@@ -205,6 +205,17 @@ impl GroupedOutput {
     pub fn key_domains(&self) -> &[GroupKeyDomain] {
         &self.key_domains
     }
+    /// Device lanes of a Datalog extrema-only output. Keyed groups exist only
+    /// for nonempty sets. CQ's single global row instead carries a presence
+    /// flag, shared by every extremum over the same set; inspect only metadata,
+    /// never the aggregate payload, to suppress the empty global result.
+    pub fn extrema_rows(&self) -> Result<(&Buffer<i64>, usize)> {
+        let rows = self.checked_len()?;
+        if rows != 0 && self.key_domains.is_empty() && self.valid.to_host_prefix(1)?[0] == 0 {
+            return Ok((&self.values, 0));
+        }
+        Ok((&self.values, rows))
+    }
     pub fn with_decoder<F>(self, decode: F) -> GroupedRows<F> {
         GroupedRows {
             output: self,

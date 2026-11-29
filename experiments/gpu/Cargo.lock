@@ -187,6 +187,7 @@ dependencies = [
  "cq-lang-datalog-source",
  "cq-lang-datalog-storage",
  "cq-lang-datalog-strata",
+ "cq-load",
  "cq-storage",
  "own-push",
  "rustc-hash 2.1.3",

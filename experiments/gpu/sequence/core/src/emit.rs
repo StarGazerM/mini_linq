@@ -208,24 +208,28 @@ impl<'a> PackingSources<'a> {
         })
     }
 
-    fn field(&self, result: &str, field: &KeyField) -> (TokenStream, bool) {
+    /// Measured loaded domains are limited by their carrier; computed values
+    /// retain the entire signed row lane. QL float domains use all 64 bits.
+    fn field(&self, result: &str, field: &KeyField) -> (TokenStream, Option<&syn::Type>) {
+        let domain = || (!self.computed(&field.column))
+            .then(|| &self.analysis.gpu_bindings.carriers[&field.column]);
         match &field.bounds {
             // Scalar-fold ranges describe a new value, not its input column.
-            FieldBounds::Inclusive { .. } => (packing_bounds(&field.bounds), true),
+            FieldBounds::Inclusive { .. } => (packing_bounds(&field.bounds), None),
             FieldBounds::Column(ColumnBounds::Resident { .. }) =>
-                (packing_bounds(&field.bounds), self.computed(&field.column)),
+                (packing_bounds(&field.bounds), domain()),
             FieldBounds::Column(ColumnBounds::Scalar { .. }) => (
                 self.measured(result, &field.column).unwrap_or_else(|| packing_bounds(&field.bounds)),
-                self.computed(&field.column),
+                domain(),
             ),
         }
     }
 }
 
-fn packing_field(bounds: TokenStream, base: &syn::Ident, shift: &syn::Ident, computed: bool) -> TokenStream {
-    let check_domain = (!computed).then(|| quote! {
-        if __cq_width > 32 {
-            return Err("GPU domain key field exceeds 32 bits".into());
+fn packing_field(bounds: TokenStream, base: &syn::Ident, shift: &syn::Ident, domain: Option<&syn::Type>) -> TokenStream {
+    let check_domain = domain.map(|ty| quote! {
+        if __cq_width > <#ty as ::gpu_datalog_runtime::Scalar>::MAX_KEY_BITS {
+            return Err("GPU domain key field exceeds its scalar key width".into());
         }
     });
     quote! {
@@ -244,7 +248,7 @@ fn packing_field(bounds: TokenStream, base: &syn::Ident, shift: &syn::Ident, com
     }
 }
 
-fn packing_fields(codec: &KeyCodec, mut source: impl FnMut(&KeyField) -> (TokenStream, bool)) -> Vec<TokenStream> {
+fn packing_fields<'a>(codec: &KeyCodec, mut source: impl FnMut(&KeyField) -> (TokenStream, Option<&'a syn::Type>)) -> Vec<TokenStream> {
     match codec {
         KeyCodec::FrameOfReference { fields } => fields
             .iter()
@@ -2845,6 +2849,7 @@ pub(crate) enum Terminal<'a> {
     Columns,
     Arena(&'a syn::Expr),
     Private(&'a syn::Expr),
+    Extrema(&'a syn::Expr, &'a [syn::Type]),
 }
 
 pub(crate) fn translate_impl(
@@ -2885,8 +2890,11 @@ fn translate_with_metadata(
     computed_inputs: &BTreeSet<(String, usize)>,
     device_captures: Option<&crate::DeviceCaptureBindings>,
 ) -> syn::Result<syn::Expr> {
+    let group_terminal = if let Terminal::Extrema(arena, carriers) = &terminal {
+        Some((*arena, *carriers))
+    } else { None };
     let (arena, private) = match terminal {
-        Terminal::Columns => (None, false),
+        Terminal::Columns | Terminal::Extrema(_, _) => (None, false),
         Terminal::Arena(arena) => (Some(arena), false),
         Terminal::Private(arena) => (Some(arena), true),
     };
@@ -2905,7 +2913,7 @@ fn translate_with_metadata(
     crate::check_structures(physical, structures, structure_analysis)?;
     cq_lang_sequence::gpu::publication::check(physical, program, structure_analysis, analysis, &analysis.gpu_publications)?;
     cq_lang_sequence::gpu::check(program, analysis)?;
-    if arena.is_none() && program.sequence.output == Some(OutputProtocol::ReservePrevious) {
+    if arena.is_none() && group_terminal.is_none() && program.sequence.output == Some(OutputProtocol::ReservePrevious) {
         return Err(error("reserve_previous requires the GPU arena terminal"));
     }
     for (_, _, level) in &analysis.collectives {
@@ -3014,6 +3022,19 @@ fn translate_with_metadata(
                 })
         })
         .transpose()?;
+    let grouped_packing = group_terminal.map(|(_, carriers)| crate::arena::Packing::extrema(&compiler.rows.output_columns, carriers)).transpose()?;
+    if grouped_packing.is_some() {
+        use cq_lang_sequence::gpu::realization::SourceOrigin;
+        let r = &analysis.gpu_bindings.realization;
+        if !r.steps.iter().any(|(_, step)| matches!(step, Step::Group(_)))
+            || r.sources.values().any(|s| matches!(s.origin, SourceOrigin::Uploaded { .. }))
+            || r.steps.iter().any(|(_, step)| matches!(step,
+                Step::Upload { .. } | Step::HostUnion(_) | Step::Group(cq_lang_sequence::gpu::realization::TerminalGroup {
+                    input: GroupInput::Host { upload: Some(_), .. }, ..
+                }))) {
+            return Err(error("Datalog grouped extrema require a resident grouped Sequence terminal"));
+        }
+    }
     // CUDA exports are not scoped by the surrounding Rust expression. Give
     // each expansion its own module, including repeated identical programs.
     static NEXT_MODULE: AtomicUsize = AtomicUsize::new(0);
@@ -3308,6 +3329,8 @@ fn translate_with_metadata(
                         &compiler.rows,
                         &analysis.gpu_bindings.bounds,
                         computed_inputs,
+                        &analysis.gpu_bindings.carriers,
+                        grouped_packing.is_some(),
                     )?
                 }
                 GroupCompletion::GridPartials {
@@ -3338,11 +3361,19 @@ fn translate_with_metadata(
                         geometry,
                         combine,
                         &compiler.rows,
+                        grouped_packing.is_some(),
                     )?
                 }
             };
             kernels.push(code);
-            output = Some(publication);
+            output = Some(if let Some(packing) = &grouped_packing {
+                let threads = match &record.completion {
+                    GroupCompletion::Segmented { geometry, .. } | GroupCompletion::GridPartials { geometry, .. } => geometry.block_threads,
+                };
+                let (pack_kernel, publish) = packing.publish_group(group, &format_ident!("__cq_pack_group_{module_name}"), threads, &compiler.rows)?;
+                kernels.push(pack_kernel);
+                quote!(#publication #publish)
+            } else { publication });
             continue;
         }
         let dispatch = analysis.dispatches.iter().enumerate().find(|(_, dispatch)| {
@@ -5498,6 +5529,8 @@ fn translate_with_metadata(
     let output = launches.pop().expect("output launch");
     let setup = &compiler.rows.setup;
     let build = &compiler.rows.build;
+    let arena = arena.or(group_terminal.map(|(arena, _)| arena));
+    let arena_packing = arena_packing.or(grouped_packing);
     let arena_setup = arena
         .zip(arena_packing.as_ref())
         .map(|(expression, packing)| packing.setup(expression));
@@ -6588,7 +6621,7 @@ mod tests {
                 },
             ],
         };
-        let packing = packing_fields(&codec, |field| (packing_bounds(&field.bounds), false));
+        let packing = packing_fields(&codec, |field| (packing_bounds(&field.bounds), None));
         assert!(idents(packing[0].clone()).contains("__cq_pack_base_0"));
         assert!(idents(packing[1].clone()).contains("__cq_sequence_host_s"));
     }
@@ -6606,17 +6639,17 @@ mod tests {
         };
         sources.uploads.clear();
         let (bounds, computed) = sources.field("resident", &field);
-        assert!(!computed);
+        assert!(computed.is_some());
         assert!(idents(bounds.clone()).contains("__cq_sequence_host_Resident"));
         assert!(!idents(bounds.clone()).contains("Scalar"));
         let tokens = packing_field(bounds, &format_ident!("base"), &format_ident!("shift"), computed);
-        assert!(tokens.to_string().contains("GPU domain key field exceeds 32 bits"));
+        assert!(tokens.to_string().contains("MAX_KEY_BITS"));
 
         // A host-loaded field is not computed merely because its static recipe
         // is Scalar. Its upload has already measured the codes before packing.
         sources.uploads.insert("host".into());
         let (bounds, computed) = sources.field("host", &field);
-        assert!(!computed);
+        assert!(computed.is_some());
         assert!(idents(bounds.clone()).contains("__cq_sequence_uploaded_host"));
         assert!(!idents(bounds).contains("Scalar"));
 
@@ -6642,14 +6675,14 @@ mod tests {
         };
         sources.uploads.clear();
         let (bounds, computed) = sources.field("host", &field);
-        assert!(computed);
+        assert!(computed.is_none());
         // The semi's right resident input cannot narrow its left output.
         assert!(idents(bounds.clone()).contains("Scalar"));
         let tokens = packing_field(bounds, &format_ident!("base"), &format_ident!("shift"), computed);
-        assert!(!tokens.to_string().contains("GPU domain key field exceeds 32 bits"));
+        assert!(!tokens.to_string().contains("MAX_KEY_BITS"));
         sources.uploads.insert("host".into());
         let (bounds, computed) = sources.field("host", &field);
-        assert!(computed);
+        assert!(computed.is_none());
         assert!(idents(bounds.clone()).contains("__cq_sequence_uploaded_host"));
         assert!(!idents(bounds).contains("Scalar"));
 
@@ -6658,7 +6691,7 @@ mod tests {
             bounds: FieldBounds::Inclusive { min: i64::MIN, max: i64::MAX },
         };
         let (bounds, computed) = sources.field("host", &fold);
-        assert!(computed);
+        assert!(computed.is_none());
         assert_eq!(bounds.to_string(), packing_bounds(&fold.bounds).to_string());
     }
 

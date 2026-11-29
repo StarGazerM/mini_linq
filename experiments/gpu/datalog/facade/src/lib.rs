@@ -27,8 +27,8 @@
 //!
 //! Inputs upload once; rule candidates, canonical admission, permutation and
 //! publication remain on one device stream. Only count controls synchronize
-//! during evaluation; rows download only at final output conversion. Supported
-//! columns are i8/i16/i32/i64/u8/u16/u32 with at most 128 packed bits per row.
+//! during evaluation; rows download only at final output conversion. QL
+//! `QlFloat` columns use total-order unsigned binary64 radix keys, not raw IEEE bits.
 //! Round observer callbacks, recorded phase timing, host execution certificates and
 //! unit-valued existential negation keys are rejected explicitly.
 pub use cq_gpu_datalog_core::{bindings, print, storage};

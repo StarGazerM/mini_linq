@@ -13,6 +13,14 @@ fn source() -> proc_macro2::TokenStream {
 }
 
 #[test]
+fn ql_literals_preserve_sign_exponent_and_native_rust_numbers() {
+    let source = quote!(-0.0ql + 2.5e-3ql, (2.5f64, 4, "0.0ql"));
+    let expected = quote!(-::cq_datalog::QlFloat::from_f64(0.0)
+        + ::cq_datalog::QlFloat::from_f64(2.5e-3), (2.5f64, 4, "0.0ql"));
+    assert_eq!(ql_literals(source).to_string(), expected.to_string());
+}
+
+#[test]
 fn entry_starts_surface_expansion_before_parsing_source() {
     let source = source();
     let expanded = expand(source.clone()).unwrap();

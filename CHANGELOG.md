@@ -13,6 +13,11 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
 
 ## Unreleased
 
+- `datalog!` accepts a QL binary64 carrier, `cq_datalog::QlFloat`, with
+  typed literals such as `0.1ql`. Deduplication, joins and order preserve the
+  two zero signs and canonicalize every NaN to a single key above infinity.
+  Stratified grouped `min(f)` and `max(f)` heads read completed inputs; these
+  are extrema of that key order, not the binary NaN-propagating scalar methods.
 - Round 10 GPU Datalog stack (`r10/integ`, gated on RTX 6000 Ada with
   DOOP xalan 26/26 and 4 digests in both configs, the ddisasm slice 11/11 exact
   on cvc5/lean4/coqidetop plus z3 counts, and 7 Polonius bodies).

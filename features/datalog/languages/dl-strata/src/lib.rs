@@ -89,7 +89,7 @@ fn check_strata(program: &Program, g: &Graph) -> syn::Result<()> {
             ensure(
                 if strict { b < h } else { b <= h },
                 &p.name,
-                "components violate dependency order or contain internal negation",
+                "components violate dependency order or contain internal negation or aggregation",
             )?;
         }
     }

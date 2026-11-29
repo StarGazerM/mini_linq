@@ -47,6 +47,42 @@ impl Parse for Entry {
     }
 }
 
+/// Expand the domain-specific literal before CQ classifies closed operands.
+/// Preserve ordinary Rust literals (including explicitly suffixed f32/f64).
+fn ql_literals(source: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+    use proc_macro2::{Group, TokenTree};
+    fn rewrite(tokens: proc_macro2::TokenStream) -> Option<proc_macro2::TokenStream> {
+        let mut out: Option<proc_macro2::TokenStream> = None;
+        for (i, token) in tokens.clone().into_iter().enumerate() {
+            let replacement = match &token {
+                TokenTree::Literal(lit) if lit.to_string().ends_with("ql") => {
+                    match syn::Lit::new(lit.clone()) {
+                        syn::Lit::Float(n) if n.suffix() == "ql" => {
+                            let value = syn::LitFloat::new(n.base10_digits(), n.span());
+                            Some(quote::quote_spanned!(lit.span()=> ::cq_datalog::QlFloat::from_f64(#value)))
+                        }
+                        _ => None,
+                    }
+                }
+                TokenTree::Group(g) => rewrite(g.stream()).map(|stream| {
+                    let mut new = Group::new(g.delimiter(), stream);
+                    new.set_span(g.span());
+                    TokenTree::Group(new).into()
+                }),
+                _ => None,
+            };
+            if let Some(replacement) = replacement {
+                out.get_or_insert_with(|| tokens.clone().into_iter().take(i).collect())
+                    .extend(replacement);
+            } else if let Some(out) = &mut out {
+                out.extend([token]);
+            }
+        }
+        out
+    }
+    rewrite(source.clone()).unwrap_or(source)
+}
+
 fn expand(input: proc_macro2::TokenStream) -> syn::Result<proc_macro2::TokenStream> {
     let mut entry: Entry = syn::parse2(input)?;
     if entry.hoist_invariants {
@@ -60,7 +96,7 @@ fn expand(input: proc_macro2::TokenStream) -> syn::Result<proc_macro2::TokenStre
     }
     let defaults = DatalogConfiguration::defaults();
     let pipeline = entry.configuration.resolve(defaults)?;
-    pipeline.start(entry.source)
+    pipeline.start(ql_literals(entry.source))
 }
 
 /// Expand surface syntax and run the named checked Datalog pipeline.

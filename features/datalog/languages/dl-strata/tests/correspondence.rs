@@ -125,3 +125,21 @@ fn negative_idb_dependencies_must_remain_in_completed_lower_components() {
     reversed.components.reverse();
     assert!(contract::check(&reversed).is_err());
 }
+
+#[test]
+fn a_group_may_not_be_merged_with_its_input_component() {
+    let mut program: Program = syn::parse_quote! {
+        struct Bounds;
+        relation Edges(k:i32,v:i32) = (edges);
+        relation Reach(k:i32,v:i32);
+        relation Bound(k:i32,v:i32);
+        output Bound;
+        Reach(*k,*v) :- Edges(k,v);
+        Reach(*k,*v) :- Reach(k,x), Edges(x,v);
+        Bound(k,min(v)) :- Reach(k,v);
+        strata { component [Reach]; component [Bound]; }
+    };
+    contract::check(&program).unwrap();
+    program.components = vec![vec![syn::parse_quote!(Reach), syn::parse_quote!(Bound)]];
+    assert!(contract::check(&program).is_err());
+}

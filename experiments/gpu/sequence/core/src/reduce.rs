@@ -110,6 +110,8 @@ pub fn group(
     rows: &crate::rows::Rows,
     bounds: &std::collections::BTreeMap<String, cq_lang_sequence::gpu::bindings::ColumnBounds>,
     computed_inputs: &BTreeSet<(String, usize)>,
+    carriers: &std::collections::BTreeMap<String, syn::Type>,
+    arena: bool,
 ) -> syn::Result<(TokenStream, TokenStream)> {
     let threads = proc_macro2::Literal::u32_unsuffixed(geometry.block_threads);
     let shared = proc_macro2::Literal::u32_unsuffixed(geometry.shared_bytes);
@@ -137,9 +139,11 @@ pub fn group(
     let mut columns = group.keys.iter().map(symbol_name).collect::<Vec<_>>();
     let keys = columns.len();
     let domain_keys: Vec<_> = columns.iter().map(|column| {
-        matches!(bounds.get(column),
-            Some(cq_lang_sequence::gpu::bindings::ColumnBounds::Resident { sources })
-                if sources.iter().any(|source| !computed_inputs.contains(source)))
+        if matches!(bounds.get(column), Some(cq_lang_sequence::gpu::bindings::ColumnBounds::Resident { sources })
+            if sources.iter().any(|source| !computed_inputs.contains(source))) {
+            let carrier = &carriers[column];
+            quote!(<#carrier as ::gpu_datalog_runtime::Scalar>::MAX_KEY_BITS <= 32)
+        } else { quote!(false) }
     }).collect();
     let fold = match (keys, provider) {
         // The recorded provider owns frame admission. Missing measured
@@ -280,7 +284,7 @@ pub fn group(
             writes.push(quote!(let #name = 1i64;));
         }
     }
-    let decoded = decoders(group, &columns, output_columns, output_types, codecs)?;
+    let decode = decoder_adapter(group, &columns, output_columns, output_types, codecs, arena)?;
     let filtered = direct.is_some();
     let (load, status, live_argument) = if let Some(input) = direct {
         params.push((format_ident!("live"), syn::parse_quote!(*mut u32)));
@@ -437,9 +441,7 @@ pub fn group(
             )?};
             #release_live
             output
-            }).with_decoder(
-                move |values:&[i64],valid:&[u8]| -> ::cq_gpu_sequence_runtime::Result<_> {Ok((#(#decoded,)*))}
-            );
+            }) #decode;
         },
     ))
 }
@@ -459,6 +461,23 @@ fn capture_argument(
         parameter,
         quote!((::core::clone::Clone::clone(#binder) as i64)),
     ))
+}
+
+/// Device-to-device consumers keep the fold's signed lanes and never instantiate
+/// a logical host decoder (not even for the unused nullable output columns).
+fn decoder_adapter(
+    group: &cq_lang_structures::syntax::algebra::Group,
+    columns: &[String],
+    output_columns: &[String],
+    output_types: &std::collections::BTreeMap<String, syn::Type>,
+    codecs: &crate::runs::Codecs,
+    arena: bool,
+) -> syn::Result<TokenStream> {
+    if arena { return Ok(TokenStream::new()); }
+    let decoded = decoders(group, columns, output_columns, output_types, codecs)?;
+    Ok(quote!(.with_decoder(move |values:&[i64],valid:&[u8]| -> ::cq_gpu_sequence_runtime::Result<_> {
+        Ok((#(#decoded,)*))
+    })))
 }
 
 /// Decode each grouped output column from its machine value and validity.
@@ -519,6 +538,7 @@ pub fn global(
     geometry: &BlockGeometry,
     combine: &BlockGeometry,
     rows: &crate::rows::Rows,
+    arena: bool,
 ) -> syn::Result<(TokenStream, TokenStream)> {
     let threads = proc_macro2::Literal::u32_unsuffixed(geometry.block_threads);
     let shared = proc_macro2::Literal::u32_unsuffixed(geometry.shared_bytes);
@@ -703,7 +723,7 @@ pub fn global(
             ::cuda_device::thread::sync_threads();
         });
     }
-    let decoded = decoders(group, &columns, output_columns, output_types, codecs)?;
+    let decode = decoder_adapter(group, &columns, output_columns, output_types, codecs, arena)?;
     let tile_loop = direct.as_ref().and_then(|input| input.tiles.as_ref());
     let domain = if let Some(tiles) = tile_loop {
         let vector_rows = tiles.vector_rows as usize;
@@ -807,9 +827,7 @@ pub fn global(
             let prepared = #prepare?;
             #call?;
             #status
-            let __cq_result = unsafe { __cq_global.finish(__cq_statuses, #combine_geometry)? }.with_decoder(
-                move |values:&[i64],valid:&[u8]| -> ::cq_gpu_sequence_runtime::Result<_> {Ok((#(#decoded,)*))}
-            );
+            let __cq_result = unsafe { __cq_global.finish(__cq_statuses, #combine_geometry)? } #decode;
         },
     ))
 }

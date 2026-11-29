@@ -183,6 +183,7 @@ pub fn translate(input: TokenStream) -> TokenStream {
 enum ArenaMode {
     Batch,
     Head,
+    Extrema(Vec<syn::Type>),
     Private,
 }
 
@@ -202,6 +203,7 @@ impl syn::parse::Parse for ArenaArgument {
             syn::custom_keyword!(frontier);
             syn::custom_keyword!(head);
             syn::custom_keyword!(private);
+            syn::custom_keyword!(extrema);
         }
         let factor = input.peek(keyword::factor) && input.peek2(syn::Token![;]);
         if factor {
@@ -238,6 +240,13 @@ impl syn::parse::Parse for ArenaArgument {
             input.parse::<keyword::private>()?;
             input.parse::<syn::Token![;]>()?;
             ArenaMode::Private
+        } else if input.peek(keyword::extrema) && input.peek2(syn::token::Bracket) {
+            input.parse::<keyword::extrema>()?;
+            let content;
+            syn::bracketed!(content in input);
+            let types = content.parse_terminated(|input| input.parse::<syn::Type>(), syn::Token![,])?;
+            input.parse::<syn::Token![;]>()?;
+            ArenaMode::Extrema(types.into_iter().collect())
         } else {
             ArenaMode::Batch
         };
@@ -279,6 +288,7 @@ pub fn translate_arena(input: TokenStream) -> TokenStream {
         match mode {
             ArenaMode::Head => cq_gpu_sequence_core::translate_arena_head(physical, structures, &source, analysis, &arena),
             ArenaMode::Private => cq_gpu_sequence_core::translate_arena_private(physical, structures, &source, &analysis, &arena),
+            ArenaMode::Extrema(types) => cq_gpu_sequence_core::translate_extrema_arena(physical, structures, &source, &analysis, &arena, &types),
             ArenaMode::Batch => cq_gpu_sequence_core::translate_arena(physical, structures, &source, &analysis, &arena),
         }
     })

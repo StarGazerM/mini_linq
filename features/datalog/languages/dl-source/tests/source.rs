@@ -102,7 +102,31 @@ fn relational_predicates_share_cq_parsing_checking_and_printing() {
 }
 
 #[test]
-fn aggregates_and_nested_blocks_are_rejected_at_the_source_boundary() {
+fn group_dependencies_are_strict_and_cycles_are_rejected() {
+    let source: Program = syn::parse_quote! {
+        struct Groups;
+        relation E(k:i32,v:i32) = (input);
+        relation A(k:i32,v:i32);
+        relation B(k:i32,v:i32);
+        output B;
+        A(*k,*v) :- E(k,v);
+        B(k,min(v)) :- A(k,v);
+    };
+    assert!(contract::check(&source).unwrap().dependencies.contains(&(2, 1, true)));
+    for cycle in ["A(*k,*v) :- B(k,v);", "B(*k,*v) :- B(k,v);"] {
+        let mut invalid = source.clone();
+        invalid.rules.push(syn::parse_str(cycle).unwrap());
+        invalid.labels.push(None);
+        let error = contract::check(&invalid).unwrap_err();
+        assert!(error.to_string().contains("unstratified aggregate"), "{error}");
+    }
+    let mut direct = source;
+    direct.rules[1] = syn::parse_quote!(B(k,max(v)) :- B(k,v););
+    assert!(contract::check(&direct).unwrap_err().to_string().contains("unstratified aggregate"));
+}
+
+#[test]
+fn body_aggregates_and_nested_blocks_are_rejected_at_the_source_boundary() {
     for body in [
         "E(x), agg n = count(y) in E(y)",
         "{ E(x) } | { E(x) }",

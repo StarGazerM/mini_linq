@@ -6,6 +6,49 @@ use cq_load::StringDictionary;
 use cq_storage::domain::exact;
 
 #[test]
+fn grouped_extrema_follow_the_completed_fixpoint_and_total_float_order() {
+    use cq_load::QlFloat;
+    let f = QlFloat::from_f64;
+    let seeds = [(1, f(0.0)), (1, f(-0.0)), (2, f(f64::NAN)), (2, f(f64::INFINITY))];
+    let edges = [(1, 3), (2, 3), (3, 4)];
+    macro_rules! run {
+        ($printer:path, $input:ident) => {
+            cq_datalog::datalog! {
+                pipeline { cq = pipeline { print = $printer; print_input = $input; }; }
+                struct Extremes;
+                relation Seed(k:i32,v:QlFloat) = (&seeds);
+                relation Edge(src:i32,dst:i32) = (&edges);
+                relation Reach(k:i32,v:QlFloat);
+                relation Bounds(lo:QlFloat,k:i32,hi:QlFloat);
+                output Bounds;
+                Reach(*k,*v) :- Seed(k,v);
+                Reach(*dst,*v) :- Reach(k,v), Edge(k,dst);
+                Bounds(min(v),k,max(v)) :- Reach(k,v);
+            }.collect::<BTreeSet<_>>()
+        }
+    }
+    let expected = BTreeSet::from([
+        (f(-0.0), 1, f(0.0)), (f(f64::INFINITY), 2, f(f64::NAN)),
+        (f(-0.0), 3, f(f64::NAN)), (f(-0.0), 4, f(f64::NAN)),
+    ]);
+    assert_eq!(run!(::mini_linq::passes::translate_pull, sequence), expected);
+    assert_eq!(run!(::cq_datalog::passes::print_push, structures), expected);
+}
+
+#[test]
+fn empty_global_extrema_produce_no_datalog_tuple() {
+    let input: &[(i32,)] = &[];
+    let result = cq_datalog::datalog! {
+        struct Empty;
+        relation Input(v:i32) = (input);
+        relation Bounds(lo:i32,hi:i32);
+        output Bounds;
+        Bounds(min(v),max(v)) :- Input(v);
+    };
+    assert_eq!(result.count(), 0);
+}
+
+#[test]
 fn opt_in_frozen_filter_preserves_exact_recursive_answers() {
     let seed = [(0_i32, 1_i32)];
     let edges = [(1_i32, 2_i32), (1, 2), (2, 3), (3, 4), (4, 5)];

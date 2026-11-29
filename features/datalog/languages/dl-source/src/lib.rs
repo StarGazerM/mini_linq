@@ -1,6 +1,9 @@
 //! DL-Source denotes the stratified least fixpoint of set-valued relations.
 //! Rust clauses are opaque, pure and total by premise. Relational `where`
 //! clauses use CQ predicates; parsing, printing and checking share its language.
+//! CQ head extrema, e.g. `Bounds(k,min(v),max(v)) :- Input(k,v);`,
+//! group by the remaining head variables. The rule reads a completed lower
+//! stratum and publishes only nonempty groups, with nonnullable result columns.
 //! Optional `invariants { hoist N using Helper { original_rule; } }` after
 //! the rules records bounded frozen filters and their independently checked
 //! erasure. Each helper preserves one positive input's bindings and
@@ -280,7 +283,36 @@ impl ToTokens for Program {
         }
     }
 }
-/// Dependency graph indexed by declaration order; an edge is (head, input, negative).
+/// The positions of the rule's grouped measures. Keep the CQ aggregate syntax
+/// in the query through stratification, variant construction and lowering.
+pub fn extrema(query: &Query) -> syn::Result<Vec<usize>> {
+    ensure(query.group.is_none(), query, "Datalog expects source aggregate calls, not normalized CQ groups")?;
+    let mut columns = Vec::new();
+    for (i, arg) in query.head.args.iter().enumerate() {
+        if let Some((kind, _)) = cq_lang_cq::group::aggregate(arg)? {
+            use cq_syntax::algebra::AggregateKind;
+            ensure(matches!(kind, AggregateKind::Min | AggregateKind::Max), arg,
+                "Datalog supports only stratified min and max aggregates")?;
+            columns.push(i);
+        }
+    }
+    Ok(columns)
+}
+
+/// CQ represents empty extrema with `None`; Datalog omits that group.
+/// The nullable column is a different logical type from the published IDB.
+pub fn cq_extrema_output(output: &mut RelationDecl, extrema: &[usize]) {
+    for &i in extrema {
+        let column = &mut output.columns[i];
+        let payload = &column.ty;
+        column.ty = syn::parse_quote!(Option<#payload>);
+        column.logical_type_id = None;
+        column.domain = None;
+    }
+}
+
+/// Dependency graph indexed by declaration order; strict inputs (negation and
+/// grouping) must be complete before the head component runs.
 #[derive(Clone, Debug)]
 pub struct Graph {
     pub names: Vec<String>,
@@ -318,8 +350,13 @@ impl Graph {
                 .copied()
                 .ok_or_else(|| syn::Error::new_spanned(id, "undeclared relation"))
         };
+        let mut aggregate_heads = BTreeSet::new();
         for q in &p.rules {
             let head = index(&q.head.relation)?;
+            let grouped = !extrema(q)?.is_empty();
+            if grouped {
+                aggregate_heads.insert(head);
+            }
             ensure(
                 p.declarations[head].value.is_none(),
                 &q.head,
@@ -348,7 +385,7 @@ impl Graph {
                         atom,
                         "atom arity mismatch",
                     )?;
-                    g.edges.push((head, input, strict));
+                    g.edges.push((head, input, strict || grouped));
                 }
             }
         }
@@ -367,6 +404,10 @@ impl Graph {
                     stack.extend(successors[node].iter().copied());
                 }
             }
+        }
+        for head in aggregate_heads {
+            ensure(!g.reach[head][head], &p.declarations[head],
+                "unstratified aggregate: a grouped head cannot belong to a recursive SCC")?;
         }
         for &(h, b, strict) in &g.edges {
             ensure(
@@ -616,6 +657,7 @@ impl<'a> QueryChecker<'a> {
             "head arity mismatch",
         )?;
         let mut query = q.clone();
+        let measures = extrema(q)?;
         for item in &query.body {
             if let BodyItem::Filter(filter) = item {
                 ensure(
@@ -649,7 +691,11 @@ impl<'a> QueryChecker<'a> {
                 _ => {}
             }
         }
-        for arg in &q.head.args {
+        for (i, arg) in q.head.args.iter().enumerate() {
+            let arg = if measures.contains(&i) {
+                cq_lang_cq::group::aggregate(arg)?.and_then(|(_, operand)| operand)
+                    .expect("checked extrema have exactly one argument")
+            } else { arg };
             let needed: BTreeSet<String> = match rust::variable(arg) {
                 Some(id) => BTreeSet::from([symbol_name(id)]),
                 None => rust::free_variables(arg)
@@ -668,6 +714,7 @@ impl<'a> QueryChecker<'a> {
         // name that a standalone check would allocate from the source tokens.
         query.head.relation = self.checked_head.clone();
         let mut output = head.clone();
+        cq_extrema_output(&mut output, &measures);
         output.name = self.checked_head.clone();
         let locals = bound.keys().cloned().collect();
         let mut scope = BTreeSet::new();

@@ -41,15 +41,44 @@ pub fn splice(program: &Program) -> syn::Result<Vec<TokenStream>> {
     check_host_interfaces(program)?;
     splice_with(program, |hole| {
         let mut pipeline = hole.invocation_pipeline()?;
+        let measures = round::incremental::source::extrema(&hole.cq.query)?;
+        if measures.is_empty() {
+            if hole.interface == HoleInterface::Push {
+                let terminal = pipeline.passes.last_mut().expect("checked terminal");
+                let arguments = &terminal.arguments;
+                let consumer = consumer_name();
+                terminal.arguments = quote!(consumer { #consumer }; #arguments);
+            }
+            return pipeline.start(hole.cq.to_token_stream());
+        }
+        let group_fields = (0..hole.cq.query.head.args.len())
+            .map(|i| format_ident!("__cq_group_column_{i}", span = Span::mixed_site()))
+            .collect::<Vec<_>>();
+        let pattern = group_fields.iter().enumerate().map(|(i, field)| {
+            if measures.contains(&i) { quote!(::core::option::Option::Some(#field)) } else { quote!(#field) }
+        }).collect::<Vec<_>>();
         if hole.interface == HoleInterface::Push {
             let terminal = pipeline.passes.last_mut().expect("checked terminal");
             let arguments = &terminal.arguments;
             let consumer = consumer_name();
-            terminal.arguments = quote!(consumer { #consumer }; #arguments);
+            let grouped = Ident::new("__cq_nonempty_group", Span::mixed_site());
+            terminal.arguments = quote!(consumer { #grouped }; #arguments);
+            let invocation = pipeline.start(hole.cq.to_token_stream())?;
+            return Ok(quote!({
+                let mut #consumer = #consumer;
+                let #grouped = |row| {
+                    if let (#(#pattern,)*) = row { #consumer((#(#group_fields,)*)); }
+                };
+                #invocation
+            }));
         }
         // Do not attach the hole's eventual facts to its fact-free CQ source.
         // The recorded lower packet introduces them at the authorized boundary.
-        pipeline.start(hole.cq.to_token_stream())
+        let invocation = pipeline.start(hole.cq.to_token_stream())?;
+        Ok(quote!(::core::iter::Iterator::filter_map(#invocation, |row| match row {
+            (#(#pattern,)*) => Some((#(#group_fields,)*)),
+            _ => None,
+        })))
     })
 }
 

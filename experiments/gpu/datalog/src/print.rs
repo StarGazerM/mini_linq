@@ -811,6 +811,11 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             let terminal = pipeline.passes.last_mut().expect("checked GPU batch terminal");
             let (choice, ordinary) = crate::union_project::split(&crate::shared::unpack(&terminal.arguments)?.1)?;
             terminal.arguments = ordinary;
+            if !round::incremental::source::extrema(&hole.cq.query)?.is_empty() {
+                let carriers = device.relations[owners[index]].input.columns.iter().map(|column| &column.storage);
+                let arena = &terminal.arguments;
+                terminal.arguments = quote!(extrema [#(#carriers),*]; #arena);
+            }
             if private.contains(&index) {
                 let arena = &terminal.arguments;
                 terminal.arguments = quote!(private; #arena);

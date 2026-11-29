@@ -549,6 +549,7 @@ fn construct(
                 continue;
             }
             let mut query = variant.query.clone();
+            let measures = incremental::source::extrema(&query)?;
             use_layouts(&mut query, &context, source, variant_index)?;
             for item in &mut query.body {
                 let BodyItem::Negation(negative) = item else {
@@ -673,7 +674,11 @@ fn construct(
                 };
                 *item = negation(&negative.atom, &stratum.keys[key_index]);
             }
-            let scan = scan_source(&query, &context).map(|source| ScanBinding {
+            // A host scan alias is partitionable. A group must consume all
+            // its valuations in one invocation, never one invocation per chunk.
+            let scan = scan_source(&query, &context)
+                .filter(|_| measures.is_empty() || interface == HoleInterface::Batch)
+                .map(|source| ScanBinding {
                 source,
                 binding: fresh.id("scan"),
             });
@@ -684,17 +689,18 @@ fn construct(
             query.head.relation = name.clone();
             let mut output = source.incremental.strata.source.declarations[head].clone();
             output.name = name.clone();
+            incremental::source::cq_extrema_output(&mut output, &measures);
             // Formal rule DL-Fanout over the variant's source relations and
             // the program's recorded EDB keys.
             let strata_source = &source.incremental.strata.source;
             let fanout = round::fanout(&variant.query, &|relation| strata_source.keys(relation));
-            let level = known_admission(
-                &query,
-                variant.known,
-                source.device.is_some(),
-                plan.is_some(),
-                &fanout,
-            )?;
+            let level = if measures.is_empty() {
+                known_admission(&query, variant.known, source.device.is_some(), plan.is_some(), &fanout)?
+            } else {
+                ensure(!matches!(variant.known, Some(incremental::Known::At(_))), &query,
+                    "grouped rules require admission after the fold")?;
+                None
+            };
             let known = if level.is_some() {
                 Admission::InPlan
             } else {

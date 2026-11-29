@@ -107,6 +107,43 @@ fn resident_if_let_preserves_declared_scalar_metadata() {
 }
 
 #[test]
+fn resident_extrema_publish_projected_lanes_and_suppress_empty_global_groups() {
+    fn run(rows: &[(i32, i32, i32)]) -> (Vec<(i32, i32, i32, i32)>, Vec<(i32, i32)>) {
+        let (groups, global) = cq_datalog::datalog! {
+            pipeline {
+                incremental = ::cq_datalog::passes::incremental(driver(delta_first););
+                storage_rewrites = [::cq_gpu_datalog::device_storage];
+                cq = pipeline {
+                    physical = [::cq_gpu_sequence::capture_constants];
+                    structures = [::cq_gpu_datalog::bind_inputs, ::cq_gpu_sequence::bind_runs];
+                    sequence = ::mini_linq::passes::sequence;
+                    stage = ::cq_gpu_sequence::stage;
+                    decompose = [::cq_gpu_sequence::decompose];
+                    grade = ::cq_gpu_sequence::machine_grade;
+                    print = ::cq_gpu_sequence::translate_arena;
+                };
+                terminals = [::cq_gpu_sequence::translate_arena => batch];
+                round = [::cq_gpu_datalog::bind_round(binding = 5, head_cursor)];
+                print = ::cq_gpu_datalog::print_rounds;
+            }
+            struct Extrema;
+            relation Input(a:i32, b:i32, v:i32) = (rows);
+            relation Groups(hi:i32, b:i32, lo:i32, a:i32);
+            relation Global(lo:i32, hi:i32);
+            output Groups, Global;
+            Groups(max(v), b, min(v), a) :- Input(a,b,v);
+            Global(min(v), max(v)) :- Input(_,_,v), where *v > 0;
+        };
+        let mut groups: Vec<_> = groups.collect();
+        groups.sort_unstable();
+        (groups, global.collect())
+    }
+    assert_eq!(run(&[(1, 2, -4), (1, 2, 7), (1, 3, 5), (2, 3, 5)]),
+        (vec![(5, 3, 5, 1), (5, 3, 5, 2), (7, 2, -4, 1)], vec![(5, 7)]));
+    assert_eq!(run(&[(1, 2, -4)]), (vec![(-4, 2, -4, 1)], vec![]));
+}
+
+#[test]
 fn legacy_observer_runs_once_alongside_a_grouped_head() {
     use gpu_datalog_runtime::{Result, capture::RowSource};
     use std::sync::atomic::{AtomicUsize, Ordering};

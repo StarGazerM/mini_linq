@@ -328,6 +328,7 @@ impl Push<'_> {
                 continue;
             }
             if matches!(&definition.operator,Operator::Union(u) if u.fused.is_some())
+                || matches!(&definition.operator, Operator::Group(_))
                 || matches!(&definition.operator, Operator::Probe(_, keyed)
                     if self.analysis.stages.contains_key(&symbol_name(&keyed.left)))
             {
@@ -453,10 +454,9 @@ impl Push<'_> {
             return self.staged(result, self.analysis.stages[result], sink);
         }
         match &definition.operator {
-            Operator::Group(_) => error(
-                &definition.name,
-                "own_push: grouped folds require the Sequence pull or Tasks translation",
-            ),
+            // A group is either retained (`Repr::Let`) or its complete
+            // prepared fold is consumed once by `emit`, before pushing rows.
+            Operator::Group(_) => error(&definition.name, "own_push: missing prepared grouped fold"),
             Operator::Union(union) => {
                 let mut body = Tokens::new();
                 for operand in &union.operands {

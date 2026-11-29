@@ -27,6 +27,14 @@
 //!     [(0,), (1,), (2,), (3,)].into_iter().collect());
 //! ```
 //!
+//! `Bounds(k,min(v),max(v)) :- Reach(k,v);` uses CQ's grouped-head syntax.
+//! Other head variables are the grouping keys. `Reach` must already be
+//! complete: grouping over a path back to the head is rejected at compile
+//! time. Each nonempty group contributes one tuple, with extrema in the
+//! column's total order (including `QlFloat`'s signed zeros and top NaN).
+//! Datalog stores the values themselves, not `Option<T>`; empty input
+//! contributes no tuple even when there are no grouping keys.
+//!
 //! An optional named `pipeline { ... }` selects Datalog phases:
 //! `surface = [..]; stratify = pass; incremental = pass; storage = pass;`
 //! `storage_rewrites = [..]; fork = pass; round = [..]; print = pass;`.
@@ -206,6 +214,10 @@
 //! string literals against `String` columns. All heads, including recursive
 //! heads, accept Rust expressions and body `let` bindings (for example
 //! `Path(*x, *z, *length + 1)` with a preceding `where length < 10` predicate).
+//! `QlFloat` columns use QL's binary64 total order: `-0.0 < +0.0` and all
+//! NaNs denote one value above positive infinity. A typed literal in a rule
+//! is written `0.1ql`, `-0.0ql`, or `2.0e3ql`; ordinary Rust literals keep
+//! their Rust meaning. Import [`QlFloat`] for column declarations and host rows.
 //! A `String` head constant is written `"java.lang.String".to_owned()`, while
 //! an `&'static str` column can return a literal directly.
 //! Relational selections use `where` with bare query variables, for example
@@ -334,6 +346,7 @@
 
 pub use cq_datalog_configuration::DatalogConfiguration;
 pub use cq_datalog_macros::datalog;
+pub use cq_load::QlFloat;
 #[cfg(feature = "planner-calibration")]
 pub use cq_cost::calibration;
 pub use cq_lang_datalog_incremental as incremental;
