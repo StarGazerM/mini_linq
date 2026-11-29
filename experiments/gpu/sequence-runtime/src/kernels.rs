@@ -25,6 +25,62 @@ unsafe fn ordered_key(key: SourceView, order: *const u32, pos: usize) -> i64 {
     unsafe { decode_source(key, row as u64) }
 }
 
+/// Locate a tile's endpoint ranks together. Neighboring sorted rows then
+/// delimit disjoint directory intervals, including holes and the sentinel.
+/// Entry `d` indexes the relative key `first + d`; `entries` includes the
+/// end sentinel and each entry has exactly one writer.
+#[cuda_device::device]
+#[inline(always)]
+unsafe fn fill_dense(keys: *const u32, first: u32, rows: u32, entries: u32, offsets: *mut u32) {
+    use cuda_device::warp;
+    let lane = warp::lane_id() as usize;
+    let mut start = thread::index_1d().get() / 32 * DIRECTORY_TILE;
+    let stride = thread::gridDim_x() as usize * (256 / 32) * DIRECTORY_TILE;
+    while start < entries as usize {
+        let last = (start + DIRECTORY_TILE).min(entries as usize) - 1;
+        let target = if lane == 0 { start } else { last };
+        let rank = if target == 0 {
+            0
+        } else if target + 1 == entries as usize {
+            rows
+        } else if lane < 2 {
+            unsafe { key_lower_bound(keys, 0, rows, first + target as u32) }
+        } else {
+            0
+        };
+        let lo = warp::shuffle_sync(u32::MAX, rank, 0);
+        let hi = warp::shuffle_sync(u32::MAX, rank, 1);
+        let span = hi - lo;
+        // Do not walk a huge duplicate run for a tiny directory slice.
+        // Search locally only if that takes fewer probes than a linear pass.
+        let search_cost = (last - start + 1) * (u32::BITS - span.leading_zeros()) as usize;
+        if span == 0 || span as usize > search_cost {
+            let mut d = start + lane;
+            while d <= last {
+                let rank = unsafe { key_lower_bound(keys, lo, hi, first + d as u32) };
+                unsafe { *offsets.add(d) = rank };
+                d += 32;
+            }
+        } else {
+            let mut row = lo as usize + lane;
+            while row <= hi as usize {
+                let mut d = if row == lo as usize {
+                    start
+                } else {
+                    unsafe { (*keys.add(row - 1) - first) as usize + 1 }
+                };
+                let end = if row == hi as usize { last } else { unsafe { (*keys.add(row) - first) as usize } };
+                while d <= end {
+                    unsafe { *offsets.add(d) = row as u32 };
+                    d += 1;
+                }
+                row += 32;
+            }
+        }
+        start += stride;
+    }
+}
+
 #[cuda_device::cuda_module]
 pub mod build {
     use super::*;
@@ -91,58 +147,44 @@ pub mod build {
         }
     }
 
-    /// Locate a tile's endpoint ranks together. Neighboring sorted rows then
-    /// delimit disjoint directory intervals, including holes and the sentinel.
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain = 1, block = (256, 1, 1))]
     pub fn dense_directory(keys: *const u32, rows: u32, entries: u32, offsets: *mut u32) {
-        use cuda_device::warp;
-        let lane = warp::lane_id() as usize;
-        let mut start = thread::index_1d().get() / 32 * DIRECTORY_TILE;
-        let stride = thread::gridDim_x() as usize * (256 / 32) * DIRECTORY_TILE;
-        while start < entries as usize {
-            let last = (start + DIRECTORY_TILE).min(entries as usize) - 1;
-            let target = if lane == 0 { start } else { last };
-            let rank = if target == 0 {
-                0
-            } else if target + 1 == entries as usize {
-                rows
-            } else if lane < 2 {
-                unsafe { key_lower_bound(keys, 0, rows, target as u32) }
+        unsafe { fill_dense(keys, 0, rows, entries, offsets) }
+    }
+
+    /// Publish a nonempty sorted stream of u32 keys relative to `base`. The
+    /// device chooses the representation from the exact first and last key:
+    /// dense offsets when the span plus its sentinel fits `capacity` data
+    /// words, otherwise the exact signed keys (`capacity` >= 2 * rows).
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(domain = 1, block = (256, 1, 1))]
+    pub fn budget_directory(keys: *const u32, rows: u32, base: i64, capacity: u32, output: *mut u32) {
+        unsafe {
+            let first = *keys;
+            let last = *keys.add(rows as usize - 1);
+            let span = last - first;
+            let entries = span as u64 + 2;
+            // The sentinel's search key is `last + 1`; it must not wrap.
+            let dense = entries <= capacity as u64 && last != u32::MAX;
+            if thread::index_1d().get() == 0 {
+                *output.cast::<i64>() = base + first as i64;
+                *output.add(2) = if dense { span + 1 } else { 0 };
+                *output.add(3) = 0;
+            }
+            let data = output.add(crate::device::PUBLICATION_HEADER_WORDS);
+            if dense {
+                fill_dense(keys, first, rows, entries as u32, data);
             } else {
-                0
-            };
-            let lo = warp::shuffle_sync(u32::MAX, rank, 0);
-            let hi = warp::shuffle_sync(u32::MAX, rank, 1);
-            let span = hi - lo;
-            // Do not walk a huge duplicate run for a tiny directory slice.
-            // Search locally only if that takes fewer probes than a linear pass.
-            let search_cost = (last - start + 1) * (u32::BITS - span.leading_zeros()) as usize;
-            if span == 0 || span as usize > search_cost {
-                let mut d = start + lane;
-                while d <= last {
-                    let rank = unsafe { key_lower_bound(keys, lo, hi, d as u32) };
-                    unsafe { *offsets.add(d) = rank };
-                    d += 32;
-                }
-            } else {
-                let mut row = lo as usize + lane;
-                while row <= hi as usize {
-                    let mut d = if row == lo as usize {
-                        start
-                    } else {
-                        unsafe { *keys.add(row - 1) as usize + 1 }
-                    };
-                    let end = if row == hi as usize { last } else { unsafe { *keys.add(row) as usize } };
-                    while d <= end {
-                        unsafe { *offsets.add(d) = row as u32 };
-                        d += 1;
-                    }
-                    row += 32;
+                let mut i = thread::index_1d().get();
+                let stride = thread::gridDim_x() as usize * 256;
+                while i < rows as usize {
+                    *data.cast::<i64>().add(i) = base + *keys.add(i) as i64;
+                    i += stride;
                 }
             }
-            start += stride;
         }
     }
 

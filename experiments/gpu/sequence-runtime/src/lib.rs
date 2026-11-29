@@ -1244,8 +1244,10 @@ impl<'pool> RangeBuilder<'pool> {
     ) -> Result<RangeProvider> {
         self.build(&RangeDescriptor::from_catalog(catalog, descriptor)?)
     }
-    /// Index a validated publication. The row-bounded reservation always
-    /// fits its exact sparse form, independent of the signed key span.
+    /// Index a validated publication. The reservation always fits the exact
+    /// sparse form; the device writes a dense directory instead whenever the
+    /// exact span of the leading key (its sorted first and last occurrence)
+    /// fits the reservation, so no extrema cross to the host.
     pub fn build_publication(&self, keys: &[ColumnDescriptor], payload: &[PayloadDescriptor]) -> Result<PublishedRange> {
         let rows = keys.first().or_else(|| payload.first().map(|p| &p.column))
             .ok_or("range publication has no source column")?.rows;
@@ -1259,18 +1261,53 @@ impl<'pool> RangeBuilder<'pool> {
         if rows == 0 { return Ok(PublishedRange::EMPTY); }
         validate_payload(payload, rows)?;
         let mut workspace = RangeWorkspace::for_shape(self.pool.clone(), rows, payload.len(), 0)?;
+        let stream = self.pool.stream();
         let (offsets, order) = match keys.first() {
             Some(first) => {
                 let (sorted, order) = self.sorted_order(keys.iter(), rows, None)?;
-                let words = rows.checked_mul(2).ok_or("publication index size overflow")?;
-                let offsets = unsafe { Buffer::uninitialized(self.pool.clone(),
-                    words.checked_add(device::PUBLICATION_HEADER_WORDS).ok_or("publication header size overflow")?)? };
-                let shape = self.module.prepare_adaptive_directory(self.range.config(1))?;
-                let blocks = self.range.grid(shape.function(), rows)?;
-                self.module.adaptive_directory(self.pool.stream(),
-                    &self.module.prepare_adaptive_directory(self.range.config(blocks))?,
-                    first.view(), pointer(&order), rows as u32, words as u64, offsets.ptr())?;
-                if let Some(sorted) = sorted { release(self.pool.stream(), sorted)?; }
+                let Bounds::Inclusive { min, max } = first.bounds() else {
+                    return Err("nonempty publication key lacks an enclosure".into());
+                };
+                let span = max.wrapping_sub(min) as u64;
+                let offsets = if span <= u32::MAX as u64 {
+                    // u32 keys relative to the enclosure minimum, in final order.
+                    let leading = match sorted {
+                        Some(sorted) => sorted,
+                        None => {
+                            let leading = temporary::<u32>(self.pool, rows)?;
+                            let shape = self.module.prepare_sequence_decode_column(self.range.config(1))?;
+                            let blocks = self.range.grid(shape.function(), rows)?;
+                            self.module.sequence_decode_column(stream,
+                                &self.module.prepare_sequence_decode_column(self.range.config(blocks))?,
+                                first.view(), min, pointer(&order), rows as u32, pointer(&leading), std::ptr::null_mut())?;
+                            leading
+                        }
+                    };
+                    let capacity = publication_capacity(rows, span)?;
+                    let offsets = unsafe { Buffer::uninitialized(self.pool.clone(),
+                        capacity as usize + device::PUBLICATION_HEADER_WORDS)? };
+                    let shape = self.module.prepare_budget_directory(self.range.config(1))?;
+                    // One warp per directory tile of the largest dense form.
+                    let threads = (capacity as usize).div_ceil(kernels::DIRECTORY_TILE).max(rows.div_ceil(32)) * 32;
+                    let blocks = self.range.grid(shape.function(), threads)?;
+                    self.module.budget_directory(stream,
+                        &self.module.prepare_budget_directory(self.range.config(blocks))?,
+                        pointer(&leading), rows as u32, min, capacity, offsets.ptr())?;
+                    release(stream, leading)?;
+                    offsets
+                } else {
+                    // Wider than u32 relative keys: exact i64 keys through the order.
+                    let words = rows.checked_mul(2).ok_or("publication index size overflow")?;
+                    let offsets = unsafe { Buffer::uninitialized(self.pool.clone(),
+                        words.checked_add(device::PUBLICATION_HEADER_WORDS).ok_or("publication header size overflow")?)? };
+                    let shape = self.module.prepare_adaptive_directory(self.range.config(1))?;
+                    let blocks = self.range.grid(shape.function(), rows)?;
+                    self.module.adaptive_directory(stream,
+                        &self.module.prepare_adaptive_directory(self.range.config(blocks))?,
+                        first.view(), pointer(&order), rows as u32, words as u64, offsets.ptr())?;
+                    if let Some(sorted) = sorted { release(stream, sorted)?; }
+                    offsets
+                };
                 (offsets, Some(order))
             }
             None => (Buffer::zeroed(self.pool.clone(), 0)?, None),
@@ -1541,6 +1578,22 @@ impl<'pool> RangeBuilder<'pool> {
             None => Buffer::zeroed(self.pool.clone(), entries),
         }
     }
+}
+
+/// Index words any nonempty publication may reserve for a dense directory,
+/// independent of its row count (4 MiB). Reserved, not written: the device
+/// writes only the exact span. On full cvc5 the largest base directory was
+/// 541,846 entries, so every directory the host-measured base kept dense
+/// stays dense; a wider span takes the exact sparse form.
+const DENSE_DIRECTORY_RESERVE: u64 = 1 << 20;
+
+/// Data words of a publication index: the exact sparse form (two words per
+/// row) always fits; a dense directory of `span + 2` entries fits when it is
+/// within this reservation, which never exceeds the enclosure's own dense form.
+fn publication_capacity(rows: usize, enclosure_span: u64) -> Result<u32> {
+    let sparse = (rows as u64).checked_mul(2).ok_or("publication index size overflow")?;
+    let dense = enclosure_span.saturating_add(2).min(DENSE_DIRECTORY_RESERVE);
+    Ok(u32::try_from(sparse.max(dense))?)
 }
 
 fn validate_payload(payload: &[PayloadDescriptor], rows: usize) -> Result<()> {
