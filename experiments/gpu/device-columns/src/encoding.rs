@@ -234,6 +234,18 @@ macro_rules! integers {
 integers!(i8=>i8, i16=>i16, i32=>i32, i64=>i64, i128=>i64, isize=>isize,
           u8=>u8, u16=>u16, u32=>u32, u64=>u64, u128=>u64, usize=>usize);
 
+// Keep QL's total order in Sequence's signed row ABI, including both zeros.
+impl EncodeValue<'_> for cq_load::QlFloat {
+    fn encode(self, _: &mut Dictionary<'_>) -> Result<i64> { Ok(self.lane()) }
+}
+impl EncodeValue<'_> for &cq_load::QlFloat {
+    fn encode(self, _: &mut Dictionary<'_>) -> Result<i64> { Ok(self.lane()) }
+}
+impl DecodeValue<'_> for cq_load::QlFloat {
+    type Word = i64;
+    fn decode(value: i64, _: &Dictionary<'_>) -> Result<Self> { Ok(Self::from_lane(value)) }
+}
+
 // Host publication codecs preserve the scalar's identity representation. These
 // traits serve typed Rust reads/answers, not a separate staging conversion.
 impl<'data, const SCALE: u32> EncodeValue<'data> for cq_load::Decimal<SCALE> {

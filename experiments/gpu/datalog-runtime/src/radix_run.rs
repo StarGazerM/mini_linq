@@ -2605,13 +2605,14 @@ impl<K: ScalarTuple, V: ScalarTuple, W: Word + 'static, O: OffsetWord, C: Device
             || !packing
                 .packed_fields()
                 .zip(K::COLUMNS)
-                .all(|(field, column)| {
-                    field.bits <= 32
+                .zip(K::MAX_KEY_BITS)
+                .all(|((field, column), &max_bits)| {
+                    field.bits <= max_bits
                         && field.bits <= column.bits()
                         && (field.signed != 0) == column.is_signed()
                 })
         {
-            return Err("radix key fields must match schema arity/signedness and fit their scalar carrier and 32-bit code limit".into());
+            return Err("radix key fields must match schema arity/signedness and fit their scalar carrier and key width policy".into());
         }
         if packing.bits() > W::BITS {
             return Err("radix layout key packing exceeds the key word".into());
@@ -2824,7 +2825,8 @@ impl<K, W: Word + 'static, O: OffsetWord> RadixLayout<K, (), W, O, ()> {
         self.require_full_key_set()?;
         if columns.len() == self.packing().len()
             && self.packing().packed_fields().zip(columns).all(|(field, column)| {
-                field.bits <= 32 && field.bits <= column.bits()
+                // Typed publication already checked each field's key width policy.
+                field.bits <= column.bits()
                     && (field.signed != 0) == column.is_signed()
             })
         {
@@ -3709,7 +3711,9 @@ mod radix_kernels {
                 let field = unsafe { *fields.add(index as usize) };
                 // DECODE V: radix source build reconstructs resident FOR values before key packing; P4 pack encoded order keys directly.
                 let value = unsafe { decode_source(*sources.add(index as usize), source) };
-                if !error.is_null() {
+                // Every i64 source lane fits a full-width field. Its exclusive
+                // signed upper bound (2^63) cannot be represented in i64.
+                if !error.is_null() && field.bits < 64 {
                     let (minimum, maximum) = if field.signed != 0 {
                         let half = 1_i64 << (field.bits - 1);
                         (-half, half)

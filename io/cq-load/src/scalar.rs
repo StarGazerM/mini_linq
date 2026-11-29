@@ -47,6 +47,58 @@ primitives! { Some(crate::set_manifest::KeyEncoding::Integer);
 }
 primitives! { None; f64 => Float64Array }
 
+impl FromStr for crate::QlFloat {
+    type Err = core::num::ParseFloatError;
+    fn from_str(field: &str) -> Result<Self, Self::Err> {
+        field.parse::<f64>().map(Self::from_f64)
+    }
+}
+
+impl fmt::Debug for crate::QlFloat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.to_f64(), f)
+    }
+}
+
+impl fmt::Display for crate::QlFloat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.to_f64(), f)
+    }
+}
+
+impl Load for crate::QlFloat {
+    // No injectivity certificate: input NaN payloads collapse to one value.
+    fn load(field: &str) -> Result<Self, String> {
+        field.parse().map_err(|e: core::num::ParseFloatError| e.to_string())
+    }
+
+    #[cfg(feature = "parquet")]
+    fn load_arrow(column: &dyn arrow_array::Array) -> Result<Vec<Self>, crate::ColumnError> {
+        let mut values = Vec::with_capacity(column.len());
+        Self::load_arrow_into(column, |value| values.push(value))?;
+        Ok(values)
+    }
+
+    #[cfg(feature = "parquet")]
+    fn load_arrow_into(column: &dyn arrow_array::Array, mut emit: impl FnMut(Self))
+        -> Result<(), crate::ColumnError>
+    {
+        f64::load_arrow_into(column, |value| emit(Self::from_f64(value)))
+    }
+}
+
+impl cq_storage::OrderKey for crate::QlFloat {
+    type Ordinal = u64;
+    #[inline]
+    fn ordinal(&self) -> u64 { self.key() }
+}
+
+impl cq_storage::scan::OrdinalDecode for crate::QlFloat {
+    const WIDTH: cq_storage::scan::Width = cq_storage::scan::Width::W64;
+    #[inline]
+    fn from_ordinal(ordinal: u64) -> Self { Self::from_key(ordinal) }
+}
+
 macro_rules! owned_strings {
     ($($ty:ty),* $(,)?) => {$ (
         impl Load for $ty {

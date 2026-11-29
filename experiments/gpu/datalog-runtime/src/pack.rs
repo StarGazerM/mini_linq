@@ -263,6 +263,8 @@ fn mask(bits: u32) -> u128 {
 /// Concatenating bounded column encodings most-significant-column first is
 /// injective and preserves tuple lexicographic order. Signed columns flip
 /// their sign bit; a fixed leading prefix occupies one inclusive key interval.
+/// In particular, a [`crate::QlFloat`] signed row lane is its key with the
+/// sign flipped, so a full-width packed field contains the unmodified key.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Packing {
     fields: Vec<Field>,

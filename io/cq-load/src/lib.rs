@@ -56,6 +56,8 @@
 //! declarations using it may decode batches, but cannot use collected relation
 //! loaders, hash/ordered grouping keys or query plans requiring total ordering. No
 //! implicit wrapper changes the query language's comparison semantics.
+//! Use [`QlFloat`] explicitly for CodeQL's totally ordered binary64: signed
+//! zeros remain distinct, all NaNs have one key, and NaN sorts above infinity.
 //!
 //! [`ZoneRows`] stores immutable decoded tuples with per-column block bounds.
 //! A tuple [`ZoneSchema`] selects [`MinMax`] for exact supported types and
@@ -104,6 +106,7 @@ mod columnar;
 mod csv_source;
 mod intern;
 mod loader;
+mod ql_float;
 mod scalar;
 pub mod set_manifest;
 pub mod stats;
@@ -126,6 +129,7 @@ pub use intern::{
     dictionary_where,
 };
 pub use loader::{Group, Loader, canonicalize};
+pub use ql_float::QlFloat;
 pub use scalar::{Date, Decimal};
 pub use zone::{ColumnAt, MinMax, NoBounds, ZoneField, ZoneMetadata, ZoneRows, ZoneSchema, column};
 

@@ -26,6 +26,9 @@ pub trait Scalar: sealed::Scalar + 'static {
     // DECODE ?: Scalar inverse lacks a caller-level opaque-read/publication requirement.
     fn decode(value: i128) -> Self::Logical;
     const COLUMN: Column;
+    /// Ordinary relation codes occupy at most 32 key bits. A QL float
+    /// carries its binary64 ordinal directly rather than a dictionary code.
+    const MAX_KEY_BITS: u32 = 32;
     const MIN: i128 = if Self::COLUMN.is_signed() {
         -(1i128 << (Self::COLUMN.bits() - 1))
     } else {
@@ -117,10 +120,24 @@ impl Scalar for cq_load::Date {
     }
 }
 
+impl sealed::Scalar for cq_load::QlFloat {}
+impl Scalar for cq_load::QlFloat {
+    type Logical = Self;
+    const COLUMN: Column = Column::I64;
+    const MAX_KEY_BITS: u32 = 64;
+    // Row lanes compare as i64. The packer's sign-bit flip then restores
+    // the exact unsigned QlFloat::key(), so radix, joins and Eq agree.
+    #[inline]
+    fn encode(value: &Self) -> i64 { value.lane() }
+    #[inline]
+    fn decode(value: i128) -> Self { Self::from_lane(value as i64) }
+}
+
 /// A tuple of scalar columns in recorded layout order, including `()`.
 /// Each tuple supports up to sixteen columns; key and value schemas concatenate.
 pub trait ScalarTuple: sealed::Tuple + 'static {
     const COLUMNS: &'static [Column];
+    const MAX_KEY_BITS: &'static [u32];
     type Row<'a>;
 
     /// Pack a borrowed logical row in declaration order (DL-DevicePacking).
@@ -131,6 +148,7 @@ pub trait ScalarTuple: sealed::Tuple + 'static {
 impl sealed::Tuple for () {}
 impl ScalarTuple for () {
     const COLUMNS: &'static [Column] = &[];
+    const MAX_KEY_BITS: &'static [u32] = &[];
     type Row<'a> = ();
 
     fn pack_row<W: Word>((): ()) -> W {
@@ -152,6 +170,7 @@ macro_rules! tuples {
         impl<$first: Scalar, $($rest: Scalar),*> sealed::Tuple for ($first, $($rest,)*) {}
         impl<$first: Scalar, $($rest: Scalar),*> ScalarTuple for ($first, $($rest,)*) {
             const COLUMNS: &'static [Column] = &[$first::COLUMN, $($rest::COLUMN),*];
+            const MAX_KEY_BITS: &'static [u32] = &[$first::MAX_KEY_BITS, $($rest::MAX_KEY_BITS),*];
             type Row<'a> = (&'a $first::Logical, $(&'a $rest::Logical,)*);
 
             #[inline]
@@ -190,6 +209,24 @@ mod tests {
         assert_eq!(encode_scalar(&false), 0);
     }
 
+
+    #[test]
+    fn ql_float_packs_its_unsigned_ordinal_in_a_signed_row_lane() {
+        use crate::{QlFloat as F, RadixLayout};
+        type Layout = RadixLayout<(F,), (), u64, u64, ()>;
+        let packing = Layout::derive_packing().unwrap();
+        Layout::check_schema(&packing).unwrap();
+        let ordered = [F::NEG_INFINITY, F::from_f64(-0.0), F::default(),
+            F::from_f64(f64::from_bits(1)), F::INFINITY, F::NAN];
+        for pair in ordered.windows(2) {
+            assert!(encode_scalar(&pair[0]) < encode_scalar(&pair[1]));
+        }
+        for value in ordered {
+            assert_eq!(<(F,)>::pack_row::<u64>((&value,)), value.key());
+            assert_eq!(packing.pack::<u64>(&[value.lane() as i128]).unwrap(), value.key());
+            assert_eq!(<F as Scalar>::decode(packing.unpack(value.key()).unwrap()[0]), value);
+        }
+    }
     #[test]
     fn typed_edb_rows_match_checked_integer_packing() {
         assert_eq!(<()>::pack_row::<u64>(()), 0);

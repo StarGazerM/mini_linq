@@ -25,6 +25,7 @@ pub mod sweep;
 pub mod union_project;
 pub mod word;
 pub use arena::{concatenate_batches, CandidateArena, CandidateBatch, CandidateLease, EpochCut, EpochMember, Lanes};
+pub use cq_load::QlFloat;
 pub use gpu_device_columns::{Buffer, Pool};
 pub use layout::{encode_scalar, PackedField, Scalar, ScalarTuple};
 pub use pack::{Column, PackedRow, Packing, Word};
