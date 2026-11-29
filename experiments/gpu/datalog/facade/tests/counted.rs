@@ -29,7 +29,11 @@ fn edges(starts: u32, limit: u32) -> Vec<(u32, u32, u32)> {
     edges
 }
 
-fn evaluate(start: &Vec<(u32,)>, edge: &Vec<(u32, u32, u32)>) -> Answer {
+// Two bindings: grouped head cursors (head terminals; the counted path does
+// not reach them yet) and ordinary private/immediate terminals, the binding
+// whose holes publish counted stores in production (ddisasm-full).
+macro_rules! evaluate_with { ($name:ident, $($binding:tt)*) => {
+fn $name(start: &Vec<(u32,)>, edge: &Vec<(u32, u32, u32)>) -> Answer {
     let (reach, kind, odd, both) = cq_datalog::datalog! {
         pipeline {
             incremental = ::cq_datalog::passes::incremental(driver(delta_first););
@@ -44,7 +48,7 @@ fn evaluate(start: &Vec<(u32,)>, edge: &Vec<(u32, u32, u32)>) -> Answer {
                 print = ::cq_gpu_sequence::translate_arena;
             };
             terminals = [::cq_gpu_sequence::translate_arena => batch];
-            round = [::cq_gpu_datalog::bind_round(binding = 5, head_cursor)];
+            round = [::cq_gpu_datalog::bind_round($($binding)*)];
             print = ::cq_gpu_datalog::print_rounds;
         }
         struct CountedReplay;
@@ -70,6 +74,9 @@ fn evaluate(start: &Vec<(u32,)>, edge: &Vec<(u32, u32, u32)>) -> Answer {
         both: both.collect(),
     }
 }
+} }
+evaluate_with!(evaluate, binding = 5, head_cursor);
+evaluate_with!(evaluate_plain, binding = 5);
 
 fn expected(starts: u32, edge: &[(u32, u32, u32)]) -> Answer {
     let mut children: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
@@ -96,7 +103,9 @@ fn expected(starts: u32, edge: &[(u32, u32, u32)]) -> Answer {
     Answer { reach, kind, odd, both }
 }
 
-fn check(starts: u32, depth: u32) {
+type Evaluate = fn(&Vec<(u32,)>, &Vec<(u32, u32, u32)>) -> Answer;
+
+fn check(evaluate: Evaluate, starts: u32, depth: u32) {
     let limit = 1u32 << (2 * depth + 2);
     let edge = edges(starts, limit);
     let start: Vec<(u32,)> = (0..starts).map(|x| (x,)).collect();
@@ -110,7 +119,9 @@ fn check(starts: u32, depth: u32) {
 
 #[test]
 fn counted_intermediate_stores_replay_from_their_miss_empty_light_and_heavy() {
-    check(0, 6); // empty: no store is ever live
-    check(1, 1); // light: every store within the minimum counted capacity
-    check(16, 7); // heavy: fourfold growth per round, intermediate misses
+    for evaluate in [evaluate as Evaluate, evaluate_plain] {
+        check(evaluate, 0, 6); // empty: no store is ever live
+        check(evaluate, 1, 1); // light: every store within the minimum counted capacity
+        check(evaluate, 16, 7); // heavy: fourfold growth per round, intermediate misses
+    }
 }
