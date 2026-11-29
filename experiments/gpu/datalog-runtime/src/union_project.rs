@@ -318,7 +318,7 @@ unsafe fn stripe_publish(w: Work, p: Projection, cursor: *mut u64, out: *mut u64
                 }
                 thread::sync_threads();
                 let mut j = t;
-                while j - warp::lane_id() as usize < width {
+                while j - (warp::lane_id() as usize) < width {
                     let mut v = if j < width { *bits.add(j) } else { 0 };
                     let (prefix, rows) = up_prefix32(v.count_ones());
                     let start = if warp::lane_id() == 0 && rows != 0 {
