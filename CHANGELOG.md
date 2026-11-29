@@ -13,6 +13,21 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
 
 ## Unreleased
 
+- GPU range providers no longer read key bounds back to the host. Builders
+  take sound inherited enclosures or tight min/max computed on the device in
+  the first consumer, for successful non-empty outputs only. Radix passes
+  beyond the device-known width return at entry, and the device chooses a
+  dense directory (within a fixed reservation) or an exact sparse one. Full
+  ddisasm cvc5: 146,836 readbacks per run removed, fixpoint −12.4%.
+
+- `replay_safe` now carries a replay proof: rules using staged constants,
+  primitive arithmetic, `where` constraints and the W31B codec validate their
+  final result at the existing epoch cut instead of reading it back. A writer
+  certified only by this proof becomes private only as a recursive step on a
+  lane that does not already hold only private writers (a translation-time
+  rule). Full ddisasm cvc5: final-result reads 61,808 → 27,772, fixpoint
+  −4.2%.
+
 - DOOP prepares rule literal IDs once after input loading, before evaluating
   any component. Existing dictionary IDs are unchanged. Missing literals are
   interned in authored order even for skipped or empty rules.
