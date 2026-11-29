@@ -42,6 +42,15 @@ impl Control {
         })
     }
 
+    /// The SCC's final root node: copy the live error record to the exit
+    /// record after every loop has terminated.
+    /// # Safety
+    /// Both addresses are live records for every launch.
+    pub unsafe fn seal(&self, s: &Arc<CudaStream>, error: *const ErrorRecord, exit: *mut ErrorRecord) -> Result<()> {
+        // SAFETY: forwarded premise; one thread.
+        Ok(unsafe { self.module.scc_seal(s, ONE, error, exit)? })
+    }
+
     /// Clear the cursors of `bags` before their writers run.
     /// # Safety
     /// `bags` addresses `n` live records for the lifetime of every launch.
@@ -155,6 +164,13 @@ pub(crate) mod kernels {
             let runs = core::ptr::addr_of!((*table).runs).cast::<RunView<W>>();
             count >= 2 && ((*runs.add(count - 2)).len as u64) / ratio < (*runs.add(count - 1)).len as u64
         }
+    }
+
+    /// The SCC's last root node: publish the exit record once, after every
+    /// loop. The host reads only `exit`, after its single completion wait.
+    #[kernel]
+    pub fn scc_seal(error: *const ErrorRecord, exit: *mut ErrorRecord) {
+        unsafe { *exit = *error; }
     }
 
     #[kernel]

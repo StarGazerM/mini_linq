@@ -135,7 +135,8 @@ impl Closure {
         let slot = Buffer::<Relation>::zeroed(pool.clone(), 1)?;
         let table = Buffer::from_host(pool.clone(), &[RunTable::<u64>::empty()])?;
         let words = Buffer::<u64>::zeroed(pool.clone(), 3)?;
-        let error = Buffer::<ErrorRecord>::zeroed(pool.clone(), 1)?;
+        // [live error record, exit record]
+        let error = Buffer::<ErrorRecord>::zeroed(pool.clone(), 2)?;
         let sources = Buffer::<u64>::zeroed(pool.clone(), max_sources.max(1))?;
         let bag = Buffer::<u64>::zeroed(pool.clone(), bag_rows.max(1))?;
         let r = records.ptr();
@@ -180,7 +181,8 @@ impl Closure {
                 cut(body, &expand)?;
                 control.admit_publish::<u64>(body, bag_rec.cast_const(), &p, &slab, err)?;
                 body.set(&rounds, live, std::ptr::null(), err)
-            })
+            })?;
+            control.seal(root.stream(), err, err.wrapping_add(1))
         })?;
         Ok(Self { pool, slab, records, slot, table, words, error, sources, bag, _edges: (offsets, targets), graph, _modules: (control, test) })
     }
@@ -196,14 +198,15 @@ impl Closure {
             self.slot.write_async(&[Relation::default()])?;
             self.table.write_async(&[RunTable::empty()])?;
             self.words.write_async(&[0, 0, sources.len() as u64])?;
-            self.error.write_async(&[ErrorRecord::default()])?;
+            self.error.write_async(&[ErrorRecord::default(); 2])?;
             if !sources.is_empty() { self.sources.write_async(sources)?; }
         }
         self.pool.stream().synchronize()?;
         let scc = SccRange::enter(900);
         self.graph.launch(self.pool.stream())?;
         scc.finish();
-        let error = self.error.to_host()?[0];
+        let [live_error, error] = self.error.to_host()?[..] else { unreachable!() };
+        assert_eq!(live_error, error, "the seal published the final error record");
         let slot = self.slot.to_host()?[0];
         let table = self.table.to_host()?[0];
         let bag = self.records.to_host()?[BAG];
