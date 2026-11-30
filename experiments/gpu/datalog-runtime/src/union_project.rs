@@ -725,14 +725,16 @@ mod workers {
         wmap: *mut u32,
     ) {
         unsafe {
-            // Four 128-thread CTAs per span; warp j owns windows j, j+16, ...
-            let warp = thread::blockIdx_x() as usize * 4 + thread::threadIdx_x() as usize / 32;
+            // Assign (span, window cohort) jobs by warp; valid for either
+            // the standalone 128-thread kernel or the fused 256-thread grid.
+            let warps = thread::blockDim_x() as usize / 32;
+            let mut job = thread::blockIdx_x() as usize * warps + thread::threadIdx_x() as usize / 32;
             let lane = warp::lane_id();
-            let mut span = warp / FRAGMENT_WARPS;
-            while span < n {
+            while job / FRAGMENT_WARPS < n {
+                let span = job / FRAGMENT_WARPS;
                 let parent = span / v.keys.run_count as usize;
                 let r = (span % v.keys.run_count as usize) as u32;
-                let mut a = *spans.add(span * 2) + ((warp % FRAGMENT_WARPS) * 32) as u64;
+                let mut a = *spans.add(span * 2) + ((job % FRAGMENT_WARPS) * 32) as u64;
                 let b = *spans.add(span * 2 + 1);
                 while a < b {
                     let valid = a + u64::from(lane) < b;
@@ -769,7 +771,7 @@ mod workers {
                     }
                     a += (32 * FRAGMENT_WARPS) as u64;
                 }
-                span += thread::gridDim_x() as usize * 4 / FRAGMENT_WARPS;
+                job += thread::gridDim_x() as usize * warps;
             }
         }
     }
@@ -826,7 +828,7 @@ mod workers {
     pub fn worker_edge_jobs(edge: *const u64, n: usize, gmap: *const u32, first: usize,
                         groups: usize, jobs: *mut u64, count: *mut u32) {
         unsafe {
-            let mut i = thread::blockIdx_x() as usize * 128 + thread::threadIdx_x() as usize;
+            let mut i = thread::blockIdx_x() as usize * thread::blockDim_x() as usize + thread::threadIdx_x() as usize;
             while i - (warp::lane_id() as usize) < n {
                 let e = if i < n { *edge.add(i) } else { 0 };
                 let source = e as u32;
@@ -836,7 +838,7 @@ mod workers {
                 if live {
                     *jobs.add(pos as usize) = (((g - first) as u64) << 32) | u64::from(source - 1);
                 }
-                i += thread::gridDim_x() as usize * 128;
+                i += thread::gridDim_x() as usize * thread::blockDim_x() as usize;
             }
         }
     }
@@ -847,8 +849,8 @@ mod workers {
     pub fn worker_rep_jobs(members: *const u32, catalog: *const u32, reps: usize, width: usize,
                        jobs: *mut u64, count: *mut u32) {
         unsafe {
-            let mut i = thread::blockIdx_x() as usize * 128 + thread::threadIdx_x() as usize;
-            let step = thread::gridDim_x() as usize * 128;
+            let mut i = thread::blockIdx_x() as usize * thread::blockDim_x() as usize + thread::threadIdx_x() as usize;
+            let step = thread::gridDim_x() as usize * thread::blockDim_x() as usize;
             while i - (warp::lane_id() as usize) < reps * width {
                 let rep = i / width;
                 let col = i % width;
@@ -1177,10 +1179,382 @@ mod workers {
     }
 }
 
+// These functions are device phases, not individually submitted CUDA kernels.
+mod phases {
+    use super::*;
+
+    #[device]
+    pub(super) fn phase_choose(w: Work, n: usize, threshold: u64) {
+        unsafe {
+            if up_thread().0 == 0 && (*w.ctl).sample >= threshold && reserve(w, EDGES, n, 8) {
+                (*w.ctl).driver = n;
+                (*w.ctl).route = BUILD;
+            }
+        }
+    }
+
+    #[device]
+    pub(super) fn phase_edges<WD: Copy + Word>(w: Work, dv: RadixLayoutView<WD, u64>, p: Projection) {
+        unsafe {
+            if (*w.ctl).route == BUILD {
+                workers::up_delta(dv, p, region(w, EDGES), (*w.ctl).maxima.as_mut_ptr(), core::ptr::null(), 0);
+            }
+        }
+    }
+
+    #[device]
+    pub(super) fn phase_map_plan(w: Work, n: usize) {
+        unsafe {
+            if up_thread().0 != 0 || (*w.ctl).route != BUILD { return; }
+            let [f,g] = (*w.ctl).maxima;
+            let (nf, ng) = (f as usize + 1, g as usize + 1);
+            if !(reserve(w, FMAP, nf, 4) && reserve(w, GMAP, ng, 4) && reserve(w, SOURCES, n.min(nf), 4)) {
+                (*w.ctl).route = RAW;
+            }
+        }
+    }
+
+    #[device]
+    pub(super) fn phase_clear_maps(w: Work) {
+        unsafe {
+            if (*w.ctl).route == BUILD {
+                clear(w, FMAP, (*w.ctl).maxima[0] as usize + 1);
+                clear(w, GMAP, (*w.ctl).maxima[1] as usize + 1);
+            }
+        }
+    }
+
+    #[device]
+    pub(super) fn phase_source_ids(w: Work, n: usize) {
+        unsafe {
+            if (*w.ctl).route == BUILD {
+                workers::up_sources(region(w, EDGES), n, region(w, FMAP), region(w, SOURCES), &raw mut (*w.ctl).sources);
+            }
+        }
+    }
+
+    #[device]
+    pub(super) fn phase_span_plan(w: Work, runs: usize) {
+        unsafe {
+            if up_thread().0 != 0 || (*w.ctl).route != BUILD { return; }
+            let sources = (*w.ctl).sources as usize;
+            if !(reserve(w, SPANS, sources.saturating_mul(runs), 16) && reserve(w, OFF, sources, 8)) { (*w.ctl).route = RAW; }
+        }
+    }
+
+    #[device]
+    pub(super) fn phase_locate<WR: Copy + Word>(w: Work, rv: RadixLayoutView<WR, u64>) {
+        unsafe {
+            if (*w.ctl).route == BUILD {
+                workers::worker_ranges(rv, region(w, SOURCES), (*w.ctl).sources as usize, core::ptr::null(), region(w, FMAP),
+                    region(w, SPANS), region(w, OFF), &raw mut (*w.ctl).children, &raw mut (*w.ctl).peak);
+            }
+        }
+    }
+
+    #[device]
+    pub(super) fn phase_fragment_plan(w: Work, n: usize) {
+        unsafe {
+            if up_thread().0 != 0 || (*w.ctl).route != BUILD { return; }
+            let c = (*w.ctl).children as usize;
+            let nw = (*w.ctl).peak as usize + 1;
+            let ng = (*w.ctl).maxima[1] as usize + 1;
+            if c == 0 { (*w.ctl).route = EMPTY; }
+            else if !(reserve(w, FRAG, c, 8) && reserve(w, LENGTH, (*w.ctl).sources as usize, 4)
+                && reserve(w, WMAP, nw, 4) && reserve(w, WDECODE, nw.min(c), 4) && reserve(w, GDECODE, ng.min(n), 4)) {
+                (*w.ctl).route = RAW;
+            }
+        }
+    }
+
+    #[device]
+    pub(super) fn phase_mark(w: Work, n: usize) {
+        unsafe {
+            if (*w.ctl).route == BUILD {
+                clear(w, LENGTH, (*w.ctl).sources as usize);
+                clear(w, WMAP, (*w.ctl).peak as usize + 1);
+                workers::up_live_edges(region(w, EDGES), n, region(w, FMAP), region(w, GMAP));
+            }
+        }
+    }
+
+    #[device]
+    pub(super) fn phase_encode<WR: Copy + Word>(w: Work, rv: RadixLayoutView<WR, u64>) {
+        unsafe {
+            if (*w.ctl).route == BUILD {
+                workers::worker_fragments(rv, region(w, SPANS), (*w.ctl).sources as usize * rv.keys.run_count as usize,
+                    region(w, OFF), region(w, LENGTH), region(w, FRAG), region(w, WMAP));
+            }
+        }
+    }
+
+    #[device]
+    pub(super) fn phase_rank_ids(w: Work) {
+        unsafe {
+            if (*w.ctl).route == BUILD {
+                workers::up_rank(region(w, GMAP), (*w.ctl).maxima[1] as usize + 1, region(w, GDECODE), &raw mut (*w.ctl).shape[0]);
+                workers::up_rank(region(w, WMAP), (*w.ctl).peak as usize + 1, region(w, WDECODE), &raw mut (*w.ctl).shape[1]);
+            }
+        }
+    }
+
+    #[device]
+    pub(super) fn phase_remap(w: Work) {
+        unsafe {
+            if (*w.ctl).route == BUILD {
+                workers::up_remap_fragments(region(w, OFF), region(w, LENGTH), (*w.ctl).sources as usize, region(w, FRAG), region(w, WMAP));
+            }
+        }
+    }
+
+    #[device]
+    pub(super) fn phase_representation(w: Work, intern_threshold: u64) {
+        unsafe {
+            if up_thread().0 != 0 || (*w.ctl).route != BUILD { return; }
+            let s = w.ctl;
+            let groups = (*s).shape[0] as usize;
+            let width = ((*s).sources as usize).div_ceil(32);
+            (*s).checkpoint = (*s).used;
+            (*s).very_hot = (*s).sample >= intern_threshold;
+            if (*s).very_hot {
+                let slots = (2 * groups).next_power_of_two();
+                if reserve(w, MEMBERS, groups * width, 4) && reserve(w, TABLE, slots, 4) && reserve(w, OWNER, groups, 4)
+                    && reserve(w, RANK, groups, 4) && reserve(w, CATALOG, groups, 4) {
+                    (*s).table_slots = slots;
+                    (*s).route = INTERN;
+                    return;
+                }
+            }
+            bitmap_plan(w);
+        }
+    }
+
+    #[device]
+    pub(super) fn phase_clear_members(w: Work) {
+        unsafe {
+            if (*w.ctl).route == INTERN {
+                clear(w, MEMBERS, (*w.ctl).shape[0] as usize * ((*w.ctl).sources as usize).div_ceil(32));
+                clear(w, TABLE, (*w.ctl).table_slots);
+            }
+        }
+    }
+
+    #[device]
+    pub(super) fn phase_membership(w: Work, n: usize) {
+        unsafe {
+            if (*w.ctl).route == INTERN {
+                workers::worker_members(region(w, EDGES), n, region(w, GMAP), ((*w.ctl).sources as usize).div_ceil(32), region(w, MEMBERS));
+            }
+        }
+    }
+
+    #[device]
+    pub(super) fn phase_representatives(w: Work) {
+        unsafe {
+            if (*w.ctl).route == INTERN {
+                workers::up_intern(region(w, MEMBERS), (*w.ctl).shape[0] as usize, ((*w.ctl).sources as usize).div_ceil(32),
+                    region(w, TABLE), (*w.ctl).table_slots - 1, region(w, OWNER), region(w, RANK), region(w, CATALOG), &raw mut (*w.ctl).reps);
+            }
+        }
+    }
+
+    #[device]
+    pub(super) fn phase_rep_plan(w: Work, n: usize) {
+        unsafe {
+            if up_thread().0 != 0 || (*w.ctl).route != INTERN { return; }
+            let s = w.ctl;
+            let [g,words] = (*s).shape;
+            let reps = (*s).reps as usize;
+            let tiles = (words as usize).div_ceil(32);
+            if reps * 2 <= g as usize && reserve(w, BITS, reps * words as usize, 4) && reserve(w, TILES, reps * tiles, 4)
+                && reserve(w, COUNTS, reps, 4) && reserve(w, BASES, reps, 8) && reserve(w, OUT_OFF, g as usize, 8) {
+                (*s).route = REP;
+                // Each live representative/source pair needs at least one original edge.
+                (*s).after_rep_regions = (*s).used;
+                (*s).compact = reserve(w, JOBS, n, 8);
+            } else { bitmap_plan(w); }
+        }
+    }
+
+    #[device]
+    pub(super) fn phase_rep_init(w: Work) {
+        unsafe {
+            if (*w.ctl).route == REP {
+                clear(w, COUNTS, (*w.ctl).reps as usize);
+                clear(w, BITS, (*w.ctl).reps as usize * (*w.ctl).shape[1] as usize);
+            }
+        }
+    }
+
+    #[device]
+    pub(super) fn phase_rep_queue(w: Work) {
+        unsafe {
+            if (*w.ctl).route == REP && (*w.ctl).compact {
+                workers::worker_rep_jobs(region(w, MEMBERS), region(w, CATALOG), (*w.ctl).reps as usize, ((*w.ctl).sources as usize).div_ceil(32), region(w, JOBS), &raw mut (*w.ctl).jobs);
+            }
+        }
+    }
+
+    #[device]
+    pub(super) fn phase_rep_fill(w: Work) {
+        unsafe {
+            if (*w.ctl).route == REP {
+                let words = (*w.ctl).shape[1] as usize;
+                if (*w.ctl).compact {
+                    up_take_jobs(region(w, JOBS), &raw const (*w.ctl).jobs, region(w, OFF), region(w, LENGTH), region(w, FRAG), words, region(w, BITS), 4);
+                } else {
+                    workers::worker_union_reps(region(w, MEMBERS), region(w, CATALOG), (*w.ctl).reps as usize, ((*w.ctl).sources as usize).div_ceil(32),
+                        region(w, OFF), region(w, LENGTH), region(w, FRAG), words, region(w, BITS));
+                }
+            }
+        }
+    }
+
+    #[device]
+    pub(super) fn phase_children_pass(w: Work, emit: bool) {
+        unsafe {
+            if (*w.ctl).route == REP {
+                let words = (*w.ctl).shape[1] as usize;
+                workers::up_rep_children(region(w, BITS), (*w.ctl).reps as usize, words, words.div_ceil(32), region(w, COUNTS), region(w, TILES),
+                    region(w, BASES), region(w, WDECODE), if emit { region(w, CHILD) } else { core::ptr::null_mut() });
+            }
+        }
+    }
+
+    #[device]
+    pub(super) fn phase_rep_offsets(w: Work) {
+        unsafe {
+            if (*w.ctl).route == REP {
+                workers::up_rep_layout((*w.ctl).shape[0] as usize, region(w, OWNER), region(w, RANK), region(w, COUNTS), region(w, BASES),
+                    region(w, OUT_OFF), (*w.ctl).totals.as_mut_ptr());
+            }
+        }
+    }
+
+    #[device]
+    pub(super) fn phase_children_plan(w: Work) {
+        unsafe {
+            if up_thread().0 == 0 && (*w.ctl).route == REP {
+                (*w.ctl).used = (*w.ctl).after_rep_regions;
+                if !reserve(w, CHILD, (*w.ctl).totals[1] as usize, 4) { bitmap_plan(w); }
+            }
+        }
+    }
+
+    #[device]
+    pub(super) fn phase_bitmap_init(w: Work) {
+        unsafe {
+            if (*w.ctl).route == DENSE { clear(w, BITS, (*w.ctl).shape[0] as usize * (*w.ctl).shape[1] as usize); }
+            if (*w.ctl).route == STRIPE { clear(w, HEADS, (*w.ctl).shape[0] as usize); }
+        }
+    }
+
+    #[device]
+    pub(super) fn phase_bitmap_index(w: Work, n: usize) {
+        unsafe {
+            let s = w.ctl;
+            if (*s).route == DENSE && (*s).compact {
+                workers::worker_edge_jobs(region(w, EDGES), n, region(w, GMAP), 0, (*s).shape[0] as usize, region(w, JOBS), &raw mut (*s).jobs);
+            } else if (*s).route == STRIPE {
+                let mut i = thread::blockIdx_x() as usize * thread::blockDim_x() as usize + thread::threadIdx_x() as usize;
+                while i < n {
+                    let ptr = region::<u64>(w, EDGES).add(i);
+                    let e = *ptr;
+                    if e as u32 != 0 {
+                        let g = *region::<u32>(w, GMAP).add((e >> 32) as usize) as usize - 1;
+                        let head = DeviceAtomicU32::from_ptr(region::<u32>(w, HEADS).add(g));
+                        if (*s).compact { head.fetch_add(1, Relaxed); }
+                        else {
+                            let prev = head.swap(i as u32 + 1, Relaxed);
+                            *ptr = (u64::from(prev) << 32) | u64::from(e as u32);
+                        }
+                    }
+                    i += thread::gridDim_x() as usize * thread::blockDim_x() as usize;
+                }
+            }
+        }
+    }
+
+    #[device]
+    pub(super) fn phase_bitmap_fill(w: Work, n: usize) {
+        unsafe {
+            let s = w.ctl;
+            if (*s).route == DENSE {
+                let [g,words] = (*s).shape;
+                if (*s).compact {
+                    up_take_jobs(region(w, JOBS), &raw const (*s).jobs, region(w, OFF), region(w, LENGTH), region(w, FRAG), words as usize, region(w, BITS), 1);
+                } else {
+                    workers::worker_union(region(w, EDGES), n, region(w, GMAP), region(w, OFF), region(w, LENGTH), region(w, FRAG), 0,
+                        g as usize, words as usize, region(w, BITS), core::ptr::null());
+                }
+            } else if (*s).route == STRIPE && (*s).compact {
+                let (mut g, step) = up_thread();
+                while g < (*s).shape[0] as usize {
+                    let head = region::<u32>(w, HEADS).add(g);
+                    let size = *head;
+                    let base = DeviceAtomicU32::from_ptr(&raw mut (*s).jobs).fetch_add(size, Relaxed);
+                    *region::<u64>(w, BASES).add(g) = u64::from(size) << 32 | u64::from(base);
+                    *head = base;
+                    g += step;
+                }
+            }
+        }
+    }
+
+    #[device]
+    pub(super) fn phase_stripe_refs(w: Work, n: usize) {
+        unsafe {
+            if (*w.ctl).route == STRIPE && (*w.ctl).compact {
+                let (mut i, step) = up_thread();
+                while i < n {
+                    let e = *region::<u64>(w, EDGES).add(i);
+                    if e as u32 != 0 {
+                        let g = *region::<u32>(w, GMAP).add((e >> 32) as usize) as usize - 1;
+                        let pos = DeviceAtomicU32::from_ptr(region::<u32>(w, HEADS).add(g)).fetch_add(1, Relaxed);
+                        *region::<u32>(w, JOBS).add(pos as usize) = e as u32 - 1;
+                    }
+                    i += step;
+                }
+            }
+        }
+    }
+
+    #[device]
+    pub(super) fn phase_dir_plan<WR: Copy + Word>(w: Work, rv: RadixLayoutView<WR, u64>, signed: bool) {
+        unsafe {
+            if up_thread().0 != 0 || (*w.ctl).route != RAW { return; }
+            workers::up_limits(rv, &raw mut (*w.ctl).limits);
+            let limits = (*w.ctl).limits;
+            let low = limits as u32;
+            let width = (limits >> 32) as usize + 1 - low as usize;
+            (*w.ctl).used = 0;
+            let entries = width.saturating_mul(rv.keys.run_count as usize);
+            if entries <= 1 << 24 && reserve(w, DIR, entries, 8) {
+                (*w.ctl).dir_low = low ^ (u32::from(signed) << 31);
+                (*w.ctl).dir_width = width;
+            }
+        }
+    }
+
+    #[device]
+    pub(super) fn phase_dir_init(w: Work, runs: usize) {
+        unsafe {
+            if (*w.ctl).dir_width != 0 { clear(w, DIR, 2 * runs * (*w.ctl).dir_width); }
+        }
+    }
+
+    #[device]
+    pub(super) fn phase_dir_build<WR: Copy + Word>(w: Work, rv: RadixLayoutView<WR, u64>) {
+        unsafe {
+            if (*w.ctl).dir_width != 0 { workers::up_directory(rv, (*w.ctl).dir_low, (*w.ctl).dir_width, region(w, DIR)); }
+        }
+    }
+}
+
 #[cuda_device::cuda_module]
 mod union_project_kernels {
     use super::*;
-    use cuda_device::{kernel, launch_bounds, launch_contract};
+    use cuda_device::{cooperative_launch, kernel, launch_bounds, launch_contract};
 
     #[kernel]
     #[launch_bounds(256)]
@@ -1327,426 +1701,110 @@ mod union_project_kernels {
     #[launch_bounds(256)]
     #[launch_contract(domain=1,block=(256,1,1))]
     pub fn up_choose(w: Work, n: usize, threshold: u64) {
-        unsafe {
-            if up_thread().0 == 0 && (*w.ctl).sample >= threshold && reserve(w, EDGES, n, 8) {
-                (*w.ctl).driver = n;
-                (*w.ctl).route = BUILD;
-            }
-        }
-    }
-
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(domain=1,block=(256,1,1))]
-    pub fn up_edges<WD: Copy + Word>(w: Work, dv: RadixLayoutView<WD, u64>, p: Projection) {
-        unsafe {
-            if (*w.ctl).route == BUILD {
-                workers::up_delta(dv, p, region(w, EDGES), (*w.ctl).maxima.as_mut_ptr(), core::ptr::null(), 0);
-            }
-        }
+        phases::phase_choose(w,n,threshold);
     }
 
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain=1,block=(256,1,1))]
     pub fn up_map_plan(w: Work, n: usize) {
-        unsafe {
-            if up_thread().0 != 0 || (*w.ctl).route != BUILD { return; }
-            let [f,g] = (*w.ctl).maxima;
-            let (nf, ng) = (f as usize + 1, g as usize + 1);
-            if !(reserve(w, FMAP, nf, 4) && reserve(w, GMAP, ng, 4) && reserve(w, SOURCES, n.min(nf), 4)) {
-                (*w.ctl).route = RAW;
-            }
-        }
+        phases::phase_map_plan(w,n);
     }
 
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain=1,block=(256,1,1))]
     pub fn up_clear_maps(w: Work) {
-        unsafe {
-            if (*w.ctl).route == BUILD {
-                clear(w, FMAP, (*w.ctl).maxima[0] as usize + 1);
-                clear(w, GMAP, (*w.ctl).maxima[1] as usize + 1);
-            }
-        }
+        phases::phase_clear_maps(w);
     }
 
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain=1,block=(256,1,1))]
     pub fn up_source_ids(w: Work, n: usize) {
-        unsafe {
-            if (*w.ctl).route == BUILD {
-                workers::up_sources(region(w, EDGES), n, region(w, FMAP), region(w, SOURCES), &raw mut (*w.ctl).sources);
-            }
-        }
-    }
-
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(domain=1,block=(256,1,1))]
-    pub fn up_span_plan(w: Work, runs: usize) {
-        unsafe {
-            if up_thread().0 != 0 || (*w.ctl).route != BUILD { return; }
-            let sources = (*w.ctl).sources as usize;
-            if !(reserve(w, SPANS, sources.saturating_mul(runs), 16) && reserve(w, OFF, sources, 8)) { (*w.ctl).route = RAW; }
-        }
-    }
-
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(domain=1,block=(256,1,1))]
-    pub fn up_locate<WR: Copy + Word>(w: Work, rv: RadixLayoutView<WR, u64>) {
-        unsafe {
-            if (*w.ctl).route == BUILD {
-                workers::worker_ranges(rv, region(w, SOURCES), (*w.ctl).sources as usize, core::ptr::null(), region(w, FMAP),
-                    region(w, SPANS), region(w, OFF), &raw mut (*w.ctl).children, &raw mut (*w.ctl).peak);
-            }
-        }
-    }
-
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(domain=1,block=(256,1,1))]
-    pub fn up_fragment_plan(w: Work, n: usize) {
-        unsafe {
-            if up_thread().0 != 0 || (*w.ctl).route != BUILD { return; }
-            let c = (*w.ctl).children as usize;
-            let nw = (*w.ctl).peak as usize + 1;
-            let ng = (*w.ctl).maxima[1] as usize + 1;
-            if c == 0 { (*w.ctl).route = EMPTY; }
-            else if !(reserve(w, FRAG, c, 8) && reserve(w, LENGTH, (*w.ctl).sources as usize, 4)
-                && reserve(w, WMAP, nw, 4) && reserve(w, WDECODE, nw.min(c), 4) && reserve(w, GDECODE, ng.min(n), 4)) {
-                (*w.ctl).route = RAW;
-            }
-        }
-    }
-
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(domain=1,block=(256,1,1))]
-    pub fn up_mark(w: Work, n: usize) {
-        unsafe {
-            if (*w.ctl).route == BUILD {
-                clear(w, LENGTH, (*w.ctl).sources as usize);
-                clear(w, WMAP, (*w.ctl).peak as usize + 1);
-                workers::up_live_edges(region(w, EDGES), n, region(w, FMAP), region(w, GMAP));
-            }
-        }
-    }
-
-    #[kernel]
-    #[launch_bounds(128)]
-    #[launch_contract(domain=1,block=(128,1,1))]
-    pub fn up_encode<WR: Copy + Word>(w: Work, rv: RadixLayoutView<WR, u64>) {
-        unsafe {
-            if (*w.ctl).route == BUILD {
-                workers::worker_fragments(rv, region(w, SPANS), (*w.ctl).sources as usize * rv.keys.run_count as usize,
-                    region(w, OFF), region(w, LENGTH), region(w, FRAG), region(w, WMAP));
-            }
-        }
-    }
-
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(domain=1,block=(256,1,1))]
-    pub fn up_rank_ids(w: Work) {
-        unsafe {
-            if (*w.ctl).route == BUILD {
-                workers::up_rank(region(w, GMAP), (*w.ctl).maxima[1] as usize + 1, region(w, GDECODE), &raw mut (*w.ctl).shape[0]);
-                workers::up_rank(region(w, WMAP), (*w.ctl).peak as usize + 1, region(w, WDECODE), &raw mut (*w.ctl).shape[1]);
-            }
-        }
-    }
-
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(domain=1,block=(256,1,1))]
-    pub fn up_remap(w: Work) {
-        unsafe {
-            if (*w.ctl).route == BUILD {
-                workers::up_remap_fragments(region(w, OFF), region(w, LENGTH), (*w.ctl).sources as usize, region(w, FRAG), region(w, WMAP));
-            }
-        }
-    }
-
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(domain=1,block=(256,1,1))]
-    pub fn up_representation(w: Work, intern_threshold: u64) {
-        unsafe {
-            if up_thread().0 != 0 || (*w.ctl).route != BUILD { return; }
-            let s = w.ctl;
-            let groups = (*s).shape[0] as usize;
-            let width = ((*s).sources as usize).div_ceil(32);
-            (*s).checkpoint = (*s).used;
-            (*s).very_hot = (*s).sample >= intern_threshold;
-            if (*s).very_hot {
-                let slots = (2 * groups).next_power_of_two();
-                if reserve(w, MEMBERS, groups * width, 4) && reserve(w, TABLE, slots, 4) && reserve(w, OWNER, groups, 4)
-                    && reserve(w, RANK, groups, 4) && reserve(w, CATALOG, groups, 4) {
-                    (*s).table_slots = slots;
-                    (*s).route = INTERN;
-                    return;
-                }
-            }
-            bitmap_plan(w);
-        }
-    }
-
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(domain=1,block=(256,1,1))]
-    pub fn up_clear_members(w: Work) {
-        unsafe {
-            if (*w.ctl).route == INTERN {
-                clear(w, MEMBERS, (*w.ctl).shape[0] as usize * ((*w.ctl).sources as usize).div_ceil(32));
-                clear(w, TABLE, (*w.ctl).table_slots);
-            }
-        }
-    }
-
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(domain=1,block=(256,1,1))]
-    pub fn up_membership(w: Work, n: usize) {
-        unsafe {
-            if (*w.ctl).route == INTERN {
-                workers::worker_members(region(w, EDGES), n, region(w, GMAP), ((*w.ctl).sources as usize).div_ceil(32), region(w, MEMBERS));
-            }
-        }
-    }
-
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(domain=1,block=(256,1,1))]
-    pub fn up_representatives(w: Work) {
-        unsafe {
-            if (*w.ctl).route == INTERN {
-                workers::up_intern(region(w, MEMBERS), (*w.ctl).shape[0] as usize, ((*w.ctl).sources as usize).div_ceil(32),
-                    region(w, TABLE), (*w.ctl).table_slots - 1, region(w, OWNER), region(w, RANK), region(w, CATALOG), &raw mut (*w.ctl).reps);
-            }
-        }
-    }
-
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(domain=1,block=(256,1,1))]
-    pub fn up_rep_plan(w: Work, n: usize) {
-        unsafe {
-            if up_thread().0 != 0 || (*w.ctl).route != INTERN { return; }
-            let s = w.ctl;
-            let [g,words] = (*s).shape;
-            let reps = (*s).reps as usize;
-            let tiles = (words as usize).div_ceil(32);
-            if reps * 2 <= g as usize && reserve(w, BITS, reps * words as usize, 4) && reserve(w, TILES, reps * tiles, 4)
-                && reserve(w, COUNTS, reps, 4) && reserve(w, BASES, reps, 8) && reserve(w, OUT_OFF, g as usize, 8) {
-                (*s).route = REP;
-                // Each live representative/source pair needs at least one original edge.
-                (*s).after_rep_regions = (*s).used;
-                (*s).compact = reserve(w, JOBS, n, 8);
-            } else { bitmap_plan(w); }
-        }
-    }
-
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(domain=1,block=(256,1,1))]
-    pub fn up_rep_init(w: Work) {
-        unsafe {
-            if (*w.ctl).route == REP {
-                clear(w, COUNTS, (*w.ctl).reps as usize);
-                clear(w, BITS, (*w.ctl).reps as usize * (*w.ctl).shape[1] as usize);
-            }
-        }
-    }
-
-    #[kernel]
-    #[launch_bounds(128)]
-    #[launch_contract(domain=1,block=(128,1,1))]
-    pub fn up_rep_queue(w: Work) {
-        unsafe {
-            if (*w.ctl).route == REP && (*w.ctl).compact {
-                workers::worker_rep_jobs(region(w, MEMBERS), region(w, CATALOG), (*w.ctl).reps as usize, ((*w.ctl).sources as usize).div_ceil(32), region(w, JOBS), &raw mut (*w.ctl).jobs);
-            }
-        }
-    }
-
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(domain=1,block=(256,1,1))]
-    pub fn up_rep_fill(w: Work) {
-        unsafe {
-            if (*w.ctl).route == REP {
-                let words = (*w.ctl).shape[1] as usize;
-                if (*w.ctl).compact {
-                    up_take_jobs(region(w, JOBS), &raw const (*w.ctl).jobs, region(w, OFF), region(w, LENGTH), region(w, FRAG), words, region(w, BITS), 4);
-                } else {
-                    workers::worker_union_reps(region(w, MEMBERS), region(w, CATALOG), (*w.ctl).reps as usize, ((*w.ctl).sources as usize).div_ceil(32),
-                        region(w, OFF), region(w, LENGTH), region(w, FRAG), words, region(w, BITS));
-                }
-            }
-        }
-    }
-
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(domain=1,block=(256,1,1))]
-    pub fn up_children_pass(w: Work, emit: bool) {
-        unsafe {
-            if (*w.ctl).route == REP {
-                let words = (*w.ctl).shape[1] as usize;
-                workers::up_rep_children(region(w, BITS), (*w.ctl).reps as usize, words, words.div_ceil(32), region(w, COUNTS), region(w, TILES),
-                    region(w, BASES), region(w, WDECODE), if emit { region(w, CHILD) } else { core::ptr::null_mut() });
-            }
-        }
-    }
-
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(domain=1,block=(256,1,1))]
-    pub fn up_rep_offsets(w: Work) {
-        unsafe {
-            if (*w.ctl).route == REP {
-                workers::up_rep_layout((*w.ctl).shape[0] as usize, region(w, OWNER), region(w, RANK), region(w, COUNTS), region(w, BASES),
-                    region(w, OUT_OFF), (*w.ctl).totals.as_mut_ptr());
-            }
-        }
-    }
-
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(domain=1,block=(256,1,1))]
-    pub fn up_children_plan(w: Work) {
-        unsafe {
-            if up_thread().0 == 0 && (*w.ctl).route == REP {
-                (*w.ctl).used = (*w.ctl).after_rep_regions;
-                if !reserve(w, CHILD, (*w.ctl).totals[1] as usize, 4) { bitmap_plan(w); }
-            }
-        }
+        phases::phase_source_ids(w,n);
     }
 
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain=1,block=(256,1,1))]
     pub fn up_bitmap_init(w: Work) {
-        unsafe {
-            if (*w.ctl).route == DENSE { clear(w, BITS, (*w.ctl).shape[0] as usize * (*w.ctl).shape[1] as usize); }
-            if (*w.ctl).route == STRIPE { clear(w, HEADS, (*w.ctl).shape[0] as usize); }
-        }
-    }
-
-
-    #[kernel]
-    #[launch_bounds(128)]
-    #[launch_contract(domain=1,block=(128,1,1))]
-    pub fn up_bitmap_index(w: Work, n: usize) {
-        unsafe {
-            let s = w.ctl;
-            if (*s).route == DENSE && (*s).compact {
-                workers::worker_edge_jobs(region(w, EDGES), n, region(w, GMAP), 0, (*s).shape[0] as usize, region(w, JOBS), &raw mut (*s).jobs);
-            } else if (*s).route == STRIPE {
-                let mut i = thread::blockIdx_x() as usize * 128 + thread::threadIdx_x() as usize;
-                while i < n {
-                    let ptr = region::<u64>(w, EDGES).add(i);
-                    let e = *ptr;
-                    if e as u32 != 0 {
-                        let g = *region::<u32>(w, GMAP).add((e >> 32) as usize) as usize - 1;
-                        let head = DeviceAtomicU32::from_ptr(region::<u32>(w, HEADS).add(g));
-                        if (*s).compact { head.fetch_add(1, Relaxed); }
-                        else {
-                            let prev = head.swap(i as u32 + 1, Relaxed);
-                            *ptr = (u64::from(prev) << 32) | u64::from(e as u32);
-                        }
-                    }
-                    i += thread::gridDim_x() as usize * 128;
-                }
-            }
-        }
+        phases::phase_bitmap_init(w);
     }
 
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain=1,block=(256,1,1))]
     pub fn up_bitmap_fill(w: Work, n: usize) {
+        phases::phase_bitmap_fill(w,n);
+    }
+
+    // The prior pilot has completed on this stream. Rejected samples and
+    // terminal declines leave before any further materialization. Synchronize
+    // only between grid-wide producers and their consumers. Every early exit
+    // uses a uniform, terminal route (or the immutable sample).
+    #[kernel]
+    #[cooperative_launch]
+    #[launch_bounds(256)]
+    #[launch_contract(domain=1,block=(256,1,1))]
+    pub fn up_prepare_union<WD: Copy + Word, WR: Copy + Word>(w: Work, dv: RadixLayoutView<WD,u64>, rv: RadixLayoutView<WR,u64>, p: Projection, n: usize, threshold: u64, intern: u64) {
+        use phases::*;
+        use cuda_device::grid::sync;
         unsafe {
-            let s = w.ctl;
-            if (*s).route == DENSE {
-                let [g,words] = (*s).shape;
-                if (*s).compact {
-                    up_take_jobs(region(w, JOBS), &raw const (*s).jobs, region(w, OFF), region(w, LENGTH), region(w, FRAG), words as usize, region(w, BITS), 1);
-                } else {
-                    workers::worker_union(region(w, EDGES), n, region(w, GMAP), region(w, OFF), region(w, LENGTH), region(w, FRAG), 0,
-                        g as usize, words as usize, region(w, BITS), core::ptr::null());
-                }
-            } else if (*s).route == STRIPE && (*s).compact {
-                let (mut g, step) = up_thread();
-                while g < (*s).shape[0] as usize {
-                    let head = region::<u32>(w, HEADS).add(g);
-                    let size = *head;
-                    let base = DeviceAtomicU32::from_ptr(&raw mut (*s).jobs).fetch_add(size, Relaxed);
-                    *region::<u64>(w, BASES).add(g) = u64::from(size) << 32 | u64::from(base);
-                    *head = base;
-                    g += step;
+            if (*w.ctl).sample < threshold { return; }
+            phase_choose(w, n, threshold); sync();
+            if (*w.ctl).route == RAW { return; }
+            phase_edges(w, dv, p); sync();
+            phase_map_plan(w, n); sync();
+            if (*w.ctl).route == RAW { return; }
+            phase_clear_maps(w); sync();
+            phase_source_ids(w, n); sync();
+            phase_span_plan(w, rv.keys.run_count as usize); sync();
+            if (*w.ctl).route == RAW { return; }
+            phase_locate(w, rv); sync();
+            phase_fragment_plan(w, n); sync();
+            if (*w.ctl).route != BUILD { return; }
+            phase_mark(w, n); sync();
+            phase_encode(w, rv); sync();
+            phase_rank_ids(w); sync();
+            phase_remap(w); sync();
+            phase_representation(w, intern); sync();
+            if (*w.ctl).route == INTERN {
+                phase_clear_members(w); sync();
+                phase_membership(w, n); sync();
+                phase_representatives(w); sync();
+                phase_rep_plan(w, n); sync();
+                if (*w.ctl).route == REP {
+                    phase_rep_init(w); sync();
+                    phase_rep_queue(w); sync();
+                    phase_rep_fill(w); sync();
+                    phase_children_pass(w, false); sync();
+                    phase_rep_offsets(w); sync();
+                    phase_children_plan(w); sync();
+                    if (*w.ctl).route == REP { phase_children_pass(w, true); return; }
                 }
             }
+            if (*w.ctl).route == RAW { return; }
+            phase_bitmap_init(w); sync();
+            phase_bitmap_index(w, n); sync();
+            phase_bitmap_fill(w, n); sync();
+            phase_stripe_refs(w, n);
         }
     }
 
     #[kernel]
+    #[cooperative_launch]
     #[launch_bounds(256)]
     #[launch_contract(domain=1,block=(256,1,1))]
-    pub fn up_stripe_refs(w: Work, n: usize) {
+    pub fn up_prepare_directory<WR: Copy + Word>(w: Work, rv: RadixLayoutView<WR,u64>, signed: bool) {
         unsafe {
-            if (*w.ctl).route == STRIPE && (*w.ctl).compact {
-                let (mut i, step) = up_thread();
-                while i < n {
-                    let e = *region::<u64>(w, EDGES).add(i);
-                    if e as u32 != 0 {
-                        let g = *region::<u32>(w, GMAP).add((e >> 32) as usize) as usize - 1;
-                        let pos = DeviceAtomicU32::from_ptr(region::<u32>(w, HEADS).add(g)).fetch_add(1, Relaxed);
-                        *region::<u32>(w, JOBS).add(pos as usize) = e as u32 - 1;
-                    }
-                    i += step;
-                }
-            }
-        }
-    }
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(domain=1,block=(256,1,1))]
-    pub fn up_dir_plan<WR: Copy + Word>(w: Work, rv: RadixLayoutView<WR, u64>, signed: bool) {
-        unsafe {
-            if up_thread().0 != 0 || (*w.ctl).route != RAW { return; }
-            workers::up_limits(rv, &raw mut (*w.ctl).limits);
-            let limits = (*w.ctl).limits;
-            let low = limits as u32;
-            let width = (limits >> 32) as usize + 1 - low as usize;
-            (*w.ctl).used = 0;
-            let entries = width.saturating_mul(rv.keys.run_count as usize);
-            if entries <= 1 << 24 && reserve(w, DIR, entries, 8) {
-                (*w.ctl).dir_low = low ^ (u32::from(signed) << 31);
-                (*w.ctl).dir_width = width;
-            }
-        }
-    }
-
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(domain=1,block=(256,1,1))]
-    pub fn up_dir_init(w: Work, runs: usize) {
-        unsafe {
-            if (*w.ctl).dir_width != 0 { clear(w, DIR, 2 * runs * (*w.ctl).dir_width); }
-        }
-    }
-
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(domain=1,block=(256,1,1))]
-    pub fn up_dir_build<WR: Copy + Word>(w: Work, rv: RadixLayoutView<WR, u64>) {
-        unsafe {
-            if (*w.ctl).dir_width != 0 { workers::up_directory(rv, (*w.ctl).dir_low, (*w.ctl).dir_width, region(w, DIR)); }
+            if (*w.ctl).route != RAW { return; }
+            phases::phase_dir_plan(w, rv, signed);
+            cuda_device::grid::sync();
+            if (*w.ctl).dir_width == 0 { return; }
+            phases::phase_dir_init(w, rv.keys.run_count as usize);
+            cuda_device::grid::sync();
+            phases::phase_dir_build(w, rv);
         }
     }
 
@@ -1806,6 +1864,7 @@ struct Cache {
     ctl: Buffer<Control>,
     prepared: Option<(u64, usize, u64, usize, bool, bool, usize)>,
     blocks: u32,
+    cooperative_blocks: u32,
 }
 thread_local! { static CACHE: std::cell::RefCell<Option<Cache>> = const { std::cell::RefCell::new(None) }; }
 
@@ -1891,8 +1950,11 @@ fn execute_budget<KD: ScalarTuple, WD: Word + 'static, KR: ScalarTuple, WR: Word
             let module = unsafe { union_project_kernels::load(pool.context())? };
             let blocks = cq_gpu_runtime::launch_grid_for_kernel(
                 module.prepare_up_union(LaunchConfig1D::new(1, 256, 0))?.function(), usize::MAX, 256, 0)?;
+            // One 256-thread block per SM is resident for every launchable
+            // specialization, including heavily register-limited fused kernels.
+            let cooperative_blocks = pool.context().multiprocessor_count()? as u32;
             *slot = Some(Cache { module, fanout: Buffer::zeroed(pool.clone(), 32)?, fanout_keys: [None; 32],
-                scratch: None, ctl: Buffer::zeroed(pool.clone(), 1)?, prepared: None, blocks });
+                scratch: None, ctl: Buffer::zeroed(pool.clone(), 1)?, prepared: None, blocks, cooperative_blocks });
         }
         let cache = slot.as_mut().expect("UnionProject cache initialized above");
         let m = &cache.module;
@@ -1900,6 +1962,7 @@ fn execute_budget<KD: ScalarTuple, WD: Word + 'static, KR: ScalarTuple, WR: Word
         let cfg = |threads: usize| LaunchConfig1D::new(threads.div_ceil(256).clamp(1, blocks as usize) as u32, 256, 0);
         let one = cfg(1);
         let wide = cfg(usize::MAX);
+        let cooperative = LaunchConfig1D::new(cache.cooperative_blocks, 256, 0);
         let pilot = !proven_raw;
         let needs_work = pilot || need_directory;
         let abi = |packing: &Packing, a: crate::Column, b: crate::Column| {
@@ -1941,44 +2004,12 @@ fn execute_budget<KD: ScalarTuple, WD: Word + 'static, KR: ScalarTuple, WR: Word
                 // sum*n/draws can overflow u64 even when the true bag fits.
                 let threshold = |cost: u64| (cost * draws as u64).div_ceil(n as u64);
                 m.up_sample(stream, &m.prepare_up_sample::<WD, WR>(cfg(draws))?, work, dv, rv, p, n, draws, r, pitch, bound, crossover)?;
-                m.up_choose(stream, &m.prepare_up_choose(one)?, work, n, threshold(crossover))?;
-                m.up_edges(stream, &m.prepare_up_edges::<WD>(cfg(n))?, work, dv, p)?;
-                m.up_map_plan(stream, &m.prepare_up_map_plan(one)?, work, n)?;
-                m.up_clear_maps(stream, &m.prepare_up_clear_maps(wide)?, work)?;
-                m.up_source_ids(stream, &m.prepare_up_source_ids(cfg(n))?, work, n)?;
-                m.up_span_plan(stream, &m.prepare_up_span_plan(one)?, work, rhs.run_count())?;
-                m.up_locate(stream, &m.prepare_up_locate::<WR>(cfg(n))?, work, rv)?;
-                m.up_fragment_plan(stream, &m.prepare_up_fragment_plan(one)?, work, n)?;
-                m.up_mark(stream, &m.prepare_up_mark(wide)?, work, n)?;
-                // Four 128-thread CTAs form a complete span cohort. Limit idle
-                // blocks while preserving grid-stride coverage of every span.
-                let cohort = LaunchConfig1D::new(blocks.div_ceil(4) * 4, 128, 0);
-                m.up_encode(stream, &m.prepare_up_encode::<WR>(cohort)?, work, rv)?;
-                m.up_rank_ids(stream, &m.prepare_up_rank_ids(wide)?, work)?;
-                m.up_remap(stream, &m.prepare_up_remap(wide)?, work)?;
-                m.up_representation(stream, &m.prepare_up_representation(one)?, work, if raw_bound >= 50_000_000 { threshold(50_000_000) } else { u64::MAX })?;
-                if raw_bound >= 50_000_000 {
-                    m.up_clear_members(stream, &m.prepare_up_clear_members(wide)?, work)?;
-                    m.up_membership(stream, &m.prepare_up_membership(cfg(n))?, work, n)?;
-                    m.up_representatives(stream, &m.prepare_up_representatives(wide)?, work)?;
-                    m.up_rep_plan(stream, &m.prepare_up_rep_plan(one)?, work, n)?;
-                    m.up_rep_init(stream, &m.prepare_up_rep_init(wide)?, work)?;
-                    m.up_rep_queue(stream, &m.prepare_up_rep_queue(LaunchConfig1D::new(blocks, 128, 0))?, work)?;
-                    m.up_rep_fill(stream, &m.prepare_up_rep_fill(wide)?, work)?;
-                    m.up_children_pass(stream, &m.prepare_up_children_pass(wide)?, work, false)?;
-                    m.up_rep_offsets(stream, &m.prepare_up_rep_offsets(wide)?, work)?;
-                    m.up_children_plan(stream, &m.prepare_up_children_plan(one)?, work)?;
-                    m.up_children_pass(stream, &m.prepare_up_children_pass(wide)?, work, true)?;
-                }
-                m.up_bitmap_init(stream, &m.prepare_up_bitmap_init(wide)?, work)?;
-                m.up_bitmap_index(stream, &m.prepare_up_bitmap_index(LaunchConfig1D::new(blocks, 128, 0))?, work, n)?;
-                m.up_bitmap_fill(stream, &m.prepare_up_bitmap_fill(wide)?, work, n)?;
-                m.up_stripe_refs(stream, &m.prepare_up_stripe_refs(cfg(n))?, work, n)?;
+                let intern = if raw_bound >= 50_000_000 { threshold(50_000_000) } else { u64::MAX };
+                m.up_prepare_union(stream, &m.prepare_up_prepare_union::<WD, WR>(cooperative)?,
+                    work, dv, rv, p, n, threshold(crossover), intern)?;
             }
             if need_directory && work.lanes != 0 {
-                m.up_dir_plan(stream, &m.prepare_up_dir_plan::<WR>(one)?, work, rv, via.is_signed())?;
-                m.up_dir_init(stream, &m.prepare_up_dir_init(wide)?, work, rhs.run_count())?;
-                m.up_dir_build(stream, &m.prepare_up_dir_build::<WR>(cfg(r))?, work, rv)?;
+                m.up_prepare_directory(stream, &m.prepare_up_prepare_directory::<WR>(cooperative)?, work, rv, via.is_signed())?;
             }
             cache.prepared = Some(key);
         }
