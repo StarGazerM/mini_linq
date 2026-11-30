@@ -5,7 +5,7 @@
 //! sets by comparing all membership words, or OR fragments in bounded stripes.
 use cuda_device::{
     atomic::{AtomicOrdering::Relaxed, DeviceAtomicU32, DeviceAtomicU64},
-    device, thread, warp,
+    thread, warp,
 };
 use crate::radix_run::device::{decode_key, encode_prefix, interval, run};
 use crate::{
@@ -28,18 +28,18 @@ struct Projection {
 // SAFETY: plain fixed-width scalars, no references or ownership.
 unsafe impl cuda_core::DeviceCopy for Projection {}
 
-#[device]
+#[inline(always)]
 fn up_pack(p: Projection, group: u32, member: u32) -> u64 {
     let (hi, lo) = if p.group_first { (group, member) } else { (member, group) };
     (((u64::from(hi) << p.low_width) | (u64::from(lo) & ((1u64 << p.low_width) - 1))) & p.output_mask) ^ p.sign_bias
 }
 
 // Zigzag is a bijection, not a hash. It keeps small signed coordinates dense.
-#[device]
+#[inline(always)]
 fn up_id(x: i64, signed: bool) -> u32 {
     if signed { ((x as u32) << 1) ^ ((x as i32 >> 31) as u32) } else { x as u32 }
 }
-#[device]
+#[inline(always)]
 fn up_value(x: u32, signed: bool) -> u32 {
     if signed { (x >> 1) ^ 0u32.wrapping_sub(x & 1) } else { x }
 }
@@ -47,7 +47,7 @@ fn up_value(x: u32, signed: bool) -> u32 {
 const MASK: u32 = u32::MAX;
 const FRAGMENT_WARPS: usize = 16;
 
-#[device]
+#[inline(always)]
 fn up_thread() -> (usize, usize) {
     (
         (thread::blockIdx_x() * 256 + thread::threadIdx_x()) as usize,
@@ -55,7 +55,7 @@ fn up_thread() -> (usize, usize) {
     )
 }
 
-#[device]
+#[inline(always)]
 unsafe fn up_warp_max(v: u32, dst: *mut u32) {
     let mut value = v;
     let mut step = 16;
@@ -69,7 +69,7 @@ unsafe fn up_warp_max(v: u32, dst: *mut u32) {
 }
 
 /// One reservation for all active lanes. All lanes of the warp participate.
-#[device]
+#[inline(always)]
 unsafe fn up_reserve(active: bool, total: *mut u32) -> u32 {
     let mask = warp::ballot_sync(MASK, active);
     let mut first = 0;
@@ -80,7 +80,7 @@ unsafe fn up_reserve(active: bool, total: *mut u32) -> u32 {
 }
 
 /// Inclusive warp prefix and total, for enumerating the children of 32 words.
-#[device]
+#[inline(always)]
 fn up_prefix32(value: u32) -> (u32, u32) {
     let lane = warp::lane_id();
     let mut sum = value;
@@ -95,7 +95,7 @@ fn up_prefix32(value: u32) -> (u32, u32) {
 
 /// Consume compact `(destination group, zero-based source)` pairs. All four
 /// representative workers share a source but own disjoint fragment windows.
-#[device]
+#[inline(always)]
 unsafe fn up_take_jobs(
     jobs: *const u64, count: *const u32, offset: *const u64, length: *const u32,
     frag: *const u64, words: usize, bits: *mut u32, warps_per_ref: usize,
@@ -195,14 +195,14 @@ unsafe impl cuda_core::DeviceCopy for Control {}
 struct Work { ctl: *mut Control, slab: *mut u64, lanes: usize, blocks: usize }
 unsafe impl cuda_core::DeviceCopy for Work {}
 
-#[device]
+#[inline(always)]
 unsafe fn region<T>(w: Work, slot: usize) -> *mut T {
     unsafe { w.slab.add((*w.ctl).offsets[slot]).cast() }
 }
 
 // Independent per-region AND aggregate ceilings. Check by division before
 // multiplying, then use the available tail, not the original slab size.
-#[device]
+#[inline(always)]
 unsafe fn reserve(w: Work, slot: usize, items: usize, bytes: usize) -> bool {
     unsafe {
         if items > REGION_BYTES / bytes { return false; }
@@ -214,7 +214,7 @@ unsafe fn reserve(w: Work, slot: usize, items: usize, bytes: usize) -> bool {
         true
     }
 }
-#[device]
+#[inline(always)]
 unsafe fn clear(w: Work, slot: usize, n: usize) {
     unsafe {
         let ptr = region::<u32>(w, slot);
@@ -225,7 +225,7 @@ unsafe fn clear(w: Work, slot: usize, n: usize) {
 
 // At least one row-wide tile when possible. If even that doesn't fit,
 // stripe across member words too. Concurrent blocks own disjoint tiles.
-#[device]
+#[inline(always)]
 unsafe fn bitmap_plan(w: Work) {
     unsafe {
         let s = w.ctl;
@@ -263,7 +263,7 @@ unsafe fn bitmap_plan(w: Work) {
     }
 }
 
-#[device]
+#[inline(always)]
 unsafe fn stripe_source(w: Work, f: usize, first: usize, width: usize, bits: *mut u32, lane: usize, stride: usize) {
     unsafe {
         let off = *region::<u64>(w, OFF).add(f) as usize;
@@ -280,7 +280,7 @@ unsafe fn stripe_source(w: Work, f: usize, first: usize, width: usize, bits: *mu
     }
 }
 
-#[device]
+#[inline(always)]
 unsafe fn stripe_publish(w: Work, p: Projection, cursor: *mut u64, out: *mut u64, cap: u64) {
     unsafe {
         let s = w.ctl;
@@ -349,7 +349,7 @@ mod workers {
     /// A bound, not a selectivity estimate. Any run-local equal-prefix
     /// interval of length > 2*pitch contains two consecutive sample anchors.
     /// Measure such intervals exactly; shorter intervals need no lookup.
-    #[device]
+    #[inline(always)]
     pub fn worker_fanout_bound<W: Copy + Word>(v: RadixLayoutView<W, u64>, pitch: usize, peak: *mut u32) {
         unsafe {
             let (id, stride) = up_thread();
@@ -375,7 +375,7 @@ mod workers {
     }
 
     /// Bound the dense lookup directory by the actual first-column code range.
-    #[device]
+    #[inline(always)]
     pub fn up_limits<W: Copy + Word>(v: RadixLayoutView<W, u64>, limits: *mut u64) {
         unsafe {
             if up_thread().0 == 0 {
@@ -397,7 +397,7 @@ mod workers {
 
     /// Record sorted run boundaries by raw source symbol, twice per distinct
     /// prefix and not per candidate. Each half-word has exactly one writer.
-    #[device]
+    #[inline(always)]
     pub fn up_directory<W: Copy + Word>(
         v: RadixLayoutView<W, u64>,
         low: u32,
@@ -429,7 +429,7 @@ mod workers {
 
     /// Give each high-fanout edge a warp, including when the delta has too
     /// few rows for one thread per edge to fill the device.
-    #[device]
+    #[inline(always)]
     pub fn worker_scatter<WD: Copy + Word, WR: Copy + Word>(
         delta: RadixLayoutView<WD, u64>,
         rhs: RadixLayoutView<WR, u64>,
@@ -478,7 +478,7 @@ mod workers {
     /// Direct bag expansion, also used for a count-only systematic sample.
     /// Lanes probe adjacent roots independently, share one reservation, and
     /// cooperate on the long child spans so their writes remain coalesced.
-    #[device]
+    #[inline(always)]
     pub fn worker_direct<WD: Copy + Word, WR: Copy + Word>(
         delta: RadixLayoutView<WD, u64>,
         rhs: RadixLayoutView<WR, u64>,
@@ -586,7 +586,7 @@ mod workers {
     }
 
     /// Concatenate delta runs without assuming one run or a physical u64 key.
-    #[device]
+    #[inline(always)]
     pub fn up_delta<W: Copy + Word>(
         v: RadixLayoutView<W, u64>,
         p: Projection,
@@ -620,7 +620,7 @@ mod workers {
     }
 
     /// Compact the distinct witness symbols that need a lookup.
-    #[device]
+    #[inline(always)]
     pub fn up_sources(edge: *const u64, n: usize, map: *mut u32, list: *mut u32, count: *mut u32) {
         unsafe {
             let (id, stride) = up_thread();
@@ -645,7 +645,7 @@ mod workers {
     }
 
     /// Locate every queried prefix in every run, reserving child storage per witness.
-    #[device]
+    #[inline(always)]
     pub fn worker_ranges<W: Copy + Word>(
         v: RadixLayoutView<W, u64>,
         sources: *const u32,
@@ -696,7 +696,7 @@ mod workers {
     }
 
     /// Rewrite source IDs and mark the head groups with a nonempty range.
-    #[device]
+    #[inline(always)]
     pub fn up_live_edges(edge: *mut u64, n: usize, fmap: *const u32, gmap: *mut u32) {
         unsafe {
             let (mut i, stride) = up_thread();
@@ -714,7 +714,7 @@ mod workers {
     }
 
     /// Encode windows of sorted children into sparse `(word, bits)` fragments.
-    #[device]
+    #[inline(always)]
     pub fn worker_fragments<W: Copy + Word>(
         v: RadixLayoutView<W, u64>,
         spans: *const u64,
@@ -777,7 +777,7 @@ mod workers {
     }
 
     /// Mark → dense positive ID. Zero remains the absent sentinel in `map`.
-    #[device]
+    #[inline(always)]
     pub fn up_rank(map: *mut u32, n: usize, decode: *mut u32, count: *mut u32) {
         unsafe {
             let (id, stride) = up_thread();
@@ -797,7 +797,7 @@ mod workers {
     }
 
     /// Replace raw word numbers with the compact per-invocation word IDs.
-    #[device]
+    #[inline(always)]
     pub fn up_remap_fragments(
         offset: *const u64,
         length: *const u32,
@@ -824,7 +824,7 @@ mod workers {
     }
 
     /// One lane per edge, one ballot reservation for the live stripe references.
-    #[device]
+    #[inline(always)]
     pub fn worker_edge_jobs(edge: *const u64, n: usize, gmap: *const u32, first: usize,
                         groups: usize, jobs: *mut u64, count: *mut u32) {
         unsafe {
@@ -845,7 +845,7 @@ mod workers {
 
     /// One lane per membership word: enumerate its set bits into a single
     /// warp-sized reservation, preserving representative (not catalog) IDs.
-    #[device]
+    #[inline(always)]
     pub fn worker_rep_jobs(members: *const u32, catalog: *const u32, reps: usize, width: usize,
                        jobs: *mut u64, count: *mut u32) {
         unsafe {
@@ -872,20 +872,20 @@ mod workers {
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub fn worker_take_edge_jobs(jobs: *const u64, count: *const u32, offset: *const u64,
                              length: *const u32, frag: *const u64, words: usize, bits: *mut u32) {
         unsafe { up_take_jobs(jobs, count, offset, length, frag, words, bits, 1) }
     }
 
-    #[device]
+    #[inline(always)]
     pub fn worker_take_rep_jobs(jobs: *const u64, count: *const u32, offset: *const u64,
                             length: *const u32, frag: *const u64, words: usize, bits: *mut u32) {
         unsafe { up_take_jobs(jobs, count, offset, length, frag, words, bits, 4) }
     }
 
     /// Atomic bitwise union of source fragments into one stripe of groups.
-    #[device]
+    #[inline(always)]
     pub fn worker_union(
         edge: *const u64,
         n: usize,
@@ -934,7 +934,7 @@ mod workers {
     }
 
     // A row is the exact set of live source IDs of one compact head group.
-    #[device]
+    #[inline(always)]
     pub fn worker_members(edge: *const u64, n: usize, gmap: *const u32, width: usize, members: *mut u32) {
         unsafe {
             let (mut i, step) = up_thread();
@@ -952,7 +952,7 @@ mod workers {
 
     /// Hashes choose a probe sequence only. Every reuse compares all membership
     /// words; only the thread that wins a vacant slot allocates a union ID.
-    #[device]
+    #[inline(always)]
     pub fn up_intern(members: *const u32, groups: usize, width: usize, table: *mut u32, mask: usize,
                      owner: *mut u32, rank: *mut u32, catalog: *mut u32, count: *mut u32) {
         unsafe {
@@ -1017,7 +1017,7 @@ mod workers {
     }
 
     /// Each warp handles 32 possible sources of one representative group.
-    #[device]
+    #[inline(always)]
     pub fn worker_union_reps(members: *const u32, catalog: *const u32, reps: usize, width: usize,
                          offset: *const u64, length: *const u32, frag: *const u64, words: usize, bits: *mut u32) {
         unsafe {
@@ -1047,7 +1047,7 @@ mod workers {
 
     /// Two passes over only the representative rows. The first stores one
     /// local offset per 32-word tile; the second materializes compact children.
-    #[device]
+    #[inline(always)]
     pub fn up_rep_children(bits: *const u32, reps: usize, words: usize, tiles: usize, counts: *mut u32,
                            tile_offset: *mut u32, bases: *const u64, wdecode: *const u32, children: *mut u32) {
         unsafe {
@@ -1079,7 +1079,7 @@ mod workers {
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub fn up_rep_layout(groups: usize, owner: *const u32, rank: *const u32, counts: *const u32,
                          bases: *mut u64, out_off: *mut u64, totals: *mut u64) {
         unsafe {
@@ -1097,7 +1097,7 @@ mod workers {
 
     /// A group's children are already distinct. Replicate coalesced ranges
     /// rather than scanning another mostly-empty bitmap per output group.
-    #[device]
+    #[inline(always)]
     pub fn up_copy_groups(groups: usize, owner: *const u32, rank: *const u32, counts: *const u32,
                           bases: *const u64, out_off: *const u64, children: *const u32,
                           gdecode: *const u32, p: Projection, out: *mut u64, capacity: u64) {
@@ -1121,7 +1121,7 @@ mod workers {
     }
 
     /// Decode each set bit to a canonical candidate, respecting the arena capacity.
-    #[device]
+    #[inline(always)]
     pub fn up_publish(
         bits: *const u32,
         n: usize,
@@ -1183,7 +1183,7 @@ mod workers {
 mod phases {
     use super::*;
 
-    #[device]
+    #[inline(always)]
     pub(super) fn phase_choose(w: Work, n: usize, threshold: u64) {
         unsafe {
             if up_thread().0 == 0 && (*w.ctl).sample >= threshold && reserve(w, EDGES, n, 8) {
@@ -1193,7 +1193,7 @@ mod phases {
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub(super) fn phase_edges<WD: Copy + Word>(w: Work, dv: RadixLayoutView<WD, u64>, p: Projection) {
         unsafe {
             if (*w.ctl).route == BUILD {
@@ -1202,7 +1202,7 @@ mod phases {
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub(super) fn phase_map_plan(w: Work, n: usize) {
         unsafe {
             if up_thread().0 != 0 || (*w.ctl).route != BUILD { return; }
@@ -1214,7 +1214,7 @@ mod phases {
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub(super) fn phase_clear_maps(w: Work) {
         unsafe {
             if (*w.ctl).route == BUILD {
@@ -1224,7 +1224,7 @@ mod phases {
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub(super) fn phase_source_ids(w: Work, n: usize) {
         unsafe {
             if (*w.ctl).route == BUILD {
@@ -1233,7 +1233,7 @@ mod phases {
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub(super) fn phase_span_plan(w: Work, runs: usize) {
         unsafe {
             if up_thread().0 != 0 || (*w.ctl).route != BUILD { return; }
@@ -1242,7 +1242,7 @@ mod phases {
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub(super) fn phase_locate<WR: Copy + Word>(w: Work, rv: RadixLayoutView<WR, u64>) {
         unsafe {
             if (*w.ctl).route == BUILD {
@@ -1252,7 +1252,7 @@ mod phases {
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub(super) fn phase_fragment_plan(w: Work, n: usize) {
         unsafe {
             if up_thread().0 != 0 || (*w.ctl).route != BUILD { return; }
@@ -1267,7 +1267,7 @@ mod phases {
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub(super) fn phase_mark(w: Work, n: usize) {
         unsafe {
             if (*w.ctl).route == BUILD {
@@ -1278,7 +1278,7 @@ mod phases {
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub(super) fn phase_encode<WR: Copy + Word>(w: Work, rv: RadixLayoutView<WR, u64>) {
         unsafe {
             if (*w.ctl).route == BUILD {
@@ -1288,7 +1288,7 @@ mod phases {
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub(super) fn phase_rank_ids(w: Work) {
         unsafe {
             if (*w.ctl).route == BUILD {
@@ -1298,7 +1298,7 @@ mod phases {
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub(super) fn phase_remap(w: Work) {
         unsafe {
             if (*w.ctl).route == BUILD {
@@ -1307,7 +1307,7 @@ mod phases {
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub(super) fn phase_representation(w: Work, intern_threshold: u64) {
         unsafe {
             if up_thread().0 != 0 || (*w.ctl).route != BUILD { return; }
@@ -1329,7 +1329,7 @@ mod phases {
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub(super) fn phase_clear_members(w: Work) {
         unsafe {
             if (*w.ctl).route == INTERN {
@@ -1339,7 +1339,7 @@ mod phases {
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub(super) fn phase_membership(w: Work, n: usize) {
         unsafe {
             if (*w.ctl).route == INTERN {
@@ -1348,7 +1348,7 @@ mod phases {
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub(super) fn phase_representatives(w: Work) {
         unsafe {
             if (*w.ctl).route == INTERN {
@@ -1358,7 +1358,7 @@ mod phases {
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub(super) fn phase_rep_plan(w: Work, n: usize) {
         unsafe {
             if up_thread().0 != 0 || (*w.ctl).route != INTERN { return; }
@@ -1376,7 +1376,7 @@ mod phases {
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub(super) fn phase_rep_init(w: Work) {
         unsafe {
             if (*w.ctl).route == REP {
@@ -1386,7 +1386,7 @@ mod phases {
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub(super) fn phase_rep_queue(w: Work) {
         unsafe {
             if (*w.ctl).route == REP && (*w.ctl).compact {
@@ -1395,7 +1395,7 @@ mod phases {
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub(super) fn phase_rep_fill(w: Work) {
         unsafe {
             if (*w.ctl).route == REP {
@@ -1410,7 +1410,7 @@ mod phases {
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub(super) fn phase_children_pass(w: Work, emit: bool) {
         unsafe {
             if (*w.ctl).route == REP {
@@ -1421,7 +1421,7 @@ mod phases {
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub(super) fn phase_rep_offsets(w: Work) {
         unsafe {
             if (*w.ctl).route == REP {
@@ -1431,7 +1431,7 @@ mod phases {
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub(super) fn phase_children_plan(w: Work) {
         unsafe {
             if up_thread().0 == 0 && (*w.ctl).route == REP {
@@ -1441,7 +1441,7 @@ mod phases {
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub(super) fn phase_bitmap_init(w: Work) {
         unsafe {
             if (*w.ctl).route == DENSE { clear(w, BITS, (*w.ctl).shape[0] as usize * (*w.ctl).shape[1] as usize); }
@@ -1449,7 +1449,7 @@ mod phases {
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub(super) fn phase_bitmap_index(w: Work, n: usize) {
         unsafe {
             let s = w.ctl;
@@ -1475,7 +1475,7 @@ mod phases {
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub(super) fn phase_bitmap_fill(w: Work, n: usize) {
         unsafe {
             let s = w.ctl;
@@ -1501,7 +1501,7 @@ mod phases {
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub(super) fn phase_stripe_refs(w: Work, n: usize) {
         unsafe {
             if (*w.ctl).route == STRIPE && (*w.ctl).compact {
@@ -1519,7 +1519,7 @@ mod phases {
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub(super) fn phase_dir_plan<WR: Copy + Word>(w: Work, rv: RadixLayoutView<WR, u64>, signed: bool) {
         unsafe {
             if up_thread().0 != 0 || (*w.ctl).route != RAW { return; }
@@ -1536,14 +1536,14 @@ mod phases {
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub(super) fn phase_dir_init(w: Work, runs: usize) {
         unsafe {
             if (*w.ctl).dir_width != 0 { clear(w, DIR, 2 * runs * (*w.ctl).dir_width); }
         }
     }
 
-    #[device]
+    #[inline(always)]
     pub(super) fn phase_dir_build<WR: Copy + Word>(w: Work, rv: RadixLayoutView<WR, u64>) {
         unsafe {
             if (*w.ctl).dir_width != 0 { workers::up_directory(rv, (*w.ctl).dir_low, (*w.ctl).dir_width, region(w, DIR)); }
