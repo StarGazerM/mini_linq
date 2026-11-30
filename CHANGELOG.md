@@ -13,6 +13,13 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
 
 ## Unreleased
 
+- GPU admission takes small and counted publications from the writer's device
+  cursor. One pass over the sorted bag marks the first occurrence of each key
+  not already committed and counts distinct keys on the device; the host reads
+  one `[fresh, distinct]` summary after admission. A bitmap overflow falls back
+  to an exact committed-run lookup on the device. Faster on 29 of 30 measured
+  configurations (DOOP up to −6.3%, Polonius guarded up to −8.2%).
+
 - GPU Datalog can publish a copied symbol column without decoding rows on the
   host. The device copies its encoded value; the strict rule-placement check
   still rejects expressions that require a host row adapter.

@@ -56,9 +56,15 @@ are historical, not a replacement for that plan.
     epoch cut instead of being read back per rule (full cvc5 final reads
     61,808 → 27,772). Full cvc5 −677 ms (−4.2%) on top of stage 2; others
     at noise.
-  - Full cvc5 fixpoint about 18.4 s → 15.4 s. Open: intermediate dispatch
-    counts (98/step), admission (stage 4), manual/UnionProject operators and
-    device convergence.
+  - Stage 4 D3 (`10eb8a84`): small and counted admissions run on the device
+    and observe one `[fresh, distinct]` summary per publication. One pass marks
+    the first occurrence of each new key and counts distinct keys on device.
+    Admission readbacks fall 3,053 (Scala), 7,962 (full cvc5) and 1,474 (syn)
+    per run. Faster on 29 of 30 workload configurations: DOOP −1.9…−6.3%, slice
+    −2.4…−8.7%, Polonius guarded −3.3…−8.2%, full cvc5 −1.8%, CodeQL vue-core
+    −4.8%.
+  - Full cvc5 fixpoint about 18.4 s → 15.1 s. Open: intermediate dispatch
+    counts (98/step), manual/UnionProject operators and device convergence.
 - Reports: `/data/design-notes/round10/SYNTHESIS.md` and `R10*.md` there.
 
 **DOOP joins, round 3: hand-written joins into the compiler (2026-11-24, `d94a0143`, `761100aa`):**
