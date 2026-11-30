@@ -1180,7 +1180,7 @@ pub fn execute<KD: ScalarTuple, WD: Word + 'static, KR: ScalarTuple, WR: Word + 
                     m.up_direct(stream,&m.prepare_up_direct::<WD,WR>(cfg(n))?,dv,rv,p,n,n,cursor,lease.buffer().ptr(),lease.capacity() as u64,directory.as_ref().map_or(std::ptr::null(),|buf|buf.ptr()),low,width)?;
                 }
                 if deferred.is_some() {
-                    unsafe { arena.park_private(lease, owners())? };
+                    unsafe { arena.park_private(lease, owners(), None)? };
                     return Ok(Outcome::Private);
                 }
                 let rows = if let Some(rows) = validated { rows } else { usize::try_from(read64(count.as_ref().unwrap())?)? };
@@ -1291,7 +1291,7 @@ pub fn execute<KD: ScalarTuple, WD: Word + 'static, KR: ScalarTuple, WR: Word + 
                 m.up_publish(stream, &m.prepare_up_publish(cfg(cells))?, bits.ptr(), cells, cells,
                     gdecode.ptr(), wdecode.ptr(), p, cursor, lease.buffer().ptr(), lease.capacity() as u64, shape)?;
                 if deferred.is_some() {
-                    unsafe { arena.park_private(lease, owners())? };
+                    unsafe { arena.park_private(lease, owners(), None)? };
                     return Ok(Outcome::Private);
                 }
                 let _trace = cq_gpu_runtime::nvtx::range(c"host2/read/union-stripe-status");
@@ -1432,7 +1432,7 @@ pub fn execute<KD: ScalarTuple, WD: Word + 'static, KR: ScalarTuple, WR: Word + 
                              lease.buffer().ptr(), lease.capacity() as u64, std::ptr::null())?;
             }
             if deferred.is_some() {
-                unsafe { arena.park_private(lease, owners())? };
+                unsafe { arena.park_private(lease, owners(), None)? };
                 return Ok(Outcome::Private);
             }
             let found = if populated { cap } else { read64(rows.as_ref().unwrap())? as usize };

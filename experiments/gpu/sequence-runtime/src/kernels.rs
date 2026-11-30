@@ -15,6 +15,28 @@ const TIGHT_SHARED_BYTES: usize = radix::radix_shared_bytes(TIGHT_ITEMS, 4);
 /// u32 keys take at most four 8-bit one-sweep passes.
 pub(crate) const TIGHT_PASSES: usize = 4;
 
+/// Live rows of a publication whose extent is `rows`. A null `count` means the
+/// extent is exact. Otherwise `count` is the producing dispatch's metadata:
+/// word 0 is the whole-attempt demand (it may exceed the extent) and word 2 a
+/// sticky failure. A short or failed attempt has no live rows; the first
+/// thread of the grid then sets the hole's `poison` word (idempotent), which
+/// the hole's final dispatch reports as a shortfall distinct from failure.
+#[cuda_device::device]
+#[inline(always)]
+pub(crate) unsafe fn live_rows(rows: u32, count: *const u32, poison: *mut u32) -> u32 {
+    if count.is_null() {
+        return rows;
+    }
+    let (demand, failed) = unsafe { (*count, *count.add(2)) };
+    if failed == 0 && demand <= rows {
+        return demand;
+    }
+    if thread::index_1d().get() == 0 && !poison.is_null() {
+        unsafe { *poison = 1 };
+    }
+    0
+}
+
 /// Exact extrema of one sort lane, written by its first consumer:
 /// `[min, !max]`, both initialized to `u32::MAX` and reduced by atomic min.
 /// Returns the minimum and the number of significant bits of `max - min`.
@@ -186,10 +208,12 @@ pub mod build {
         unsafe { fill_dense(keys, 0, rows, entries, offsets) }
     }
 
-    /// Publish a nonempty sorted stream of u32 keys relative to `base`. The
-    /// device chooses the representation from the exact first and last key:
-    /// dense offsets when the span plus its sentinel fits `capacity` data
-    /// words, otherwise the exact signed keys (`capacity` >= 2 * rows).
+    /// Publish a sorted stream of u32 keys relative to `base`. The device
+    /// chooses the representation from the exact first and last key: dense
+    /// offsets when the span plus its sentinel fits `capacity` data words,
+    /// otherwise the exact signed keys (`capacity` >= 2 * extent). Header word
+    /// 3 carries the live row count (see `live_rows`), which `rows_out` also
+    /// receives for the payload snapshots; no live row publishes a header only.
     /// The sorted keys are in the second pair when the leading lane `lead`
     /// says so; then its row order also moves to `values_a`, the provider's
     /// order (a null `lead` means the result is already in the first pair).
@@ -204,11 +228,24 @@ pub mod build {
         lead: *const u32,
         single: u32,
         rows: u32,
+        count: *const u32,
+        poison: *mut u32,
         base: i64,
         capacity: u32,
         output: *mut u32,
+        rows_out: *mut u64,
     ) {
         unsafe {
+            let rows = live_rows(rows, count, poison);
+            if rows == 0 {
+                if thread::index_1d().get() == 0 {
+                    *output.cast::<i64>() = base;
+                    *output.add(2) = 0;
+                    *output.add(3) = 0;
+                    if !rows_out.is_null() { *rows_out = 0; }
+                }
+                return;
+            }
             let second = result_in_second(lead, single);
             let keys = if second { keys_b } else { keys_a };
             let first = *keys;
@@ -220,7 +257,8 @@ pub mod build {
             if thread::index_1d().get() == 0 {
                 *output.cast::<i64>() = base + first as i64;
                 *output.add(2) = if dense { span + 1 } else { 0 };
-                *output.add(3) = 0;
+                *output.add(3) = rows;
+                if !rows_out.is_null() { *rows_out = rows as u64; }
             }
             let stride = thread::gridDim_x() as usize * 256;
             if second {
@@ -243,10 +281,27 @@ pub mod build {
         }
     }
 
+    /// Header of a publication without directory keys: its live row count.
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(domain = 1, block = (256, 1, 1))]
+    pub fn publication_header(rows: u32, count: *const u32, poison: *mut u32, output: *mut u32, rows_out: *mut u64) {
+        unsafe {
+            let rows = live_rows(rows, count, poison);
+            if thread::index_1d().get() == 0 {
+                *output.cast::<i64>() = 0;
+                *output.add(2) = 0;
+                *output.add(3) = rows;
+                if !rows_out.is_null() { *rows_out = rows as u64; }
+            }
+        }
+    }
+
     /// First consumer of one sort lane of a validated publication: gather
     /// `key - base` in the previous lane's order (identity for the first lane)
     /// and reduce the lane's exact extrema. Writes the second pair when this
-    /// lane sorts in one tile (`single`), else the first.
+    /// lane sorts in one tile (`single`), else the first. Pairs are `rows`
+    /// (the extent) apart; only the live prefix (`live_rows`) is written.
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain = 1, block = (256, 1, 1))]
@@ -258,6 +313,8 @@ pub mod build {
         previous: *const u32,
         previous_single: u32,
         rows: u32,
+        count: *const u32,
+        poison: *mut u32,
         single: u32,
         keys_out: *mut u32,
         values_out: *mut u32,
@@ -278,11 +335,12 @@ pub mod build {
             } else {
                 (keys_out, values_out)
             };
+            let live = live_rows(rows, count, poison);
             let mut low = u32::MAX;
             let mut high = 0u32;
             let mut i = thread::index_1d().get();
             let stride = thread::gridDim_x() as usize * 256;
-            while i < rows as usize {
+            while i < live as usize {
                 // Each row reads its own order slot before any lane writes it.
                 let row = if order.is_null() { i as u32 } else { *order.add(i) };
                 let value = decode_source(key, row as u64).wrapping_sub(base) as u32;
@@ -312,6 +370,7 @@ pub mod build {
         keys_out: *mut u32,
         values_out: *mut u32,
         rows: u32,
+        count: *const u32,
         extrema: *const u32,
     ) {
         let shared_memory = rccl_memory::static_block_shared_memory!(
@@ -320,8 +379,12 @@ pub mod build {
             32usize
         );
         unsafe {
+            // A short attempt already poisoned its hole in `tight_lane`.
+            let rows = live_rows(rows, count, core::ptr::null_mut()) as usize;
+            if rows == 0 {
+                return;
+            }
             let (min, bits) = lane_width(extrema);
-            let rows = rows as usize;
             radix::radix_single_tile_pairs_agent::<u32, u32, u32, _, _, _, _, 256, TIGHT_SINGLE_ITEMS, false>(
                 (core::slice::from_raw_parts(keys_in, rows), core::slice::from_raw_parts(values_in, rows)),
                 (
@@ -345,13 +408,17 @@ pub mod build {
     #[kernel]
     #[launch_bounds(128)]
     #[launch_contract(domain = 1, coordinates = u32, block = (128, 1, 1))]
-    pub fn tight_histogram(keys: *const u32, rows: u32, extrema: *const u32, bins: *mut u64) {
+    pub fn tight_histogram(keys: *const u32, rows: u32, count: *const u32, extrema: *const u32, bins: *mut u64) {
         let shared_memory = rccl_memory::static_block_shared_memory!(
             __CQ_TIGHT_RADIX_HISTOGRAM,
             4_096usize,
             16usize
         );
         unsafe {
+            let rows = live_rows(rows, count, core::ptr::null_mut());
+            if rows == 0 {
+                return;
+            }
             let (min, bits) = lane_width(extrema);
             radix::radix_histogram_agent::<u32, u32, _, _, _, 128, 16, TIGHT_PASSES>(
                 core::slice::from_raw_parts(keys, rows as usize),
@@ -386,6 +453,8 @@ pub mod build {
 
     /// One 8-bit one-sweep pass; passes beyond the lane's exact width return
     /// at entry, so the result is in pair `passes % 2` (see `result_in_second`).
+    /// The grid covers the extent; blocks beyond the live tiles return before
+    /// taking a tile, so the remaining blocks claim exactly the live tiles.
     #[kernel]
     #[launch_bounds(384)]
     #[launch_contract(domain = 1, coordinates = u32, block = (384, 1, 1))]
@@ -398,9 +467,15 @@ pub mod build {
         keys_out: *mut u32,
         values_out: *mut u32,
         rows: u32,
+        count: *const u32,
         pass: u32,
         extrema: *const u32,
     ) {
+        let rows = unsafe { live_rows(rows, count, core::ptr::null_mut()) } as usize;
+        let tiles = rows.div_ceil(TIGHT_THREADS * TIGHT_ITEMS);
+        if thread::blockIdx_x() as usize >= tiles {
+            return;
+        }
         let (min, bits) = unsafe { lane_width(extrema) };
         if pass * 8 >= bits {
             return;
@@ -410,8 +485,6 @@ pub mod build {
             TIGHT_SHARED_BYTES,
             16usize
         );
-        let rows = rows as usize;
-        let tiles = rows.div_ceil(TIGHT_THREADS * TIGHT_ITEMS);
         unsafe {
             radix::radix_onesweep_pairs_agent::<u32, u32, u32, _, _, _, _, TIGHT_THREADS, TIGHT_ITEMS, TIGHT_UNION_BYTES>(
                 (
@@ -437,8 +510,9 @@ pub mod build {
         }
     }
 
-    /// Publish a nonempty sorted key stream. `words` counts payload words only;
-    /// the caller reserves at least two per row, plus an i64-aligned header.
+    /// Publish a sorted key stream. `words` counts payload words only; the
+    /// caller reserves at least two per extent row, plus an i64-aligned
+    /// header. Header word 3 and `rows_out` carry the live row count.
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain = 1, block = (256, 1, 1))]
@@ -446,12 +520,25 @@ pub mod build {
         key: SourceView,
         sorted_rows: *const u32,
         rows: u32,
+        count: *const u32,
+        poison: *mut u32,
         words: u64,
         output: *mut u32,
+        rows_out: *mut u64,
     ) {
         let mut i = thread::blockIdx_x() as usize * 256 + thread::threadIdx_x() as usize;
         let stride = thread::gridDim_x() as usize * 256;
         unsafe {
+            let rows = live_rows(rows, count, poison);
+            if rows == 0 {
+                if i == 0 {
+                    *output.cast::<i64>() = 0;
+                    *output.add(2) = 0;
+                    *output.add(3) = 0;
+                    if !rows_out.is_null() { *rows_out = 0; }
+                }
+                return;
+            }
             let base = ordered_key(key, sorted_rows, 0);
             let last = ordered_key(key, sorted_rows, rows as usize - 1);
             let delta = last.wrapping_sub(base) as u64;
@@ -463,7 +550,8 @@ pub mod build {
             if i == 0 {
                 *output.cast::<i64>() = base;
                 *output.add(2) = domain;
-                *output.add(3) = 0;
+                *output.add(3) = rows;
+                if !rows_out.is_null() { *rows_out = rows as u64; }
             }
             let data = output.add(crate::device::PUBLICATION_HEADER_WORDS);
             if domain == 0 {
@@ -496,6 +584,9 @@ pub mod build {
         }
     }
 
+    /// Decode one sort lane over the extent `rows`. Rows beyond the live
+    /// prefix (`live_rows`) get the all-ones sentinel in every lane: a stable
+    /// sort then keeps every live row, ties included, ahead of the padding.
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain = 1, block = (256, 1, 1))]
@@ -505,19 +596,41 @@ pub mod build {
         base: i64,
         source: *const u32,
         rows: u32,
+        count: *const u32,
+        poison: *mut u32,
         out: *mut u32,
         high: *mut u32,
     ) {
         let mut i = thread::blockIdx_x() as usize * 256 + thread::threadIdx_x() as usize;
         let stride = thread::gridDim_x() as usize * 256;
+        let live = unsafe { live_rows(rows, count, poison) } as usize;
         while i < rows as usize {
             unsafe {
                 // DECODE V: permutation gather reconstructs keys for a later sort; P6 compare encoded fields.
-                let value = ordered_key(key, source, i).wrapping_sub(base) as u64;
+                let value = if i < live { ordered_key(key, source, i).wrapping_sub(base) as u64 } else { u64::MAX };
                 *out.add(i) = value as u32;
                 if !high.is_null() {
                     *high.add(i) = (value >> 32) as u32;
                 }
+            }
+            i += stride;
+        }
+    }
+
+    /// Snapshot a payload projection in occurrence order over the live prefix
+    /// of a counted publication (`live_rows`); the extent's tail stays unset.
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(domain = 1, block = (256, 1, 1))]
+    pub fn counted_gather(source: SourceView, order: *const u32, rows: u32, count: *const u32, output: *mut i64) {
+        let live = unsafe { live_rows(rows, count, core::ptr::null_mut()) } as usize;
+        let mut i = thread::index_1d().get();
+        let stride = thread::gridDim_x() as usize * 256;
+        while i < live {
+            unsafe {
+                let row = if order.is_null() { i as u64 } else { *order.add(i) as u64 };
+                // DECODE ?: native gather snapshots a build-time projection for range payload probes.
+                *output.add(i) = decode_source(source, row);
             }
             i += stride;
         }
