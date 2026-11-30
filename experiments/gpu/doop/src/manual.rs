@@ -15,19 +15,16 @@
 //! all rounds, of which 175 M pass the probe. Nothing between the expansion
 //! and the output reads `heap`, and the delta's 52.8 M rows have only 0.64 M
 //! distinct `baseheap`s. So the join is factorized by `baseheap`:
-//! 1. `resident_groups`: one descriptor per distinct delta `baseheap` (a group
-//!    of heaps) and component type of its allocation type;
-//! 2. `resident_spans` + `resident_tile_offsets`: each group's
-//!    `varpointsto(baseheap, ·)` range per run, prefix-summed on the device
-//!    (360 M rows on scala instead of 23.2 G);
-//! 3. `resident_scan`: one thread per spanned row, balanced over the grid,
-//!    probes the small `loadarrayindex` by base, then `reachable`,
-//!    `var_type` and `supertypeof`, and appends one pair (group, `to`) with
-//!    the group's output rows reserved;
-//! 4. `resident_expand`: one warp per pair writes every heap of its group.
-//! Groups and pairs that exceed their bounded tables are visited inline.
-//! Per-worker continuations keep the table prefixes valid across that spill.
-//! Only the final candidate length crosses the existing host-sized batch ABI.
+//! 1. Group discovery intersects each component group's points-to ranges
+//!    once and appends fixed-size, nonempty point tiles. Over budget, it saves
+//!    the discovery lane and the number of tiles already retained.
+//! 2. A warp takes a tile, probes the remaining predicates per point, and
+//!    writes matching heaps straight into an unpublished lease. Wide heap
+//!    ranges are expanded cooperatively. The same kernel handles overflow
+//!    tiles without a second submission.
+//! 3. Only the checked output length is downloaded. If the lease was short,
+//!    its initialized prefix is copied; only warps with missing rows replay,
+//!    each lane skipping its retained prefix and filling its own exact suffix.
 use cuda_device::device;
 use gpu_datalog_runtime::radix_run::device::{decode_key, encode_prefix, interval, run};
 use gpu_datalog_runtime::{Buffer, CandidateArena, CandidateBatch, Packing, RadixLayout, RadixLayoutView, Scalar, Word};
@@ -94,78 +91,98 @@ unsafe fn keys<W: Word>(view: RadixLayoutView<W, u64>) -> u64 {
 /// component type of its allocation type.
 const GROUP_WORDS: usize = 5;
 
-/// Words of one output pair: the group's first delta slot, the first output
-/// row, `(heaps << 32) | to`, and the group's delta run.
-const PAIR_WORDS: usize = 4;
-
-// Only RESULT crosses the current CandidateBatch publication ABI.
+// A tile holds (delta run, points run), delta interval, component, and
+// points interval. Large spans are split; empty spans consume no scratch.
+const TILE_WORDS: usize = 6;
+const TILE_ROWS: u64 = 256;
 const RESULT: usize = 0;
-const KEPT_ROWS: usize = 1;
-const SPILL_ROWS: usize = 2;
-const PAIRS: usize = 3;
-const GROUP_COUNT: usize = 4;
-const SCANNED: usize = 5;
-const SPILL_SCANNED: usize = 6;
-const FAILED: usize = 7;
-const NO_SPILL: u64 = u64::MAX;
+const TILES: usize = 1;
+const GROUP_COUNT: usize = 2;
+const SCANNED: usize = 3;
+const COLD_GROUP_LANES: usize = 4;
+const TAIL_ROWS: usize = 5;
+const COLD_WARPS: usize = 6;
+const META_WORDS: usize = COLD_WARPS + 1;
+const POISON: u64 = 1 << 63;
 
-/// One traversal lane. Atomic tickets below capacity are necessarily a prefix
-/// of this lane's visits, regardless of the interleaving with other lanes.
-/// Save its prefix length and reserve a contiguous suffix in the spill region.
-/// Replay needs no assumptions about *inter*-lane ordering.
+/// In a lane's deterministic visit order, writes below the initial capacity
+/// always form a prefix, regardless of inter-lane scheduling. A short lease
+/// needs one continuation per affected lane, not one descriptor per match.
 struct PairWriter<W: Word> {
     delta: RadixLayoutView<W, u64>,
-    pairs: *mut u64,
+    out: *mut u64,
     capacity: u64,
     meta: *mut u64,
-    out: *mut u64,
-    writing: bool,
+    replay: bool,
     prefix: u64,
-    offset: u64,
+    tail: u64,
+    invalid: bool,
+    wide: u32,
+    wide_base: u32,
+    wide_to: u32,
 }
 
 impl<W: Word> PairWriter<W> {
     #[inline(always)]
     unsafe fn visit(&mut self, (r, first, last): (u32, u64, u64), to: i64) {
         unsafe {
+            if self.invalid { return; }
             let rows = last - first;
-            if self.writing {
-                if self.prefix != 0 {
-                    self.prefix -= 1;
-                } else {
-                    let mut i = 0;
-                    while i < rows {
-                        let heap = decode_key(self.delta, r, first + i, 1);
-                        *self.out.add((self.offset + i) as usize) = ((heap as u64) << 32) | (to as u64 & 0xffff_ffff);
-                        i += 1;
-                    }
-                    self.offset += rows;
-                }
+            let (first, n, base) = if self.replay {
+                let skip = rows.min(self.prefix);
+                self.prefix -= skip;
+                let n = rows - skip;
+                let base = self.tail;
+                self.tail += n;
+                (first + skip, n, base)
             } else {
-                let ticket = add(self.meta.add(PAIRS), 1);
-                if ticket < self.capacity {
-                    let base = reserve_rows(self.meta, KEPT_ROWS, rows);
-                    let pair = self.pairs.add(ticket as usize * PAIR_WORDS);
-                    *pair = first;
-                    *pair.add(1) = base;
-                    *pair.add(2) = (rows << 32) | (to as u64 & 0xffff_ffff);
-                    *pair.add(3) = r as u64;
-                    self.prefix += 1;
-                } else {
-                    self.offset = self.offset.saturating_add(rows);
+                // Limiting each invalid lane to one failed reservation keeps
+                // the poisoned cursor from wrapping, even for corrupt extents.
+                let base = reserve(self.meta, rows);
+                if base > u32::MAX as u64 { self.invalid = true; return; }
+                let n = rows.min(self.capacity.saturating_sub(base));
+                self.prefix += n;
+                self.tail += rows - n;
+                (first, n, base)
+            };
+            // A tile shares the same delta interval. Hold its first wide
+            // full-range match until reconvergence and use the entire warp.
+            if n >= 32 && n == rows && self.wide == 0 {
+                self.wide = n as u32;
+                self.wide_base = base as u32;
+                self.wide_to = to as u32;
+            } else {
+                let mut i = 0;
+                while i < n {
+                    let heap = decode_key(self.delta, r, first + i, 1);
+                    *self.out.add((base + i) as usize) = (heap as u64) << 32 | to as u32 as u64;
+                    i += 1;
                 }
             }
         }
     }
 
     #[inline(always)]
-    unsafe fn finish(self, mark: *mut u64) {
-        if !self.writing {
-            unsafe {
-                *mark = if self.offset == 0 { NO_SPILL } else { self.prefix };
-                if self.offset != 0 { *mark.add(1) = reserve_rows(self.meta, SPILL_ROWS, self.offset); }
+    unsafe fn flush_warp(&mut self, r: u32, first: u64) {
+        use cuda_device::warp::{ballot_sync, lane_id, shuffle_sync};
+        let lane = lane_id();
+        let mut pending = ballot_sync(u32::MAX, self.wide != 0);
+        while pending != 0 {
+            let src = pending.trailing_zeros();
+            let base = shuffle_sync(u32::MAX, self.wide_base, src) as u64;
+            let to = shuffle_sync(u32::MAX, self.wide_to, src) as u64;
+            let n = shuffle_sync(u32::MAX, self.wide, src) as u64;
+            let mut i = lane as u64;
+            while i < n {
+                unsafe {
+                    let heap = decode_key(self.delta, r, first + i, 1);
+                    *self.out.add((base + i) as usize) = (heap as u64) << 32 | to;
+                }
+                i += 32;
             }
+            pending &= pending - 1;
         }
+        self.wide = 0;
     }
 }
 
@@ -176,15 +193,25 @@ unsafe fn add(ptr: *mut u64, n: u64) -> u64 {
 
 #[device]
 unsafe fn fail(meta: *mut u64) {
-    unsafe { cuda_device::atomic::DeviceAtomicU64::from_ptr(meta.add(FAILED)) }
-        .store(1, cuda_device::atomic::AtomicOrdering::Relaxed);
+    unsafe { cuda_device::atomic::DeviceAtomicU64::from_ptr(meta.add(RESULT)) }
+        .fetch_or(POISON, cuda_device::atomic::AtomicOrdering::Relaxed);
 }
 
 #[device]
-unsafe fn reserve_rows(meta: *mut u64, counter: usize, rows: u64) -> u64 {
-    let base = unsafe { add(meta.add(counter), rows) };
-    if base.saturating_add(rows) > u32::MAX as u64 { unsafe { fail(meta) }; }
-    base
+unsafe fn reserve(meta: *mut u64, rows: u64) -> u64 {
+    if rows <= u32::MAX as u64 {
+        let base = unsafe { add(meta.add(RESULT), rows) };
+        if base <= u32::MAX as u64 - rows { return base; }
+    }
+    unsafe { fail(meta) };
+    POISON
+}
+
+#[device]
+unsafe fn record_extent(meta: *mut u64, counter: usize, n: u64, limit: u64) {
+    if n != 0 && unsafe { add(meta.add(counter), n) }.saturating_add(n) > limit {
+        unsafe { fail(meta) };
+    }
 }
 
 /// One `loadarrayindex(base, to, m)` row at slot `slot` of run `load_run`:
@@ -231,46 +258,62 @@ pub mod kernels {
     use super::*;
     use cuda_device::{kernel, launch_bounds, launch_contract};
 
-    /// Step 1: a thread per delta position; the first position of each
-    /// `baseheap` writes one group per component type of its allocation type.
+    /// Build only nonempty tiles; emit a continuation only on a table miss.
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain = 1, block = (256, 1, 1))]
-    pub fn resident_groups<WD: Copy + Word, WH: Copy + Word, WC: Copy + Word>(
+    pub fn resident_groups<WD: Copy + Word, WH: Copy + Word, WC: Copy + Word, WV: Copy + Word>(
         delta: RadixLayoutView<WD, u64>, hat: RadixLayoutView<WH, u64>, component: RadixLayoutView<WC, u64>,
-        groups: *mut u64, capacity: u64, meta: *mut u64, group_skip: *mut u32,
-        reachable_count: *const u64, supertype_count: *const u64, var_type_count: *const u64,
-        load_count: *const u64, points_count: *const u64,
+        points: RadixLayoutView<WV, u64>, tiles: *mut u64, capacity: u64, meta: *mut u64, cold: *mut u64,
+        reachable_count: *const u64, supertype_count: *const u64, var_type_count: *const u64, load_count: *const u64,
     ) {
         unsafe {
-            if thread_index() as u64 >= *delta.count || *hat.count == 0 || *component.count == 0
-                || *reachable_count == 0 || *supertype_count == 0 || *var_type_count == 0
-                || *load_count == 0 || *points_count == 0 { return; }
-            let mut kept = 0u32;
+            let lane = thread_index() as u64;
+            if lane >= *delta.count || *hat.count == 0 || *component.count == 0 || *points.count == 0
+                || *reachable_count == 0 || *supertype_count == 0 || *var_type_count == 0 || *load_count == 0 { return; }
+            let mut kept = 0;
             let mut spilled = false;
-            visit_groups(delta, hat, component, |group| {
-                let at = add(meta.add(GROUP_COUNT), 1);
-                if at == u32::MAX as u64 { fail(meta); }
-                if at < capacity {
-                    *groups.add(at as usize * GROUP_WORDS).cast::<[u64; GROUP_WORDS]>() = group;
-                    kept += 1;
-                } else {
-                    spilled = true;
-                }
+            let mut groups = 0u64;
+            let mut scanned = 0u64;
+            visit_groups(delta, hat, component, lane, thread_stride(), |group| {
+                groups = groups.saturating_add(1);
+                visit_spans(points, group[3] as i64, |r, start, end| {
+                    let length = end - start;
+                    scanned = scanned.saturating_add(length);
+                    if spilled { return; }
+                    let chunks = length.div_ceil(TILE_ROWS);
+                    let base = add(meta.add(TILES), chunks.min(capacity + 1));
+                    let live = chunks.min(capacity.saturating_sub(base));
+                    let mut i = 0;
+                    while i < live {
+                        let begin = start + i * TILE_ROWS;
+                        *tiles.add((base + i) as usize * TILE_WORDS).cast::<[u64; TILE_WORDS]>() = [
+                            group[0] << 32 | r as u64, group[1], group[2], group[4],
+                            begin, begin.saturating_add(TILE_ROWS).min(end),
+                        ];
+                        i += 1;
+                    }
+                    kept += live;
+                    spilled = live != chunks;
+                });
             });
-            *group_skip.add(thread_index()) = if spilled { kept } else { u32::MAX };
+            record_extent(meta, GROUP_COUNT, groups, u32::MAX as u64);
+            record_extent(meta, SCANNED, scanned, u64::MAX - 1);
+            if spilled {
+                let at = add(meta.add(COLD_GROUP_LANES), 1) as usize;
+                *cold.add(at * 2) = lane;
+                *cold.add(at * 2 + 1) = kept;
+            }
         }
     }
 
     #[inline(always)]
     fn visit_groups<WD: Word, WH: Word, WC: Word>(
         delta: RadixLayoutView<WD, u64>, hat: RadixLayoutView<WH, u64>, component: RadixLayoutView<WC, u64>,
-        mut visit: impl FnMut([u64; GROUP_WORDS]),
+        mut position: u64, stride: u64, mut visit: impl FnMut([u64; GROUP_WORDS]),
     ) {
         unsafe {
             let total = keys(delta);
-            let stride = cuda_device::thread::gridDim_x() as u64 * 256;
-            let mut position = cuda_device::thread::blockIdx_x() as u64 * 256 + cuda_device::thread::threadIdx_x() as u64;
             while position < total {
                 let (group_run, slot) = locate(delta, position);
                 position += stride;
@@ -317,15 +360,13 @@ pub mod kernels {
     #[inline(always)]
     unsafe fn probe_point<WD: Word, WR: Word, WS: Word, WT: Word, WL: Word, WV: Word>(
         reachable: RadixLayoutView<WR, u64>, supertype: RadixLayoutView<WS, u64>, var_type: RadixLayoutView<WT, u64>,
-        load: RadixLayoutView<WL, u64>, points: RadixLayoutView<WV, u64>, group: *const u64, points_run: u32,
-        slot: u64, writer: &mut PairWriter<WD>,
+        load: RadixLayoutView<WL, u64>, points: RadixLayoutView<WV, u64>, delta_group: (u32, u64, u64),
+        element: i64, points_run: u32, slot: u64, writer: &mut PairWriter<WD>,
     ) {
         unsafe {
             let base = decode_key(points, points_run, slot, 1);
             let (load_low, load_high, load_fits) = prefix1(load, base);
             if !load_fits { return; }
-            let delta_group = (*group as u32, *group.add(1), *group.add(2));
-            let element = *group.add(4) as i64;
             let mut load_run = 0;
             while load_run < load.keys.run_count {
                 let (load_first, load_last) = interval(run(load.keys, load_run), load_low, load_high);
@@ -345,243 +386,124 @@ pub mod kernels {
     }
 
     #[inline(always)]
-    unsafe fn writer<WD: Word>(
-        delta: RadixLayoutView<WD, u64>, pairs: *mut u64, capacity: u64, meta: *mut u64,
-        mark: *const u64, writing: bool, out: *mut u64,
-    ) -> Option<PairWriter<WD>> {
+    fn thread_stride() -> u64 { cuda_device::thread::gridDim_x() as u64 * 256 }
+
+    #[inline(always)]
+    fn visit_spans<WV: Word>(
+        points: RadixLayoutView<WV, u64>, heap: i64, mut visit: impl FnMut(u32, u64, u64),
+    ) {
         unsafe {
-            let (prefix, offset) = if writing {
-                // The caller has already validated the total and reserved it.
-                if *meta.add(SPILL_ROWS) == 0 || *mark == NO_SPILL { return None; }
-                (*mark, *meta.add(KEPT_ROWS) + *mark.add(1))
-            } else { (0, 0) };
-            Some(PairWriter { delta, pairs, capacity, meta, out, writing, prefix, offset })
+            let (low, high, fits) = prefix1(points, heap);
+            if !fits { return; }
+            let mut r = 0;
+            while r < points.keys.run_count {
+                let (first, end) = interval(run(points.keys, r), low, high);
+                if first < end { visit(r, first, end); }
+                r += 1;
+            }
         }
     }
 
-    /// Cold suffix of each group-discovery lane. Walk its original immutable
-    /// delta/hat/component sequence, skipping exactly the already saved groups.
-    /// A group too large for the span workspace needs no span storage at all.
+    #[inline(always)]
+    unsafe fn scan_span<WD: Word, WR: Word, WS: Word, WT: Word, WL: Word, WV: Word>(
+        reachable: RadixLayoutView<WR, u64>, supertype: RadixLayoutView<WS, u64>, var_type: RadixLayoutView<WT, u64>,
+        load: RadixLayoutView<WL, u64>, points: RadixLayoutView<WV, u64>, group: (u32, u64, u64),
+        element: i64, r: u32, mut start: u64, end: u64, active: bool, w: &mut PairWriter<WD>,
+    ) {
+        let lane = cuda_device::warp::lane_id() as u64;
+        while start < end {
+            unsafe {
+                if active && lane < end - start {
+                    probe_point(reachable, supertype, var_type, load, points, group, element, r, start + lane, w);
+                }
+                if group.2 - group.1 >= 32 { w.flush_warp(group.0, group.1); }
+            }
+            start = start.saturating_add(32);
+        }
+    }
+
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain = 1, block = (256, 1, 1))]
-    pub fn spill_groups<WD: Copy + Word, WH: Copy + Word, WC: Copy + Word, WR: Copy + Word,
+    pub fn resident_scan<WD: Copy + Word, WH: Copy + Word, WC: Copy + Word, WR: Copy + Word,
         WS: Copy + Word, WT: Copy + Word, WL: Copy + Word, WV: Copy + Word>(
         delta: RadixLayoutView<WD, u64>, hat: RadixLayoutView<WH, u64>, component: RadixLayoutView<WC, u64>,
         reachable: RadixLayoutView<WR, u64>, supertype: RadixLayoutView<WS, u64>, var_type: RadixLayoutView<WT, u64>,
-        load: RadixLayoutView<WL, u64>, points: RadixLayoutView<WV, u64>, capacity: u64, group_skip: *const u32,
-        pairs: *mut u64, pair_capacity: u64, meta: *mut u64, marks: *mut u64, writing: u32, out: *mut u64,
+        load: RadixLayoutView<WL, u64>, points: RadixLayoutView<WV, u64>, tiles: *const u64, capacity: u64,
+        cold: *const u64, group_stride: u64, meta: *mut u64, warps: *mut u64, marks: *mut u64,
+        out: *mut u64, initial_capacity: u64, replay: u32,
     ) {
+        use cuda_device::warp::{ballot_sync, lane_id};
         unsafe {
-            if *meta.add(GROUP_COUNT) <= capacity { return; }
-            // Lanes beyond delta.count did not initialize a group continuation.
-            if thread_index() as u64 >= *delta.count { return; }
-            let mut skip = *group_skip.add(thread_index());
-            if skip == u32::MAX { return; }
-            let mark = marks.add(thread_index() * 2);
-            let Some(mut w) = writer(delta, pairs, pair_capacity, meta, mark, writing != 0, out) else { return; };
-            let mut scanned = 0u64;
-            visit_groups(delta, hat, component, |group| {
-                if skip != 0 { skip -= 1; return; }
-                let (low, high, fits) = prefix1(points, group[3] as i64);
-                if !fits { return; }
-                let mut r = 0;
-                while r < points.keys.run_count {
-                    let (mut i, end) = interval(run(points.keys, r), low, high);
-                    if writing == 0 { scanned = scanned.saturating_add(end - i); }
-                    while i < end {
-                        probe_point(reachable, supertype, var_type, load, points, group.as_ptr(), r, i, &mut w);
-                        i += 1;
-                    }
-                    r += 1;
+            let lane = lane_id();
+            let id = thread_index() as u64 / 32;
+            let stride = thread_stride() / 32;
+            let (warp, mask) = if replay == 0 { (id, u32::MAX) } else {
+                if id >= *meta.add(COLD_WARPS) { return; }
+                let task = *warps.add(id as usize);
+                (task >> 32, task as u32)
+            };
+            let active = mask >> lane & 1 != 0;
+            let mark = marks.add((warp * 32 + lane as u64) as usize * 2);
+            let (prefix, tail) = if replay != 0 && active {
+                (*mark, initial_capacity + *mark.add(1))
+            } else { (0, 0) };
+            let mut w = PairWriter { delta, meta, out, capacity: initial_capacity, replay: replay != 0,
+                prefix, tail, invalid: false, wide: 0, wide_base: 0, wide_to: 0 };
+            let mut i = warp;
+            let count = (*meta.add(TILES)).min(capacity);
+            let cold_count = *meta.add(COLD_GROUP_LANES);
+            if i >= count && i >= cold_count { return; }
+            while i < count {
+                let t = tiles.add(i as usize * TILE_WORDS);
+                let runs = *t;
+                scan_span(reachable, supertype, var_type, load, points, ((runs >> 32) as u32, *t.add(1), *t.add(2)),
+                    *t.add(3) as i64, runs as u32, *t.add(4), *t.add(5), active, &mut w);
+                i += stride;
+            }
+            // Reconstruct only spans beyond this discovery lane's retained
+            // tile prefix. Each original interval, even a very long one, is
+            // probed by a whole warp rather than a serial spilling thread.
+            let mut i = warp;
+            while i < cold_count {
+                let item = cold.add(i as usize * 2);
+                let mut skip = *item.add(1);
+                visit_groups(delta, hat, component, *item, group_stride, |g| {
+                    visit_spans(points, g[3] as i64, |r, start, end| {
+                        let chunks = (end - start).div_ceil(TILE_ROWS);
+                        if skip >= chunks { skip -= chunks; return; }
+                        let first = start + skip * TILE_ROWS;
+                        skip = 0;
+                        scan_span(reachable, supertype, var_type, load, points, (g[0] as u32, g[1], g[2]),
+                            g[4] as i64, r, first, end, active, &mut w);
+                    });
+                });
+                i += stride;
+            }
+            if replay == 0 {
+                let mask = ballot_sync(u32::MAX, w.tail != 0);
+                if w.tail != 0 {
+                    *mark = w.prefix;
+                    *mark.add(1) = add(meta.add(TAIL_ROWS), w.tail);
                 }
-            });
-            if scanned != 0 && add(meta.add(SPILL_SCANNED), scanned).saturating_add(scanned) == u64::MAX {
-                fail(meta);
-            }
-            w.finish(mark);
-        }
-    }
-
-    // Each resident warp scans its own contiguous partition of the live
-    // segments. The second-level scan only touches one word per resident warp,
-    // independent of both the number of groups and the work of a skewed span.
-    #[inline(always)]
-    fn partition_width(segments: u64, partitions: u64) -> u64 {
-        segments.div_ceil(partitions * 32).max(1) * 32
-    }
-
-    #[inline(always)]
-    fn warp_prefix(mut sum: u64, lane: u32) -> u64 {
-        let mut distance = 1;
-        while distance < 32 {
-            let prior = cuda_device::warp::shuffle_up_u64(sum, distance);
-            if lane >= distance { sum = sum.saturating_add(prior); }
-            distance *= 2;
-        }
-        sum
-    }
-
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(domain = 1, block = (256, 1, 1))]
-    pub fn resident_spans<WV: Copy + Word>(
-        points: RadixLayoutView<WV, u64>, groups: *const u64, capacity: u64, meta: *const u64,
-        spans: *mut u64, tiles: *mut u64,
-    ) {
-        unsafe {
-            let count = (*meta.add(GROUP_COUNT)).min(capacity);
-            if count == 0 || *meta.add(FAILED) != 0 { return; }
-            let runs = points.keys.run_count as u64;
-            let segments = count * runs;
-            let tid = cuda_device::thread::threadIdx_x();
-            let lane = tid & 31;
-            let warp = cuda_device::thread::blockIdx_x() as u64 * 8 + (tid / 32) as u64;
-            let width = partition_width(segments, cuda_device::thread::gridDim_x() as u64 * 8);
-            let mut start = warp * width;
-            let end = (start + width).min(segments);
-            let mut carry = 0u64;
-            while start < end {
-                let segment = start + lane as u64;
-                let (first, last) = if segment < end {
-                    let heap = *groups.add((segment / runs) as usize * GROUP_WORDS + 3) as i64;
-                    let (low, high, fits) = prefix1(points, heap);
-                    if fits { interval(run(points.keys, (segment % runs) as u32), low, high) } else { (0, 0) }
-                } else { (0, 0) };
-                let length = last - first;
-                let sum = warp_prefix(length, lane);
-                if segment < end {
-                    *spans.add(segment as usize * 2) = first;
-                    *spans.add(segment as usize * 2 + 1) = carry.saturating_add(sum - length);
+                if mask != 0 && lane == 0 {
+                    let at = add(meta.add(COLD_WARPS), 1);
+                    *warps.add(at as usize) = warp << 32 | mask as u64;
                 }
-                carry = carry.saturating_add(cuda_device::warp::shuffle_down_u64(sum, 31 - lane));
-                start += 32;
             }
-            if lane == 0 { *tiles.add(warp as usize) = carry; }
         }
     }
 
-    // This launch uses exactly one warp. Zero-work segments/tiles may have
-    // duplicate offsets; the row lookup takes the *last* prefix <= row.
-    #[kernel]
-    #[launch_bounds(32)]
-    #[launch_contract(domain = 1, block = (32, 1, 1))]
-    pub fn resident_tile_offsets(tiles: *mut u64, partitions: u64, runs: u64, capacity: u64, meta: *mut u64) {
-        unsafe {
-            let groups = (*meta.add(GROUP_COUNT)).min(capacity);
-            if groups == 0 || *meta.add(FAILED) != 0 { return; }
-            let segments = groups * runs;
-            let count = segments.div_ceil(partition_width(segments, partitions));
-            let lane = cuda_device::thread::threadIdx_x();
-            let mut start = 0;
-            let mut carry = 0u64;
-            while start < count {
-                let i = start + lane as u64;
-                let length = if i < count { *tiles.add(i as usize) } else { 0 };
-                let sum = warp_prefix(length, lane);
-                if i < count { *tiles.add(i as usize) = carry.saturating_add(sum - length); }
-                carry = carry.saturating_add(cuda_device::warp::shuffle_down_u64(sum, 31 - lane));
-                start += 32;
-            }
-            if lane == 0 { *meta.add(SCANNED) = carry; }
-        }
-    }
-
-    #[inline(always)]
-    unsafe fn last_prefix(prefix: *const u64, stride: usize, row: u64, mut low: u64, mut high: u64) -> u64 {
-        while low + 1 < high {
-            let mid = low + (high - low) / 2;
-            if unsafe { *prefix.add(mid as usize * stride) } <= row { low = mid; } else { high = mid; }
-        }
-        low
-    }
-
+    /// Exercise the production extent operations at boundaries impractical
+    /// to reach with materialized test inputs; never submitted by the hole.
     #[kernel]
     #[launch_bounds(256)]
     #[launch_contract(domain = 1, block = (256, 1, 1))]
-    pub fn resident_scan<WD: Copy + Word, WR: Copy + Word, WS: Copy + Word, WT: Copy + Word, WL: Copy + Word, WV: Copy + Word>(
-        delta: RadixLayoutView<WD, u64>,
-        reachable: RadixLayoutView<WR, u64>, supertype: RadixLayoutView<WS, u64>, var_type: RadixLayoutView<WT, u64>,
-        load: RadixLayoutView<WL, u64>, points: RadixLayoutView<WV, u64>, groups: *const u64, spans: *const u64,
-        tiles: *const u64, partitions: u64, pairs: *mut u64, pair_capacity: u64, meta: *mut u64,
-        group_capacity: u64, marks: *mut u64, writing: u32, out: *mut u64,
-    ) {
-        unsafe {
-            let rows = *meta.add(SCANNED);
-            if thread_index() as u64 >= rows || rows == u64::MAX { return; }
-            let mark = marks.add(thread_index() * 2);
-            let Some(mut w) = writer(delta, pairs, pair_capacity, meta, mark, writing != 0, out) else { return; };
-            let runs = points.keys.run_count as u64;
-            let segments = (*meta.add(GROUP_COUNT)).min(group_capacity) * runs;
-            let width = partition_width(segments, partitions);
-            let tile_count = segments.div_ceil(width);
-            let stride = cuda_device::thread::gridDim_x() as u64 * 256;
-            let mut row = cuda_device::thread::blockIdx_x() as u64 * 256 + cuda_device::thread::threadIdx_x() as u64;
-            while row < rows {
-                let tile = last_prefix(tiles, 1, row, 0, tile_count);
-                let local = row - *tiles.add(tile as usize);
-                let first = tile * width;
-                let segment = last_prefix(spans.add(1), 2, local, first, (first + width).min(segments));
-                let slot = *spans.add(segment as usize * 2) + (local - *spans.add(segment as usize * 2 + 1));
-                probe_point(
-                    reachable, supertype, var_type, load, points, groups.add((segment / runs) as usize * GROUP_WORDS),
-                    (segment % runs) as u32, slot, &mut w,
-                );
-                row = row.saturating_add(stride);
-            }
-            w.finish(mark);
-        }
-    }
-
-    /// Publish a checked device count. A poisoned attempt has no live prefix.
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(domain = 1, block = (256, 1, 1))]
-    pub fn seal(meta: *mut u64) {
-        if cuda_device::thread::threadIdx_x() == 0 {
+    pub fn exercise_extents(meta: *mut u64, spill: u64, scanned: u64) {
+        if thread_index() == 0 {
             unsafe {
-                let rows = (*meta.add(KEPT_ROWS)).saturating_add(*meta.add(SPILL_ROWS));
-                let scanned = (*meta.add(SCANNED)).saturating_add(*meta.add(SPILL_SCANNED));
-                *meta.add(RESULT) = if *meta.add(FAILED) != 0 || scanned == u64::MAX
-                    || rows > u32::MAX as u64 || *meta.add(PAIRS) > rows { NO_SPILL } else { rows };
-            }
-        }
-    }
-
-    /// One warp per saved pair, writing the front of the result. Inline
-    /// writers own disjoint ranges after it.
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(domain = 1, block = (256, 1, 1))]
-    pub fn resident_expand<WD: Copy + Word>(
-        delta: RadixLayoutView<WD, u64>, pairs: *const u64, pair_capacity: u64, meta: *const u64,
-        out: *mut u64, output_capacity: u64,
-    ) {
-        unsafe {
-            let count = (*meta.add(PAIRS)).min(pair_capacity);
-            if *meta.add(RESULT) <= output_capacity {
-                expand(delta, pairs, count, out);
-            }
-        }
-    }
-
-    #[inline(always)]
-    fn expand<WD: Word>(delta: RadixLayoutView<WD, u64>, pairs: *const u64, count: u64, out: *mut u64) {
-        unsafe {
-            let lane = (cuda_device::thread::threadIdx_x() % 32) as u64;
-            let warps = cuda_device::thread::gridDim_x() as u64 * 8;
-            let mut index = cuda_device::thread::blockIdx_x() as u64 * 8 + (cuda_device::thread::threadIdx_x() / 32) as u64;
-            while index < count {
-                let pair = pairs.add(index as usize * PAIR_WORDS);
-                let (first, base, packed, group_run) = (*pair, *pair.add(1), *pair.add(2), *pair.add(3) as u32);
-                let (rows, to) = (packed >> 32, packed & 0xffff_ffff);
-                let mut row = lane;
-                while row < rows {
-                    let heap = decode_key(delta, group_run, first + row, 1);
-                    *out.add((base + row) as usize) = ((heap as u64) << 32) | to;
-                    row += 32;
-                }
-                index += warps;
+                record_extent(meta, SCANNED, scanned, u64::MAX - 1);
+                reserve(meta, spill);
             }
         }
     }
@@ -602,6 +524,8 @@ const READS: [&str; 8] = [
 thread_local! {
     static MODULE: std::cell::RefCell<Option<(std::sync::Arc<cuda_core::CudaContext>, kernels::LoadedModule)>> =
         const { std::cell::RefCell::new(None) };
+    // Mutable scratch never crosses streams: a pool is bound to its stream.
+    static FRAME: std::cell::RefCell<Option<std::sync::Arc<Buffer<u64>>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Blocks for `work` threads, at most the kernel's resident blocks.
@@ -650,13 +574,14 @@ where
                 *cache = Some((pool.context().clone(), unsafe { kernels::load(pool.context())? }));
             }
             let (_, module) = cache.as_ref().expect("loaded module");
+            let output_hint = arena.capacity_hint(&packing).clamp(1 << 12, u32::MAX as usize);
             let (lease, rows) = resident_attempt(
-                arena, &packing, module, points.run_count(), (TABLE_BYTES, TABLE_BYTES), delta.view_on(&pool)?,
+                arena, &packing, module, (TABLE_BYTES, output_hint), delta.view_on(&pool)?,
                 hat.view_on(&pool)?, component.view_on(&pool)?, reachable.view_on(&pool)?, supertype.view_on(&pool)?,
                 var_type.view_on(&pool)?, load.view_on(&pool)?, points.view_on(&pool)?,
             )?;
             arena.record_count(rows);
-            // Saved-pair and inline writers initialized disjoint ranges on this stream.
+            // Both the prefix and any exact tail were initialized on this stream.
             unsafe { lease.finish(rows, owners) }
         })
     })()
@@ -665,14 +590,13 @@ where
 
 const TABLE_BYTES: usize = 8 << 20;
 
-/// Count with bounded group/span and pair tables. Materialize only after the
-/// final count: CandidateLease::finish is still a host-sized publication ABI.
-/// No path/capacity decision about scratch crosses that boundary.
+/// Direct materialization with a bounded tile workspace. Neither tile counts
+/// nor continuation sizes cross the final host-sized publication boundary.
 #[allow(clippy::too_many_arguments)]
 fn resident_attempt<WD: Word + 'static, WH: Word + 'static, WC: Word + 'static, WR: Word + 'static,
     WS: Word + 'static, WT: Word + 'static, WL: Word + 'static, WV: Word + 'static>(
-    arena: &mut CandidateArena, packing: &Packing, module: &kernels::LoadedModule, runs: usize,
-    (group_bytes, pair_bytes): (usize, usize),
+    arena: &mut CandidateArena, packing: &Packing, module: &kernels::LoadedModule,
+    (tile_bytes, output_hint): (usize, usize),
     delta: RadixLayoutView<WD, u64>, hat: RadixLayoutView<WH, u64>,
     component: RadixLayoutView<WC, u64>, reachable: RadixLayoutView<WR, u64>, supertype: RadixLayoutView<WS, u64>,
     var_type: RadixLayoutView<WT, u64>, load: RadixLayoutView<WL, u64>, points: RadixLayoutView<WV, u64>,
@@ -681,69 +605,55 @@ fn resident_attempt<WD: Word + 'static, WH: Word + 'static, WC: Word + 'static, 
     let pool = arena.pool().clone();
     let stream = pool.stream();
     let cfg = |blocks| LaunchConfig1D::new(blocks, 256, 0);
-    let group_cap = group_bytes / 8 / (GROUP_WORDS + 2 * runs);
-    let pair_cap = pair_bytes / 8 / PAIR_WORDS;
-    let segments = group_cap * runs; // bounded by group_bytes / 16
-    let groups_fn = module.prepare_resident_groups::<WD, WH, WC>(cfg(1))?;
-    let scan_fn = module.prepare_resident_scan::<WD, WR, WS, WT, WL, WV>(cfg(1))?;
-    // Two u64 continuation words per lane. Replay uses exactly these grids.
-    let group_blocks = grid(groups_fn.function(), TABLE_BYTES / 16)?;
+    let tile_cap = tile_bytes / (8 * TILE_WORDS);
+    let group_fn = module.prepare_resident_groups::<WD, WH, WC, WV>(cfg(1))?;
+    let scan_fn = module.prepare_resident_scan::<WD, WH, WC, WR, WS, WT, WL, WV>(cfg(1))?;
+    let group_blocks = grid(group_fn.function(), TABLE_BYTES / 16)?;
     let scan_blocks = grid(scan_fn.function(), TABLE_BYTES / 16)?;
-    let span_blocks = grid(module.prepare_resident_spans::<WV>(cfg(1))?.function(), segments)?;
-    let partitions = span_blocks as usize * 8;
-    let meta = Buffer::<u64>::zeroed(pool.clone(), FAILED + 1)?;
     let group_lanes = group_blocks as usize * 256;
     let scan_lanes = scan_blocks as usize * 256;
-    // One transient allocation. Group/span share one table budget; each
-    // continuation table is bounded by the launch envelope, not by the join.
-    let sizes = [group_cap * GROUP_WORDS, 2 * segments, partitions, pair_cap * PAIR_WORDS,
-        group_lanes / 2, group_lanes * 2, scan_lanes * 2];
-    let frame = unsafe { Buffer::<u64>::uninitialized(pool.clone(), sizes.iter().sum())? };
+    let sizes = [tile_cap * TILE_WORDS, 2 * group_lanes, scan_lanes / 32, 2 * scan_lanes];
+    let frame = FRAME.with(|cache| -> gpu_datalog_runtime::Result<_> {
+        let mut cache = cache.borrow_mut();
+        let len = sizes.iter().sum();
+        if cache.as_ref().is_none_or(|b| !std::sync::Arc::ptr_eq(b.pool(), &pool) || b.len() < len) {
+            // Stream order protects reuse. No stale continuation is reachable:
+            // only this attempt's initialized tile and queue prefixes are read.
+            *cache = Some(std::sync::Arc::new(unsafe { Buffer::uninitialized(pool.clone(), len)? }));
+        }
+        Ok(cache.as_ref().expect("allocated manual workspace").clone())
+    })?;
     let mut next = frame.ptr();
-    let [groups, spans, tiles, pairs, group_skip, group_marks, scan_marks] = sizes.map(|words| {
+    let [tiles, cold, warps, marks] = sizes.map(|words| {
         let start = next;
         next = next.wrapping_add(words);
         start
     });
-    module.resident_groups::<WD, WH, WC>(
-        stream, &module.prepare_resident_groups::<WD, WH, WC>(cfg(group_blocks))?,
-        delta, hat, component, groups, group_cap as u64, meta.ptr(), group_skip.cast(),
-        reachable.count, supertype.count, var_type.count, load.count, points.count,
-    )?;
-    module.resident_spans::<WV>(
-        stream, &module.prepare_resident_spans::<WV>(cfg(span_blocks))?,
-        points, groups, group_cap as u64, meta.ptr(), spans, tiles,
-    )?;
-    module.resident_tile_offsets(
-        stream, &module.prepare_resident_tile_offsets(LaunchConfig1D::new(1, 32, 0))?,
-        tiles, partitions as u64, runs as u64, group_cap as u64, meta.ptr(),
-    )?;
-    let scan = module.prepare_resident_scan::<WD, WR, WS, WT, WL, WV>(cfg(scan_blocks))?;
-    let spill = module.prepare_spill_groups::<WD, WH, WC, WR, WS, WT, WL, WV>(cfg(group_blocks))?;
-    let traverse = |writing, out| -> gpu_datalog_runtime::Result<()> {
-        module.resident_scan::<WD, WR, WS, WT, WL, WV>(stream, &scan, delta, reachable, supertype, var_type, load,
-            points, groups, spans, tiles, partitions as u64, pairs, pair_cap as u64,
-            meta.ptr(), group_cap as u64, scan_marks, writing, out)?;
-        module.spill_groups::<WD, WH, WC, WR, WS, WT, WL, WV>(stream, &spill, delta, hat, component,
-            reachable, supertype, var_type, load, points, group_cap as u64, group_skip.cast(), pairs,
-            pair_cap as u64, meta.ptr(), group_marks, writing, out)?;
-        Ok(())
-    };
-    traverse(0, std::ptr::null_mut())?;
-    module.seal(stream, &module.prepare_seal(cfg(1))?, meta.ptr())?;
-
-    // The sole host bridge is the final validated length. No group counts,
-    // pair counts, spill controls or scanned extents are observed or retried.
+    let meta = Buffer::<u64>::zeroed(pool.clone(), META_WORDS)?;
+    let mut lease = arena.reserve(packing.clone(), output_hint)?;
+    let capacity = lease.capacity();
+    module.resident_groups::<WD, WH, WC, WV>(stream,
+        &module.prepare_resident_groups::<WD, WH, WC, WV>(cfg(group_blocks))?, delta, hat, component, points,
+        tiles, tile_cap as u64, meta.ptr(), cold, reachable.count, supertype.count, var_type.count, load.count)?;
+    let launch = module.prepare_resident_scan::<WD, WH, WC, WR, WS, WT, WL, WV>(cfg(scan_blocks))?;
+    let emit = |out, replay| module.resident_scan::<WD, WH, WC, WR, WS, WT, WL, WV>(stream, &launch,
+        delta, hat, component, reachable, supertype, var_type, load, points, tiles, tile_cap as u64,
+        cold, group_lanes as u64, meta.ptr(), warps, marks, out, capacity as u64, replay);
+    emit(lease.buffer().ptr(), 0)?;
     let rows = meta.to_host_prefix(1)?[RESULT];
     gpu_datalog_runtime::record_readback();
-    if rows == NO_SPILL { return Err("manual group, span or candidate count overflow".into()); }
-    let lease = arena.reserve(packing.clone(), rows as usize)?;
-    let blocks = grid(module.prepare_resident_expand::<WD>(cfg(1))?.function(), pair_cap * 32)?;
-    module.resident_expand::<WD>(
-        stream, &module.prepare_resident_expand::<WD>(cfg(blocks))?, delta, pairs, pair_cap as u64,
-        meta.ptr(), lease.buffer().ptr(), lease.capacity() as u64,
-    )?;
-    traverse(1, lease.buffer().ptr())?;
+    if rows > u32::MAX as u64 { return Err("manual group, span or candidate count overflow".into()); }
+    if rows as usize > capacity {
+        let exact = arena.reserve(packing.clone(), rows as usize)?;
+        if capacity != 0 {
+            // The atomic reservations cover every prefix row, including a
+            // partially fitting group. Keep the lease live through this copy.
+            unsafe { cuda_core::simt::memory::memcpy_dtod_async(exact.buffer().cu_deviceptr(),
+                lease.buffer().cu_deviceptr(), capacity * 8, stream.cu_stream())?; }
+        }
+        emit(exact.buffer().ptr(), 1)?;
+        lease = exact;
+    }
     Ok((lease, rows as usize))
 }
 
@@ -757,29 +667,32 @@ mod tests {
     fn seal_rejects_combined_spill_overflow_and_sticky_failures() -> Result<()> {
         let pool = Pool::new(0, 0, 0)?;
         let module = unsafe { kernels::load(pool.context())? };
-        let launch = module.prepare_seal(cuda_core::LaunchConfig1D::new(1, 256, 0))?;
-        for (kept, spill, scanned, extra, failure, expected) in [
-            (u32::MAX as u64 - 1, 1, 0, 0, 0, u32::MAX as u64),
-            (u32::MAX as u64, 1, 0, 0, 0, u64::MAX),
-            (0, 0, u64::MAX - 1, 1, 0, u64::MAX),
-            (0, 0, 0, 0, 1, u64::MAX),
+        let launch = module.prepare_exercise_extents(cuda_core::LaunchConfig1D::new(1, 256, 0))?;
+        for (kept, spill, scanned, extra, valid) in [
+            (u32::MAX as u64 - 1, 1, 0, 0, true),
+            (u32::MAX as u64, 1, 0, 0, false),
+            (0, 0, u64::MAX - 1, 1, false),
+            (POISON, 1, 0, 0, false),
+            (0, u64::MAX, 0, 0, false),
         ] {
-            let mut counts = [0; FAILED + 1];
-            counts[KEPT_ROWS] = kept;
-            counts[SPILL_ROWS] = spill;
+            let mut counts = [0; META_WORDS];
+            counts[RESULT] = kept;
             counts[SCANNED] = scanned;
-            counts[SPILL_SCANNED] = extra;
-            counts[FAILED] = failure;
             let meta = Buffer::from_host(pool.clone(), &counts)?;
-            module.seal(pool.stream(), &launch, meta.ptr())?;
-            assert_eq!(meta.to_host_prefix(1)?[RESULT], expected);
+            module.exercise_extents(pool.stream(), &launch, meta.ptr(), spill, extra)?;
+            let result = meta.to_host_prefix(1)?[RESULT];
+            if valid { assert_eq!(result, u32::MAX as u64); } else { assert_ne!(result & POISON, 0); }
         }
         Ok(())
     }
 
     /// The fixture words are sorted, unsigned 8-bit fields in schema order.
     fn layout<K: ScalarTuple>(pool: &Arc<Pool>, words: &[u64]) -> Result<RadixLayout<K, (), u64, u64, ()>> {
-        let pack = Packing::with_fields(&vec![(8, false); K::COLUMNS.len()])?;
+        layout_bits(pool, words, 8)
+    }
+
+    fn layout_bits<K: ScalarTuple>(pool: &Arc<Pool>, words: &[u64], bits: u32) -> Result<RadixLayout<K, (), u64, u64, ()>> {
+        let pack = Packing::with_fields(&vec![(bits, false); K::COLUMNS.len()])?;
         let params = RadixRunParams { ratio: 4, radix_bits: 0, merge_tile_rows: 32, block_threads: 256 };
         let mut set = DeviceRadixRun::new_set(pool.clone(), params, pack.bits())?;
         if !words.is_empty() {
@@ -793,7 +706,6 @@ mod tests {
     #[test]
     fn bounded_group_and_pair_spills_preserve_candidate_multiplicity() -> Result<()> {
         let pool = Pool::new(0, 0, 0)?;
-        let mut arena = CandidateArena::new(pool.clone());
         let module = unsafe { kernels::load(pool.context())? };
         let delta = layout::<(u32, u32)>(&pool, &[0x0109, 0x010a, 0x020b])?;
         let hat = layout::<(u32, u32)>(&pool, &[0x0103, 0x0204])?;
@@ -810,24 +722,44 @@ mod tests {
             expected.extend([19, 19, 19, 20, 20].map(|to| heap << 32 | to));
         }
         expected.extend([11u64 << 32 | 19; 2]);
-        let group = (GROUP_WORDS + 2 * points.run_count()) * 8;
-        let pair = PAIR_WORDS * 8;
+        let wide = layout::<(u32, u32)>(&pool, &(0x0100..0x0141).collect::<Vec<_>>())?;
+        let mut wide_rows = Vec::new();
+        for heap in 0..65u64 { wide_rows.extend([19, 19, 19, 20, 20].map(|to| heap << 32 | to)); }
+        let tile = 8 * TILE_WORDS;
         for (d, budgets, want) in [
-            (&delta, (3 * group, 7 * pair), expected.as_slice()),
-            (&delta, (group, 7 * pair), expected.as_slice()),
-            (&delta, (3 * group, pair), expected.as_slice()),
-            (&delta, (group, pair), expected.as_slice()),
+            (&delta, (3 * tile, 12), expected.as_slice()),
+            (&delta, (tile, 12), expected.as_slice()),
+            (&delta, (3 * tile, 1), expected.as_slice()),
+            (&delta, (tile, 1), expected.as_slice()),
+            (&wide, (tile, 67), wide_rows.as_slice()),
+            (&wide, (0, 0), wide_rows.as_slice()),
             (&delta, (0, 0), expected.as_slice()),
             (&empty, (0, 0), &[][..]),
         ] {
-            let (lease, n) = resident_attempt(&mut arena, &output, &module, points.run_count(), budgets,
+            // Force the chosen output budget instead of reusing a larger idle lease.
+            let mut arena = CandidateArena::new(pool.clone());
+            let (lease, n) = resident_attempt(&mut arena, &output, &module, budgets,
                 d.view(), hat.view(), component.view(), reachable.view(), supertype.view(), var_type.view(),
                 load.view(), points.view())?;
             let batch = unsafe { lease.finish(n, vec![])? };
             let mut actual = batch.buffer().to_host()?;
             actual.sort_unstable();
-            assert_eq!(actual, want, "table bytes {budgets:?}");
+            assert_eq!(actual, want, "(tile bytes, initial rows) = {budgets:?}");
         }
+        // Both sides of a single split points span produce a hit. Force
+        // discovery to keep exactly its first tile, then cross the initial
+        // output boundary inside a wide match while replaying the rest.
+        let many_points = layout_bits::<(u32, u32)>(&pool,
+            &(0..320u64).map(|base| (1 << 16) | base).collect::<Vec<_>>(), 16)?;
+        let far_load = layout_bits::<(u32, u32, u32)>(&pool,
+            &[(12 << 32) | (19 << 16) | 1, (300 << 32) | (20 << 16) | 1], 16)?;
+        let mut arena = CandidateArena::new(pool.clone());
+        let (lease, n) = resident_attempt(&mut arena, &output, &module, (tile, 67), wide.view(),
+            hat.view(), component.view(), reachable.view(), supertype.view(), var_type.view(), far_load.view(),
+            many_points.view())?;
+        let mut actual = unsafe { lease.finish(n, vec![])? }.buffer().to_host()?;
+        actual.sort_unstable();
+        assert_eq!(actual, wide_rows);
         Ok(())
     }
 }
