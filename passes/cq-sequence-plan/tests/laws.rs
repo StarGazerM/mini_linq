@@ -1098,6 +1098,70 @@ fn resource_recovery_splits_only_one_boundary_when_two_dispatches_fit() {
     );
 }
 
+// PL-SinkCut: a split after an expansion stores only after the filters that
+// expansion already binds, never the unfiltered expansion itself.
+#[test]
+fn resource_split_after_an_expansion_stores_after_its_bound_filters() {
+    let (physical, structures, source) = fixture! {
+        physical {
+            relation L(a:i32); relation R(a:i32,b:i32);
+            relation S(b:i32,c:i32); relation T(c:i32,d:i32);
+            l = pipe rename L {a -> a};
+            r = let rename R {a -> a,b -> b};
+            s = let rename S {b -> b,c -> c};
+            t = let rename T {c -> c,d -> d};
+            j = pipe probe first [a] l,r;
+            f = pipe select j if (a <= b);
+            g = pipe select f if (b != a);
+            k = pipe probe first [b] g,s;
+            m = let canon probe first [c] k,t;
+            return m as answer(a,b,c,d);
+        } structures { providers { reader = Reader { reads [exact, range, membership], build inferred }; index = Index { reads [exact, range, membership, ordered], build inferred }; sort = ::cq_storage::dedup::Sort { reads [distinct, comparator_rows], build inferred, shared }; }
+            l host scan = @reader as Reader []; r host scan = @reader as Reader [];
+            s host scan = @reader as Reader []; t host scan = @reader as Reader [];
+            r = @index as Index [a]; s = @index as Index [b]; t = @index as Index [c];
+            m rows = @sort as ::cq_storage::dedup::Sort; m canon = rows;
+        } sequence {
+            l = rows l; r = store rows r; s = store rows s; t = store rows t;
+            j = flatten lookup r [a] l;
+            f = compact f j;
+            g = compact g f;
+            k = flatten lookup s [b] g;
+            m = canon flatten lookup t [c] k;
+            out = store m;
+        }
+    };
+    let mut machine = machines().pop().unwrap();
+    machine.root.children[0].children[0].shared_bytes = Some(2);
+    machine.layout = Some(|shape| {
+        Ok(shape
+            .chains
+            .iter()
+            .flatten()
+            .filter(|allocation| {
+                matches!(
+                    allocation,
+                    cq_lang_sequence::ResourceAllocation::Payload { .. }
+                )
+            })
+            .count())
+    });
+    let planned = decompose(&physical, &structures, &source, &machine, &catalog(&machine)).unwrap();
+    let analysis = replay(&physical, &structures, &source, &machine, &planned);
+    let stores: Vec<_> = planned
+        .trace
+        .iter()
+        .filter_map(|step| match step {
+            Advice::Store(name) | Advice::StoreLevel(name) if !["l", "r", "s", "t"].iter().any(|root| name == root) => Some(name.to_string()),
+            _ => None,
+        })
+        .collect();
+    // One split: after `j` it is the last bound filter `g`, after `k` it is `k`.
+    assert!(stores == ["g"] || stores == ["k"], "{stores:?}");
+    assert!(!planned.trace.iter().any(|step| matches!(step, Advice::StoreLevel(name) if name == "j")));
+    assert!(analysis.resources.values().all(|usage| usage.required_bytes <= 2));
+}
+
 // PL-Catalog: a program declaring a token the target declares must declare it
 // exactly as the catalog does; facts never come from a differing program table.
 #[test]

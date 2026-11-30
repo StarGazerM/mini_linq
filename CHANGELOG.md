@@ -13,6 +13,13 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
 
 ## Unreleased
 
+- Planner: a resource split after an expansion now stores after the
+  filters that expansion already binds (PL-SinkCut), not the unfiltered
+  expansion; `driver(delta_first)` no longer introduces an atom whose bound
+  variables are a strict subset of another candidate's (bound-set
+  dominance). Full ddisasm hole L0913@1 on coqidetop: 753,938,316 stored
+  rows at the failing step become at most 20,158 enumerated / 0 stored (CPU).
+
 - Full ddisasm sizes its W31B dictionary from distinct static input words.
   Bands start at 2²⁰ slots per side and grow only when needed, including
   words displaced from the direct-code window. Host and GPU use the same
