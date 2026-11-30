@@ -13,6 +13,11 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
 
 ## Unreleased
 
+- Full ddisasm sizes its W31B dictionary from distinct static input words.
+  Bands start at 2²⁰ slots per side and grow only when needed, including
+  words displaced from the direct-code window. Host and GPU use the same
+  selected width; inputs that fit the original bands keep their codes.
+
 - GPU range providers no longer read key bounds back to the host. Builders
   take sound inherited enclosures or tight min/max computed on the device in
   the first consumer, for successful non-empty outputs only. Radix passes
@@ -96,6 +101,8 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
   generator now stores `u32`/`i32` codes and chooses per site: code copy,
   `lookup` for matched keys, `intern` for stores (reusing body matches),
   decoded compares for ordered predicates on dynamic-capable columns.
+  - Oversized static dictionaries return `Overflow` with the failing side
+    and its distinct word count before populating either fixed-size band.
   - cvc5 GPU: **37/37 exact full tuple sets vs the CPU codec** over one seed
     and 1,058 recursive steps; both engines insert 108 new positive words.
     Against Soufflé, compare the minimum Steps for each `value_reg` key

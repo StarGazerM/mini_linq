@@ -52,7 +52,10 @@ RUST = {"symbol": "u32", "unsigned": "u64", "number": "i64"}   # logical words
 SUFFIX = {"unsigned": "u64", "number": "i64"}
 CODE = {"symbol": "u32", "unsigned": "u32", "number": "i32"}   # stored codes
 WORD = {"unsigned": "u", "number": "n"}                         # `words.dec_u`, ...
-WINDOW = (1 << 31) - (1 << 20)                                  # cq_word::POSITIVE
+# W31B leaves [-2³⁰, 2³⁰) direct even at the largest admissible band width.
+# A literal emitted as a code (including in ordered predicates) must remain
+# direct for *every* input, not just for the default 2²⁰ bands.
+WINDOW = 1 << 30
 MEM_KINDS = ["unsigned", "unsigned", "unsigned", "number"]      # r_mem(ea, width, u, s)
 
 
