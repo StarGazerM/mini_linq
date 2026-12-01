@@ -1,0 +1,487 @@
+# certify — Rocq semantics, extracted interpreters and the verified RA′ validator
+
+This is Phase 1 of the trust path. It adds Rocq denotations for CQ_NF and RA′,
+executable interpreters proved equal to those denotations, an OCaml `certify`
+tool extracted from them, and a differential test against the testkit's Rust
+oracles. Phase 2 adds the first verified validator: `certify ra-validate CQ_FILE
+RA_FILE` accepts an RA′ plan only when it is a Rocq theorem that the plan
+has the answers of the CQ_NF program (section "Phase 2" below).
+
+```
+certify/check.sh            # dune build + no Admitted/Axiom + every Print Assumptions closed
+certify/diff.sh [SEEDS]     # export corpus + SEEDS fuzz cases (default 1000), run certify, compare
+certify/validate.sh [SEEDS] # export every planner's RA′ (default 20 seeds), run ra-validate, report
+```
+
+Every CPU-heavy command runs under `flock -s /tmp/mini_linq-cpu.lock` (the
+scripts take the lock per step and per certify call).
+
+Toolchain: opam switch `mini-linq` (Rocq 9.0.0, dune 3.20, OCaml 5.3, zarith).
+The scripts call `opam exec --switch=mini-linq`.
+
+## Layout
+
+| Path | Content |
+|---|---|
+| `theories/Premises.v` | `Host` record: the host premises as parameters, plus the premise predicates |
+| `theories/Rows.v` | rows (valuations), the option monad, list combinators with specification lemmas |
+| `theories/Relational.v` | shared `Term`, `Comparison`, `Constraint` (`where`), `Equality`, captures, output |
+| `theories/CQ.v` | CQ_NF syntax, written-order denotation, interpreter, `answers_sound` |
+| `theories/RA.v` | RA′ syntax, DAG denotation, interpreter, `answers_sound` |
+| `theories/RustFragment.v` | the concrete host: int/bool values, a small Rust fragment, its premise proofs |
+| `theories/Certify.v` | the instances `cq_answers` and `ra_answers` and their soundness theorems |
+| `theories/NF.v` | normal forms: unions of conjunctive views with opaque Rust and negation; join/semijoin lemmas |
+| `theories/Symbolic.v` | `sym_plan`: RA′ to normal form, `sym_plan_sound` |
+| `theories/Written.v` | W = `written`: CQ_NF to written-order RA′, `written_sound` |
+| `theories/Validate.v` | `validate` / `validate_reason` (normalisation, checked homomorphisms, mutual containment), `validate_sound` |
+| `theories/Concrete.v` | payload equality and `ra_validate` for the concrete host, `ra_validate_sound` |
+| `extracted/Extract.v` | OCaml extraction of `cq_answers`, `ra_answers`, `ra_validate` and the diagnostic `debug_nfs` |
+| `bin/` | `certify eval-cq FILE`, `certify eval-ra FILE`, `certify ra-validate CQ_FILE RA_FILE`, `certify nf CQ_FILE RA_FILE` (diagnostic: prints the two normal forms the validator compares); S-expression reader (untrusted) |
+| `check/Check.v` | `Print Assumptions` for every main definition and theorem |
+| `FORMAT.md` | the input format and the exporter's Rust-to-fragment mapping |
+| `../testkit/cq-testkit/examples/export_sexp.rs` | corpus exporter with oracle answers |
+| `../features/planners/examples/certify_export.rs` | exporter of every planner's RA′ with the Rust `check` verdict (validate.sh) |
+| `validate.sh` | runs the validator over the planner exports and reports |
+
+## What is modelled
+
+**Values and premises** (`Premises.v`). Every definition and theorem is generic
+over `Host V Rust`. There are no global axioms. The record fields and premise
+predicates map to `doc/formal/denotation.tex` as follows:
+
+| Rocq | Premise |
+|---|---|
+| `v_eqb`, `v_eqb_spec` | Leibniz admissibility, denotation.tex:96-98 |
+| `v_leb` + `refl`/`trans`/`antisym`/`total` | Order, denotation.tex:99-100; ORD-Admissible, ir_cq.tex:137-138 |
+| `rust_value`, `rust_test`, `rust_iter` | opaque `let` / `if` and closed operands / `for`, as functions of the lexical environment |
+| `TotalValue`, `TotalTest` (predicates) | Total functional Rust, denotation.tex:101-104 |
+| `TotalIter` (predicate; finiteness is structural, an iterator is a `list`) | Finite pure generators, denotation.tex:105-107 |
+| `FreeVariablePreservation` (predicate) | Free-variable preservation, denotation.tex:108-111 |
+
+Evaluation returns `option`. `None` means the input is outside the premises:
+a panic, an ill-typed value or an unbound name. The meaning itself has no
+bottom: T X = Set_fin X (denotation.tex:37). When the interpreter meets `None`
+it reports "no answer" (exit 3) instead of an answer.
+
+**CQ_NF** (`CQ.v`). The items mirror `cq::BodyItem` in normal form:
+
+* `Positive` atoms, whose arguments are variables or literals;
+* `Negation` atoms, whose arguments are variables, literals, closed operands
+  or `_`;
+* `Identity` for the normalisation `Equality`;
+* `Where` for an explicit `Constraint`;
+* `Filter` (`if`), `Let`, `For`;
+* `Block` for `|` union and `else` fallback.
+
+A query also carries its head and its `Let`/`Guard` captures.
+
+The denotation follows ir_cq.tex:253-256 and denotation.tex:36-79, 141-162.
+A set is a predicate on rows, and a clause is a Kleisli arrow. The body is
+composed in written order from the unit row. An atom is
+δ_m(π σ_C I(R)) ⋈ {ρ}. Negation follows guards.tex:87-96. Union and fallback
+blocks project each branch to the incoming names plus I, the names bound in
+every branch. Fallback takes the first nonempty branch. Captures are evaluated
+once on the host from `params`. A false `if` capture empties the answer.
+
+**RA′** (`RA.v`). The syntax mirrors `ra::Operator`: `Unit`, `Rename` (mapping
+and constants), `NaturalJoin`, `Semijoin`, `Project`, `Select` (Theta: equalities
+and constraints), `Guard`, `Bind` (scalar or `for`), `Union` (with its block
+origin), `Anti`, and the plan's declarations, captures, definitions and output.
+
+The denotation follows ir_ra.tex:166-169 together with denotation.tex:15-24
+and RA-Union/RA-Anti (ir_ra.tex:61-67). Each name denotes a set, defined in
+DAG order. `scope[..]` and block origins are kept as syntax only. A Rust
+payload is evaluated against its row plus the host names.
+
+**Theorems** (all closed; `check.sh` prints `15 of 15 results closed`):
+
+* `CQ.answers_sound`, `RA.answers_sound`: if the interpreter returns `Some ts`,
+  then for every tuple t, `In t ts <-> answers_den ... t`. This holds for
+  every host. Supporting lemmas: `CQ.item_sound`, `CQ.interp_body_sound`,
+  `RA.interp_op_sound`, `RA.interp_defs_sound`, `constraint_holds_sound`,
+  `atom_match_spec`, `neg_match_sound`.
+* `cq_answers_sound`, `ra_answers_sound`: the same two theorems for the
+  extracted concrete host.
+* `concrete_free_variable_preservation`: the Rust fragment satisfies the
+  free-variable premise.
+* `concrete_host`: the Leibniz and Order premises hold for `value`. They are
+  record fields, so the record type-checks only with their proofs.
+
+**Not proved:**
+
+* That the interpreter returns `Some` on every well-formed input that
+  satisfies the premises. No WF predicate is formalised yet: well-formedness
+  is checked by the Rust contract (`cq::normal::check`) before export.
+* Totality of the concrete fragment. It is false: `/` and `%` by zero panic.
+
+**Concrete host** (`RustFragment.v`):
+
+* values are `VInt Z | VBool bool`, with ints ordered before bools;
+* Rust `/` and `%` are `Z.quot` and `Z.rem`;
+* `&&` and `||` short-circuit, and `!` on an int is bitwise complement;
+* generators are `lo..hi`, `lo..=hi`, `vec![..]` (also `[..]` and
+  `std::iter::empty()`), `{ let x = e; g }` and `g.map(|x| e)`;
+* arithmetic is exact in Z. It matches Rust only when Rust does not overflow.
+  Overflow is a panic in debug builds (excluded by the totality premise) and
+  wraps in release builds; the wrapping case is not modelled.
+
+## Fragment and rejections
+
+The following are rejected by the exporter and listed in `unsupported.tsv`;
+the Rocq syntax has no form for them:
+
+* aggregation: CQ `group` heads, `agg` clauses, RA′ `Group`;
+* unexpanded `name!{..}` extension clauses;
+* A-Domain code-domain captures (`domain k: T in [id] (D) = f(t)`) and
+  string-typed values;
+* destructuring patterns in `let`, `for` and `bind` (only one identifier or `_`);
+* RA′ occurrence constants naming a variable (the Rust contract rejects them
+  too: algebra.rs:329-352);
+* non-integer literals (float, char, string);
+* Rust syntax outside the fragment (`FORMAT.md`).
+
+The Rocq syntax is slightly more permissive than WF: for example, the left
+operand of a comparison may be any term. The Rust contract is what excludes
+such programs, and the exporter runs it (`cq::normal::check`, and the parsers)
+first.
+
+## Phase 2: the verified RA′ validator
+
+`certify ra-validate CQ_FILE RA_FILE` exits 0 (`accepted`), 1 (rejected, with
+the reason on stderr) or 2 (usage or malformed input). It runs the extracted
+`Concrete.ra_validate`.
+
+### Theorems (all closed; `check.sh`: `33 of 33 results closed`)
+
+* `Written.written_sound`: for every host satisfying free-variable
+  preservation (`FreeVariablePreservation H`), if `written p = Some w`, then
+  for every database with `db_wf (CQ.decls p) db = true`, every `params` and
+  `t`: `RA.answers_den H db w params t <-> CQ.answers_den H db p params t`.
+  W is the written-order translation: unit, then per item a rename plus
+  join, an anti-join, a select, a guard or a bind. Blocks are correlated with
+  the prefix, projected to the prefix names plus I, and unioned. Fallback
+  branch j reads `anti[S] P_j, B_j`.
+  A negated atom uses the lowering's encoding (`negation.rs` `layout` /
+  `obligation`). The first occurrence of each variable names its column (the
+  anti-join keys). Every other column gets a fresh name `#k`: a wildcard,
+  a literal (`select #k = lit`), a closed operand
+  (`select #k == closed`) or a repeated variable (`select #k = x`). The
+  plan is `anti[keys] P, select (rename R m) eqs cs`.
+  `Written.neg_rows` proves that this select's rows agree with ρ on the keys
+  exactly when a tuple matches the negated atom.
+* `Symbolic.sym_plan_sound`: if `sym_plan p = Some N`, the RA′ output
+  relation and `nf_den N` contain the same rows up to `req` (same `lookup`),
+  for every database and host environment, under free-variable preservation.
+* `Validate.validate_sound`: under free-variable preservation and a sound
+  payload equality (`reqb a b = true -> a = b`), if `validate q p = true`
+  then for every database with `db_wf (CQ.decls q) db = true`, every
+  `params` and `t`:
+  `RA.answers_den H db p params t <-> CQ.answers_den H db q params t`.
+* `Concrete.ra_validate_sound`: the same for the concrete host and the
+  extracted `ra_validate q p = None`.
+
+Supporting results: `NF.join_disj_sound/complete`,
+`NF.semi_disj_sound/complete`, `Symbolic.sym_op_sound`,
+`Written.item_den_req` (CQ meaning respects `req`), `Written.item_ok_all`,
+`Written.neg_rows`, `Validate.check_hom_sound`,
+`Validate.core_from_sound` / `Validate.prep_sound` (folding preserves the
+meaning of a disjunct), `Validate.nf_equiv_sound`.
+
+### The algorithm
+
+1. Check that the declarations, captures and head are syntactically equal to
+   the query's.
+2. Build W(q). Compute the normal forms of W(q) and of p (`sym_plan`), and
+   project both to the head names.
+3. Normal form: a union of disjuncts. Each disjunct holds:
+   * atoms `R {col -> var} {col = const}`;
+   * conditions: `CEq`, `CLit`, `CDef`, `CCons` (a constraint over
+     variables), `CTest`/`CLet`/`CFor` (an opaque payload with the source of
+     each free variable: a variable or the host), and `CNeg` (a negated
+     closed normal form agreeing on named columns);
+   * a heading.
+
+   Join and semijoin conjoin renamed-apart disjuncts. Anti adds `CNeg` of the
+   right operand projected to the anti-join columns.
+4. Mutual containment: every disjunct of each side must be contained in a
+   disjunct of the other. A disjunct is normalised by substituting away
+   variable identities and then folded to a core (below). Containment is a
+   Chandra–Merlin homomorphism found by
+   an untrusted, budgeted backtracking search, then re-checked by
+   `check_hom`:
+   * headings map exactly;
+   * every atom maps to an atom with a superset of its bindings;
+   * every condition is entailed: present; implied (an `or` whose disjuncts
+     each contain one of the target's); a defined variable; or a literal
+     forced by an atom constant.
+
+   Variables of the source that occur only in definedness conditions are
+   mapped to some atom variable of the target (`complete`).
+
+   **Folding (cores).** For each atom A of a disjunct D in turn, let D' be D
+   without A and without the conditions on variables that only A read
+   (`drop_atom`). The search looks for a homomorphism D → D'. It starts from
+   the identity on every variable outside A's component (variables linked to
+   A through atoms, not crossing heading variables). If `check_hom` accepts
+   the result, D is replaced by D'.
+
+   Soundness (`core_from_sound`): D' ⊆ D by the checked homomorphism, and
+   D ⊆ D' because D' has a subset of D's atoms and conditions.
+
+   This folds the existential copies made by semijoin reductions: a full
+   reducer over products of one relation copies it into dozens of atoms.
+5. A negation is entailed in two ways:
+   * directly, when the pairs are equal and the nested normal forms are
+     equivalent;
+   * in context, by comparing the rows of the disjunct's context that match
+     each negation. This handles decorrelated versus correlated fallbacks and
+     differing anti-join columns. In-context comparisons nest at most
+     `nf_depth = 2` deep.
+
+Fragment: everything RA′ has except `Group`. `sym_plan` refuses an unknown
+operand name and a select over a name outside the heading. W refuses:
+* an undeclared relation;
+* an arity mismatch;
+* repeated column names;
+* a repeated variable inside one positive atom;
+* a negated atom whose variable is literally named `#k`;
+* a `let`/`for` that rebinds a name.
+Aggregation is out of the fragment (exporter).
+
+The recorded findings 1–4 below are kept as they are:
+* no ⊥;
+* RA-Union, with the per-prefix-row fallback realised by anti-joins (W);
+* blocks keep the prefix names plus I;
+* head names come from the row, then from the host.
+
+### Trusted base after Phase 2
+
+**Leave the trusted base** for every accepted plan:
+* the planners (Plan-Prefix and the 11 `cq_planners` variants);
+* cq-order, cq-reduce, cq-relational-lowering and the cq-ra-rewrites output
+  (hypergraph, transfer, le);
+* VO;
+* the Rust `ra::check_rewrite` / `cq_planners::check`, which remain a
+  diagnostic.
+
+**Remain trusted:**
+* the Phase 1 base: Rocq, extraction, OCaml, the S-expression reader and
+  decoder, and the Rocq specification of CQ_NF, RA′ and the Rust fragment;
+* the exporter's syntax mapping (`FORMAT.md`);
+* `cq::normal::normalize`, because the validator starts from CQ_NF.
+
+### Results (`validate.sh`, run 2026-12-02)
+
+Each `ra-validate` call runs under the lock and `timeout 60`; a timeout would
+count as incomplete, never as an accept.
+
+| Export | Plans | Accepted | Rejected | Timeout | Out of fragment |
+|---|---|---|---|---|---|
+| corpus + cases + 200 seeds | 3660 | 3660 (100%) | 0 | 0 | 19 sources (aggregation); 20 planner refusals (VO-Order I3: 5 each for written_coarse, written_fine, hypergraph, le) |
+
+Per planner, 200 seeds (no rejections, timeouts or malformed inputs):
+
+| Planner | Accepted | Out of fragment |
+|---|---|---|
+| prefix | 246 | 19 |
+| written_coarse | 241 | 24 |
+| written_fine | 241 | 24 |
+| hypergraph | 241 | 24 |
+| hypergraph.lowered | 241 | 19 |
+| transfer | 246 | 19 |
+| transfer.lowered | 246 | 19 |
+| le | 241 | 24 |
+| le.lowered | 241 | 19 |
+| prefix_connected_coarse | 246 | 19 |
+| prefix_connected_fine | 246 | 19 |
+| prefix_greedy_coarse | 246 | 19 |
+| prefix_greedy_fine | 246 | 19 |
+| elimination_coarse | 246 | 19 |
+| elimination_fine | 246 | 19 |
+
+The Rust checker also accepts all 3660 plans. There are:
+* no cases where certify accepts and Rust rejects;
+* no timeouts (the whole run, export included, takes about 2 min);
+* no accepted plan whose `eval-ra` and `eval-cq` answers differ on the
+  exported data.
+
+Earlier versions, fixed:
+* **Negation encodings (fuzz-7, 21, 97, 131, 139; 15 plans each).**
+  * W used a rename constant for literal columns, left wildcard columns
+    unread and refused a repeated variable (fuzz-7).
+  * The lowering renames those columns to fresh `__cq_neg_k` names, selects
+    on them and projects.
+  * The normal forms differed by a read versus an unread column. Without the
+    declared arity they could not be identified.
+  * W now emits the lowering's encoding; see `written_sound` above.
+* **Self-join products under the full reducer (fuzz-37, 47, 49, 141, 155;
+  hypergraph and hypergraph.lowered).**
+  * The semijoin cascade copied up to 5 product occurrences of one relation
+    into dozens of existential atoms. The homomorphism search exceeded
+    `search_budget = 20000` steps.
+  * Folding now removes the copies. Each of these plans validates in at most
+    0.1 s.
+  * Folding first left conditions on removed variables behind. That made
+    87 plans that were accepted before rejected, in hypergraph and the
+    `*_fine` planners. `drop_atom` now removes those conditions, and
+    `complete` maps variables that are only defined.
+* An `or` constraint rewritten into a weaker copy (fuzz-16) was rejected
+  before `cons_implies`.
+* A three-branch fallback chain (case-test_fallback_chain) was rejected
+  before in-context comparison of negations.
+* The first in-context comparison was not depth-bounded. On
+  case-test_fallback_chain it ran 37+ min (killed): contexts that include
+  negations nest exponentially. It is now bounded by `nf_depth` and takes
+  under 0.01 s.
+
+Mutation spot-checks (re-run on the final binary):
+* rejected:
+  * a dropped identity select (fuzz-11);
+  * swapped anti-join operands (block_fallback; fallback_per_free_row);
+  * a weakened guard and a dropped guard (fuzz-16);
+  * a negation literal changed from -1 to -2 (fuzz-131 prefix);
+  * a dropped repeated-variable select in a negation (fuzz-7 prefix);
+  * a dropped `!=` select under the full reducer (fuzz-47 hypergraph);
+* accepted, correctly: a join turned into a semijoin whose right columns are
+  all already bound (barbell). It is equivalent.
+
+## Trusted base (Phase 1)
+
+* The Rocq kernel and Rocq's OCaml extraction. The realisations from
+  `ExtrOcamlBasic` (bool, option, list, pairs) and `ExtrOcamlNativeString`
+  (`string` as an OCaml string, `String.eqb` as `(=)`). `Z` keeps its Rocq
+  binary representation, with no realisation.
+* The OCaml compiler and runtime.
+* The S-expression reader and decoder (`bin/sexp.ml`, `bin/decode.ml`) and the
+  printer in `bin/certify.ml`. They are hand-written and unverified, and they
+  use zarith only to read and print decimals.
+* The specification itself: `CQ.v`, `RA.v`, `Relational.v` and the Rust
+  fragment of `RustFragment.v`. The diff below validates it against the oracles.
+* The exporter is **not** in the trusted base for any future certificate. It
+  is test plumbing for this differential run.
+
+## Coverage and differential results
+
+`certify/diff.sh` (1000 fuzz seeds, `Profile::quick()`), run on 2026-12-01:
+
+| Source | Exported | Out of fragment |
+|---|---|---|
+| corpus scenarios, CQ_NF (`SCENARIOS` + `blocks::SCENARIOS`) | 32 | 0 |
+| corpus scenarios, RA′ plans | 32 | 0 |
+| authored cases, CQ_NF (`CASES` + `blocks::CASES`) | 33 | 0 |
+| fuzz seeds 0..999, CQ_NF | 899 | 101: aggregation (group) |
+
+| Comparison (`mode` / oracle) | Count | Agree |
+|---|---|---|
+| CQ_NF vs authored answers | 65 | 65 |
+| CQ_NF vs `cq_semantics::evaluate_cq` on the written CQ | 65 | 65 |
+| CQ_NF vs fuzz G3 reference `Case::reference` | 899 | 899 |
+| RA′ vs authored answers | 32 | 32 |
+| RA′ vs `semantics::evaluate_ra` | 32 | 32 |
+| **Total** | **1093** | **1093** |
+
+* No oracle disagreed with an authored answer.
+* No oracle panicked.
+* No `certify` run returned "no answer".
+
+The CQ side checks the Rocq semantics *and* `cq::normal::normalize`: the
+oracles evaluate the written CQ, while certify evaluates its normal form.
+
+Features in the 899 fuzz CQ_NF files (files containing each form):
+
+| Form | Files |
+|---|---|
+| `if` | 714 |
+| `where` | 666 |
+| `let` | 598 |
+| `lit` | 518 |
+| `closed` operands | 378 |
+| `or` | 266 |
+| `between` | 259 |
+| `identity` | 234 |
+| `in` | 228 |
+| negation | 165 |
+| captures | 156 |
+| union | 128 |
+| `for` | 112 |
+| fallback | 100 |
+| `vec`/empty | 67 |
+| `map` | 18 |
+
+779 of the 899 expected answer sets are nonempty.
+
+**RA′ coverage gap.** The corpus RA′ plans use only `rename`, `join`,
+`semijoin`, `project`, `union` with a block origin, and `anti`. The operators
+`unit`, `select`, `guard`, `bind`, `bind-for` and rename constants are
+modelled, proved and decoded, but **no oracle comparison exercises them**.
+`cq-testkit` reaches no compiler pass that could produce RA′ for the fuzz
+cases, and `semantics.rs` panics on `Bind`.
+
+**The harness detects faults.** As a manual check, mapping `fallback` to
+union and `range=` to `range` in the decoder produced 39 disagreements. The
+decoder was then restored.
+
+## Design findings: tex ambiguities and tex-vs-Rust disagreements
+
+Each entry records both sides and the reading this model takes. Resolved by
+the user's ruling of 2026-12-01: the specification now states each reading
+this model takes (the four entries are kept as the record of the change).
+
+* 1: core crate docs, `README.md` and the `mini-linq` facade now say "finite
+  sets; a panic violates the totality premise and aborts". Feature crates
+  (`features/own-dialect`, `features/extensions`, `features/planners/plan`)
+  still say `bottom + Set`; they own their documentation.
+* 2: `ir_ra.tex` Meaning: a fallback-origin union is the plain union of its
+  arms; the per-row choice is carried by antijoins in the arms.
+* 3: `denotation.tex` Block-Union/Block-Else: the block result is
+  $\{\rho\}\bowtie L_j(\rho)=\pi_{\mathrm{dom}\,\rho\cup I}$.
+* 4: `ir_cq.tex` Normal form: head arguments are bound variables or capture
+  names, as WF-NF already said.
+
+1. **Bottom or no bottom.**
+   * The tex: T X = Set_fin X (denotation.tex:37). A panic violates the
+     totality premise (:86-88), so the meaning has no ⊥.
+   * The crate docs: "Core blocks denote `bottom + Set`"
+     (languages/cq-lang-ra/src/lib.rs:37; the same sentence is at
+     cq-lang-vo/src/lib.rs:21, cq-lang-ix/src/lib.rs:19 and
+     cq-lang-physical/src/lib.rs:35). The Phase 1 brief also says
+     "bottom+Set".
+   * This model: Set without ⊥. The interpreter's `None` is a reported
+     premise violation, not a value of the meaning.
+2. **What a fallback-origin union means in RA′.**
+   * ir_ra.tex:168 says "Ordered fallback chooses its first nonempty arm".
+   * RA-Union (ir_ra.tex:61-63) says ⟦union⟧ = ⋃ⱼ⟦rⱼ⟧. The RA oracle
+     (testkit/cq-testkit/src/semantics.rs:35-45) takes the plain union and
+     ignores `fallback`. The authored plan `block_fallback.ra` encodes the
+     fallback with `anti[x] s1, r1` before the union.
+   * Reading :168 as the meaning of the union node gives a different answer
+     on `block_fallback` [by hand: {(1,10),(1,11)} instead of the authored
+     {(1,10),(1,11),(2,20)}]. The fallback is per prefix row, which the
+     antijoin realises.
+   * This model: RA-Union. The diff confirms it on that scenario.
+3. **Block result heading.**
+   * denotation.tex:143-148 defines Lⱼ(ρ) = π_{F∪I}⟦Bⱼ⟧(ρ) and
+     ⟦block⟧(ρ) = ⋃ⱼ Lⱼ(ρ). That is a relation over F∪I only, which drops the
+     prefix names not used in the block, while the written-order composition
+     (:60) continues with the whole row.
+   * The Rust oracles keep every prefix name: `cq_semantics.rs:113,121`
+     projects to the prefix heading ∪ common; `fuzz/reference.rs:156-159` uses
+     `keep = bound ∪ interface`.
+   * This model: π_{dom ρ ∪ I}. That equals ρ ⋈ π_{F∪I}, the tex's Lⱼ joined
+     back with ρ. The tex leaves this join implicit.
+4. **NF head arguments.**
+   * ir_cq.tex:177 says "every head argument a variable".
+   * WF-NF (ir_cq.tex:240) and `normal.rs:91-113` also allow capture names.
+     Those are Rust variables but not query variables.
+   * This model reads a head name from the row, then from the host names.
+
+Checked and found consistent (the Rust lowering is equivalent under the
+premises):
+
+* `x in a..b` becomes `Or[[x >= a, x < b]]` (constraint.rs:129-141);
+* `x >= a && x <= b` becomes `Between` (:217-247);
+* `x in []` becomes `x != x` (:78-83), which is false only by reflexivity of
+  `=_R`, that is, under Leibniz;
+* a fallback's emptiness test on the projected rather than the full branch
+  result (cq_semantics.rs:122-125);
+* `Environment` (`scope[..]`) as metadata (ir_ra.tex:157-159).
