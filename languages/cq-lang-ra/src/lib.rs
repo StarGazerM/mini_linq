@@ -34,7 +34,7 @@
 //! Block origin records free/interface headings, ordered fallback, prefix correlation and optional finite context domain.
 //! Projections remove local witnesses; negative operands name unmodified original results.
 //!
-//! Core blocks denote `bottom + Set`: `{ B1 } | { B2 }` unions projected
+//! Core blocks denote finite sets (`denotation.tex`; a panic violates the totality premise and aborts, it is not a value): `{ B1 } | { B2 }` unions projected
 //! answers; `{ B1 } else { B2 }` selects the first nonempty arm. F is the free
 //! heading and I the common new interface; other binders remain branch-local.
 //! Join distributes over union; fallback is `B1 union (B2 anti_F B1)`.

@@ -174,7 +174,8 @@ domains. Atom literals and normalization identities remain occurrence facts.
 
 \paragraph{Normal form.}
 CQ$_{\rm NF}$ restricts the same \code{cq::Program}: every positive atom argument is a
-distinct bare variable or a literal, every head argument a variable. Negated
+distinct bare variable or a literal, every head argument a bound variable or a
+capture name (WF-NF). Negated
 atoms retain bound variables, constants and wildcards and never bind names.
 Shared names across atoms are natural-join variables. Literals remain in their atom: they
 restrict the corresponding declared columns and drop those columns from the

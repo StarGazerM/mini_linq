@@ -165,7 +165,10 @@ one input row may produce many distinct extensions (or none).
 
 \paragraph{Meaning.} Section~\ref{sec:denotation}'s total operators over the
 DAG; a name denotes an immutable set and promises neither materialization nor
-a reusable iterator. Ordered fallback chooses its first nonempty arm.
+a reusable iterator. A union of fallback origin denotes the plain union of its
+arms (RA-Union). The per-prefix-row choice of the first nonempty branch
+(Block-Else) is carried by the arms themselves: each later arm is restricted
+by an antijoin with the earlier ones, and \code{fallback} records that origin.
 Guards, scalar binds and generators are pure-total Kleisli steps.
 
 \paragraph{Recorded decisions.} Join shape and association, where each relational

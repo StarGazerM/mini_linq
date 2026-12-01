@@ -12,7 +12,7 @@ CQ → CQ-NF → VO → RA′ → IX → Physical → Structures → Sequence �
 
 Each structural pass has an independent source/target check. Printers are
 validated by compiling and executing their output against independent oracles.
-Queries denote `bottom + Set`. Embedded Rust is opaque, pure and total by
+Queries denote finite sets (`doc/formal/denotation.tex`). Embedded Rust is opaque, pure and total by
 premise; a panic violates that premise. Placement follows free variables, not
 written-order Rust ancestry. Relational equality assumes Leibniz identity.
 
