@@ -95,3 +95,21 @@ jobs:
         with:
           name: regression-diagnostics
           path: target/regression-logs/
+
+  proofs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install OCaml
+        uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: "5.3"
+      - name: Install Rocq 9.0 and the verified-parser runtime
+        run: |
+          opam repo add rocq-released https://rocq-prover.org/opam/released
+          opam install -y rocq-prover.9.0.0 coq.9.0.0 coq-menhirlib menhir dune
+      - name: Check every proof is closed under the global context
+        run: opam exec -- make -C doc/formal proofs
+      - name: Build certify and check its results are closed
+        run: certify/check.sh
