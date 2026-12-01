@@ -313,6 +313,38 @@ tests each feature outside the repository, and rejects a fixture that only
 builds in-tree. Packaging fixtures retain intentional standalone workspaces;
 GPU/oxide and Metal packages use separate experimental workspaces.
 
+\paragraph{Dialect separation.}
+\label{sec:dialect-separation}
+Core is \code{languages/}, \code{passes/}, \code{facade/}, \code{runtime/}
+and \code{io/}. A \emph{dialect} is a group of packages outside core that
+defines or refines a language. Each dialect $D$ declares its bases $B_D$, the
+dialects whose languages it consumes; $B^{*}_D$ is their transitive closure.
+Core has no base and is a base of every dialect. A \emph{composition}
+(workload engine, benchmark harness, integration fixture) instantiates
+dialects and is not a dialect. Neither the partition nor the bases are core
+text: they are recorded by the composition that assembles the dialects. The
+vocabulary $V_D$ is every name $D$ introduces: package, crate and module
+names, types, grammar keywords and record fields, rule names, environment keys
+and emitted Rust paths. $\mathsf{tokens}(X)$ is every identifier, keyword,
+string literal, emitted path and comment in the production sources,
+manifests and specification documents of $X$.
+\begin{mathpar}
+\Rule{DIA-Zero}{X\text{ is core or a dialect}\quad D\text{ is a dialect}\quad
+ D\ne X\quad D\notin B^{*}_X}
+ {\mathsf{deps}(X)\cap\mathsf{pkgs}(D)=\varnothing\quad
+  \mathsf{tokens}(X)\cap V_D=\varnothing}
+\end{mathpar}
+A dialect therefore reaches another only as its consumer, and only through
+that language's complete programs, pass-argument grammar, context facts
+(multi-stage control, Section~\ref{sec:context}) and evidence schema. Nothing a
+dialect adds is visible to its bases, its siblings or core: including it is a
+composition choice and changes no other package. The rule is violated at
+\code{ee2b0c9f}, including by this document's own inclusion of dialect
+sections; \code{conformance/separation.md} records the current partition and
+each failing site. No check enforces the rule: the dependency gate checks
+Cargo edges from core packages only, and the external gate admits sibling
+dependency closures.
+
 \begin{theorem}[Conditional composition]
 \label{thm:composition}
 If $f:L\to M$ and $g:M\to N$ terminate on their domains, $f$ produces only inputs

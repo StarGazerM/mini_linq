@@ -22,6 +22,7 @@ anchor | premises | code behaviour | status | invariant):
 - [printers.md](conformance/printers.md): pull, Rayon, CUDA translations.
 - [datalog.md](conformance/datalog.md): Datalog languages, passes, printers, GPU.
 - [drivers.md](conformance/drivers.md): cq-stage, facade registry, GPU TPC-H drivers.
+- [separation.md](conformance/separation.md): DIA-Zero dialect separation; every row is `failing`.
 
 `check.py` verifies that every rule named in these tables exists in
 `rules.tsv` and that every cited source file exists, so a renamed rule or
