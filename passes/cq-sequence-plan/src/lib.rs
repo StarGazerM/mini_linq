@@ -454,24 +454,97 @@ fn resource_stages(
         if (matches!(&definition.term, Term::Flatten(_))
             || (split_choices && matches!(&definition.term, Term::Choose(_) | Term::Union(_))))
             && single.is_none_or(|name| definition.name == *name)
-            && !source
-                .graded
-                .iter()
-                .flat_map(|graded| &graded.grades)
-                .any(|grade| grade.name == definition.name)
+            && !authored_grade(source, &definition.name)
         {
-            push(
-                checker,
-                &mut planned,
-                if matches!(definition.term, Term::Flatten(_)) {
-                    Advice::StoreLevel(definition.name.clone())
+            let advice = if matches!(definition.term, Term::Flatten(_)) {
+                let sink = sink_cut(source, &definition.name);
+                if sink == definition.name {
+                    Advice::StoreLevel(sink)
                 } else {
-                    Advice::Store(definition.name.clone())
-                },
-            )?;
+                    Advice::Store(sink)
+                }
+            } else {
+                Advice::Store(definition.name.clone())
+            };
+            push(checker, &mut planned, advice)?;
         }
     }
     Ok(planned)
+}
+
+fn authored_grade(source: &Program, name: &Ident) -> bool {
+    source
+        .graded
+        .iter()
+        .flat_map(|graded| &graded.grades)
+        .any(|grade| grade.name == *name)
+}
+
+/// Formal rule PL-SinkCut: a dispatch cut after the expansion `name` materializes
+/// only after every following filter whose inputs are already bound there.
+/// Walk the expansion's single-consumer pipe through Map and Compact steps (a
+/// Compact may test a non-expanding lookup of the same stream); stop at the next
+/// expansion, any other operator, a shared or authored definition. Store the last
+/// Compact reached: every step passed preserves or removes rows, so the stored
+/// rows never exceed the expansion's, and a trailing Map, which only widens
+/// rows, stays after the cut. Without a following Compact the expansion is stored.
+fn sink_cut(source: &Program, name: &Ident) -> Ident {
+    let mut current = name.clone();
+    let mut target = name.clone();
+    loop {
+        let mut consumers = source
+            .sequence
+            .definitions
+            .iter()
+            .filter(|definition| references(&definition.term, &current) > 0);
+        let (Some(consumer), None) = (consumers.next(), consumers.next()) else {
+            break;
+        };
+        if authored_grade(source, &consumer.name)
+            || references(&consumer.term, &current) != 1
+            || !filter_step(&consumer.term, &current)
+        {
+            break;
+        }
+        if matches!(consumer.term, Term::Compact(..)) {
+            target = consumer.name.clone();
+        }
+        current = consumer.name.clone();
+    }
+    target
+}
+
+/// A Map, or a Compact of `input` itself or of a lookup streaming `input`.
+fn filter_step(term: &Term, input: &Ident) -> bool {
+    let stream = match term {
+        Term::Map(_, inner) => inner.as_ref(),
+        Term::Compact(_, inner) => match inner.as_ref() {
+            Term::Lookup { inner, .. } => inner.as_ref(),
+            inner => inner,
+        },
+        _ => return false,
+    };
+    matches!(stream, Term::Ref(name) if name == input)
+}
+
+/// References to `name` as a stream or a lookup provider within `term`.
+fn references(term: &Term, name: &Ident) -> usize {
+    match term {
+        Term::Ref(reference) => usize::from(reference == name),
+        Term::Rows(_) => 0,
+        Term::Lookup { provider, inner, .. } => usize::from(provider == name) + references(inner, name),
+        Term::Map(_, inner)
+        | Term::Flatten(inner)
+        | Term::Compact(_, inner)
+        | Term::Fold(_, inner)
+        | Term::Group(_, inner)
+        | Term::Canon(inner)
+        | Term::Tile { inner, .. }
+        | Term::PartitionK { inner, .. }
+        | Term::Store { inner, .. } => references(inner, name),
+        Term::Union(arms) => arms.iter().map(|arm| references(arm, name)).sum(),
+        Term::Choose(arms) => arms.iter().map(|(_, arm)| references(arm, name)).sum(),
+    }
 }
 
 fn prepare(

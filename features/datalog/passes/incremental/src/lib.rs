@@ -322,6 +322,12 @@ fn resolve_plans(
     Ok(resolved)
 }
 
+/// Delta first, then connected occurrences in source order, except that an
+/// occurrence whose bound variables are a strict subset of another candidate's
+/// waits for it: the candidate binding a superset is restricted by every
+/// equality the dominated one tests plus at least one more, so it introduces
+/// its new variables under strictly more bound columns (e.g. a last-definition
+/// lookup on `(From, Reg)` before a register-only operand lookup on `Reg`).
 fn delta_first_order(query: &strata::source::Query, delta: usize) -> Vec<usize> {
     let mut order: Vec<_> = (0..query.body.len()).collect();
     let Some(first) = query
@@ -345,20 +351,31 @@ fn delta_first_order(query: &strata::source::Query, delta: usize) -> Vec<usize> 
     let mut bound = BTreeSet::new();
     for position in first..end {
         if position != first {
-            let next = (position..end)
-                .min_by_key(|&candidate| {
-                    let source = order[candidate];
-                    let BodyItem::Positive { atom } = &query.body[source] else {
+            let shared: Vec<(usize, BTreeSet<String>)> = (position..end)
+                .map(|candidate| {
+                    let BodyItem::Positive { atom } = &query.body[order[candidate]] else {
                         unreachable!("positive prefix")
                     };
-                    (
-                        !atom
-                            .variables()
-                            .any(|variable| bound.contains(&symbol_name(variable))),
-                        source,
-                    )
+                    let names = atom
+                        .variables()
+                        .map(symbol_name)
+                        .filter(|name| bound.contains(name))
+                        .collect();
+                    (candidate, names)
                 })
-                .expect("nonempty suffix");
+                .collect();
+            // Empty sets are dominated by any connected candidate, so a
+            // disconnected occurrence still waits for every connected one.
+            let (next, _) = shared
+                .iter()
+                .filter(|(_, names)| {
+                    !shared
+                        .iter()
+                        .any(|(_, other)| names.len() < other.len() && names.is_subset(other))
+                })
+                .min_by_key(|(candidate, _)| order[*candidate])
+                .expect("a subset-maximal candidate exists");
+            let next = *next;
             order.swap(position, next);
         }
         let BodyItem::Positive { atom } = &query.body[order[position]] else {

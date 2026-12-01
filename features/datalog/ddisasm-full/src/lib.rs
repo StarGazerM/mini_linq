@@ -147,13 +147,7 @@ pub fn load(facts_dir: &Path, memory: &Path, interner: &mut Interner) -> Result<
 
 /// Build the static word dictionary of `facts` and encode them.
 pub fn encode_inputs(facts: Facts) -> Result<(Coded, cq_word::Dictionary)> {
-    let mut outside = Vec::new();
-    input_words(&facts, |word| {
-        if cq_word::window(word).is_none() {
-            outside.push(word);
-        }
-    });
-    let words = cq_word::Dictionary::new(outside)?;
+    let words = cq_word::Dictionary::new(|set| input_words(&facts, |word| set.add(word)))?;
     Ok((encode(facts, &words), words))
 }
 

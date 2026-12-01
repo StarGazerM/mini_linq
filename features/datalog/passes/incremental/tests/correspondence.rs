@@ -100,6 +100,33 @@ fn delta_first_connects_the_remaining_prefix_and_checks_the_full_permutation() {
 }
 
 #[test]
+fn delta_first_introduces_under_a_dominating_bound_set_first() {
+    // L0913's shape: the operand lookup shares only `r` with the delta, the
+    // last-definition lookup shares `(f, r)`; the earlier-written block lookup
+    // shares the unrelated `e` and is not dominated.
+    let source: source::Program = syn::parse_quote! {
+        struct Dominance;
+        relation Seed(f:i32,e:i32,r:i32) = (seeds);
+        relation Block(e:i32,b:i32) = (blocks);
+        relation Op(m:i32,d:i32,r:i32) = (ops);
+        relation Def(m:i32,f:i32,r:i32) = (defs);
+        relation V(f:i32,e:i32,r:i32);
+        output V;
+        V(*f,*e,*r) :- Seed(f,e,r);
+        V(*m,*m,*d) :- V(f,e,r), Op(m,d,r), Block(e,b), Def(m,f,r);
+    };
+    let strata = stratify::compile(&source).unwrap();
+    let planned =
+        seminaive::compile_with_driver(&strata, seminaive::DriverPolicy::DeltaFirst).unwrap();
+    let variant = planned.variants.iter().find(|variant| variant.delta.is_some()).unwrap();
+    // V, then Block (written first among the undominated), then Def over
+    // (f, r) before Op over r, then Op with (m, r) bound.
+    assert_eq!(variant.order, [0, 2, 3, 1]);
+    roundtrip(&planned);
+    seminaive::check(&strata, &planned).unwrap();
+}
+
+#[test]
 fn fan_back_reads_the_root_by_key_and_restores_its_payload_before_use() {
     let source: source::Program = syn::parse_quote! {
         struct Dispatch;

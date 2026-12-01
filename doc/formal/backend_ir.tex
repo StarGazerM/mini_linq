@@ -490,7 +490,17 @@ translation, including for explicitly advised programs. Resource recovery
 enumerates checked alternatives in fixed order: nested inner-flatten
 segmentation at preferred geometry, smaller item counts, then smaller strips
 derived by halving the machine width. Only after these fail may it add
-dispatch-splitting publications. On machines without a resource-layout model,
+dispatch-splitting publications. A split after an expansion $e$ is placed by
+PL-SinkCut, never at $e$ itself when filters follow:
+\begin{mathpar}
+\Rule{PL-SinkCut}{e=\mathsf{flatten}(\ldots)\quad
+ e=s_0,\ s_{i+1}\text{ the only consumer of }s_i\text{, unauthored, a }\mathsf{map}\text{ or a }\mathsf{compact}\text{ (possibly of a lookup) streaming }s_i\quad
+ c=\text{the last }\mathsf{compact}\text{ among }s_1,\ldots,s_k\text{ (else }e)}
+ {\text{the split stores }c}
+\end{mathpar}
+Every $s_i$ preserves or removes rows, so the stored rows never exceed $e$'s,
+and every filter whose inputs are bound at $e$ runs before the store; trailing
+maps only widen rows and stay after it. On machines without a resource-layout model,
 a final alternative leaves decomposition untiled and places all unauthored
 work at host; it preserves explicit grades and tiles and must satisfy grading and catalog
 premises. In particular, a failed partial Merge schedule does not make a

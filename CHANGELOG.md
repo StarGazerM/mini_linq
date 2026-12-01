@@ -23,6 +23,17 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
 - GPU Datalog can publish a copied symbol column without decoding rows on the
   host. The device copies its encoded value; the strict rule-placement check
   still rejects expressions that require a host row adapter.
+- Planner: a resource split after an expansion now stores after the
+  filters that expansion already binds (PL-SinkCut), not the unfiltered
+  expansion; `driver(delta_first)` no longer introduces an atom whose bound
+  variables are a strict subset of another candidate's (bound-set
+  dominance). Full ddisasm hole L0913@1 on coqidetop: 753,938,316 stored
+  rows at the failing step become at most 20,158 enumerated / 0 stored (CPU).
+
+- Full ddisasm sizes its W31B dictionary from distinct static input words.
+  Bands start at 2²⁰ slots per side and grow only when needed, including
+  words displaced from the direct-code window. Host and GPU use the same
+  selected width; inputs that fit the original bands keep their codes.
 
 - GPU range providers no longer read key bounds back to the host. Builders
   take sound inherited enclosures or tight min/max computed on the device in
@@ -107,6 +118,8 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
   generator now stores `u32`/`i32` codes and chooses per site: code copy,
   `lookup` for matched keys, `intern` for stores (reusing body matches),
   decoded compares for ordered predicates on dynamic-capable columns.
+  - Oversized static dictionaries return `Overflow` with the failing side
+    and its distinct word count before populating either fixed-size band.
   - cvc5 GPU: **37/37 exact full tuple sets vs the CPU codec** over one seed
     and 1,058 recursive steps; both engines insert 108 new positive words.
     Against Soufflé, compare the minimum Steps for each `value_reg` key
