@@ -79,11 +79,18 @@ pub fn check_iteration_scope(program: &crate::Program) -> syn::Result<()> {
         let relation = source.declarations.iter().position(|d| d.name == binding.relation)
             .ok_or_else(|| syn::Error::new_spanned(binding, "evidence names an absent source relation"))?;
         if source.declarations[relation].value.is_some() { continue; }
-        let (index, component) = program.context.strata.iter().enumerate()
-            .find(|(_, component)| component.members.contains(&relation))
-            .ok_or_else(|| syn::Error::new_spanned(binding, "derived evidence has no checked Round component"))?;
+        // DL-FilterView: a view publishes with its base, and is deliberately
+        // not a second component member. An input-owned view is frozen.
+        let owner = program.context.view(relation).map_or(relation, |(_, base)| base);
+        let component = if source.declarations[owner].value.is_some() {
+            None
+        } else {
+            Some(program.context.strata.iter().enumerate()
+                .find(|(_, component)| component.members.contains(&owner))
+                .ok_or_else(|| syn::Error::new_spanned(binding, "derived evidence has no checked Round component"))?)
+        };
         let facts = &evidence.document.relations[&binding.source];
-        let iterated = !component.steps.is_empty();
+        let iterated = component.is_some_and(|(_, component)| !component.steps.is_empty());
         let expected = if iterated {
             cq_evidence::RelationScope::RecursiveFinal
         } else {
@@ -93,7 +100,7 @@ pub fn check_iteration_scope(program: &crate::Program) -> syn::Result<()> {
             return Err(syn::Error::new_spanned(binding, "evidence iteration scope disagrees with its checked Round component"));
         }
         if let Some(recursive) = &facts.recursive {
-            if recursive.stratum != index.to_string() {
+            if !component.is_some_and(|(index, _)| recursive.stratum == index.to_string()) {
                 return Err(syn::Error::new_spanned(binding, "evidence stratum must name its checked Round component index"));
             }
         }

@@ -472,3 +472,24 @@ fn guarded_holes_map_occurrences_past_removed_guards() {
     let candidates = cq_cost::cost::enumerate::enumerate(&record, rule).unwrap();
     assert_eq!(candidates.iter().find(|plan| plan.current).unwrap().order, [1]);
 }
+
+#[test]
+fn a_filtered_input_view_exports_its_frozen_evidence() {
+    let mut facts: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/planner-evidence.json")).unwrap();
+    facts["relations"]["R"]["scope"] = "frozen".into();
+    let json = serde_json::to_string(&facts).unwrap();
+    let src = quote::quote! {
+        struct Filtered;
+        relation Base(x:i32, y:i32, tag:i32) = (base);
+        relation V(x:i32, y:i32);
+        relation Out(x:i32);
+        declared_evidence #json { V = "R" full [x = "a", y = "b"]; }
+        output Out;
+        Keep: Out(*x) :- V(x, y);
+        view V = Base(x, y, (1_i32));
+    }.to_string();
+    let record = export::compile_datalog(&src, config()).unwrap();
+    assert!(record.holes.iter().filter_map(|hole| hole.evidence.as_ref()).any(|evidence|
+        evidence.bindings.iter().any(|binding| binding.dataset_relation == "R")));
+}
