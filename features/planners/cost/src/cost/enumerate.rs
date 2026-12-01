@@ -306,11 +306,17 @@ fn source_prefix(input: &PlannerInput, hole: &Hole, source: &cq::Program) -> exp
         let result = prefix(&rule.body);
         // The exported source_path already undoes this permutation. Check that
         // correspondence explicitly instead of assuming generated alias names.
+        // DL-ViewGuard: fork discharges zero-column view atoms as guards
+        // outside the CQ. Its body positions count only the kept clauses.
+        let kept: Vec<_> = permutation.iter().copied().filter(|&position| {
+            !matches!(rule.body.iter().nth(position), Some(cq::BodyItem::Positive { atom })
+                if original.guard(&atom.relation))
+        }).collect();
         let source_atoms: Vec<_> = source.query.body.iter().enumerate()
             .filter_map(|(index, item)| matches!(item, cq::BodyItem::Positive { .. }).then_some(index)).collect();
         let mapped: Vec<_> = hole.occurrences.iter().filter(|record| record.normalized_path.len() == 1).collect();
         if source_atoms.len() != mapped.len() || source_atoms.iter().zip(mapped).any(|(&position, record)| {
-            permutation.get(position) != record.source_path.first()
+            kept.get(position) != record.source_path.first()
         }) {
             return Err(ExportError("source occurrence/permutation correspondence is incomplete".into()));
         }

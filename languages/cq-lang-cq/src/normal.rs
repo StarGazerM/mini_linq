@@ -663,8 +663,12 @@ fn normalize_body(
                         }
                         continue;
                     }
-                    if super::syntax::equality::literal(argument) {
-                        args.push(argument.clone());
+                    // `where` reparses `(1u32)` as a literal, not a closed
+                    // capture. Normalize the same spelling in an atom before
+                    // constructing a restriction, so checked VOs round-trip.
+                    let unwrapped = rust::unparen(argument);
+                    if super::syntax::equality::literal(unwrapped) {
+                        args.push(unwrapped.clone());
                         continue;
                     }
                     let key = fresh(names, clause, position);

@@ -179,6 +179,15 @@ fn nested_scopes_keep_full_candidate_interfaces_and_step_paths() {
 }
 
 #[test]
+fn checked_export_preserves_a_parenthesized_literal_atom_column() {
+    let source = "struct Get; relation R(x:u32, tag:u32) = (r); Get(x) :- R(x,(1u32));";
+    let record = export::compile_cq(source, &Default::default(), config()).unwrap();
+    let restored = export::parse_json(&record.canonical_json().unwrap()).unwrap();
+    assert_eq!(restored, record);
+    assert_eq!(restored.holes[0].occurrences.len(), 1);
+}
+
+#[test]
 fn datalog_consumes_recorded_variants_and_layouts_without_rescheduling() {
     let program = compile_round(DL);
     let plans = hole_plans(&program);
@@ -460,4 +469,6 @@ fn guarded_holes_map_occurrences_past_removed_guards() {
     assert_eq!(occurrence.logical_relation, "Edge");
     assert_eq!(occurrence.demand.as_ref().unwrap().kind, "full");
     assert_eq!(export::parse_json(&record.canonical_json().unwrap()).unwrap(), record);
+    let candidates = cq_cost::cost::enumerate::enumerate(&record, rule).unwrap();
+    assert_eq!(candidates.iter().find(|plan| plan.current).unwrap().order, [1]);
 }
