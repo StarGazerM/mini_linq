@@ -257,12 +257,22 @@ impl Schedule {
 /// its layout's relation at delta, a full layout read its layout's relation at
 /// full. An `in_plan` hole also reads its head's committed canonical layout
 /// (ADM-InPlan), so its head is read at full before publication (IX-Stable).
+/// A read of a DL-Specialize view names its base relation, whose publication
+/// transaction maintains the view's layouts and delta (DL-FilterView). A
+/// DL-ViewGuard read tests a zero-column view's full or delta state, also
+/// maintained by its base's transaction.
 /// Pairs are deduplicated and ordered.
 pub fn derive_reads(
     storage: &storage::Program,
     analysis: &storage::Analysis,
     stratum: &Stratum,
 ) -> syn::Result<Vec<HoleReads>> {
+    let source = &storage.incremental.strata.source;
+    let owner = |relation: usize| {
+        source
+            .view(&source.declarations[relation].name)
+            .map_or(relation, |view| analysis.positions[&symbol_name(&view.base)])
+    };
     let phase = |name: &str, holes: &[RuleHole]| {
         holes
             .iter()
@@ -277,6 +287,8 @@ pub fn derive_reads(
                     let kind = read.kind.to_string();
                     let (relation, version) = match kind.as_str() {
                         "direct" => (read.index, "delta"),
+                        storage::FULL_GUARD => (read.index, "full"),
+                        storage::DELTA_GUARD => (read.index, "delta"),
                         "delta" | "full" => {
                             let layouts = if kind == "delta" {
                                 &storage.delta_layouts
@@ -301,7 +313,7 @@ pub fn derive_reads(
                             return Err(syn::Error::new_spanned(&read.kind, "unknown read kind"));
                         }
                     };
-                    pairs.insert((relation, version));
+                    pairs.insert((owner(relation), version));
                 }
                 if hole.known == crate::Admission::InPlan {
                     pairs.insert((hole.head, "full"));
@@ -548,6 +560,7 @@ mod tests {
             scan: None,
             known: crate::Admission::Admit,
             fanout: Vec::new(),
+            guards: Vec::new(),
         }
     }
     fn stratum(seed_heads: &[usize], step_heads: &[usize]) -> Stratum {

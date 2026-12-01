@@ -34,26 +34,72 @@ pub(crate) fn input_providers(
         instance.ty = source.ty.clone();
         Ok(instance)
     };
+    // GPU-FixedPrefix: a subtree view input is its base publication's
+    // provider with the view's staged constants as fixed leading values.
+    let staged = context.views.iter().any(|view| view.repeats().is_empty())
+        .then(|| crate::rule_inputs::Inputs::stage(program)).transpose()?;
+    // `logical` is the view read's own schema; `base` the aliased R state,
+    // whose leading input columns are the fixed fields' columns and codecs.
+    let subtree = |relation: usize, source: &storage::Provider,
+                   logical: &cq_lang_structures::provider::InputSchema, base: &storage::DeviceState| {
+        let (view, _) = context.view(relation)
+            .ok_or_else(|| syn::Error::new_spanned(&source.ty, "subtree input of a non-view relation"))?;
+        let values = staged.as_ref().and_then(|inputs| inputs.fixed(&cq_syntax::symbol_name(&view.name)))
+            .ok_or_else(|| syn::Error::new_spanned(&view.name, "subtree view has no staged fixed values"))?;
+        ensure(
+            values.len() + logical.columns.len() == base.input.columns.len()
+                && base.input.columns.ends_with(&logical.columns),
+            &view.name,
+            "subtree view input is not its base's suffix after the fixed prefix",
+        )?;
+        let mut input = logical.clone();
+        input.fixed = values.iter().cloned().zip(base.input.columns.iter().cloned())
+            .map(|(value, column)| cq_lang_structures::provider::FixedField { value, column })
+            .collect();
+        input.key_count = input.columns.len();
+        provider(source, &input, &base.word, base)
+    };
+    let delta_input = |index: usize| -> syn::Result<Option<cq_lang_structures::Provider>> {
+        let relation = &context.relations[index];
+        let state = &device.relations[index];
+        if let Some(base) = crate::storage::direct_base(&program.storage, index) {
+            return subtree(index, &relation.providers.delta, &state.input, &device.delta_layouts[base]).map(Some);
+        }
+        // A filtered view's delta has no canonical layout: its radix advice
+        // is its relation-order record's (GPU-FilterView sorts into it).
+        let advice = match relation.providers.canonical {
+            Some(canonical) => device.layouts[canonical].clone(),
+            None if crate::storage::filtered_view(&program.storage, index) => {
+                crate::storage::relation_state(&program.storage, index)?
+            }
+            None => return Ok(None),
+        };
+        provider(&relation.providers.delta, &state.input, &state.word, &advice).map(Some)
+    };
+    // Round layouts are the Storage layouts, index for index.
+    let layout_input = |delta: bool, index: usize| {
+        let (layouts, states, records) = if delta {
+            (&context.delta_layouts, &device.delta_layouts, &program.storage.delta_layouts)
+        } else {
+            (&context.layouts, &device.layouts, &program.storage.layouts)
+        };
+        let (layout, state) = (&layouts[index], &states[index]);
+        match crate::storage::subtree(&records[index]) {
+            Some(base) => subtree(layout.relation, &layout.provider, &state.input, &states[base]),
+            None => provider(&layout.provider, &state.input, &state.word, state),
+        }
+    };
     let mut inputs = BTreeMap::new();
-    for (relation, state) in context.relations.iter().zip(&device.relations) {
-        if let Some(delta) = &relation.delta {
-            inputs.insert(
-                delta.to_string(),
-                provider(&relation.providers.delta, &state.input, &state.word,
-                    &device.layouts[relation.providers.canonical])?,
-            );
+    for (index, relation) in context.relations.iter().enumerate() {
+        let Some(delta) = &relation.delta else { continue };
+        if let Some(input) = delta_input(index)? {
+            inputs.insert(delta.to_string(), input);
         }
     }
-    for (layout, state) in context
-        .layouts
-        .iter()
-        .zip(&device.layouts)
-        .chain(context.delta_layouts.iter().zip(&device.delta_layouts))
-    {
-        inputs.insert(
-            layout.name.to_string(),
-            provider(&layout.provider, &state.input, &state.word, state)?,
-        );
+    for (delta, layouts) in [(false, &context.layouts), (true, &context.delta_layouts)] {
+        for (index, layout) in layouts.iter().enumerate() {
+            inputs.insert(layout.name.to_string(), layout_input(delta, index)?);
+        }
     }
     for (component, stratum) in context.strata.iter().enumerate() {
         for key in &stratum.keys {
@@ -68,25 +114,12 @@ pub(crate) fn input_providers(
         for rule in stratum.seeds.iter().chain(&stratum.steps) {
             if let Some(scan) = &rule.scan {
                 let input = match scan.source {
-                    InputSource::Delta(index) => provider(
-                        &context.relations[index].providers.delta,
-                        &device.relations[index].input,
-                        &device.relations[index].word,
-                        &device.layouts[context.relations[index].providers.canonical],
-                    ),
-                    InputSource::Layout(index) => provider(
-                        &context.layouts[index].provider,
-                        &device.layouts[index].input,
-                        &device.layouts[index].word,
-                        &device.layouts[index],
-                    ),
-                    InputSource::DeltaLayout(index) => provider(
-                        &context.delta_layouts[index].provider,
-                        &device.delta_layouts[index].input,
-                        &device.delta_layouts[index].word,
-                        &device.delta_layouts[index],
-                    ),
-                }?;
+                    InputSource::Delta(index) => delta_input(index)?.ok_or_else(|| {
+                        syn::Error::new_spanned(&scan.binding, "delta scan of a relation without a device delta input")
+                    })?,
+                    InputSource::Layout(index) => layout_input(false, index)?,
+                    InputSource::DeltaLayout(index) => layout_input(true, index)?,
+                };
                 inputs.insert(scan.binding.to_string(), input);
             }
         }
@@ -442,6 +475,13 @@ pub(crate) fn hole_origins(program: &Program) -> Vec<Option<&round::RuleHole>> {
 
 pub(crate) fn source_label(program: &Program, rule: &round::RuleHole) -> syn::LitStr {
     use quote::ToTokens;
+    let (label, phase, original) = rule_version(program, rule);
+    syn::LitStr::new(&format!("rule `{label}@{phase}`: `{}`", original.to_token_stream()), label.span())
+}
+
+/// The authored label, delta phase (`seed` or the delta position) and
+/// authored rule of a rule hole's Incremental variant.
+pub(crate) fn rule_version<'a>(program: &'a Program, rule: &round::RuleHole) -> (&'a Ident, String, &'a round::cq::Query) {
     let incr = &program.storage.incremental;
     let variant = &incr.variants[rule.variant];
     let source = &incr.strata.source;
@@ -451,7 +491,7 @@ pub(crate) fn source_label(program: &Program, rule: &round::RuleHole) -> syn::Li
     let (id, original) = certificate.map_or((variant.rule, query), |cert| (cert.rule, &cert.source));
     let label = source.labels[id].as_ref().unwrap_or(&original.head.relation);
     let phase = variant.delta.map_or_else(|| "seed".to_owned(), |d| d.to_string());
-    syn::LitStr::new(&format!("rule `{label}@{phase}`: `{}`", original.to_token_stream()), label.span())
+    (label, phase, original)
 }
 
 fn arena_argument(head: bool) -> TokenStream {

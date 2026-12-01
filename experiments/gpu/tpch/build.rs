@@ -720,6 +720,7 @@ fn compile_stage(
                         codec: None,
                     })
                     .collect(),
+                fixed: Vec::new(),
             };
             let device_columns = cq_gpu_sequence::providers::declaration("device_columns");
             structures = checked(

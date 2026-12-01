@@ -84,13 +84,28 @@ pub(super) fn step_loop(
                 .find(|p| p.relation == member)
                 .expect("checked publication");
             for op in &publication.operations {
-                let layouts = if op.kind == "delta_rebuild" {
+                let layouts = if cq_datalog_print::is_delta_rebuild(op) {
                     &context.delta_layouts
                 } else {
                     &context.layouts
                 };
                 hosts.extend(op.layouts.iter().map(|&i| layouts[i].host.clone()));
             }
+            // DL-FilterView: the member's commit also replaces its views' deltas.
+            hosts.extend(context.views_of(member).into_iter().map(|view| {
+                context.relations[view]
+                    .delta_host
+                    .clone()
+                    .expect("checked view delta host")
+            }));
+            // DL-ViewGuard: and sets its zero-column views' full flags.
+            hosts.extend(
+                context
+                    .views_of(member)
+                    .into_iter()
+                    .filter(|&view| cq_datalog_print::is_guard(context, view))
+                    .map(cq_datalog_print::guard_full),
+            );
             hosts
         })
         .collect();
@@ -105,7 +120,7 @@ pub(super) fn step_loop(
         let relation = &context.relations[member];
         let types: Vec<_> = relation.declaration.columns.iter().map(|column| &column.ty).collect();
         let hasher = format_ident!("__cq_rel_hasher_{member}", span = Span::mixed_site());
-        let state = super::task_hasher(&program.round.storage.tokens, &context.layouts[relation.providers.canonical]);
+        let state = super::task_hasher(&program.round.storage.tokens, &context.layouts[relation.providers.canonical_layout()]);
         let hasher = program.certificate.self_dedup.is_some().then(|| {
             quote!(let #hasher = <#state as ::core::default::Default>::default();)
         });
@@ -196,7 +211,7 @@ pub(super) fn step_loop(
         let admit = &admits[m];
         let relation = &context.relations[member];
         let next = &relation.next;
-        let canonical = &context.layouts[relation.providers.canonical];
+        let canonical = &context.layouts[relation.providers.canonical_layout()];
         let provider = &canonical.provider.ty;
         let field = syn::Index::from(
             hosts[m]
@@ -225,6 +240,12 @@ pub(super) fn step_loop(
         }
         let p = stratum.publication.iter().position(|p| p.relation == member).expect("checked publication");
         let publication = rename(publications[p].clone(), &names);
+        // Each view collects its filtered rows during this commit's publication.
+        let views = context.views_of(member).into_iter().map(|view| {
+            let view = &context.relations[view];
+            let (next, provider, init) = (&view.next, &view.providers.next.ty, &view.providers.next_init);
+            quote!(#[allow(unused_mut)] let mut #next: #provider = #init;)
+        });
         quote!(#m => {
             // Commits exclude every reader, so the write guard is uncontended.
             let mut __cq_rel_write_guard = #lock.try_write().expect("P-DL-Relational: scheduler isolation");
@@ -236,6 +257,7 @@ pub(super) fn step_loop(
             let fresh = !#next.is_empty();
             if fresh {
                 #tick
+                #(#views)*
                 #publication
             }
             ::cq_datalog_parallel_runtime::relational::Completion::Commit { fresh }

@@ -186,7 +186,7 @@ fn in_plan_holes_admit_without_the_committed_probe() {
     assert_eq!(stratum.seeds[0].known, round::Admission::Admit);
     assert_eq!(stratum.steps[0].known, round::Admission::InPlan);
     let relation = &fork.context.relations[1];
-    let canonical = &fork.context.layouts[relation.providers.canonical].host;
+    let canonical = &fork.context.layouts[relation.providers.canonical_layout()].host;
     let admit = |known| {
         admit_row(
             relation,
@@ -277,7 +277,7 @@ fn full_idb_layouts_publish_only_admitted_rows_after_all_holes() {
     let next = &expanded.context.relations[1].next;
     let first_host = &expanded.context.layouts[1].host;
     let second_host = &expanded.context.layouts[2].host;
-    let canonical = &expanded.context.layouts[expanded.context.relations[1].providers.canonical];
+    let canonical = &expanded.context.layouts[expanded.context.relations[1].providers.canonical_layout()];
     assert_eq!(
         (canonical.columns.as_slice(), canonical.key),
         ([0, 1].as_slice(), 2)
@@ -429,7 +429,7 @@ fn multioutput_render_moves_each_relation_in_output_order() {
     let program = cq_datalog_incremental::compile(&strata).unwrap();
     let fork = expand(&program, |_| Ok(quote!(rows()))).unwrap();
     let host = |relation: usize| {
-        fork.context.layouts[fork.context.relations[relation].providers.canonical]
+        fork.context.layouts[fork.context.relations[relation].providers.canonical_layout()]
             .host
             .clone()
     };
@@ -500,7 +500,7 @@ fn edb_load_admits_once_into_canonical_shared_by_layouts_keys_and_outputs() {
             .count()
             >= 3
     );
-    let canonical = &fork.context.layouts[fork.context.relations[0].providers.canonical];
+    let canonical = &fork.context.layouts[fork.context.relations[0].providers.canonical_layout()];
     assert_eq!(canonical.key, 2);
     let host = &canonical.host;
     let load = quote!(#host.insert).to_string();

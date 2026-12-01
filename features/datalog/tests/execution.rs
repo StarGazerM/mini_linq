@@ -1210,3 +1210,85 @@ fn fan_back_roots_preserve_recursive_answers() {
     assert_eq!(run!(factor_roots(fan_back);), plain);
     assert!(plain.contains(&(1, 21)) && plain.contains(&(2, 12)), "{plain:?}");
 }
+
+/// DL-ViewGuard: an all-constant atom over an EDB is a zero-column view, a
+/// hole guard computed once at load. The hole runs only when some input row
+/// matches; the Round reference evaluates the guard from its own view set.
+#[test]
+fn zero_column_edb_views_guard_holes_on_the_host() {
+    let edges = [(1_i32, 2_i32), (2, 3)];
+    for (formats, expected) in [
+        (&[(1_i32,), (2,)][..], BTreeSet::from([(1_i32,), (2,)])),
+        (&[(2_i32,)][..], BTreeSet::new()),
+        (&[][..], BTreeSet::new()),
+    ] {
+        macro_rules! run {
+            ($($print:tt)*) => {
+                cq_datalog::datalog! {
+                    $($print)*
+                    struct EdbGuard;
+                    relation Format(f:i32) = (formats);
+                    relation Edge(x:i32,y:i32) = (&edges);
+                    relation Out(x:i32);
+                    output Out;
+                    Out(*x) :- Format((1_i32)), Edge(x, _);
+                }
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+            };
+        }
+        assert_eq!(run!(), expected);
+        assert_eq!(
+            run!(pipeline { print = cq_datalog_test_passes::eval_round; }),
+            expected
+        );
+    }
+}
+
+/// DL-ViewGuard over an IDB in a recursive component: `Mark(1, 3)` is a
+/// zero-column view of `Mark`, maintained in `Mark`'s publication. One hole
+/// reads it at its delta position (it runs once the view's delta is
+/// nonempty), the other at full while `Reach` is the delta.
+#[test]
+fn zero_column_idb_views_guard_delta_and_full_positions() {
+    let edges = [(0_i32, 1_i32), (1, 2), (2, 3)];
+    let starts = [(0_i32,)];
+    let bonus = [(10_i32,)];
+    let jumps = [(10_i32, 20_i32), (2, 30), (20, 21)];
+    for (triggers, expected) in [
+        (
+            &[(3_i32,)][..],
+            BTreeSet::from([(0_i32,), (1,), (2,), (3,), (10,), (20,), (21,), (30,)]),
+        ),
+        (&[(4_i32,)][..], BTreeSet::from([(0_i32,), (1,), (2,), (3,)])),
+    ] {
+        macro_rules! run {
+            ($($print:tt)*) => {
+                cq_datalog::datalog! {
+                    $($print)*
+                    struct IdbGuard;
+                    relation Edge(x:i32,y:i32) = (&edges);
+                    relation Start(x:i32) = (&starts);
+                    relation Trigger(x:i32) = (triggers);
+                    relation Bonus(x:i32) = (&bonus);
+                    relation Jump(x:i32,y:i32) = (&jumps);
+                    relation Mark(k:i32,x:i32);
+                    relation Reach(x:i32);
+                    output Reach;
+                    Reach(*x) :- Start(x);
+                    Reach(*y) :- Reach(x), Edge(x,y);
+                    Mark((1_i32), *x) :- Reach(x), Trigger(x);
+                    Reach(*y) :- Mark((1_i32), (3_i32)), Bonus(y);
+                    Reach(*y) :- Mark((1_i32), (3_i32)), Reach(x), Jump(x,y);
+                }
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+            };
+        }
+        assert_eq!(run!(), expected);
+        assert_eq!(
+            run!(pipeline { print = cq_datalog_test_passes::eval_round; }),
+            expected
+        );
+    }
+}

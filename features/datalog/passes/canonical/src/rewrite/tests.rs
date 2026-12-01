@@ -21,7 +21,7 @@ fn canonical<'a>(program: &'a storage::Program, relation: &str) -> &'a storage::
         .iter()
         .position(|declaration| declaration.name == relation)
         .unwrap();
-    &program.layouts[program.providers[index].canonical]
+    &program.layouts[program.providers[index].canonical_layout()]
 }
 
 fn reversed_read() -> storage::Program {
@@ -126,10 +126,10 @@ fn the_independent_check_rejects_other_changes() {
     let source = reversed_read();
     let target = storage(&source, Ordered).unwrap();
     check_storage(&source, &target).unwrap();
-    let index = target.providers[1].canonical;
+    let index = target.providers[1].canonical_layout();
     // An order no layout of the relation reads.
     let mut unread = source.clone();
-    let s = unread.providers[2].canonical;
+    let s = unread.providers[2].canonical_layout();
     unread.layouts[s].columns = vec![1, 0];
     assert!(check_storage(&source, &unread).is_err());
     // The right order with a stale provider type.

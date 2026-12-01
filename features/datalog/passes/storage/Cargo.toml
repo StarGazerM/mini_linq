@@ -17,6 +17,7 @@ syn.workspace = true
 
 [dev-dependencies]
 cq-datalog-stratify.workspace = true
+cq-datalog-specialize.workspace = true
 cq-datalog-incremental.workspace = true
 
 [package.metadata.cq]

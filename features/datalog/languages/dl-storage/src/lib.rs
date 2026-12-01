@@ -8,6 +8,9 @@
 //! admission deduplicates against it, and outputs and frozen-key scans read it.
 //! Any other input relation names an ordinary read layout and builds no
 //! all-column layout. There is no separate seen, all, or canonical set.
+//! A DL-Specialize view has no canonical layout: it has no admission, output or
+//! negation. Each of its layouts records `view` and `view_of_base` maintenance
+//! (DL-FilterView, DL-SubtreeView): it is maintained in its base's transaction.
 //! Optional per-host certificates record canonical admission roots, complete
 //! maintained layout permutations, and set-valued negation projections.
 //! Negative projections record first variable columns, repeated-column equality
@@ -213,13 +216,21 @@ record!(DeviceScratch {
 /// Concrete providers for one relation, indexed by source declaration order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Providers {
-    /// Index of this relation's canonical member of `Program::layouts`.
-    pub canonical: usize,
+    /// Index of this relation's canonical member of `Program::layouts`;
+    /// `None` exactly for a DL-Specialize view, which has no admission.
+    pub canonical: Option<usize>,
     /// Delta/next row buffers (`rows_vec` unless a refinement declares another token).
     pub delta: Provider,
     pub next: Provider,
     pub delta_init: Expr,
     pub next_init: Expr,
+}
+impl Providers {
+    /// The canonical layout index of a relation that is not a view.
+    pub fn canonical_layout(&self) -> usize {
+        self.canonical
+            .expect("WF-DL-Storage: a non-view relation has a canonical layout")
+    }
 }
 /// Formal rule DL-LayoutProtocol: checked maintenance operations are independent of provider spelling.
 /// `GroupedMap` is `entry(key).or_default().push(value)`; `Set` is a set of
@@ -262,6 +273,42 @@ pub struct Layout {
     pub hasher: Hasher,
     pub maintenance: Ident,
     pub protocol: LayoutProtocol,
+    /// `Some` exactly for a layout of a DL-Specialize view (maintenance `view_of_base`).
+    pub view: Option<ViewLayout>,
+}
+/// How a view layout is realized. `base: None` is a filtered layout of the
+/// view, fed with the projection of its base's matching admitted rows
+/// (DL-FilterView). `base: Some(i)` is the subtree of the base relation's
+/// layout `layouts[i]` (`delta_layouts[i]` for a delta layout) whose columns
+/// start with the view's fixed positions (DL-SubtreeView).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewLayout {
+    pub base: Option<usize>,
+}
+/// Maintenance of every view layout: never published on its own, maintained
+/// inside its base relation's publication transaction.
+pub const VIEW_OF_BASE: &str = "view_of_base";
+/// DL-ViewGuard: the read kinds of a zero-column view occurrence.
+/// It has no layout; its read records the view relation as `index`, no
+/// columns, and whether the occurrence is the variant's delta position.
+pub const FULL_GUARD: &str = "full_guard";
+pub const DELTA_GUARD: &str = "delta_guard";
+/// The guard read kind of a zero-column view occurrence.
+pub fn guard_kind(delta: bool) -> Ident {
+    Ident::new(
+        if delta { DELTA_GUARD } else { FULL_GUARD },
+        proc_macro2::Span::call_site(),
+    )
+}
+/// Whether a read kind is a DL-ViewGuard read, and if so whether it is the delta one.
+pub fn guard_read(kind: &Ident) -> Option<bool> {
+    if kind == FULL_GUARD {
+        Some(false)
+    } else if kind == DELTA_GUARD {
+        Some(true)
+    } else {
+        None
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Read {
@@ -320,13 +367,14 @@ pub struct Policy {
 }
 record!(Program { incremental: incremental::Program, tokens: Vec<provider::Token>, providers: Vec<Providers>, layouts: Vec<Layout>, delta_layouts: Vec<Layout>, reads: Vec<Read>, negations: Vec<Negative>, policy: Policy, device: Option<DeviceStorage> });
 record!(Providers {
-    canonical: usize,
+    canonical: Option<usize>,
     delta: Provider,
     next: Provider,
     delta_init: Expr,
     next_init: Expr
 });
-record!(Layout { relation: Ident, columns: Vec<usize>, key: usize, provider: Provider, hasher: Hasher, maintenance: Ident, protocol: LayoutProtocol });
+record!(Layout { relation: Ident, columns: Vec<usize>, key: usize, provider: Provider, hasher: Hasher, maintenance: Ident, protocol: LayoutProtocol, view: Option<ViewLayout> });
+record!(ViewLayout { base: Option<usize> });
 /// Key and payload row types of a layout of `declaration` (its recorded schema).
 pub fn layout_schema(
     declaration: &cq_syntax::RelationDecl,
@@ -410,7 +458,9 @@ pub fn read_plan(
                         &atom.relation
                     };
                     let (columns, key, factored) = read_columns(variant, position, atom, &bound);
-                    let (kind, index) = if is_delta && position == 0 && key == 0 && !factored {
+                    let (kind, index) = if program.incremental.strata.source.guard(relation) {
+                        (guard_kind(is_delta), analysis.positions[&symbol_name(relation)])
+                    } else if is_delta && position == 0 && key == 0 && !factored {
                         (
                             syn::parse_quote!(direct),
                             analysis.positions[&symbol_name(relation)],
@@ -567,7 +617,7 @@ pub mod contract {
                     program,
                     "device relation input must record its complete logical schema",
                 )?;
-                if declaration.value.is_none() {
+                if incremental::has_delta(&program.incremental.strata.source, declaration) {
                     ensure(
                         program
                             .providers
@@ -652,8 +702,17 @@ pub mod contract {
             provider::check_instance(&program.tokens, &provider.delta, &rows, &unit, Hasher::None)?;
             // Formal rule DL-Canonical: one member of the relation's own full
             // layouts, keyed by every column when admission, an output or a
-            // frozen-key scan reads it; no separate membership store.
-            let canonical = program.layouts.get(provider.canonical);
+            // frozen-key scan reads it; no separate membership store. A view
+            // has none: it is never admitted, returned or negated.
+            if program.incremental.strata.source.view(&declaration.name).is_some() {
+                ensure(
+                    provider.canonical.is_none(),
+                    provider,
+                    "a view has no canonical layout",
+                )?;
+                continue;
+            }
+            let canonical = provider.canonical.and_then(|index| program.layouts.get(index));
             let complete_key = analysis.component[index].is_some()
                 || program
                     .incremental

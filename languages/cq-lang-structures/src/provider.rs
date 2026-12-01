@@ -10,7 +10,9 @@
 //! recognition.
 //! ```text
 //! Provider    ::= "@" Ident ["(" Provider ")"] [InputSchema] [RadixAdvice] "as" RustType
-//! InputSchema ::= "input" "{" "keys" Integer ";" "columns" "[" InputColumn,* "]" "}"
+//! InputSchema ::= "input" "{" "keys" Integer ";" "columns" "[" InputColumn,* "]"
+//!                 [";" "fixed" "[" FixedField,* "]"] "}"
+//! FixedField  ::= "(" Expr ")" ":" InputColumn
 //! InputColumn ::= RustType "=>" RustType ["codec" ["[" CodecId "]"] RustType]
 //! RadixAdvice ::= "radix" "{" "word" RustType ";" "offset" RustType ";"
 //!                 "ratio" Integer ";" "radix_bits" Integer ";" "merge_tile" Integer "}"
@@ -66,6 +68,7 @@ pub mod kw {
     syn::custom_keyword!(retain);
     syn::custom_keyword!(expand);
     syn::custom_keyword!(input);
+    syn::custom_keyword!(fixed);
     syn::custom_keyword!(columns);
     syn::custom_keyword!(codec);
     syn::custom_keyword!(abi);
@@ -200,10 +203,22 @@ pub enum BoundsSource {
 }
 
 /// Loader-authored input layout; the first `key_count` columns form the key.
+/// Formal rule GPU-FixedPrefix: `fixed` fields lead the physical order (then
+/// `columns`); they are not logical columns and `key_count` excludes them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InputSchema {
     pub key_count: usize,
     pub columns: Vec<InputColumn>,
+    pub fixed: Vec<FixedField>,
+}
+
+/// Formal rule GPU-FixedPrefix: one fixed leading physical field of a radix
+/// input. `value` is a closed capture operand of `column`'s logical type,
+/// encoded through `column`'s codec (identity when absent).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FixedField {
+    pub value: syn::Expr,
+    pub column: InputColumn,
 }
 
 pub use cq_syntax::LogicalTypeId;
@@ -681,10 +696,42 @@ impl syn::parse::Parse for InputSchema {
         let columns = CommaList::<InputColumn>::parse_terminated(&columns)?
             .into_iter()
             .collect();
+        let fixed = if body.peek(Token![;]) {
+            body.parse::<Token![;]>()?;
+            body.parse::<kw::fixed>()?;
+            let fixed;
+            syn::bracketed!(fixed in body);
+            let fixed: Vec<FixedField> = CommaList::<FixedField>::parse_terminated(&fixed)?
+                .into_iter()
+                .collect();
+            if fixed.is_empty() {
+                return Err(body.error("GPU-FixedPrefix: a fixed record names at least one field"));
+            }
+            fixed
+        } else {
+            Vec::new()
+        };
         if !body.is_empty() {
             return Err(body.error("expected end of input schema"));
         }
-        Ok(Self { key_count, columns })
+        Ok(Self { key_count, columns, fixed })
+    }
+}
+
+impl syn::parse::Parse for FixedField {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        let value;
+        syn::parenthesized!(value in input);
+        let value: syn::Expr = value.parse()?;
+        input.parse::<Token![:]>()?;
+        Ok(Self { value, column: input.parse()? })
+    }
+}
+
+impl ToTokens for FixedField {
+    fn to_tokens(&self, tokens: &mut proc_macro2::TokenStream) {
+        let Self { value, column } = self;
+        tokens.extend(quote::quote!((#value): #column));
     }
 }
 
@@ -773,7 +820,12 @@ impl ToTokens for InputSchema {
     fn to_tokens(&self, tokens: &mut proc_macro2::TokenStream) {
         let keys = syn::Index::from(self.key_count);
         let columns = &self.columns;
-        tokens.extend(quote::quote!(input { keys #keys; columns [#(#columns),*] }));
+        tokens.extend(if self.fixed.is_empty() {
+            quote::quote!(input { keys #keys; columns [#(#columns),*] })
+        } else {
+            let fixed = &self.fixed;
+            quote::quote!(input { keys #keys; columns [#(#columns),*]; fixed [#(#fixed),*] })
+        });
     }
 }
 
@@ -1323,21 +1375,20 @@ fn check_instance(providers: &Providers, provider: &Provider, in_routed: bool) -
         check_slot(provider, index, rule)?;
     }
     if let Some(input) = &provider.input {
-        if input
-            .columns
-            .iter()
-            .any(|column| column.logical_type_id.is_none())
-        {
+        let physical = || {
+            input
+                .fixed
+                .iter()
+                .map(|fixed| &fixed.column)
+                .chain(&input.columns)
+        };
+        if physical().any(|column| column.logical_type_id.is_none()) {
             return error(
                 &provider.token,
                 "logical type identity must accompany its declared spelling",
             );
         }
-        if input
-            .columns
-            .iter()
-            .any(|column| column.codec.is_some() != column.codec_id.is_some())
-        {
+        if physical().any(|column| column.codec.is_some() != column.codec_id.is_some()) {
             return error(
                 &provider.token,
                 "codec identity must accompany its declared spelling",
@@ -1345,6 +1396,21 @@ fn check_instance(providers: &Providers, provider: &Provider, in_routed: bool) -
         }
         if input.key_count > input.columns.len() {
             return error(&provider.token, "input key count exceeds column count");
+        }
+        // Formal rule GPU-FixedPrefix: fixed leading values are closed
+        // operands of a full-key radix relation, which every reader binds.
+        if !input.fixed.is_empty() && declaration.facts.abi != Some(NativeAbi::RadixRelation) {
+            return error(
+                &provider.token,
+                "GPU-FixedPrefix: fixed leading values require the radix_relation ABI",
+            );
+        }
+        if let Some(fixed) = input
+            .fixed
+            .iter()
+            .find(|fixed| matches!(fixed.value, syn::Expr::Infer(_)))
+        {
+            return error(&fixed.value, "GPU-FixedPrefix: a fixed field names a value");
         }
     }
     let relation = declaration.facts.abi == Some(NativeAbi::RadixRelation);
@@ -1394,5 +1460,57 @@ fn check_instance(providers: &Providers, provider: &Provider, in_routed: bool) -
             "a composite provider records its inner instance",
         ),
         (None, Some(_)) => error(&provider.token, "a simple provider has no inner instance"),
+    }
+}
+
+#[cfg(test)]
+mod fixed_prefix_tests {
+    use super::*;
+
+    const RADIX: &str = "radix { word u64; offset u64; ratio 4; radix_bits 0; merge_tile 32 }";
+
+    fn provider(text: &str) -> syn::Result<Provider> {
+        syn::parse_str(text)
+    }
+
+    /// GPU-FixedPrefix record: `fixed` follows the logical columns, prints
+    /// only when present, and round-trips each typed, codec-encoded operand.
+    #[test]
+    fn fixed_prefix_records_round_trip_and_print_only_when_present() {
+        let plain = provider(&format!("@rel input {{ keys 1; columns [[0] i32 => i32] }} {RADIX} as T")).unwrap();
+        assert!(plain.input.as_ref().unwrap().fixed.is_empty());
+        assert!(!quote::quote!(#plain).to_string().contains("fixed"));
+        assert_eq!(provider(&quote::quote!(#plain).to_string()).unwrap(), plain);
+        let fixed = provider(&format!(
+            "@rel input {{ keys 1; columns [[0] i32 => i32]; \
+             fixed [(consts.s_LOAD): [3] Symbol => u32 codec [1] SymbolCodec, (7u32): [2] u32 => u32] }} {RADIX} as T"
+        )).unwrap();
+        let input = fixed.input.as_ref().unwrap();
+        assert_eq!((input.key_count, input.columns.len(), input.fixed.len()), (1, 1, 2));
+        assert_eq!(input.fixed[0].value, syn::parse_quote!(consts.s_LOAD));
+        assert_eq!(input.fixed[0].column.codec_id, Some(CodecId(1)));
+        assert_eq!(input.fixed[0].column.logical_type_id, Some(LogicalTypeId(3)));
+        assert_eq!(input.fixed[1].column.codec, None);
+        let printed = quote::quote!(#fixed).to_string();
+        assert!(printed.contains("; fixed [(consts . s_LOAD) : [3] Symbol => u32 codec [1] SymbolCodec , (7u32) : [2] u32 => u32]"));
+        assert_eq!(provider(&printed).unwrap(), fixed);
+        assert!(provider(&format!("@rel input {{ keys 1; columns [[0] i32 => i32]; fixed [] }} {RADIX} as T")).is_err());
+    }
+
+    /// Formal rule GPU-FixedPrefix (Structures): fixed values belong to a
+    /// full-key radix relation, carry their identities and name a value.
+    #[test]
+    fn fixed_prefix_requires_a_radix_relation_and_typed_values() {
+        let providers: Providers = syn::parse_quote!(providers {
+            rel = R { reads [exact, range, membership, resident], abi radix_relation };
+            cols = C { reads [], build typed, abi columns, bounds resident_columns };
+        });
+        let check = |text: String| check_instance(&providers, &provider(&text).unwrap(), false);
+        check(format!("@rel input {{ keys 1; columns [[0] i32 => i32]; fixed [(7u32): [2] u32 => u32] }} {RADIX} as T")).unwrap();
+        let message = check("@cols input { keys 0; columns [[0] i32 => i32]; fixed [(7u32): [2] u32 => u32] } as C".into())
+            .unwrap_err().to_string();
+        assert!(message.contains("GPU-FixedPrefix"), "{message}");
+        assert!(check(format!("@rel input {{ keys 1; columns [[0] i32 => i32]; fixed [(7u32): u32 => u32] }} {RADIX} as T")).is_err());
+        assert!(check(format!("@rel input {{ keys 1; columns [[0] i32 => i32]; fixed [(_): [2] u32 => u32] }} {RADIX} as T")).is_err());
     }
 }

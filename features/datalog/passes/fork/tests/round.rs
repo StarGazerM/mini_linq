@@ -596,6 +596,7 @@ fn publication_permutations_and_loop_forms_are_checked_records() {
                 round::PublicationOp {
                     kind: syn::parse_quote!(full_layouts),
                     layouts: vec![layout],
+                    view: None,
                 },
             );
         }
@@ -632,7 +633,7 @@ fn publication_obligations_reject_incomplete_or_stale_rounds() {
         |p| p.context.strata[0].termination_test = syn::parse_quote!(first_delta),
         |p| {
             let relation = p.context.strata[0].publication[0].relation;
-            let canonical = p.context.relations[relation].providers.canonical;
+            let canonical = p.context.relations[relation].providers.canonical_layout();
             for operation in &mut p.context.strata[0].publication[0].operations {
                 if operation.kind == "full_layouts" {
                     operation.layouts.retain(|&layout| layout != canonical);
@@ -700,7 +701,7 @@ fn publication_obligations_reject_incomplete_or_stale_rounds() {
             p.context.relations[1].providers.next =
                 syn::parse_quote!(@unrecorded as UnrecordedProvider)
         },
-        |p| p.context.relations[1].providers.canonical = usize::MAX,
+        |p| p.context.relations[1].providers.canonical = Some(usize::MAX),
         |p| p.context.layouts[0].provider = syn::parse_quote!(@unrecorded as UnrecordedProvider),
         |p| p.context.layouts[0].maintenance = syn::parse_quote!(never),
         |p| {
@@ -790,14 +791,17 @@ fn execution_records_have_authored_lossless_grammar() {
     let publication: round::Publication = syn::parse_quote! {
         relation { 2 }
         operations { [
-            { kind { full_layouts } layouts { [{ 3 } { 1 }] } }
-            { kind { delta_swap } layouts { [] } }
-            { kind { delta_rebuild } layouts { [{ 0 }] } }
+            { kind { full_layouts } layouts { [{ 3 } { 1 }] } view { [] } }
+            { kind { view_layouts } layouts { [{ 4 }] } view { [5] } }
+            { kind { delta_swap } layouts { [] } view { [] } }
+            { kind { view_swap } layouts { [] } view { [5] } }
+            { kind { delta_rebuild } layouts { [{ 0 }] } view { [] } }
         ] }
     };
     assert_eq!(publication.relation, 2);
     assert_eq!(publication.operations[0].layouts, [3, 1]);
-    assert_eq!(publication.operations[1].kind, "delta_swap");
+    assert_eq!(publication.operations[1].view, Some(5));
+    assert_eq!(publication.operations[2].kind, "delta_swap");
     assert_eq!(
         syn::parse2::<round::Publication>(publication.to_token_stream()).unwrap(),
         publication
@@ -951,4 +955,337 @@ fn scan_correspondence_accepts_an_unwrapped_read_and_rejects_wrong_sources() {
         .unwrap()
         .source = round::InputSource::Delta(rule.head);
     assert!(check(&storage, &invalid).is_err());
+}
+
+/// `R(x,1)` and `R(x,x)` become views of the recursive R; T reads both later.
+fn views() -> (storage::Program, round::Program) {
+    let source = syn::parse_quote! {
+        struct Q;
+        relation E(x:i32,y:i32) = (e);
+        relation R(x:i32,y:i32);
+        relation T(x:i32);
+        output R, T;
+        R(*x,*y) :- E(x,y);
+        R(*x,*z) :- R(x,1), E(x,z);
+        R(*x,*z) :- R(x,y), E(y,z);
+        T(*y) :- E(x,y), R(x,1);
+        T(*x) :- R(x,x);
+    };
+    let strata = cq_datalog_stratify::compile(&source).unwrap();
+    let strata = cq_datalog_specialize::compile(&strata).unwrap();
+    let incremental = cq_datalog_incremental::compile(&strata).unwrap();
+    let storage = cq_datalog_storage::compile(&incremental).unwrap();
+    let round = compile(&storage).unwrap();
+    (storage, round)
+}
+
+#[test]
+fn views_are_maintained_exactly_once_inside_their_base_transaction() {
+    let (storage, original) = views();
+    check(&storage, &original).unwrap();
+    let reparsed: round::Program = syn::parse2(original.to_token_stream()).unwrap();
+    assert_eq!(reparsed, original);
+    let context = &original.context;
+    let view_relations: Vec<_> = (0..context.relations.len())
+        .filter(|&relation| context.view(relation).is_some())
+        .collect();
+    assert_eq!(view_relations.len(), 2);
+    // The base R's transaction maintains both views; no view is a member,
+    // has a transaction of its own, or is waited on by termination.
+    let (stratum, publication) = context
+        .strata
+        .iter()
+        .enumerate()
+        .find_map(|(s, stratum)| {
+            stratum
+                .publication
+                .iter()
+                .position(|p| p.operations.iter().any(|op| op.view.is_some()))
+                .map(|p| (s, p))
+        })
+        .unwrap();
+    let transaction = &context.strata[stratum].publication[publication];
+    assert_eq!(context.views_of(transaction.relation), view_relations);
+    for stratum in &context.strata {
+        assert!(view_relations.iter().all(|view| !stratum.members.contains(view)
+            && !stratum.termination.contains(view)
+            && stratum.publication.iter().all(|p| p.relation != *view)));
+    }
+    let kinds: Vec<_> = transaction
+        .operations
+        .iter()
+        .map(|op| (op.kind.to_string(), op.view.is_some()))
+        .collect();
+    let position = |kind: &str| kinds.iter().position(|(k, _)| k == kind).unwrap();
+    assert!(position("full_layouts") < position("view_layouts"));
+    assert!(position("view_layouts") < position("delta_swap"));
+    assert!(position("delta_swap") < position("view_swap"));
+    assert_eq!(kinds.iter().filter(|(k, _)| k == "view_swap").count(), 2);
+    assert!(kinds.iter().all(|(kind, view)| kind.starts_with("view_") == *view));
+    let other = (0..context.strata.len()).find(|&s| s != stratum).unwrap();
+    let index_of = |p: &round::Program, kind: &str| {
+        p.context.strata[stratum].publication[publication]
+            .operations
+            .iter()
+            .position(|op| op.kind == kind)
+            .unwrap()
+    };
+    let mutations: Vec<Box<dyn Fn(&mut round::Program)>> = vec![
+        // A missing view maintenance.
+        Box::new(move |p| {
+            let index = index_of(p, "view_layouts");
+            p.context.strata[stratum].publication[publication].operations.remove(index);
+        }),
+        Box::new(move |p| {
+            let index = index_of(p, "view_swap");
+            p.context.strata[stratum].publication[publication].operations.remove(index);
+        }),
+        // View maintenance outside its base's transaction.
+        Box::new(move |p| {
+            let index = index_of(p, "view_layouts");
+            let op = p.context.strata[stratum].publication[publication].operations.remove(index);
+            p.context.strata[other].publication[0].operations.push(op);
+        }),
+        Box::new(move |p| {
+            let index = index_of(p, "view_layouts");
+            let op = p.context.strata[stratum].publication[publication].operations[index].clone();
+            p.context.strata[other].publication[0].operations.insert(1, op);
+        }),
+        // A view maintained twice.
+        Box::new(move |p| {
+            let index = index_of(p, "view_layouts");
+            let operations = &mut p.context.strata[stratum].publication[publication].operations;
+            operations.insert(index, operations[index].clone());
+        }),
+        // View maintenance before the base's admitted rows are published.
+        Box::new(move |p| {
+            let index = index_of(p, "view_layouts");
+            let operations = &mut p.context.strata[stratum].publication[publication].operations;
+            let op = operations.remove(index);
+            operations.insert(0, op);
+        }),
+        Box::new(move |p| {
+            let index = index_of(p, "view_swap");
+            let swap = index_of(p, "delta_swap");
+            let operations = &mut p.context.strata[stratum].publication[publication].operations;
+            let op = operations.remove(index);
+            operations.insert(swap, op);
+        }),
+        // A view operation that does not name its view.
+        Box::new(move |p| {
+            let index = index_of(p, "view_swap");
+            p.context.strata[stratum].publication[publication].operations[index].view = None;
+        }),
+        // A view publishing on its own or waited on by termination.
+        Box::new(move |p| {
+            let view = p.context.strata[stratum].publication[publication].operations
+                [index_of(p, "view_swap")]
+                .view
+                .unwrap();
+            p.context.strata[stratum].termination.push(view);
+        }),
+        Box::new(move |p| {
+            let view = p.context.strata[stratum].publication[publication].operations
+                [index_of(p, "view_swap")]
+                .view
+                .unwrap();
+            p.context.strata[stratum].publication.push(round::Publication {
+                relation: view,
+                operations: vec![round::PublicationOp {
+                    kind: syn::parse_quote!(delta_swap),
+                    layouts: Vec::new(),
+                    view: None,
+                }],
+            });
+        }),
+        // The Round copy of the views differs from Storage's.
+        Box::new(|p| {
+            p.context.views.pop();
+        }),
+    ];
+    for (index, mutate) in mutations.iter().enumerate() {
+        let mut changed = original.clone();
+        mutate(&mut changed);
+        assert!(round::contract::check(&changed).is_err(), "mutation {index}");
+    }
+}
+
+/// `F(1)` is a zero-column view of the input F; `M(1,3)` one of the recursive
+/// M, read at the delta position of one variant and at full in another.
+fn guards() -> (storage::Program, round::Program) {
+    let source = syn::parse_quote! {
+        struct Q;
+        relation F(f:i32) = (f);
+        relation E(x:i32,y:i32) = (e);
+        relation M(k:i32,x:i32);
+        relation R(x:i32);
+        output R;
+        R(*x) :- F((1_i32)), E(x,_);
+        R(*y) :- R(x), E(x,y);
+        M((1_i32), *x) :- R(x), E(x,_);
+        R(*y) :- M((1_i32), (3_i32)), E(y,_);
+        R(*y) :- M((1_i32), (3_i32)), R(x), E(x,y);
+    };
+    let strata = cq_datalog_stratify::compile(&source).unwrap();
+    let strata = cq_datalog_specialize::compile(&strata).unwrap();
+    let incremental = cq_datalog_incremental::compile(&strata).unwrap();
+    let storage = cq_datalog_storage::compile(&incremental).unwrap();
+    let round = compile(&storage).unwrap();
+    (storage, round)
+}
+
+/// The rule holes of `round` with their variants' guards, in stratum order.
+fn guarded(round: &round::Program) -> Vec<(bool, usize, Vec<round::HoleGuard>)> {
+    round
+        .context
+        .strata
+        .iter()
+        .flat_map(|stratum| {
+            stratum
+                .seeds
+                .iter()
+                .map(|rule| (false, rule))
+                .chain(stratum.steps.iter().map(|rule| (true, rule)))
+        })
+        .filter(|(_, rule)| !rule.guards.is_empty())
+        .map(|(step, rule)| (step, rule.hole, rule.guards.clone()))
+        .collect()
+}
+
+#[test]
+fn zero_column_views_become_hole_guards_with_no_layouts_or_cq_input() {
+    let (storage, original) = guards();
+    check(&storage, &original).unwrap();
+    let reparsed: round::Program = syn::parse2(original.to_token_stream()).unwrap();
+    assert_eq!(reparsed, original);
+    let context = &original.context;
+    let zero: Vec<_> = (0..context.relations.len())
+        .filter(|&relation| {
+            context.view(relation).is_some() && context.relations[relation].declaration.arity() == 0
+        })
+        .collect();
+    assert_eq!(zero.len(), 2);
+    // Storage: no layout of a zero-column view, one guard read per occurrence.
+    assert!(
+        storage
+            .layouts
+            .iter()
+            .chain(&storage.delta_layouts)
+            .all(|layout| storage.incremental.strata.source.view(&layout.relation).is_none_or(
+                |view| !view.columns().is_empty()
+            ))
+    );
+    let guard_reads: Vec<_> = storage
+        .reads
+        .iter()
+        .filter_map(|read| storage::guard_read(&read.kind).map(|delta| (read.index, delta)))
+        .collect();
+    assert!(guard_reads.iter().all(|(relation, _)| zero.contains(relation)));
+    // Round: every guard names a zero-column view. `M(1,3)` is the delta in
+    // two variants and full in the third, `F(1)` full in its seed.
+    let holes = guarded(&original);
+    let all: Vec<_> = holes.iter().flat_map(|(_, _, guards)| guards.clone()).collect();
+    assert_eq!(all.len(), guard_reads.len());
+    assert_eq!(all.len(), 4);
+    assert!(all.iter().all(|guard| zero.contains(&guard.relation)));
+    assert_eq!(all.iter().filter(|guard| guard.delta).count(), 2);
+    assert!(holes.iter().all(|(step, _, guards)| *step || guards.iter().all(|guard| !guard.delta)));
+    // No hole's CQ reads or declares a zero-column view.
+    let names: Vec<_> = zero
+        .iter()
+        .map(|&view| context.relations[view].declaration.name.to_string())
+        .collect();
+    for hole in &original.holes {
+        let text = hole.cq.to_token_stream().to_string();
+        assert!(names.iter().all(|name| !text.contains(name.as_str())), "{text}");
+    }
+}
+
+#[test]
+fn round_checker_rejects_missing_duplicated_misflagged_and_unremoved_guards() {
+    let (storage, original) = guards();
+    let holes = guarded(&original);
+    fn locate(p: &mut round::Program, hole: usize) -> &mut round::RuleHole {
+        p.context
+            .strata
+            .iter_mut()
+            .flat_map(|stratum| stratum.seeds.iter_mut().chain(stratum.steps.iter_mut()))
+            .find(|rule| rule.hole == hole)
+            .unwrap()
+    }
+    let (_, delta_hole, _) = holes.iter().find(|(_, _, g)| g.iter().any(|g| g.delta)).unwrap().clone();
+    let (_, full_hole, _) = holes.iter().find(|(_, _, g)| g.iter().all(|g| !g.delta)).unwrap().clone();
+    let guard_mutations: Vec<(&str, Box<dyn Fn(&mut round::Program)>)> = vec![
+        ("missing", Box::new(move |p| locate(p, full_hole).guards.clear())),
+        (
+            "duplicated",
+            Box::new(move |p| {
+                let rule = locate(p, full_hole);
+                rule.guards.push(rule.guards[0].clone());
+            }),
+        ),
+        ("delta flag set", Box::new(move |p| locate(p, full_hole).guards[0].delta = true)),
+        ("delta flag cleared", Box::new(move |p| locate(p, delta_hole).guards[0].delta = false)),
+        (
+            "other view",
+            Box::new(move |p| {
+                let rule = locate(p, full_hole);
+                rule.guards[0].relation = rule.head;
+            }),
+        ),
+    ];
+    for (name, mutate) in &guard_mutations {
+        let mut changed = original.clone();
+        mutate(&mut changed);
+        let error = check(&storage, &changed).expect_err(name).to_string();
+        assert!(error.contains("DL-ViewGuard"), "{name}: {error}");
+    }
+    // The guard's atom kept in the hole's CQ (guard still recorded).
+    let mut unremoved = original.clone();
+    let view = original.context.strata.iter().flat_map(|s| s.seeds.iter().chain(&s.steps))
+        .find(|rule| rule.hole == full_hole)
+        .unwrap()
+        .guards[0]
+        .relation;
+    let name = original.context.relations[view].declaration.name.clone();
+    unremoved.holes[full_hole]
+        .cq
+        .query
+        .body
+        .push(syn::parse_quote!(#name()));
+    assert!(check(&storage, &unremoved).is_err());
+    // A view occurrence removed without its guard and recorded twice for the same hole.
+    let mut swapped = original.clone();
+    let rule = locate(&mut swapped, delta_hole);
+    rule.guards.insert(0, rule.guards[0].clone());
+    assert!(check(&storage, &swapped).is_err());
+}
+
+#[test]
+fn storage_checker_rejects_guard_reads_that_differ_from_their_occurrence() {
+    let (original, _) = guards();
+    let index = original
+        .reads
+        .iter()
+        .position(|read| storage::guard_read(&read.kind) == Some(true))
+        .unwrap();
+    let mutations: Vec<Box<dyn Fn(&mut storage::Program)>> = vec![
+        Box::new(move |p| p.reads[index].kind = storage::guard_kind(false)),
+        Box::new(move |p| p.reads[index].kind = syn::parse_quote!(direct)),
+        Box::new(move |p| p.reads[index].index += 1),
+        Box::new(move |p| p.reads[index].columns.push(0)),
+        Box::new(|p| {
+            let full = p.reads.iter().position(|read| read.kind == "full").unwrap();
+            let view = p.reads.iter().find(|read| storage::guard_read(&read.kind).is_some()).unwrap().index;
+            let relation = p.incremental.strata.source.declarations[view].name.clone();
+            let mut layout = p.layouts[p.reads[full].index].clone();
+            layout.relation = relation;
+            p.layouts.push(layout);
+        }),
+    ];
+    for (number, mutate) in mutations.iter().enumerate() {
+        let mut changed = original.clone();
+        mutate(&mut changed);
+        assert!(storage::contract::check(&changed).is_err(), "mutation {number}");
+    }
 }

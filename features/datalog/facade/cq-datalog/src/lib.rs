@@ -28,8 +28,11 @@
 //! ```
 //!
 //! An optional named `pipeline { ... }` selects Datalog phases:
-//! `surface = [..]; stratify = pass; incremental = pass; storage = pass;`
-//! `storage_rewrites = [..]; fork = pass; round = [..]; print = pass;`.
+//! `surface = [..]; stratify = pass; specialize = pass; incremental = pass;`
+//! `storage = pass; storage_rewrites = [..]; fork = pass; round = [..];`
+//! `print = pass;`. `specialize` (DL-Specialize) turns constant and repeated-
+//! variable atoms into view relations; Storage, Round and the printers keep
+//! each view as filtered layouts maintained in its base's publication.
 //! Omitted phases use the base defaults, including `surface_if_let`.
 //! `surface = [];` explicitly disables surface expansion.
 //! Select the embedded CQ compiler with `cq = pipeline { plan = pass; ... };`
@@ -382,7 +385,8 @@ pub mod __codegen {
 /// Direct checked entries, each consuming its source IR and a continuation.
 pub mod passes {
     pub use cq_datalog_macros::{
-        fork, incremental, print_rounds, smallest_before, storage, stratify, surface_if_let,
+        fork, incremental, print_rounds, smallest_before, specialize, storage, stratify,
+        surface_if_let,
     };
     pub use own_push::push_into as print_push;
 }

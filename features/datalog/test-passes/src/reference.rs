@@ -226,7 +226,7 @@ fn variable_domains(items: &[&BodyItem], domains: &Domains) -> BTreeMap<String, 
     variables
 }
 
-fn translate(function: &str, domain: Option<&syn::Expr>, value: TokenStream) -> TokenStream {
+pub(crate) fn translate(function: &str, domain: Option<&syn::Expr>, value: TokenStream) -> TokenStream {
     let function = syn::Ident::new(function, proc_macro2::Span::call_site());
     match domain {
         Some(domain) => quote!(::cq_storage::domain::#function(&(#domain), &(#value))),

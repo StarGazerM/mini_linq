@@ -31,7 +31,7 @@ fn selects_both_directions_and_restores_fx_base_exactly() {
     let keyed = storage(&source, Choice::Keyed).unwrap();
     assert_ne!(keyed, source);
     assert_eq!(storage(&keyed, Choice::Keyed).unwrap(), keyed);
-    let canonical = &keyed.layouts[keyed.providers[2].canonical];
+    let canonical = &keyed.layouts[keyed.providers[2].canonical_layout()];
     // Full-key layouts are `hash_set`s; the keyed spelling is the cq_storage alias.
     assert_eq!(
         canonical.provider,
@@ -109,7 +109,7 @@ fn sharded_tokens_select_hashers_without_changing_key_or_payload() {
         GROUPED,
         &[],
     ));
-    let canonical = source.providers[2].canonical;
+    let canonical = source.providers[2].canonical_layout();
     let layout = &mut source.layouts[canonical];
     layout.protocol = storage::LayoutProtocol::Bulk;
     layout.provider = syn::parse_quote!(
@@ -133,7 +133,7 @@ fn independent_storage_checker_rejects_mutations() {
     let source = fixture();
     let selected = storage(&source, Choice::Fx).unwrap();
     let mutations: &[fn(&mut storage::Program)] = &[
-        |p| p.providers[2].canonical = 0,
+        |p| p.providers[2].canonical = Some(0),
         |p| p.providers[2].next_init = syn::parse_quote!(Vec::with_capacity(42)),
         // A spelling inconsistent with the recorded hasher state.
         |p| {
@@ -176,7 +176,7 @@ fn independent_storage_checker_rejects_mutations() {
         );
     }
     for index in [0, 2] {
-        let canonical = source.providers[index].canonical;
+        let canonical = source.providers[index].canonical_layout();
         let mut mutation = keyed.clone();
         mutation.layouts[canonical] = source.layouts[canonical].clone();
         assert!(check_storage(&source, &mutation, Choice::Keyed).is_err());
@@ -286,7 +286,7 @@ fn run_layout_tokens_stay_opaque() {
         GROUPED,
         &[],
     ));
-    let canonical = source.providers[2].canonical;
+    let canonical = source.providers[2].canonical_layout();
     let layout = &mut source.layouts[canonical];
     layout.protocol = storage::LayoutProtocol::Bulk;
     layout.hasher = storage::Hasher::None;

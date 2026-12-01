@@ -8,21 +8,28 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Occurrence positions refer to emitted variant order; source positions and
 /// delta identity are recovered only from the independently checked driver.
 pub(crate) fn check(program: &Program, analysis: &Analysis) -> syn::Result<()> {
-    for (layout, maintenance) in program
+    let source = &program.incremental.strata.source;
+    for (layout, delta) in program
         .layouts
         .iter()
-        .map(|layout| (layout, "admitted_rows"))
-        .chain(
-            program
-                .delta_layouts
-                .iter()
-                .map(|layout| (layout, "replace_each_run")),
-        )
+        .map(|layout| (layout, false))
+        .chain(program.delta_layouts.iter().map(|layout| (layout, true)))
     {
+        let maintenance = match (&layout.view, delta) {
+            (Some(_), _) => crate::VIEW_OF_BASE,
+            (None, false) => "admitted_rows",
+            (None, true) => "replace_each_run",
+        };
         ensure(
             layout.maintenance == maintenance,
             &layout.maintenance,
-            "layout maintenance differs from its full or delta lifetime",
+            "layout maintenance differs from its full or delta lifetime, or a view layout is not maintained with its base",
+        )?;
+        // DL-ViewGuard: a zero-column view is a proposition with nothing to look up.
+        ensure(
+            !source.guard(&layout.relation),
+            &layout.relation,
+            "a zero-column view has no layouts; its occurrences are guard reads",
         )?;
         let index = analysis
             .positions
@@ -66,15 +73,14 @@ pub(crate) fn check(program: &Program, analysis: &Analysis) -> syn::Result<()> {
             &layout.relation,
             "layout protocol differs from its provider token's declared protocol",
         )?;
+        check_view(program, layout, delta)?;
     }
     for layout in &program.delta_layouts {
         let index = analysis.positions[&symbol_name(&layout.relation)];
         ensure(
-            program.incremental.strata.source.declarations[index]
-                .value
-                .is_none(),
+            crate::incremental::has_delta(source, &source.declarations[index]),
             &layout.relation,
-            "delta layout must name a base IDB relation",
+            "delta layout must name a base IDB relation or a view of one",
         )?;
     }
     let mut reads = BTreeMap::new();
@@ -101,7 +107,18 @@ pub(crate) fn check(program: &Program, analysis: &Analysis) -> syn::Result<()> {
                         syn::Error::new_spanned(atom, "storage omitted a read binding")
                     })?;
                     let is_delta = variant.reads_delta(source_position);
-                    if read.kind == "direct" {
+                    if source.guard(&atom.relation) {
+                        // DL-ViewGuard (Storage): a zero-column view
+                        // occurrence is a guard read of the view, delta exactly
+                        // at the variant's delta position, with no layout.
+                        ensure(
+                            read.kind == crate::guard_kind(is_delta)
+                                && read.index == analysis.positions[&symbol_name(&atom.relation)]
+                                && read.columns.is_empty(),
+                            atom,
+                            "a zero-column view occurrence must be a guard read of the view, delta exactly at the delta position",
+                        )?;
+                    } else if read.kind == "direct" {
                         ensure(
                             is_delta
                                 && read.index == analysis.positions[&symbol_name(&atom.relation)]
@@ -218,4 +235,47 @@ pub(crate) fn check(program: &Program, analysis: &Analysis) -> syn::Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// Formal rule DL-SubtreeView: a layout records `view` exactly when its
+/// relation is a DL-Specialize view. A view layout realized as a subtree of
+/// its base's layout `b` (`base: Some`) requires `b` to be a layout of the
+/// view's base relation (of the same lifetime) ordered P-first: its columns
+/// are the view's fixed positions (constants, then repeat seconds) followed by
+/// the view layout's columns mapped back to base positions, and its key
+/// covers at least the fixed prefix. A filtered layout (`base: None`) has no
+/// precondition: the view's base feeds it from its own admitted rows.
+fn check_view(program: &Program, layout: &crate::Layout, delta: bool) -> syn::Result<()> {
+    let view = program.incremental.strata.source.view(&layout.relation);
+    ensure(
+        layout.view.is_some() == view.is_some(),
+        &layout.relation,
+        "a layout records a view realization exactly when its relation is a view",
+    )?;
+    let (Some(view), Some(crate::ViewLayout { base: Some(base) })) = (view, &layout.view) else {
+        return Ok(());
+    };
+    let layouts = if delta {
+        &program.delta_layouts
+    } else {
+        &program.layouts
+    };
+    let base = layouts.get(*base).ok_or_else(|| {
+        syn::Error::new_spanned(&layout.relation, "view layout names an absent base layout")
+    })?;
+    let fixed = view.fixed();
+    let columns = view.columns();
+    let expected: Vec<usize> = fixed
+        .iter()
+        .copied()
+        .chain(layout.columns.iter().map(|&column| columns[column]))
+        .collect();
+    ensure(
+        symbol_name(&base.relation) == symbol_name(&view.base)
+            && base.view.is_none()
+            && base.columns == expected
+            && base.key >= fixed.len(),
+        &layout.relation,
+        "a subtree view layout's base must be a layout of the view's base ordered by the fixed positions, then the view columns, keyed by at least the fixed prefix",
+    )
 }

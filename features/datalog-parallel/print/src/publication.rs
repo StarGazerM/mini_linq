@@ -65,7 +65,15 @@ pub fn publication(
         .collect()
 }
 
+/// The publication task exclusively owning layout owner `owner`.
+fn task(owner: usize) -> Ident {
+    format_ident!("__cq_publish_layout_{}", owner, span = Span::mixed_site())
+}
+
 /// Formal rule P-DL-PublicationOrder: Execute the recorded operations in order, joining each layout operation before the next.
+/// DL-FilterView: the member's first full-layout phase also runs one task
+/// that feeds every view's `next` from the member's admitted rows; the view
+/// operations that follow read only those filtered rows.
 fn operations(
     context: &RoundContext,
     publication: &Publication,
@@ -73,52 +81,54 @@ fn operations(
     inline: &Ident,
 ) -> TokenStream {
     let relation = &context.relations[publication.relation];
-    let operations =
-        publication
-            .operations
+    let full = |layouts: &[usize], next: &Ident| -> Vec<(Ident, TokenStream)> {
+        layouts
             .iter()
-            .map(|operation| match operation.kind.to_string().as_str() {
-                "full_layouts" => layout_phase(
-                    operation
-                        .layouts
-                        .iter()
-                        .map(|&index| {
-                            (
-                                owner(&certificate.layouts, index),
-                                cq_datalog_print::full_insert(
-                                    std::iter::once(&context.layouts[index]),
-                                    &relation.next,
-                                ),
-                            )
-                        })
-                        .collect(),
-                    inline,
-                ),
-                "delta_swap" => cq_datalog_print::delta_swap(relation),
-                "delta_rebuild" => {
-                    let delta = relation
-                        .delta_host
-                        .as_ref()
-                        .expect("checked IDB delta host");
-                    layout_phase(
-                        operation
-                            .layouts
-                            .iter()
-                            .map(|&index| {
-                                (
-                                    owner(&certificate.delta_layouts, index),
-                                    cq_datalog_print::delta_rebuild(
-                                        &context.delta_layouts[index],
-                                        delta,
-                                    ),
-                                )
-                            })
-                            .collect(),
-                        inline,
-                    )
+            .map(|&index| {
+                (
+                    task(owner(&certificate.layouts, index)),
+                    cq_datalog_print::full_insert(std::iter::once(&context.layouts[index]), next),
+                )
+            })
+            .collect()
+    };
+    let rebuild = |layouts: &[usize], delta: &Ident| -> Vec<(Ident, TokenStream)> {
+        layouts
+            .iter()
+            .map(|&index| {
+                (
+                    task(owner(&certificate.delta_layouts, index)),
+                    cq_datalog_print::delta_rebuild(&context.delta_layouts[index], delta),
+                )
+            })
+            .collect()
+    };
+    let mut feed = Some(cq_datalog_print::view_feed(context, publication.relation));
+    let mut operations = Vec::new();
+    for operation in &publication.operations {
+        let maintained = &context.relations[operation.view.unwrap_or(publication.relation)];
+        let delta = maintained
+            .delta_host
+            .as_ref()
+            .expect("checked IDB delta host");
+        operations.push(match operation.kind.to_string().as_str() {
+            "full_layouts" => {
+                let mut updates = full(&operation.layouts, &relation.next);
+                if let Some(feed) = feed.take().filter(|feed| !feed.is_empty()) {
+                    let next = &relation.next;
+                    updates.push((
+                        Ident::new("__cq_publish_views", Span::mixed_site()),
+                        quote!(for row in &#next { #feed }),
+                    ));
                 }
-                _ => unreachable!("checked publication operation"),
-            });
+                layout_phase(updates, inline)
+            }
+            "view_layouts" => layout_phase(full(&operation.layouts, &maintained.next), inline),
+            "delta_swap" | "view_swap" => cq_datalog_print::delta_swap(maintained),
+            "delta_rebuild" | "view_rebuild" => layout_phase(rebuild(&operation.layouts, delta), inline),
+            _ => unreachable!("checked publication operation"),
+        });
+    }
     quote!(#(#operations)*)
 }
 
@@ -131,25 +141,23 @@ fn owner(ownership: &[LayoutOwnership], index: usize) -> usize {
 }
 
 /// Formal rule DL-LayoutPublication: Give each recorded layout one exclusive owner and join before the next operation.
-fn layout_phase(updates: Vec<(usize, TokenStream)>, inline: &Ident) -> TokenStream {
+/// Each task is named by its exclusive owner.
+fn layout_phase(updates: Vec<(Ident, TokenStream)>, inline: &Ident) -> TokenStream {
     if updates.is_empty() {
         return TokenStream::new();
     }
     let scope = Ident::new("__cq_publication_scope", Span::mixed_site());
-    let tasks: Vec<_> = updates
-        .iter()
-        .map(|(owner, _)| format_ident!("__cq_publish_layout_{}", owner, span = Span::mixed_site()))
-        .collect();
+    let (tasks, updates): (Vec<_>, Vec<_>) = updates.into_iter().unzip();
     let closures = tasks
         .iter()
         .zip(updates)
-        .map(|(task, (_, update))| quote!(let mut #task = || { #update };));
+        .map(|(task, update)| quote!(let mut #task = || { #update };));
     let spawned = tasks
         .iter()
         .map(|task| quote!(#scope.spawn(move |_| { #task(); });));
-    // Each closure borrows a distinct layout exclusively and its relation's rows
-    // immutably. Sharded layouts bulk-fill internally; the phase block releases
-    // all borrows before relation swaps.
+    // Each closure borrows a distinct layout (or the views' rows) exclusively
+    // and its relation's rows immutably. Sharded layouts bulk-fill internally;
+    // the phase block releases all borrows before relation swaps.
     quote!({
         #(#closures)*
         if #inline {
@@ -257,7 +265,7 @@ mod tests {
             cq_datalog_print::full_insert([&sharded], &syn::parse_quote!(next)).to_string(),
             quote!({ #bulk }).to_string(),
         );
-        let phase = layout_phase(vec![(7, printed)], &syn::parse_quote!(inline)).to_string();
+        let phase = layout_phase(vec![(task(7), printed)], &syn::parse_quote!(inline)).to_string();
         assert_eq!(phase.matches("extend_from").count(), 1);
         assert_eq!(phase.matches("for row").count(), 1);
     }
@@ -404,8 +412,8 @@ mod tests {
             LayoutOwnership { index: 1, owner: 3 },
         ];
         let updates = vec![
-            (owner(&ownership, 0), quote!(second_map())),
-            (owner(&ownership, 1), quote!(first_map())),
+            (task(owner(&ownership, 0)), quote!(second_map())),
+            (task(owner(&ownership, 1)), quote!(first_map())),
         ];
         let printed = layout_phase(updates, &syn::parse_quote!(inline)).to_string();
         assert!(

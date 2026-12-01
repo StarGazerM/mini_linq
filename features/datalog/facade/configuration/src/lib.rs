@@ -15,6 +15,8 @@ mod kw {
 pub struct DatalogConfiguration {
     pub surface: Option<Vec<Invocation>>,
     pub stratify: Option<Invocation>,
+    /// DL-Specialize, right after `stratify` (Strata → Strata).
+    pub specialize: Option<Invocation>,
     pub incremental: Option<Invocation>,
     pub storage: Option<Invocation>,
     pub storage_rewrites: Option<Vec<Invocation>>,
@@ -45,6 +47,7 @@ impl Parse for DatalogConfiguration {
             body.parse::<Token![=]>()?;
             match name.to_string().as_str() {
                 "stratify" => config.stratify = Some(body.parse()?),
+                "specialize" => config.specialize = Some(body.parse()?),
                 "incremental" => config.incremental = Some(body.parse()?),
                 "storage" => config.storage = Some(body.parse()?),
                 "fork" => config.fork = Some(body.parse()?),
@@ -84,6 +87,7 @@ impl DatalogConfiguration {
         let mut defaults: Self = syn::parse_quote! { pipeline {
             surface = [::cq_datalog::passes::surface_if_let];
             stratify = ::cq_datalog::passes::stratify;
+            specialize = ::cq_datalog::passes::specialize;
             incremental = ::cq_datalog::passes::incremental;
             storage = ::cq_datalog::passes::storage;
             fork = ::cq_datalog::passes::fork;
@@ -120,6 +124,7 @@ impl DatalogConfiguration {
         fork.arguments.extend(quote!(terminals = #terminals;));
         let mut passes = self.surface.or(defaults.surface).unwrap_or_default();
         passes.push(self.stratify.or(defaults.stratify).ok_or_else(missing)?);
+        passes.push(self.specialize.or(defaults.specialize).ok_or_else(missing)?);
         passes.push(
             self.incremental
                 .or(defaults.incremental)

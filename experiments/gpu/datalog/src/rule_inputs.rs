@@ -58,6 +58,20 @@ pub(crate) struct Inputs {
     // Even `u32` can denote an application-defined type. The check in the
     // caller's Rust scope below establishes identity without a conversion.
     primitives: BTreeSet<Ident>,
+    /// Each view's constants by view name: GPU-FixedPrefix fixed values of a
+    /// constant-only view, GPU-FilterView constants of a filtered view.
+    views: BTreeMap<String, ViewConstants>,
+    /// Hole input declaration names that read a constant-only view.
+    reads: BTreeMap<String, String>,
+}
+/// A view's constants in `View::constants()` order, placed like the atom
+/// arguments they replaced, with the slots they read and their packed
+/// field ordinals (a codec constant's pre-entry code).
+struct ViewConstants {
+    values: Vec<Expr>,
+    ordinals: Vec<(usize, TokenStream)>,
+    slots: BTreeSet<usize>,
+    encoded: BTreeSet<usize>,
 }
 fn error(label: &str, e: impl ToTokens, why: &str) -> syn::Error {
     let text = e.to_token_stream();
@@ -73,13 +87,75 @@ impl Inputs {
         if let Some((rule, path)) = hooks.observe.first_key_value() {
             return Err(error(rule, path, "host observer callback inside rule invocation"));
         }
+        Self::stage(program)
+    }
+
+    /// Name every slot deterministically: authored rules first, then the
+    /// constants of each view (DL-Specialize removed them from the rules;
+    /// GPU-FixedPrefix and GPU-FilterView read them as staged values).
+    pub(crate) fn stage(program: &Program) -> syn::Result<Self> {
+        let src = &program.storage.incremental.strata.source;
         let mut fresh = Fresh::new(src);
         let witness = fresh.id("rule_carrier");
         let mut inputs = Self { symbols: Symbols::from_program(&program.storage)?,
-            fresh, witness, slots: Vec::new(), primitives: BTreeSet::new() };
+            fresh, witness, slots: Vec::new(), primitives: BTreeSet::new(),
+            views: BTreeMap::new(), reads: BTreeMap::new() };
         for (i, rule) in src.rules.iter().enumerate().chain(src.invariants.iter().map(|h| (h.rule, &h.source))) {
             let label = src.labels[i].as_ref().unwrap_or(&rule.head.relation).to_string();
             inputs.query(&label, &src.declarations, &mut rule.clone())?;
+        }
+        for view in &src.views {
+            let label = view.name.to_string();
+            let base = src.declarations.iter().find(|d| cq_syntax::symbol_name(&d.name) == cq_syntax::symbol_name(&view.base))
+                .ok_or_else(|| error(&label, &view.base, "missing view base schema"))?;
+            let mut scope = Scope { inputs: &mut inputs, label: &label, vars: BTreeMap::new(),
+                encoded: BTreeSet::new(), touched: BTreeSet::new() };
+            let (mut values, mut ordinals) = (Vec::new(), Vec::new());
+            for (position, constant) in view.constants() {
+                let carrier = Carrier::column(&base.columns[position], &scope.inputs.symbols);
+                let mut value = constant.clone();
+                scope.expr(&mut value, Some(&carrier))?;
+                let ordinal = match &carrier.codec {
+                    // A codec constant is always a staged slot `(value, code)`.
+                    Some(_) => {
+                        let slot = scope.inputs.slots.iter().find(|slot| {
+                            let name = &slot.name;
+                            value == parse_quote!(#name.0)
+                        }).ok_or_else(|| error(&label, constant, "codec constant is not a staged slot"))?;
+                        let name = &slot.name;
+                        quote!(u64::from(#name.1))
+                    }
+                    None => {
+                        let ty = &carrier.ty;
+                        quote!(::gpu_datalog_runtime::field_ordinal::<#ty>(&(#value)))
+                    }
+                };
+                values.push(value);
+                ordinals.push((position, ordinal));
+            }
+            let (slots, encoded) = (scope.touched, scope.encoded);
+            inputs.views.insert(cq_syntax::symbol_name(&view.name), ViewConstants { values, ordinals, slots, encoded });
+        }
+        let context = &program.context;
+        let staged: BTreeSet<String> = src.views.iter().filter(|view| view.repeats().is_empty())
+            .map(|view| cq_syntax::symbol_name(&view.name)).collect();
+        let view = |relation: usize| context.view(relation)
+            .map(|(view, _)| cq_syntax::symbol_name(&view.name))
+            .filter(|name| staged.contains(name));
+        for layout in context.layouts.iter().chain(&context.delta_layouts) {
+            if let Some(name) = view(layout.relation) { inputs.reads.insert(layout.name.to_string(), name); }
+        }
+        for (index, relation) in context.relations.iter().enumerate() {
+            if let (Some(delta), Some(name)) = (&relation.delta, view(index)) { inputs.reads.insert(delta.to_string(), name); }
+        }
+        for rule in context.strata.iter().flat_map(|stratum| stratum.seeds.iter().chain(&stratum.steps)) {
+            let Some(scan) = &rule.scan else { continue };
+            let relation = match scan.source {
+                cq_lang_datalog_round::InputSource::Delta(relation) => relation,
+                cq_lang_datalog_round::InputSource::Layout(layout) => context.layouts[layout].relation,
+                cq_lang_datalog_round::InputSource::DeltaLayout(layout) => context.delta_layouts[layout].relation,
+            };
+            if let Some(name) = view(relation) { inputs.reads.insert(scan.binding.to_string(), name); }
         }
         // Keep the authored rule/expression for nominal diagnostics, including
         // constants that reappear only in a generated key-set hole. Physically
@@ -89,6 +165,55 @@ impl Inputs {
         Ok(inputs)
     }
 
+    /// GPU-FixedPrefix: the fixed values of constant-only view `view`, in
+    /// `View::fixed()` order: staged operands (`__rule_input_k.0`) or literals.
+    pub(crate) fn fixed(&self, view: &str) -> Option<&[Expr]> {
+        self.views.get(view).map(|constants| &constants.values[..])
+    }
+
+    /// GPU-FilterView: the `(base position, packed field ordinal)` of each
+    /// constant of `view`, evaluated in the program body after staging. Their
+    /// slots become live.
+    pub(crate) fn filter_constants(&mut self, view: &str) -> Vec<(usize, TokenStream)> {
+        let Some(constants) = self.views.get(view) else { return Vec::new() };
+        for &slot in &constants.slots {
+            self.slots[slot].live = true;
+            if let Some(id) = self.slots[slot].carrier.primitive() { self.primitives.insert(id); }
+        }
+        constants.ordinals.clone()
+    }
+
+    /// Whether `view`'s constants read a staged slot.
+    /// Re-resolve staged slot names in tokens recorded by an earlier macro
+    /// expansion (Round binding's fixed values) to this printer's own slot
+    /// identifiers, which `setup` defines: identifiers carry their hygiene.
+    pub(crate) fn respan(&self, tokens: TokenStream) -> TokenStream {
+        use proc_macro2::{Group, TokenTree};
+        tokens.into_iter().map(|token| match token {
+            TokenTree::Ident(name) => match self.slots.iter().find(|slot| slot.name == name) {
+                Some(slot) => TokenTree::Ident(slot.name.clone()),
+                None => TokenTree::Ident(name),
+            },
+            TokenTree::Group(group) => {
+                let mut respanned = Group::new(group.delimiter(), self.respan(group.stream()));
+                respanned.set_span(group.span());
+                TokenTree::Group(respanned)
+            }
+            token => token,
+        }).collect()
+    }
+
+    pub(crate) fn stages(&self, view: &str) -> bool {
+        self.views.get(view).is_some_and(|constants| !constants.slots.is_empty())
+    }
+
+    /// Whether a hole reads a view whose fixed values name staged slots: its
+    /// generated code then reads those locals, like a staged rule constant.
+    pub(crate) fn reads_staged_view(&self, cq: &cq_lang_datalog_round::cq::Program) -> bool {
+        cq.query.body.iter().any(|item| matches!(item, BodyItem::Positive { atom }
+            if self.reads.get(&atom.relation.to_string()).is_some_and(|view| !self.views[view].slots.is_empty())))
+    }
+
     pub(crate) fn lower(&mut self, cq: &mut cq_lang_datalog_round::cq::Program) -> syn::Result<TokenStream> {
         self.query(&cq.name.to_string(), &cq.declarations, &mut cq.query)
     }
@@ -96,7 +221,7 @@ impl Inputs {
     fn query(&mut self, label: &str, declarations: &[RelationDecl], q: &mut Query) -> syn::Result<TokenStream> {
         let schema = |r: &Ident| declarations.iter().find(|d| d.name == *r)
             .ok_or_else(|| error(label, r, "missing scalar schema"));
-        let mut scope = Scope { inputs: self, label, vars: BTreeMap::new(), encoded: BTreeSet::new() };
+        let mut scope = Scope { inputs: self, label, vars: BTreeMap::new(), encoded: BTreeSet::new(), touched: BTreeSet::new() };
         if q.group.is_some() { return Err(error(label, &q.group, "no resident grouping expression")); }
         for capture in &mut q.captures.items {
             match capture {
@@ -107,6 +232,17 @@ impl Inputs {
         for item in &mut q.body {
             match item {
                 BodyItem::Positive { atom } | BodyItem::Negation(cq_lang_datalog_round::cq::Negation { atom, .. }) => {
+                    // A view input reads its fixed values: their slots are
+                    // live, and the codec operands among them are encoded.
+                    if let Some(view) = scope.inputs.reads.get(&atom.relation.to_string()) {
+                        let constants = &scope.inputs.views[view];
+                        let (slots, encoded) = (constants.slots.clone(), constants.encoded.clone());
+                        for slot in slots {
+                            scope.inputs.slots[slot].live = true;
+                            if let Some(id) = scope.inputs.slots[slot].carrier.primitive() { scope.inputs.primitives.insert(id); }
+                        }
+                        scope.encoded.extend(encoded);
+                    }
                     for (e, col) in atom.args.iter_mut().zip(&schema(&atom.relation)?.columns) {
                         if matches!(e, Expr::Infer(_)) { continue }
                         let carrier = Carrier::column(col, &scope.inputs.symbols);
@@ -175,6 +311,8 @@ struct Scope<'a> {
     label: &'a str,
     vars: BTreeMap<String, Value>,
     encoded: BTreeSet<usize>,
+    /// Every slot an expression placed, staged or reused.
+    touched: BTreeSet<usize>,
 }
 impl Scope<'_> {
     fn binding(&mut self, b: &mut cq_syntax::Let) -> syn::Result<()> {
@@ -221,6 +359,7 @@ impl Scope<'_> {
             self.inputs.slots.len() - 1
         });
         self.inputs.slots[index].live = true;
+        self.touched.insert(index);
         index
     }
 

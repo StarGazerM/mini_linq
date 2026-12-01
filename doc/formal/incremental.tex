@@ -171,6 +171,23 @@ columns may be borrowed stored values or owned computed values, as each hole
 records (\textsc{DL-AnswerOwnership}); admission builds its owned key from either
 representation and forms the owned new row only for admitted candidates.)
 
+\paragraph{Views are maintained invariants (DL-FilterView).}
+A view $R_P$ (\textsc{DL-Specialize}) has no rule variants: no seed or step
+derives it. Its rows are fixed by its base in every state, so its delta is the
+filter of the base's admitted delta, maintained in $R$'s own publication
+transaction (\code{view\_invariant}, \code{view\_delta}, \code{sel\_minus} in
+\code{/data/design-notes/filter-view-proof/FilterView.v}).
+\begin{mathpar}
+\Rule{DL-FilterView}{R_P=\mathrm{proj}_{\bar c}(\sigma_P(R_{t-1}))\quad
+ \textsc{DL-InsertNew}\text{ for }R\text{ at }t}
+ {\Delta R_P=\mathrm{proj}_{\bar c}(\sigma_P(\delta R_t))\quad
+  R_{P,t}=\mathrm{proj}_{\bar c}(\sigma_P(R_t))\quad
+  \text{both published with }\delta R_t}
+\end{mathpar}
+Since $\sigma_P(A\setminus B)=\sigma_P(A)\setminus\sigma_P(B)$ and the
+projection is injective on matching rows, $\Delta R_P$ is disjoint from the old
+view and needs no admission of its own.
+
 \paragraph{Admission is an anti-join against an ordinary index (P3d).}
 Let $O$ be an output relation (a CQ result or a Datalog IDB) and let its
 candidates arrive in batches $B_1,\ldots,B_n$. Distinct is the incremental

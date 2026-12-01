@@ -154,7 +154,7 @@ fn evaluate(
             } else {
                 let state = task_hasher(
                     &program.storage.tokens,
-                    &context.layouts[head.providers.canonical],
+                    &context.layouts[head.providers.canonical_layout()],
                 );
                 declarations
                     .push(quote!(let #hasher = &<#state as ::core::default::Default>::default();));
@@ -241,6 +241,11 @@ fn evaluate(
             quote!(::std::vec![#consume])
         };
         let evaluation = cq_datalog_print::split_evaluation(rule, context, evaluation);
+        // DL-ViewGuard: a hole whose guards do not all hold yields no chunks.
+        let evaluation = match cq_datalog_print::guard_test(context, rule) {
+            Some(guard) => quote!(if #guard { #evaluation } else { ::std::vec::Vec::new() }),
+            None => evaluation,
+        };
         declarations.push(quote!(let mut #candidates = ::std::vec::Vec::new();));
         #[cfg(not(feature = "hole-timing"))]
         evaluations.push(quote!(#candidates = #evaluation;));
@@ -329,7 +334,7 @@ fn evaluate(
             };
             let (extend_checked, checked) = batch(&checked).unzip();
             let (extend_covered, covered) = batch(&covered).unzip();
-            let canonical = &context.layouts[context.relations[index].providers.canonical];
+            let canonical = &context.layouts[context.relations[index].providers.canonical_layout()];
             let committed = &canonical.host;
             let admit = admit_chunks(
                 &program.storage.tokens,
@@ -560,7 +565,7 @@ fn admit_chunks(
     timing: bool,
 ) -> TokenStream {
     let relation = &context.relations[head];
-    let canonical = &context.layouts[relation.providers.canonical];
+    let canonical = &context.layouts[relation.providers.canonical_layout()];
     let identity = canonical
         .columns
         .iter()
@@ -890,7 +895,7 @@ mod tests {
         let barrier = quote!(#(#barrier)*).to_string();
         for head in early {
             let relation = &context.relations[head];
-            let canonical = &context.layouts[relation.providers.canonical].host;
+            let canonical = &context.layouts[relation.providers.canonical_layout()].host;
             let delta = relation.delta_host.as_ref().unwrap();
             let next = &relation.next;
             let extend = quote!(#canonical.extend_from).to_string();
@@ -916,7 +921,7 @@ mod tests {
             .find(|entry| entry.phase == round::schedule::STEP && entry.wave == last)
             .unwrap();
         let relation = &context.relations[late.relation];
-        let canonical = &context.layouts[relation.providers.canonical].host;
+        let canonical = &context.layouts[relation.providers.canonical_layout()].host;
         assert!(barrier.contains(&quote!(#canonical.extend_from).to_string()));
     }
 

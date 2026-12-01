@@ -198,6 +198,29 @@ pub fn stratify(input: TokenStream) -> TokenStream {
     .into()
 }
 
+/// Strata → Strata: DL-Specialize filtered atoms into checked views.
+#[proc_macro]
+pub fn specialize(input: TokenStream) -> TokenStream {
+    cq_stage::rewrite::<cq_lang_datalog_strata::Program>(input.into(), |source, args| {
+        no_arguments(args)?;
+        cq_datalog_specialize::compile(source)
+    })
+    .into()
+}
+
+/// Hoisting precedes DL-Specialize: hoist on the strata with their views
+/// erased, then specialize the hoisted strata again.
+fn hoist_invariants(
+    source: &cq_lang_datalog_strata::Program,
+) -> syn::Result<cq_lang_datalog_strata::Program> {
+    if source.source.views.is_empty() {
+        return cq_datalog_stratify::invariants::compile(source);
+    }
+    let unspecialized = cq_lang_datalog_strata::views::erase(source)?;
+    let hoisted = cq_datalog_stratify::invariants::compile(&unspecialized)?;
+    cq_datalog_specialize::compile(&hoisted)
+}
+
 /// Strata → explicit covering variants and delta declarations.
 #[proc_macro]
 pub fn incremental(input: TokenStream) -> TokenStream {
@@ -208,7 +231,7 @@ pub fn incremental(input: TokenStream) -> TokenStream {
             let arguments = incremental_arguments.parse2(args)?;
             let hoist = arguments.hoist || cfg!(feature = "hoist-invariants");
             let mut program = if hoist && source.source.invariants.is_empty() {
-                let source = cq_datalog_stratify::invariants::compile(source)?;
+                let source = hoist_invariants(source)?;
                 cq_datalog_incremental::compile_with_advice(
                     &source,
                     arguments.driver,

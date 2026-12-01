@@ -125,6 +125,7 @@ fn storage_alternative_fixture_and_binding_mutations() {
         hasher: storage::Hasher::Keyed,
         maintenance: syn::parse_quote!(admitted_rows),
         protocol: storage::LayoutProtocol::GroupedMap,
+        view: None,
     });
     // E's scan and R's identity canonical layout precede the added layout.
     assert_eq!(source.layouts.len(), 2);

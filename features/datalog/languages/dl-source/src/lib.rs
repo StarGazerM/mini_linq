@@ -17,6 +17,9 @@
 //! A separate `declared_evidence "<JSON>" { R = "dataset_R" full [c = "column"]; }`
 //! after key evidence records dataset-scoped statistics and explicit mappings.
 //! Importing it selects no order and never upgrades a key to a semantic premise.
+//! Optional `view R_P = R(a₁…aₙ);` entries after the invariants define derived
+//! filter views (DL-Specialize, see [`views`]); the invariants are certified
+//! on the program with its views erased.
 use cq_datalog_support::{Fresh, ensure};
 pub use cq_lang_cq::{BodyItem, Query};
 use cq_stage::Language;
@@ -29,6 +32,8 @@ use syn::{
     parse::{Parse, ParseStream},
 };
 pub mod invariants;
+pub mod views;
+pub use views::View;
 pub mod kw {
     syn::custom_keyword!(output);
     syn::custom_keyword!(observe);
@@ -39,6 +44,7 @@ pub mod kw {
     syn::custom_keyword!(evidence);
     syn::custom_keyword!(from);
     syn::custom_keyword!(key);
+    syn::custom_keyword!(view);
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
@@ -54,6 +60,8 @@ pub struct Program {
     pub evidence: Option<Evidence>,
     /// Dataset-scoped numerical facts; importing these performs no planning.
     pub declared_evidence: Option<cq_syntax::declared_evidence::DeclaredEvidence>,
+    /// DL-Specialize filter views; each names a declared relation with no rules.
+    pub views: Vec<View>,
 }
 /// A checked frozen-filter factorization retaining the original rule for erasure.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -225,6 +233,10 @@ impl Parse for Program {
                 });
             }
         }
+        let mut views = Vec::new();
+        while input.peek(kw::view) {
+            views.push(input.parse()?);
+        }
         Ok(Self {
             name,
             declarations,
@@ -236,6 +248,7 @@ impl Parse for Program {
             invariants,
             evidence,
             declared_evidence,
+            views,
         })
     }
 }
@@ -252,6 +265,7 @@ impl ToTokens for Program {
             invariants,
             evidence,
             declared_evidence,
+            views,
         } = self;
         if let Some(e) = observer {
             tokens.extend(quote!(observe = #e;));
@@ -278,9 +292,11 @@ impl ToTokens for Program {
             });
             tokens.extend(quote!(invariants { #(#entries)* }));
         }
+        tokens.extend(quote!(#(#views)*));
     }
 }
 /// Dependency graph indexed by declaration order; an edge is (head, input, negative).
+/// A view contributes the positive edge (view, base, false).
 #[derive(Clone, Debug)]
 pub struct Graph {
     pub names: Vec<String>,
@@ -295,7 +311,18 @@ impl Graph {
             .ok_or_else(|| syn::Error::new_spanned(id, "undeclared relation"))
     }
     pub fn new(p: &Program) -> syn::Result<Self> {
-        cq_syntax::check_input_declarations(&p.declarations)?;
+        // DL-ViewGuard: a zero-column view is a proposition, never a CQ input.
+        cq_syntax::check_input_declarations(
+            p.declarations.iter().filter(|declaration| !p.guard(&declaration.name)),
+        )?;
+        let mut declared = BTreeSet::new();
+        for declaration in &p.declarations {
+            ensure(
+                declared.insert(symbol_name(&declaration.name)),
+                &declaration.name,
+                "relation is declared more than once",
+            )?;
+        }
         let names: Vec<_> = p
             .declarations
             .iter()
@@ -351,6 +378,9 @@ impl Graph {
                     g.edges.push((head, input, strict));
                 }
             }
+        }
+        for view in &p.views {
+            g.edges.push((index(&view.name)?, index(&view.base)?, false));
         }
         // Nonempty-path reachability: only cycles make the diagonal true.
         // Reuse a DFS stack rather than scanning every triple of declarations.
@@ -427,8 +457,15 @@ pub struct Analysis {
 pub mod contract {
     use super::*;
     /// Formal rule WF-DL-Source: check schemas, scope, models and stratifiability.
+    /// Views are checked by DL-Specialize; invariants are certified on the
+    /// program with its views erased (specialization follows hoisting).
     pub fn check(program: &Program) -> syn::Result<Analysis> {
-        invariants::check(program)?;
+        views::check(program)?;
+        if program.views.is_empty() {
+            invariants::check(program)?;
+        } else if !program.invariants.is_empty() {
+            invariants::check(&views::erase(program)?)?;
+        }
         let graph = check_source(program)?;
         ensure(
             program.models.len() == program.declarations.len(),
@@ -543,6 +580,16 @@ pub fn check_rewrite(source: &Program, target: &Program) -> syn::Result<()> {
 
 // The stage runner has already checked both operands.
 fn check_rewrite_admitted(source: &Program, target: &Program) -> syn::Result<()> {
+    // DL-Specialize: views are definitional, so a rewrite that adds them is
+    // admitted exactly when erasing them restores the source.
+    if !source.views.is_empty() || !target.views.is_empty() {
+        ensure(
+            source.views.is_empty() || source.views == target.views,
+            target,
+            "Datalog rewrite changed existing view decisions",
+        )?;
+        return check_rewrite_admitted(&views::erase(source)?, &views::erase(target)?);
+    }
     if !source.invariants.is_empty() || !target.invariants.is_empty() {
         ensure(
             source.invariants.is_empty() || source.invariants == target.invariants,
@@ -584,13 +631,38 @@ pub struct QueryChecker<'a> {
     checked_head: Ident,
     declarations: BTreeMap<String, (usize, &'a RelationDecl, TokenStream)>,
     declaration_check: syn::Result<()>,
+    /// DL-ViewGuard: zero-column views and their zero-column deltas (caller
+    /// declarations the source does not declare), removed before CQ.
+    guards: BTreeSet<String>,
 }
 
 impl<'a> QueryChecker<'a> {
     pub fn new(p: &'a Program, declarations: &'a [RelationDecl]) -> Self {
-        let declaration_check = cq_syntax::check_input_declarations(declarations).map(|_| ());
+        // DL-ViewGuard: a zero-column view, and a zero-column declaration the
+        // caller adds for one (its delta), is a proposition and never reaches CQ.
+        let guards: BTreeSet<String> = declarations
+            .iter()
+            .filter(|declaration| {
+                declaration.columns.is_empty()
+                    && (p.guard(&declaration.name)
+                        || !p.declarations.iter().any(|source| {
+                            symbol_name(&source.name) == symbol_name(&declaration.name)
+                        }))
+                    && p.views.iter().any(|view| view.columns().is_empty())
+            })
+            .map(|declaration| symbol_name(&declaration.name))
+            .collect();
+        let declaration_check = cq_syntax::check_input_declarations(
+            declarations
+                .iter()
+                .filter(|declaration| !guards.contains(&symbol_name(&declaration.name))),
+        )
+        .map(|_| ());
         let mut context = BTreeMap::new();
         for (index, declaration) in declarations.iter().enumerate() {
+            if guards.contains(&symbol_name(&declaration.name)) {
+                continue;
+            }
             context
                 .entry(symbol_name(&declaration.name))
                 .or_insert_with(|| (index, declaration, declaration.to_token_stream()));
@@ -600,6 +672,7 @@ impl<'a> QueryChecker<'a> {
             checked_head: Fresh::new(p).id("checked_head"),
             declarations: context,
             declaration_check,
+            guards,
         }
     }
 
@@ -704,6 +777,22 @@ impl<'a> QueryChecker<'a> {
             }
         }
         self.declaration_check.clone()?;
+        // DL-ViewGuard: a guard occurrence is a positive, argument-free test of
+        // a proposition; it binds nothing and is not part of the CQ projection.
+        if !self.guards.is_empty() {
+            let mut retained = Vec::with_capacity(query.body.len());
+            for item in std::mem::take(&mut query.body) {
+                match &item {
+                    BodyItem::Positive { atom }
+                        if self.guards.contains(&symbol_name(&atom.relation)) =>
+                    {
+                        ensure(atom.args.is_empty(), atom, "a zero-column view takes no arguments")?;
+                    }
+                    _ => retained.push(item),
+                }
+            }
+            query.body = retained.into_iter().collect();
+        }
         let mut referenced = BTreeSet::new();
         // Include a colliding synthetic name from a caller-supplied schema, just as
         // the full-schema standalone projection did (Fresh reserves source tokens).

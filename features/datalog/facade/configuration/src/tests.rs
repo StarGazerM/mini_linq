@@ -16,6 +16,7 @@ fn defaults_include_surface_and_every_checked_stage() {
         [
             "surface_if_let",
             "stratify",
+            "specialize",
             "incremental",
             "storage",
             "fork",
@@ -23,7 +24,7 @@ fn defaults_include_surface_and_every_checked_stage() {
         ]
     );
     assert!(
-        queue.passes[4]
+        queue.passes[5]
             .arguments
             .to_string()
             .contains("cq = pipeline")
@@ -38,7 +39,7 @@ fn cq_structure_rewrites_are_authored_not_implicit_dedup() {
     let queue = configuration
         .resolve(DatalogConfiguration::defaults())
         .unwrap();
-    let args = queue.passes[4].arguments.to_string();
+    let args = queue.passes[5].arguments.to_string();
     assert!(args.contains("custom :: structures"));
     assert!(!args.contains("dedup"));
 }
@@ -71,7 +72,8 @@ fn named_phases_preserve_order_and_opaque_arguments() {
         ::mini_linq::passes::sequential, ::mini_linq::passes::translate_pull
     } };
     let expected: Pipeline = syn::parse_quote! { pipeline {
-        sugar(opaque(tokens)), sugar_two, components(one), variants(two), stores(three),
+        sugar(opaque(tokens)), sugar_two, components(one), ::cq_datalog::passes::specialize,
+        variants(two), stores(three),
         rewrite_a(four), rewrite_b, holes(five; cq = #cq; lower = 3; plan = 1; terminals = [
             ::mini_linq::passes::translate_pull => pull, mini_linq::passes::translate_pull => pull,
             ::cq_datalog::passes::print_push => push
@@ -93,7 +95,7 @@ fn named_lower_alias_retains_its_context_owner_position() {
         };
     } };
     let queue = config.resolve(DatalogConfiguration::defaults()).unwrap();
-    let arguments = queue.passes[4].arguments.to_string();
+    let arguments = queue.passes[5].arguments.to_string();
     assert!(arguments.contains("custom :: physical_lowering (opaque)"));
     assert!(arguments.contains("lower = 4 ;"));
 }
@@ -106,7 +108,7 @@ fn explicit_empty_surface_disables_the_default_expander() {
         queue.passes[0].path.segments.last().unwrap().ident,
         "stratify"
     );
-    assert_eq!(queue.passes.len(), 5);
+    assert_eq!(queue.passes.len(), 6);
 }
 
 #[test]
@@ -140,7 +142,7 @@ fn explicit_defaults_and_timing_are_recorded_in_fork_arguments() {
     let queue = DatalogConfiguration::default()
         .resolve(DatalogConfiguration::defaults())
         .unwrap();
-    let args = queue.passes[4].arguments.to_string();
+    let args = queue.passes[5].arguments.to_string();
     assert_eq!(
         args.contains("timing = phases"),
         cfg!(feature = "phase-timing")
@@ -149,7 +151,7 @@ fn explicit_defaults_and_timing_are_recorded_in_fork_arguments() {
         syn::parse_quote!(pipeline { fork = custom(timing = none;); });
     let queue = custom.resolve(DatalogConfiguration::defaults()).unwrap();
     assert!(
-        queue.passes[4]
+        queue.passes[5]
             .arguments
             .to_string()
             .starts_with("timing = none ; cq = pipeline")
@@ -172,7 +174,7 @@ fn terminal_declarations_replace_defaults_and_preserve_exact_paths() {
         cq = pipeline { print = crate::alias::pull; };
     });
     let queue = config.resolve(defaults).unwrap();
-    let args = queue.passes[4].arguments.to_string();
+    let args = queue.passes[5].arguments.to_string();
     assert!(
         args.contains(
             "terminals = [crate :: alias :: pull => pull , :: alternate :: push => push]"
@@ -182,7 +184,7 @@ fn terminal_declarations_replace_defaults_and_preserve_exact_paths() {
     let empty: DatalogConfiguration = syn::parse_quote!(pipeline { terminals = []; });
     let queue = empty.resolve(DatalogConfiguration::defaults()).unwrap();
     assert!(
-        queue.passes[4]
+        queue.passes[5]
             .arguments
             .to_string()
             .contains("terminals = []")

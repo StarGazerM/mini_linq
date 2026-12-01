@@ -252,6 +252,7 @@ dependencies = [
  "cq-datalog-fork",
  "cq-datalog-incremental",
  "cq-datalog-print-rounds",
+ "cq-datalog-specialize",
  "cq-datalog-storage",
  "cq-datalog-stratify",
  "cq-datalog-surface-if-let",
@@ -341,6 +342,18 @@ dependencies = [
  "cq-lang-datalog-storage",
  "cq-stage",
  "proc-macro2",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "cq-datalog-specialize"
+version = "0.0.0"
+dependencies = [
+ "cq-datalog-support",
+ "cq-lang-datalog-strata",
+ "cq-syntax",
+ "proc-macro2",
+ "quote",
  "syn 2.0.119",
 ]
 
@@ -447,8 +460,11 @@ name = "cq-gpu-datalog-core"
 version = "0.1.0"
 dependencies = [
  "cq-datalog-fork",
+ "cq-datalog-incremental",
  "cq-datalog-print",
+ "cq-datalog-specialize",
  "cq-datalog-storage",
+ "cq-datalog-stratify",
  "cq-datalog-support",
  "cq-gpu-sequence-core",
  "cq-lang-datalog-round",

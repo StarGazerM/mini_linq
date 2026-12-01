@@ -670,6 +670,7 @@ impl Structures {
         ) {
             if let Some(input) = &mut provider.input {
                 columns.extend(&mut input.columns);
+                columns.extend(input.fixed.iter_mut().map(|fixed| &mut fixed.column));
             }
             if let Some(inner) = &mut provider.inner {
                 collect(inner, columns);

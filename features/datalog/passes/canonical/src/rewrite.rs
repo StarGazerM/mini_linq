@@ -31,10 +31,13 @@ fn read(program: &storage::Program, index: usize) -> bool {
 
 /// The canonical layouts this rewrite may re-order: keyed by every column,
 /// read by no occurrence, with a token that respells from its schema, and no
-/// read layout of the relation already in the canonical order.
+/// read layout of the relation already in the canonical order. A view has no
+/// canonical layout.
 fn selectable(program: &storage::Program, relation: usize) -> syn::Result<bool> {
     let declaration = &program.incremental.strata.source.declarations[relation];
-    let canonical = program.providers[relation].canonical;
+    let Some(canonical) = program.providers[relation].canonical else {
+        return Ok(false);
+    };
     let layout = &program.layouts[canonical];
     let token = provider::lookup(&program.tokens, &layout.provider.token)?;
     Ok(layout.key == declaration.arity()
@@ -91,7 +94,7 @@ fn reorder(
     columns: &[usize],
 ) -> syn::Result<storage::Layout> {
     let declaration = &program.incremental.strata.source.declarations[relation];
-    let mut layout = program.layouts[program.providers[relation].canonical].clone();
+    let mut layout = program.layouts[program.providers[relation].canonical_layout()].clone();
     let (key, payload) = storage::layout_schema(declaration, columns, layout.key);
     let token = provider::lookup(&program.tokens, &layout.provider.token)?;
     layout.provider.ty = provider::spell(token, &key, &payload, layout.hasher)?;
@@ -108,7 +111,7 @@ pub(crate) fn storage(source: &storage::Program, _: Ordered) -> syn::Result<stor
         }
         if let Some(index) = choose(source, &analysis, relation) {
             let columns = source.layouts[index].columns.clone();
-            target.layouts[source.providers[relation].canonical] =
+            target.layouts[source.providers[relation].canonical_layout()] =
                 reorder(source, relation, &columns)?;
         }
     }
@@ -132,10 +135,11 @@ pub(crate) fn check_storage(
     )?;
     let mut unchanged = target.clone();
     for (relation, providers) in source.providers.iter().enumerate() {
-        let (before, after) = (
-            &source.layouts[providers.canonical],
-            &target.layouts[providers.canonical],
-        );
+        // A view has no canonical layout; its layouts must stay unchanged.
+        let Some(canonical) = providers.canonical else {
+            continue;
+        };
+        let (before, after) = (&source.layouts[canonical], &target.layouts[canonical]);
         if before == after {
             continue;
         }
@@ -150,7 +154,7 @@ pub(crate) fn check_storage(
             after,
             "a canonical layout may only take the column order of one of its relation's read layouts",
         )?;
-        unchanged.layouts[providers.canonical] = before.clone();
+        unchanged.layouts[canonical] = before.clone();
     }
     ensure(
         source == &unchanged,

@@ -19,3 +19,6 @@ syn = { version = "2", features = ["full", "extra-traits", "visit"] }
 [dev-dependencies]
 cq-datalog-storage = { path = "../../../features/datalog/passes/storage" }
 cq-datalog-fork = { path = "../../../features/datalog/passes/fork" }
+cq-datalog-stratify = { path = "../../../features/datalog/passes/stratify" }
+cq-datalog-specialize = { path = "../../../features/datalog/passes/specialize" }
+cq-datalog-incremental = { path = "../../../features/datalog/passes/incremental" }

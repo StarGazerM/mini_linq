@@ -192,6 +192,7 @@ fn alternate_layouts_and_recorded_reads_are_admissible() {
         hasher: cq_lang_datalog_storage::Hasher::Keyed,
         maintenance: syn::parse_quote!(admitted_rows),
         protocol: cq_lang_datalog_storage::LayoutProtocol::GroupedMap,
+        view: None,
     });
     alternate.reads[0].index = index;
     alternate.reads[0].columns = vec![1, 0];
@@ -207,7 +208,7 @@ fn alternate_layouts_and_recorded_reads_are_admissible() {
         }
     }
     for provider in &mut alternate.providers {
-        provider.canonical = count - 1 - provider.canonical;
+        provider.canonical = provider.canonical.map(|canonical| count - 1 - canonical);
     }
     alternate.reads.reverse();
     check_rewrite(&original, &alternate).unwrap();
@@ -224,6 +225,7 @@ fn alternate_layouts_and_recorded_reads_are_admissible() {
         hasher: cq_lang_datalog_storage::Hasher::Keyed,
         maintenance: syn::parse_quote!(replace_each_run),
         protocol: cq_lang_datalog_storage::LayoutProtocol::GroupedMap,
+        view: None,
     });
     check_rewrite(&original, &alternate).unwrap();
 }
@@ -340,6 +342,7 @@ fn rust_bindings_are_available_only_after_their_written_clause() {
         hasher: cq_lang_datalog_storage::Hasher::Keyed,
         maintenance: syn::parse_quote!(admitted_rows),
         protocol: cq_lang_datalog_storage::LayoutProtocol::GroupedMap,
+        view: None,
     });
     alternate.reads[1].index = index;
     alternate.reads[1].columns = vec![1, 0];
@@ -378,10 +381,11 @@ fn provider_coverage_and_every_layout_maintenance_are_required() {
         |p| p.delta_layouts[0].maintenance = syn::parse_quote!(append),
         |p| p.delta_layouts[0].maintenance = syn::parse_quote!(admitted_rows),
         |p| p.providers[2].next = syn::parse_quote!(@rows_vec as custom::DifferentRows),
-        |p| p.providers[2].canonical = usize::MAX,
+        |p| p.providers[2].canonical = Some(usize::MAX),
+        |p| p.providers[2].canonical = None,
         |p| p.providers[2].canonical = p.providers[0].canonical,
         |p| {
-            let reach = p.providers[2].canonical;
+            let reach = p.providers[2].canonical_layout();
             p.layouts[reach].key -= 1;
         },
         |p| {
@@ -418,7 +422,7 @@ fn opaque_providers_and_initializers_are_not_whitelisted() {
     let original = authored(INCREMENTAL);
     let mut alternate = original.clone();
     // Opaque providers are authored verbatim tokens with declared facts.
-    let canonical = alternate.providers[2].canonical;
+    let canonical = alternate.providers[2].canonical_layout();
     for (name, protocol) in [
         ("custom_delta", None),
         ("ordered_set", Some(alternate.layouts[canonical].protocol)),
@@ -505,4 +509,158 @@ fn respell(program: &mut Program, index: usize) {
     layout.protocol = cq_lang_datalog_storage::LayoutProtocol::GroupedMap;
     layout.provider.ty = provider::spell(&token, &key, &payload, layout.hasher).unwrap();
     layout.provider.token = token.token;
+}
+
+/// `R(x,1)` (a constant view, read as a direct delta in R's component and as a
+/// keyed full layout later) and `R(x,x)` (a repeat view, read full later).
+const VIEWS: &str = "
+    struct Q;
+    relation E(x:i32,y:i32) = (e);
+    relation R(x:i32,y:i32);
+    relation T(x:i32);
+    output R, T;
+    R(*x,*y) :- E(x,y);
+    R(*x,*z) :- R(x,1), E(x,z);
+    R(*x,*z) :- R(x,y), E(y,z);
+    T(*y) :- E(x,y), R(x,1);
+    T(*x) :- R(x,x);
+";
+
+fn specialized(text: &str) -> Program {
+    let source = syn::parse_str(text).unwrap();
+    let strata = cq_datalog_stratify::compile(&source).unwrap();
+    let strata = cq_datalog_specialize::compile(&strata).unwrap();
+    let incremental = cq_datalog_incremental::compile(&strata).unwrap();
+    cq_datalog_storage::compile(&incremental).unwrap()
+}
+
+fn view_relations(program: &Program) -> Vec<usize> {
+    let source = &program.incremental.strata.source;
+    (0..source.declarations.len())
+        .filter(|&index| source.view(&source.declarations[index].name).is_some())
+        .collect()
+}
+
+fn relation_index(program: &Program, layout: &Layout) -> usize {
+    let source = &program.incremental.strata.source;
+    source
+        .declarations
+        .iter()
+        .position(|declaration| declaration.name == layout.relation)
+        .unwrap()
+}
+
+#[test]
+fn view_layouts_are_filtered_with_their_base_and_views_have_no_canonical_layout() {
+    use cq_lang_datalog_storage::ViewLayout;
+    let original = specialized(VIEWS);
+    contract::check(&original).unwrap();
+    let views = view_relations(&original);
+    assert_eq!(views.len(), 2);
+    for &view in &views {
+        assert_eq!(original.providers[view].canonical, None);
+    }
+    // Every layout of a view is a filtered layout maintained with its base,
+    // and each is read: no all-column canonical layout was added for a view.
+    for (index, layout) in original.layouts.iter().enumerate() {
+        let view = views.contains(&relation_index(&original, layout));
+        assert_eq!(layout.view, view.then_some(ViewLayout { base: None }));
+        assert_eq!(layout.maintenance == "view_of_base", view);
+        if view {
+            assert!(original.reads.iter().any(|read| read.kind == "full" && read.index == index));
+        }
+    }
+    let view_layout = original
+        .layouts
+        .iter()
+        .position(|layout| layout.view.is_some())
+        .unwrap();
+    let base_layout = original
+        .layouts
+        .iter()
+        .position(|layout| layout.view.is_none())
+        .unwrap();
+    let view = relation_index(&original, &original.layouts[view_layout]);
+    let mutations: Vec<Box<dyn Fn(&mut Program)>> = vec![
+        // A canonical layout for a view.
+        Box::new(move |p| p.providers[view].canonical = Some(view_layout)),
+        // A view layout without its realization.
+        Box::new(move |p| p.layouts[view_layout].view = None),
+        // A view layout published on its own.
+        Box::new(move |p| p.layouts[view_layout].maintenance = syn::parse_quote!(admitted_rows)),
+        // A base layout claiming a view realization or view maintenance.
+        Box::new(move |p| p.layouts[base_layout].view = Some(ViewLayout { base: None })),
+        Box::new(move |p| p.layouts[base_layout].maintenance = syn::parse_quote!(view_of_base)),
+        // A non-view relation without a canonical layout.
+        Box::new(|p| p.providers[0].canonical = None),
+    ];
+    for (index, mutate) in mutations.iter().enumerate() {
+        let mut changed = original.clone();
+        mutate(&mut changed);
+        assert!(contract::check(&changed).is_err(), "mutation {index}");
+    }
+    let reparsed: Program = syn::parse2(original.to_token_stream()).unwrap();
+    assert_eq!(reparsed, original);
+}
+
+#[test]
+fn subtree_view_layouts_require_their_base_ordered_by_the_fixed_prefix() {
+    use cq_lang_datalog_storage::ViewLayout;
+    let mut program = specialized(VIEWS);
+    let source = program.incremental.strata.source.clone();
+    let view = source
+        .views
+        .iter()
+        .find(|view| !view.constants().is_empty())
+        .unwrap();
+    let base = source
+        .declarations
+        .iter()
+        .position(|declaration| declaration.name == view.base)
+        .unwrap();
+    let view_layout = program
+        .layouts
+        .iter()
+        .position(|layout| layout.relation == view.name)
+        .unwrap();
+    // A P-first base layout: the fixed positions, then the view layout's
+    // columns mapped back to base positions, keyed by the fixed prefix.
+    let columns = view.columns();
+    let fixed = view.fixed();
+    let mut subtree = program.layouts[program.providers[base].canonical.unwrap()].clone();
+    subtree.columns = fixed
+        .iter()
+        .copied()
+        .chain(program.layouts[view_layout].columns.iter().map(|&column| columns[column]))
+        .collect();
+    subtree.key = fixed.len();
+    program.layouts.push(subtree);
+    let subtree = program.layouts.len() - 1;
+    respell(&mut program, subtree);
+    program.layouts[view_layout].view = Some(ViewLayout {
+        base: Some(subtree),
+    });
+    contract::check(&program).unwrap();
+    let reparsed: Program = syn::parse2(program.to_token_stream()).unwrap();
+    assert_eq!(reparsed, program);
+    let mutations: Vec<Box<dyn Fn(&mut Program)>> = vec![
+        // The base order does not start with the fixed prefix.
+        Box::new(move |p| {
+            p.layouts[subtree].columns.reverse();
+            respell(p, subtree);
+        }),
+        // The base key does not cover the fixed prefix.
+        Box::new(move |p| {
+            p.layouts[subtree].key = 0;
+            respell(p, subtree);
+        }),
+        // The base is a layout of another relation, or absent.
+        Box::new(move |p| p.layouts[view_layout].view = Some(ViewLayout { base: Some(view_layout) })),
+        Box::new(move |p| p.layouts[view_layout].view = Some(ViewLayout { base: Some(usize::MAX) })),
+    ];
+    for (index, mutate) in mutations.iter().enumerate() {
+        let mut changed = program.clone();
+        mutate(&mut changed);
+        assert!(contract::check(&changed).is_err(), "mutation {index}");
+    }
 }

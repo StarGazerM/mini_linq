@@ -24,6 +24,13 @@
 //! Each hole records typed context facts and the lowering invocation that
 //! introduces them. Raw CQ entry remains fact-free; checked lower arguments
 //! establish the exact envelope subsequently carried by the core pass protocol.
+//! A DL-Specialize view (`RoundContext::views`, copied from Storage) has no
+//! admission, publication or termination test of its own: its base member's
+//! transaction feeds it the projection of the matching admitted rows and
+//! maintains its layouts and delta (DL-FilterView). Holes read its layouts and
+//! delta like any relation's. A zero-column view is a proposition
+//! (DL-ViewGuard): its occurrences are no CQ reads but `RuleHole::guards`,
+//! tested on the host before the hole runs.
 use cq_datalog_support::{collect_names, ensure};
 pub use cq_lang_cq as cq;
 use cq_lang_cq::{BodyItem, Program as CqProgram};
@@ -104,9 +111,24 @@ pub struct RuleHole {
     pub scan: Option<ScanBinding>,
     /// Where this producer discharges the committed anti-join `▷R` (ADM-InPlan).
     pub known: Admission,
-    /// Per positive read of the variant, in variant order: whether the read can
-    /// multiply rows (DL-Fanout). FK-Known's default consumes it.
+    /// Per positive read of the hole's CQ query (the variant without its guard
+    /// occurrences), in variant order: whether the read can multiply rows
+    /// (DL-Fanout). FK-Known's default consumes it.
     pub fanout: Vec<Fanout>,
+    /// DL-ViewGuard: the variant's zero-column view occurrences, in variant
+    /// order. They are removed from the CQ query; the hole runs only when
+    /// every guard holds.
+    pub guards: Vec<HoleGuard>,
+}
+
+/// One zero-column view occurrence of a rule hole's variant (DL-ViewGuard):
+/// the proposition `relation` (a view relation index) must hold before the
+/// hole runs. `delta` marks the variant's delta position: the view's delta
+/// must be nonempty; otherwise the view's full state must be.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HoleGuard {
+    pub relation: usize,
+    pub delta: bool,
 }
 
 /// `filter`: the read introduces no variable (a membership test) or binds a
@@ -260,6 +282,8 @@ pub struct Stratum {
 }
 
 /// An ordered member transaction; maintenance must finish before evaluation.
+/// It also maintains every DL-Specialize view of its member (DL-FilterView):
+/// views have no publication of their own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Publication {
     pub relation: usize,
@@ -267,10 +291,16 @@ pub struct Publication {
 }
 
 /// Layout indices refer to the full or delta layout vector according to kind.
+/// `full_layouts`, `delta_swap` and `delta_rebuild` maintain the transaction's
+/// relation (`view: None`). `view_layouts`, `view_swap` and `view_rebuild`
+/// maintain view relation `view: Some(v)` of that relation from the filtered
+/// projection of its admitted rows: v's full layouts, v's delta replacement by
+/// those rows, and v's delta layouts rebuilt from that delta.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicationOp {
     pub kind: Ident,
     pub layouts: Vec<usize>,
+    pub view: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -289,6 +319,35 @@ pub struct RoundContext {
     pub observer: Option<Expr>,
     pub observer_name: Ident,
     pub round_name: Ident,
+    /// The Storage source's DL-Specialize views, copied exactly.
+    pub views: Vec<incremental::strata::source::View>,
+}
+impl RoundContext {
+    fn position(&self, name: &Ident) -> Option<usize> {
+        let name = symbol_name(name);
+        self.relations
+            .iter()
+            .position(|relation| symbol_name(&relation.declaration.name) == name)
+    }
+    /// The definition and base relation of a DL-Specialize view relation.
+    pub fn view(&self, relation: usize) -> Option<(&incremental::strata::source::View, usize)> {
+        let name = symbol_name(&self.relations.get(relation)?.declaration.name);
+        let view = self.views.iter().find(|view| symbol_name(&view.name) == name)?;
+        Some((view, self.position(&view.base)?))
+    }
+    /// The view relations of `base`, in view declaration order.
+    pub fn views_of(&self, base: usize) -> Vec<usize> {
+        self.views
+            .iter()
+            .filter(|view| self.position(&view.base) == Some(base))
+            .filter_map(|view| self.position(&view.name))
+            .collect()
+    }
+    /// The relation whose publication transaction maintains `relation`'s
+    /// layouts and delta: a view's base, otherwise the relation itself.
+    pub fn owner(&self, relation: usize) -> usize {
+        self.view(relation).map_or(relation, |(_, base)| base)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -683,15 +742,16 @@ record!(ScanBinding {
     source: InputSource,
     binding: Ident
 });
-record!(RuleHole { variant: usize, head: usize, hole: usize, scan: Option<ScanBinding>, known: Admission, fanout: Vec<Fanout> });
+record!(RuleHole { variant: usize, head: usize, hole: usize, scan: Option<ScanBinding>, known: Admission, fanout: Vec<Fanout>, guards: Vec<HoleGuard> });
+record!(HoleGuard { relation: usize, delta: bool });
 record!(Stratum { members: Vec<usize>, keys: Vec<KeySet>, seeds: Vec<RuleHole>, steps: Vec<RuleHole>, phases: Vec<Ident>, publication: Vec<Publication>, termination: Vec<usize>, termination_test: Ident, observer: Ident, key_scope: Ident, loop_form: Ident });
 record!(Publication { relation: usize, operations: Vec<PublicationOp> });
-record!(PublicationOp { kind: Ident, layouts: Vec<usize> });
+record!(PublicationOp { kind: Ident, layouts: Vec<usize>, view: Option<usize> });
 record!(Output {
     relation: usize,
     conversion: Ident
 });
-record!(RoundContext { relations: Vec<Relation>, layouts: Vec<Layout>, delta_layouts: Vec<Layout>, strata: Vec<Stratum>, outputs: Vec<Output>, observer: Option<Expr>, observer_name: Ident, round_name: Ident });
+record!(RoundContext { relations: Vec<Relation>, layouts: Vec<Layout>, delta_layouts: Vec<Layout>, strata: Vec<Stratum>, outputs: Vec<Output>, observer: Option<Expr>, observer_name: Ident, round_name: Ident, views: Vec<incremental::strata::source::View> });
 impl Text for InputSource {
     fn parse_text(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
         let kind: Ident = input.parse()?;
@@ -918,6 +978,169 @@ fn check_terminal_path(path: &syn::Path) -> syn::Result<()> {
         "terminal declarations require macro paths without generic arguments",
     )
 }
+/// Layout maintenance state of one relation within a publication transaction.
+struct Maintenance {
+    full: BTreeSet<usize>,
+    delta: BTreeSet<usize>,
+    updated: BTreeSet<usize>,
+    rebuilt: BTreeSet<usize>,
+    swapped: bool,
+}
+impl Maintenance {
+    fn of(context: &RoundContext, relation: usize) -> Self {
+        let owned = |layouts: &[Layout]| {
+            layouts
+                .iter()
+                .enumerate()
+                .filter(|(_, layout)| layout.relation == relation)
+                .map(|(index, _)| index)
+                .collect()
+        };
+        Self {
+            full: owned(&context.layouts),
+            delta: owned(&context.delta_layouts),
+            updated: BTreeSet::new(),
+            rebuilt: BTreeSet::new(),
+            swapped: false,
+        }
+    }
+    fn complete(&self) -> bool {
+        self.swapped && self.updated == self.full && self.rebuilt == self.delta
+    }
+}
+/// Formal rule DL-FilterView: a member's transaction maintains, in order, its
+/// full layouts; the full layouts of each of its views from the filtered
+/// projection of its admitted rows (after complete base full maintenance);
+/// its delta replacement, then each view's from the same rows; its delta
+/// layouts, then each view's. Every view layout is maintained exactly once, in
+/// its base's transaction: a view has no publication and no termination test
+/// (its delta is empty whenever its base's is).
+fn check_publication(
+    program: &Program,
+    publication: &Publication,
+) -> syn::Result<()> {
+    let context = &program.context;
+    let relation = publication.relation;
+    let mut base = Maintenance::of(context, relation);
+    let mut views: std::collections::BTreeMap<usize, Maintenance> = context
+        .views_of(relation)
+        .into_iter()
+        .map(|view| (view, Maintenance::of(context, view)))
+        .collect();
+    for operation in &publication.operations {
+        let kind = symbol_name(&operation.kind);
+        let Some(view) = operation.view else {
+            match kind.as_str() {
+                "full_layouts" => {
+                    ensure(
+                        !base.swapped && !operation.layouts.is_empty(),
+                        program,
+                        "full-layout maintenance must precede delta replacement",
+                    )?;
+                    for &layout in &operation.layouts {
+                        ensure(
+                            base.full.contains(&layout) && base.updated.insert(layout),
+                            program,
+                            "full-layout maintenance must cover each member layout exactly once",
+                        )?;
+                    }
+                }
+                "delta_swap" => {
+                    ensure(
+                        !base.swapped && base.updated == base.full && operation.layouts.is_empty(),
+                        program,
+                        "delta replacement requires complete full-layout maintenance",
+                    )?;
+                    base.swapped = true;
+                }
+                "delta_rebuild" => {
+                    ensure(
+                        base.swapped && !operation.layouts.is_empty(),
+                        program,
+                        "delta layouts must rebuild after unconditional delta replacement",
+                    )?;
+                    for &layout in &operation.layouts {
+                        ensure(
+                            base.delta.contains(&layout) && base.rebuilt.insert(layout),
+                            program,
+                            "delta rebuild must cover each member layout exactly once, including empty runs",
+                        )?;
+                    }
+                }
+                _ => {
+                    return Err(syn::Error::new_spanned(
+                        operation,
+                        "unknown publication operation",
+                    ));
+                }
+            }
+            continue;
+        };
+        let state = views.get_mut(&view).ok_or_else(|| {
+            syn::Error::new_spanned(
+                operation,
+                "view maintenance must run in its base relation's publication transaction",
+            )
+        })?;
+        match kind.as_str() {
+            "view_layouts" => {
+                ensure(
+                    base.updated == base.full && !state.swapped && !operation.layouts.is_empty(),
+                    program,
+                    "view full layouts follow the base's full layouts and precede the view's delta replacement",
+                )?;
+                for &layout in &operation.layouts {
+                    ensure(
+                        state.full.contains(&layout) && state.updated.insert(layout),
+                        program,
+                        "view full-layout maintenance must cover each view layout exactly once",
+                    )?;
+                }
+            }
+            "view_swap" => {
+                ensure(
+                    base.swapped
+                        && !state.swapped
+                        && state.updated == state.full
+                        && operation.layouts.is_empty(),
+                    program,
+                    "view delta replacement follows the base's and the view's complete full layouts",
+                )?;
+                state.swapped = true;
+            }
+            "view_rebuild" => {
+                ensure(
+                    state.swapped && base.rebuilt == base.delta && !operation.layouts.is_empty(),
+                    program,
+                    "view delta layouts rebuild after the view's delta replacement and the base's delta layouts",
+                )?;
+                for &layout in &operation.layouts {
+                    ensure(
+                        state.delta.contains(&layout) && state.rebuilt.insert(layout),
+                        program,
+                        "view delta rebuild must cover each view delta layout exactly once",
+                    )?;
+                }
+            }
+            _ => {
+                return Err(syn::Error::new_spanned(
+                    operation,
+                    "unknown view publication operation",
+                ));
+            }
+        }
+    }
+    ensure(
+        base.complete(),
+        program,
+        "publication must maintain every layout, including the canonical one, and replace delta",
+    )?;
+    ensure(
+        views.values().all(Maintenance::complete),
+        program,
+        "publication must maintain every layout of each view of its relation and replace the view's delta",
+    )
+}
 /// Check execution obligations, not equality with the default fork schedule.
 fn check_execution(program: &Program) -> syn::Result<()> {
     let context = &program.context;
@@ -952,74 +1175,7 @@ fn check_execution(program: &Program) -> syn::Result<()> {
                 program,
                 "publication must cover each component member exactly once",
             )?;
-            let full: BTreeSet<_> = context
-                .layouts
-                .iter()
-                .enumerate()
-                .filter(|(_, layout)| layout.relation == relation)
-                .map(|(index, _)| index)
-                .collect();
-            let delta: BTreeSet<_> = context
-                .delta_layouts
-                .iter()
-                .enumerate()
-                .filter(|(_, layout)| layout.relation == relation)
-                .map(|(index, _)| index)
-                .collect();
-            let mut updated = BTreeSet::new();
-            let mut rebuilt = BTreeSet::new();
-            let mut swapped = false;
-            for operation in &publication.operations {
-                match symbol_name(&operation.kind).as_str() {
-                    "full_layouts" => {
-                        ensure(
-                            !swapped && !operation.layouts.is_empty(),
-                            program,
-                            "full-layout maintenance must precede delta replacement",
-                        )?;
-                        for &layout in &operation.layouts {
-                            ensure(
-                                full.contains(&layout) && updated.insert(layout),
-                                program,
-                                "full-layout maintenance must cover each member layout exactly once",
-                            )?;
-                        }
-                    }
-                    "delta_swap" => {
-                        ensure(
-                            !swapped && updated == full && operation.layouts.is_empty(),
-                            program,
-                            "delta replacement requires complete full-layout maintenance",
-                        )?;
-                        swapped = true;
-                    }
-                    "delta_rebuild" => {
-                        ensure(
-                            swapped && !operation.layouts.is_empty(),
-                            program,
-                            "delta layouts must rebuild after unconditional delta replacement",
-                        )?;
-                        for &layout in &operation.layouts {
-                            ensure(
-                                delta.contains(&layout) && rebuilt.insert(layout),
-                                program,
-                                "delta rebuild must cover each member layout exactly once, including empty runs",
-                            )?;
-                        }
-                    }
-                    _ => {
-                        return Err(syn::Error::new_spanned(
-                            operation,
-                            "unknown publication operation",
-                        ));
-                    }
-                }
-            }
-            ensure(
-                swapped && updated == full && rebuilt == delta,
-                program,
-                "publication must maintain every layout, including the canonical one, and replace delta",
-            )?;
+            check_publication(program, publication)?;
         }
         ensure(
             published == members,
@@ -1033,7 +1189,10 @@ fn check_execution(program: &Program) -> syn::Result<()> {
         })?;
         // Moving a canonical grouped map or set yields its owned all-column
         // keys; bulk providers expose borrowed rows, which are cloned once.
-        let canonical = context.layouts.get(relation.providers.canonical);
+        let canonical = relation
+            .providers
+            .canonical
+            .and_then(|index| context.layouts.get(index));
         ensure(
             canonical.is_some_and(|layout| {
                 if layout.protocol == storage::LayoutProtocol::Bulk {
@@ -1065,9 +1224,10 @@ fn check_admit_once(program: &Program) -> syn::Result<()> {
             .relations
             .get(rule.head)
             .ok_or_else(|| syn::Error::new_spanned(rule, "rule hole names no head relation"))?;
-        let canonical = context
-            .layouts
-            .get(relation.providers.canonical)
+        let canonical = relation
+            .providers
+            .canonical
+            .and_then(|index| context.layouts.get(index))
             .ok_or_else(|| syn::Error::new_spanned(relation, "missing canonical layout"))?;
         let hole = program
             .holes

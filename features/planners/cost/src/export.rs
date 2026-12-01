@@ -556,11 +556,14 @@ pub fn export_datalog(source: &str, program: &round::Program, plans: &[(cq::Prog
     let declared = parsed.declared_evidence.take();
     let identity = identity(source, &parsed, &configuration, dataset(declared.as_ref())?)?;
     let mut origins = vec![None; plans.len()];
+    // DL-ViewGuard: per rule hole, the number of guard occurrences fork removed.
+    let mut guards = vec![0; plans.len()];
     for (stratum, component) in program.context.strata.iter().enumerate() {
         for (seed, rules) in [(true, &component.seeds), (false, &component.steps)] {
             for rule in rules {
                 let variant = &program.storage.incremental.variants[rule.variant];
                 require(origins[rule.hole].is_none(), "a Round hole has multiple owners")?;
+                guards[rule.hole] = rule.guards.len();
                 origins[rule.hole] = Some(Origin::Rule {
                     stratum, seed, variant: rule.variant, source_rule: variant.rule,
                     source_label: original.labels[variant.rule].as_ref().map(symbol_name),
@@ -583,11 +586,22 @@ pub fn export_datalog(source: &str, program: &round::Program, plans: &[(cq::Prog
         if let Origin::Rule { variant, source_rule, original_delta, .. } = &record.origin {
             let variant_index = *variant;
             let variant = &program.storage.incremental.variants[variant_index];
+            // DL-ViewGuard: the hole's CQ body is the variant body without its
+            // guard occurrences, recorded as Storage guard reads; map each hole
+            // position to the variant position it keeps.
+            let mut guarded: Vec<usize> = program.storage.reads.iter()
+                .filter(|r| r.variant == variant_index && round::storage::guard_read(&r.kind).is_some())
+                .map(|r| r.position)
+                .collect();
+            guarded.sort_unstable();
+            require(guarded.len() == guards[id], "Round hole guards differ from the variant's Storage guard reads")?;
+            let kept: Vec<usize> = (0..variant.query.body.len()).filter(|p| !guarded.contains(p)).collect();
             for occurrence in &mut record.occurrences {
                 // Datalog's source contract has flat rule bodies. No source
                 // occurrence identity is inferred from a generated alias name.
                 require(occurrence.source_path.len() == 1, "nested Datalog occurrence lacks source correspondence")?;
-                let position = occurrence.source_path[0];
+                let position = *kept.get(occurrence.source_path[0])
+                    .ok_or_else(|| ExportError("hole occurrence lies outside its variant body".into()))?;
                 let original_position = variant.order[position];
                 let cq::BodyItem::Positive { atom } = &original.rules[*source_rule].body[original_position] else {
                     return Err(ExportError("variant occurrence has no positive source clause".into()));
@@ -603,8 +617,9 @@ pub fn export_datalog(source: &str, program: &round::Program, plans: &[(cq::Prog
         } else if let Origin::NegativeKey { relation, .. } = record.origin {
             for occurrence in &mut record.occurrences {
                 occurrence.logical_relation = symbol_name(&original.declarations[relation].name);
-                // Key construction reads the canonical complete relation layout.
-                occurrence.columns = program.context.layouts[program.context.relations[relation].providers.canonical].columns.clone();
+                // Key construction reads the canonical complete relation layout;
+                // a negated relation is never a view, so it has one.
+                occurrence.columns = program.context.layouts[program.context.relations[relation].providers.canonical_layout()].columns.clone();
             }
         }
         holes.push(record);

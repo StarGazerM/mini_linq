@@ -2,6 +2,7 @@
 //! Its meaning is sequential composition of the source component fixpoints.
 //! Frozen-filter certificates additionally preserve the erased partition and
 //! require their materialized helpers to complete before recursive consumers.
+//! DL-Specialize views are no component members; each takes its base's component.
 use cq_datalog_support::ensure;
 pub use cq_lang_datalog_source as source;
 use cq_syntax::symbol_name;
@@ -14,6 +15,7 @@ use syn::{
     parse::{Parse, ParseStream},
 };
 pub mod invariants;
+pub mod views;
 pub mod kw {
     syn::custom_keyword!(strata);
     syn::custom_keyword!(component);
@@ -53,16 +55,20 @@ impl ToTokens for Program {
     }
 }
 /// Formal rule DL-Strata: certify a complete ordered partition into unions of SCCs.
+/// Views are not members; a dependency on a view is a dependency on its base.
 fn check_strata(program: &Program, g: &Graph) -> syn::Result<()> {
     let p = &program.source;
     let components = &program.components;
+    let bases = views::bases(program, g)?;
     let mut positions = BTreeMap::new();
     for (c, members) in components.iter().enumerate() {
         ensure(!members.is_empty(), &p.name, "empty component")?;
         for member in members {
             let i = g.index(member)?;
             ensure(
-                p.declarations[i].value.is_none() && positions.insert(i, c).is_none(),
+                p.declarations[i].value.is_none()
+                    && !bases.contains_key(&i)
+                    && positions.insert(i, c).is_none(),
                 member,
                 "components must cover IDB relations exactly",
             )?;
@@ -70,7 +76,7 @@ fn check_strata(program: &Program, g: &Graph) -> syn::Result<()> {
     }
     for (i, d) in p.declarations.iter().enumerate() {
         ensure(
-            d.value.is_some() || positions.contains_key(&i),
+            d.value.is_some() || bases.contains_key(&i) || positions.contains_key(&i),
             d,
             "missing IDB component",
         )?;
@@ -84,8 +90,9 @@ fn check_strata(program: &Program, g: &Graph) -> syn::Result<()> {
             )?;
         }
     }
+    let component = |i: usize| positions.get(bases.get(&i).unwrap_or(&i));
     for &(h, b, strict) in &g.edges {
-        if let (Some(&h), Some(&b)) = (positions.get(&h), positions.get(&b)) {
+        if let (Some(&h), Some(&b)) = (component(h), component(b)) {
             ensure(
                 if strict { b < h } else { b <= h },
                 &p.name,
@@ -113,7 +120,13 @@ pub mod contract {
             dependencies,
         } = source::contract::check(&program.source)?;
         check_strata(program, &graph)?;
-        invariants::check(program, &graph)?;
+        // Certificates precede DL-Specialize: check them on the erased views.
+        if program.source.views.is_empty() {
+            invariants::check(program, &graph)?;
+        } else if !program.source.invariants.is_empty() {
+            let erased = views::erase(program)?;
+            invariants::check(&erased, &Graph::new(&erased.source)?)?;
+        }
         let components: Vec<Vec<usize>> = program
             .components
             .iter()
@@ -129,6 +142,10 @@ pub mod contract {
             for &member in members {
                 component[member] = Some(index);
             }
+        }
+        // DL-Specialize: component[R_P] = component[R]; views are not members.
+        for (view, base) in views::bases(program, &graph)? {
+            component[view] = component[base];
         }
         let changing_positions = program
             .source
@@ -170,6 +187,15 @@ pub fn check_rewrite(source: &Program, target: &Program) -> syn::Result<()> {
 }
 // The stage runner has already checked both language contracts.
 fn check_rewrite_admitted(source: &Program, target: &Program) -> syn::Result<()> {
+    // DL-Specialize: admitted exactly when erasing the views restores the source.
+    if !source.source.views.is_empty() || !target.source.views.is_empty() {
+        ensure(
+            source.source.views.is_empty() || source.source.views == target.source.views,
+            target,
+            "strata rewrite changed existing view decisions",
+        )?;
+        return check_rewrite_admitted(&views::erase(source)?, &views::erase(target)?);
+    }
     if !source.source.invariants.is_empty() || !target.source.invariants.is_empty() {
         ensure(
             source.source.invariants.is_empty()

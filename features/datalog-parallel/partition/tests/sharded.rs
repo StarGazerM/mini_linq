@@ -265,7 +265,7 @@ fn default_shards_only_idb_canonical_layouts() {
     assert!(!target.delta_layouts.is_empty());
     assert_eq!(target.delta_layouts, source.delta_layouts);
     let idb_canonical: Vec<_> = [2, 3]
-        .map(|relation| source.providers[relation].canonical)
+        .map(|relation| source.providers[relation].canonical_layout())
         .into();
     for (index, (before, after)) in source.layouts.iter().zip(&target.layouts).enumerate() {
         if idb_canonical.contains(&index) {
@@ -452,7 +452,7 @@ fn run_layouts_make_each_idb_canonical_a_payload_free_run() {
     let source = authored_storage();
     let target = compile_storage_with(&source, quote!(layouts(runs))).unwrap();
     for relation in [2, 3] {
-        let canonical = &target.layouts[target.providers[relation].canonical];
+        let canonical = &target.layouts[target.providers[relation].canonical_layout()];
         assert_eq!(
             canonical.provider,
             syn::parse_quote!(@run_layout as ::cq_datalog_parallel_runtime::RunLayout<(i32, i32,), ()>)
@@ -461,9 +461,9 @@ fn run_layouts_make_each_idb_canonical_a_payload_free_run() {
         assert_eq!(canonical.protocol, storage::LayoutProtocol::Bulk);
     }
     // EDB layouts stay native.
-    let edge = &target.layouts[target.providers[0].canonical];
+    let edge = &target.layouts[target.providers[0].canonical_layout()];
     assert_ne!(edge.protocol, storage::LayoutProtocol::Bulk);
-    assert_eq!(edge, &source.layouts[source.providers[0].canonical]);
+    assert_eq!(edge, &source.layouts[source.providers[0].canonical_layout()]);
 }
 
 #[test]
@@ -551,12 +551,12 @@ fn storage_checker_rejects_unrelated_and_provider_mutations() {
         // A native IDB canonical layout is valid storage but cannot admit in parallel.
         |p| {
             let source = authored_storage();
-            let canonical = source.providers[2].canonical;
+            let canonical = source.providers[2].canonical_layout();
             p.layouts[canonical] = source.layouts[canonical].clone();
         },
         |p| p.providers[2].canonical = p.providers[3].canonical,
         |p| {
-            let canonical = p.providers[2].canonical;
+            let canonical = p.providers[2].canonical_layout();
             p.layouts[canonical].provider.ty =
                 syn::parse_quote!(::cq_datalog_parallel_runtime::ShardedLayout<(i32,), ()>)
         },
@@ -623,7 +623,7 @@ fn storage_preserves_authored_tokens_but_rejects_unsupported_canonical_providers
     source
         .tokens
         .push(verbatim("custom_set", storage::LayoutProtocol::Set));
-    let canonical = source.providers[2].canonical;
+    let canonical = source.providers[2].canonical_layout();
     source.layouts[canonical].provider = syn::parse_quote!(@custom_set as custom::Set<(i32, i32,)>);
     source.layouts[canonical].hasher = storage::Hasher::None;
     assert!(compile_storage(&source).is_err());
@@ -653,7 +653,7 @@ fn sharding_preserves_recorded_hashers_and_checks_their_correspondence() {
     };
     let source = keyed(&source);
     let target = compile_storage(&source).unwrap();
-    let canonical = target.providers[2].canonical;
+    let canonical = target.providers[2].canonical_layout();
     assert_eq!(
         target.layouts[canonical].provider,
         syn::parse_quote!(

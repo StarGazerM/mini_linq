@@ -142,9 +142,10 @@ pub(crate) fn check_storage_with_analysis(
                 .iter()
                 .map(|id| analysis.positions[&symbol_name(id)])
                 .collect::<Vec<_>>()
-            && context.observer == source.incremental.strata.source.observer,
+            && context.observer == source.incremental.strata.source.observer
+            && context.views == source.incremental.strata.source.views,
         source,
-        "fork changed output or observer",
+        "fork changed output, observer or views",
     )?;
     let mut names = Fresh::new(source);
     let mut add_name = |id: &Ident| {
@@ -326,7 +327,7 @@ pub(crate) fn check_storage_with_analysis(
                 ));
             };
             // A completed relation is scanned through its canonical layout.
-            let canonical = &context.layouts[source.providers[key.relation].canonical];
+            let canonical = &context.layouts[source.providers[key.relation].canonical_layout()];
             ensure(
                 atom.relation == canonical.name && atom.args.len() == declaration.arity(),
                 source,
@@ -435,7 +436,8 @@ pub(crate) fn check_storage_with_analysis(
                             "read is not a positive occurrence",
                         ));
                     };
-                    if read.kind != "direct" {
+                    // Guard reads have no layout; the guard check below removes them.
+                    if read.kind != "direct" && storage::guard_read(&read.kind).is_none() {
                         let layouts = if read.kind == "delta" {
                             &context.delta_layouts
                         } else {
@@ -451,6 +453,18 @@ pub(crate) fn check_storage_with_analysis(
                         atom.relation = layout.name.clone();
                     }
                 }
+                let (guarded, guards) = view_guards(source, analysis, variant)?;
+                ensure(
+                    rule.guards == guards,
+                    source,
+                    "DL-ViewGuard: each zero-column view occurrence must be exactly one hole guard, in variant order, delta exactly at the delta position",
+                )?;
+                remove_positions(&mut query, &guarded);
+                ensure(
+                    query.body.iter().any(|item| matches!(item, BodyItem::Positive { .. })),
+                    source,
+                    "DL-ViewGuard: a rule hole must keep a positive read after its guards are removed",
+                )?;
                 let scan_declaration = if let Some(scan) = &rule.scan {
                     add_name(&scan.binding)?;
                     let Some(BodyItem::Positive { atom }) = query.body.first_mut() else {
@@ -577,9 +591,10 @@ pub(crate) fn check_storage_with_analysis(
                 // with a recorded planning invocation is in plan iff a later
                 // read is recorded `multiply`.
                 let strata_source = &source.incremental.strata.source;
+                let mut reads = variant.query.clone();
+                remove_positions(&mut reads, &guarded);
                 ensure(
-                    rule.fanout
-                        == crate::fanout(&variant.query, &|relation| strata_source.keys(relation)),
+                    rule.fanout == crate::fanout(&reads, &|relation| strata_source.keys(relation)),
                     source,
                     "fork must record the fan-out of every variant read",
                 )?;
@@ -627,7 +642,8 @@ pub(crate) fn check_storage_with_analysis(
                     .iter()
                     .enumerate()
                     .filter_map(|(position, item)| {
-                        matches!(item, BodyItem::Positive { .. }).then_some(variant.order[position])
+                        (matches!(item, BodyItem::Positive { .. }) && !guarded.contains(&position))
+                            .then_some(variant.order[position])
                     })
                     .collect();
                 ensure(
@@ -704,6 +720,62 @@ pub(crate) fn check_storage_with_analysis(
         source,
         "fork omitted a variant or contains an unused hole",
     )
+}
+
+/// Formal rule DL-ViewGuard: a zero-column view `R_P` is the proposition
+/// `∃t ∈ R. t matches P`. Every occurrence of one in a variant (the source
+/// relation of the occurrence, which at the delta position is read as the
+/// view's delta) is removed from the hole's CQ query exactly once and
+/// recorded as exactly one guard, in variant order, `delta` exactly at the
+/// variant's delta position. The remaining CQ body is the variant body
+/// without those occurrences. Derived from the variant and its source rule,
+/// independently of Storage's guard reads and fork's removal.
+fn view_guards(
+    source: &storage::Program,
+    analysis: &storage::Analysis,
+    variant: &incremental::Variant,
+) -> syn::Result<(Vec<usize>, Vec<HoleGuard>)> {
+    let strata = &source.incremental.strata.source;
+    let rule = &strata.rules[variant.rule];
+    let order = incremental::variant_order(rule, variant)?;
+    let mut positions = Vec::new();
+    let mut guards = Vec::new();
+    for (position, item) in variant.query.body.iter().enumerate() {
+        let BodyItem::Positive { atom } = item else {
+            continue;
+        };
+        let delta = variant.reads_delta(order[position]);
+        let relation = if delta {
+            let BodyItem::Positive { atom } = &rule.body[variant.source_occurrence(order[position])]
+            else {
+                return Err(syn::Error::new_spanned(atom, "changing occurrence is not positive"));
+            };
+            &atom.relation
+        } else {
+            &atom.relation
+        };
+        if strata.guard(relation) {
+            positions.push(position);
+            guards.push(HoleGuard {
+                relation: analysis.positions[&symbol_name(relation)],
+                delta,
+            });
+        }
+    }
+    Ok((positions, guards))
+}
+
+/// Remove the body items at `positions` (ascending) from `query`.
+fn remove_positions(query: &mut cq::Query, positions: &[usize]) {
+    if positions.is_empty() {
+        return;
+    }
+    query.body = std::mem::take(&mut query.body)
+        .into_iter()
+        .enumerate()
+        .filter(|(position, _)| !positions.contains(position))
+        .map(|(_, item)| item)
+        .collect();
 }
 
 /// Fork correspondence of an FK-Known record: an `in_plan` hole is its variant followed by exactly
@@ -783,7 +855,7 @@ fn admission_suffix(
             "admission suffix must end with a negative canonical read",
         ));
     };
-    let canonical = &context.layouts[context.relations[head].providers.canonical];
+    let canonical = &context.layouts[context.relations[head].providers.canonical_layout()];
     ensure(
         negative.atom.relation == canonical.name
             && negative.atom.args.len() == canonical.columns.len()

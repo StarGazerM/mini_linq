@@ -92,7 +92,8 @@ impl Codecs {
                 _ => continue,
             };
             if let Some(input) = &keyed.provider.input {
-                for column in &input.columns {
+                // GPU-FixedPrefix: fixed fields declare their encodings too.
+                for column in input.fixed.iter().map(|field| &field.column).chain(&input.columns) {
                     let id = column.logical_type_id.ok_or_else(|| {
                         syn::Error::new_spanned(
                             &column.logical,

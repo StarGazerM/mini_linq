@@ -75,8 +75,11 @@ fn selected_source(
 }
 struct RunSource {
     view: Ident,
+    /// `(slot, physical key field)`: fixed fields precede the logical ones.
     reads: Vec<(usize, usize)>,
     length: TokenStream,
+    /// GPU-FixedPrefix kernel scalars of the input's fixed leading fields.
+    fixed: Vec<Ident>,
 }
 struct Provider {
     view: Ident,
@@ -84,6 +87,14 @@ struct Provider {
     keys: Vec<String>,
     radix: Option<RadixKernel>,
     publication: bool,
+    /// GPU-FixedPrefix: the fixed leading key values every read prepends.
+    fixed: Vec<Ident>,
+}
+
+/// Formal rule GPU-FixedPrefix: the host binding and kernel scalar (the
+/// field's i64 key value) of fixed field `index` of run input `host`.
+pub(crate) fn fixed_parameter(host: &str, index: usize) -> Ident {
+    format_ident!("__cq_fixed_{host}_{index}")
 }
 
 /// Kernel ABI of a recorded radix provider: the key view is `Provider::view`.
@@ -122,13 +133,16 @@ impl DirectoryPrint for DirectoryPolicy {
 
 /// Formal rule GPU-ProviderDomain: print recorded descriptor bounds, the base
 /// domain then pairwise upload merges. No provider build downloads extrema.
-fn descriptor_bounds(bounds: &DescriptorBounds) -> syn::Result<TokenStream> {
+/// `fixed(host)` is the fixed-prefix width of a radix input (GPU-FixedPrefix):
+/// its logical layout index `i` is physical packing field `fixed + i`.
+fn descriptor_bounds(bounds: &DescriptorBounds, fixed: &dyn Fn(&str) -> usize) -> syn::Result<TokenStream> {
     let source = |source: &BoundSource| match source {
         BoundSource::Resident { host, index } => {
             let host = format_ident!("__cq_sequence_host_{}", host);
             quote!(#host.storage().bounds[#index])
         }
         BoundSource::Radix { host, index } => {
+            let index = fixed(host) + index;
             let host = format_ident!("__cq_sequence_host_{}", host);
             quote!(::cq_gpu_sequence_runtime::radix_field_bounds(#host.packing(), #index)?)
         }
@@ -603,7 +617,6 @@ impl Rows {
             }
             if let Some(read) = run_binding {
                 let types = read.key_types.clone();
-                let keys = types.len();
                 let cq_lang_sequence::gpu::bindings::RadixWordCapture::InputView { host } = &read.word_capture;
                 let word = format_ident!("__CqRadixWord_{host}");
                 let witness = format_ident!("__cq_radix_word_{host}");
@@ -637,7 +650,18 @@ impl Rows {
                     syn::parse_quote!(::gpu_datalog_runtime::radix_run::RadixLayoutView<#word, #offset>),
                     quote!(#id.view_on(&__cq_pool)?),
                 ));
-                run_hosts.insert(name.clone(), (view, types, keys));
+                // Formal rule GPU-FixedPrefix: each fixed leading value is
+                // encoded once at input setup, the host binding and the
+                // by-value kernel scalar of every read of this input.
+                let mut fixed = Vec::new();
+                for (index, field) in read.provider.input.iter().flat_map(|input| &input.fixed).enumerate() {
+                    let parameter = fixed_parameter(&name, index);
+                    let value = crate::capture::fixed_value(field, &realization.captures.query, rule)?;
+                    setup.extend(quote!(let #parameter: i64 = #value;));
+                    parameters.push((parameter.clone(), syn::parse_quote!(i64), quote!(#parameter)));
+                    fixed.push(parameter);
+                }
+                run_hosts.insert(name.clone(), (view, fixed));
                 hosts.insert(name, (id, length));
                 continue;
             }
@@ -799,7 +823,7 @@ impl Rows {
                 providers: native, ..
             } = &realization.origin
             {
-                let (view, _types, _key_count) = run_hosts
+                let (view, fixed) = run_hosts
                     .get(&origin_host)
                     .ok_or_else(|| error("GPU-RadixRelation: run source names a nonrun input"))?;
                 let layout = &structure_analysis.host_layouts[&origin_host];
@@ -819,7 +843,7 @@ impl Rows {
                     .enumerate()
                     .map(|(index, column)| {
                         let slot = columns[column];
-                        (slot, index)
+                        (slot, fixed.len() + index)
                     })
                     .collect();
                 run_sources.insert(
@@ -828,6 +852,7 @@ impl Rows {
                         view: view.clone(),
                         reads,
                         length: quote!(#host_length),
+                        fixed: fixed.clone(),
                     },
                 );
                 for provider_name in native {
@@ -856,8 +881,12 @@ impl Rows {
                         let word = format_ident!("__CqRadixWord_{capture_host}");
                         let offset = &recorded.radix.offset;
                         let provider = &materialization.provider.ty;
-                        let types = materialization.provider.input.as_ref()
-                            .expect("checked permutation schema").columns.iter().map(|column| &column.storage);
+                        // The permuted provider's physical fields: the fixed
+                        // prefix, then the permuted logical columns.
+                        let schema = materialization.provider.input.as_ref()
+                            .expect("checked permutation schema");
+                        let types = schema.fixed.iter().map(|field| &field.column.storage)
+                            .chain(schema.columns.iter().map(|column| &column.storage));
                         let cq_lang_sequence::gpu::bindings::RadixParams {
                             ratio, radix_bits, merge_tile_rows, block_threads,
                         } = materialization.params;
@@ -895,6 +924,7 @@ impl Rows {
                             payload: provider_payload,
                             radix: None,
                             publication: false,
+                            fixed: fixed.clone(),
                         },
                     );
                     run_providers.insert(provider_name.clone());
@@ -1068,6 +1098,7 @@ impl Rows {
                                 lanes: lanes.clone(),
                             }),
                             publication: false,
+                            fixed: Vec::new(),
                         },
                     );
                     continue;
@@ -1183,6 +1214,7 @@ impl Rows {
                         keys,
                         radix: None,
                         publication: false,
+                        fixed: Vec::new(),
                     },
                 );
             } else {
@@ -1376,6 +1408,21 @@ impl Rows {
                         #view, __run_index, __run_position, #column as u32) };
                 }
             });
+            if !source.fixed.is_empty() {
+                // Formal rule GPU-FixedPrefix: positions address the
+                // concatenated per-run intervals of the fixed prefix.
+                let (values, count) = self.fixed_values(&source.fixed);
+                return Ok(quote! {
+                    let (__run_index, __run_position) = unsafe {
+                        let __fixed: [i64; #count as usize] = #values;
+                        ::gpu_datalog_runtime::radix_run::device::locate_prefix(
+                            #view, __fixed.as_ptr(), #count, (#position) as u64)
+                    };
+                    if __run_index < #view.keys.run_count {
+                        #(#reads)*
+                    }
+                });
+            }
             return Ok(quote! {
                 let (__run_index, __run_position) = unsafe {
                     ::gpu_datalog_runtime::radix_run::device::locate_key(#view.keys, (#position) as u64)
@@ -1450,6 +1497,59 @@ impl Rows {
             self.use_parameter(count);
         }
         Ok((source.domain.clone(), source.count.clone()))
+    }
+
+    /// The fixed leading values as an `[i64; K]` expression and `K`; each
+    /// scalar is a use of the kernel reading it.
+    fn fixed_values(&self, fixed: &[Ident]) -> (TokenStream, u32) {
+        for parameter in fixed {
+            self.use_parameter(parameter);
+        }
+        (quote!([#(#fixed),*]), fixed.len() as u32)
+    }
+
+    /// Formal rule GPU-FixedPrefix: the in-kernel root domain of a run
+    /// source with a fixed prefix, the summed per-run intervals of that
+    /// prefix (each block searches every run; no host readback). `None` for
+    /// any other source, whose domain is [`Self::source_domain`].
+    pub(crate) fn fixed_domain(&self, name: &str) -> Option<TokenStream> {
+        let source = self.run_sources.get(name).filter(|source| !source.fixed.is_empty())?;
+        let view = &source.view;
+        self.use_parameter(view);
+        let (values, count) = self.fixed_values(&source.fixed);
+        Some(quote!(unsafe {
+            let __fixed: [i64; #count as usize] = #values;
+            ::gpu_datalog_runtime::radix_run::device::prefix_rows(#view, __fixed.as_ptr(), #count)
+        }))
+    }
+
+    /// GPU-FixedPrefix: after [`Self::source_columns`] of a fixed-prefix run
+    /// source, whether its position lies past the prefix's rows; `None` for
+    /// sources whose positions are all rows.
+    pub(crate) fn fixed_dead(&self, name: &str) -> Option<TokenStream> {
+        let source = self.run_sources.get(name).filter(|source| !source.fixed.is_empty())?;
+        let view = &source.view;
+        Some(quote!(__run_index >= #view.keys.run_count))
+    }
+
+    /// GPU-FixedPrefix: the fixed leading key values a keyed read of
+    /// `provider` prepends to its bound key values (none for other providers).
+    pub(crate) fn fixed_prefix(&self, provider: &str) -> Vec<TokenStream> {
+        let fixed = self.providers.get(provider).map_or(&[][..], |provider| &provider.fixed);
+        for parameter in fixed {
+            self.use_parameter(parameter);
+        }
+        fixed.iter().map(|parameter| quote!(#parameter)).collect()
+    }
+
+    /// GPU-FixedPrefix: the number of fixed leading fields of `provider`.
+    pub(crate) fn fixed_width(&self, provider: &str) -> usize {
+        self.providers.get(provider).map_or(0, |provider| provider.fixed.len())
+    }
+
+    /// GPU-FixedPrefix: whether `name` is a run source with a fixed prefix.
+    pub(crate) fn fixed_source(&self, name: &str) -> bool {
+        self.run_sources.get(name).is_some_and(|source| !source.fixed.is_empty())
     }
     pub fn provider_name(&self, name: &str, keys: &[String]) -> syn::Result<String> {
         if let Some(alias) = self
@@ -1564,9 +1664,12 @@ impl Rows {
             let owner = format_ident!("__cq_sequence_provider_{provider_name}");
             let view = format_ident!("__cq_sequence_provider_view_{provider_name}");
             let column = |column: &str| -> syn::Result<TokenStream> {
+                let fixed = |host: &str| analysis.gpu_bindings.relation_inputs.get(host)
+                    .and_then(|read| read.provider.input.as_ref())
+                    .map_or(0, |input| input.fixed.len());
                 let bounds = descriptor_bounds(build.columns.get(column).ok_or_else(|| {
                     error(format!("T-Gpu: {column} has no recorded codec bounds"))
-                })?)?;
+                })?, &fixed)?;
                 Ok(if let Some(packed) = packed {
                     let field = packed
                         .iter()
@@ -1620,6 +1723,7 @@ impl Rows {
                         keys: keys.clone(),
                         radix: None,
                         publication: true,
+                        fixed: Vec::new(),
                     },
                 );
             }
@@ -1923,11 +2027,18 @@ fn host_rows(
         {
             run_host_types.insert(
                 host.clone(),
-                input
-                    .columns
-                    .iter()
-                    .map(|column| column.storage.clone())
-                    .collect::<Vec<_>>(),
+                (
+                    input
+                        .columns
+                        .iter()
+                        .map(|column| column.storage.clone())
+                        .collect::<Vec<_>>(),
+                    input
+                        .fixed
+                        .iter()
+                        .map(|field| field.column.storage.clone())
+                        .collect::<Vec<_>>(),
+                ),
             );
         }
     }
@@ -1957,12 +2068,23 @@ fn host_rows(
         };
         let cq_lang_sequence::gpu::realization::Granularity::CompleteRows = transfer.granularity;
         let value = &context.hosts[host].value;
-        let download = if let Some(types) = run_host_types.get(host) {
+        let download = if let Some((types, fixed)) = run_host_types.get(host) {
             // DECODE V: P6 host fallback reconstructs the complete run layout, not only opaque-Rust rust_reads columns.
             let values = types.iter().enumerate().map(|(index, ty)| {
+                let index = fixed.len() + index;
                 quote!(<#ty as ::gpu_datalog_runtime::Scalar>::decode(__cq_codes[#index]))
             });
-            quote!(#value.to_rows()?.into_iter().map(|__cq_codes| (#(#values,)*)).collect::<::std::vec::Vec<_>>())
+            // Formal rule GPU-FixedPrefix: the input's rows are the base rows
+            // whose fixed fields hold the fixed values, without those fields.
+            let filter = (!fixed.is_empty()).then(|| {
+                let tests = fixed.iter().enumerate().map(|(index, ty)| {
+                    let parameter = fixed_parameter(host, index);
+                    quote!(<#ty as ::gpu_datalog_runtime::Scalar>::encode(
+                        &<#ty as ::gpu_datalog_runtime::Scalar>::decode(__cq_codes[#index])) == #parameter)
+                });
+                quote!(.filter(|__cq_codes| #(#tests)&&*))
+            });
+            quote!(#value.to_rows()?.into_iter() #filter .map(|__cq_codes| (#(#values,)*)).collect::<::std::vec::Vec<_>>())
         } else {
             // DECODE V: P6 host fallback materializes complete logical tuples before further relational processing, not final publication.
             quote!(#value.to_host()?)

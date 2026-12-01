@@ -34,7 +34,7 @@ fn program_with_orders(
     })
     .unwrap();
     if extra_order {
-        let mut extra = host.layouts[host.providers[1].canonical].clone();
+        let mut extra = host.layouts[host.providers[1].canonical.expect("WF-DL-Storage: a non-view relation has a canonical layout")].clone();
         extra.columns.reverse();
         host.layouts.push(extra.clone());
         extra.maintenance = syn::parse_quote!(replace_each_run);
@@ -1105,7 +1105,7 @@ fn hooked_three_way(reverse: bool) -> cq_lang_datalog_round::Program {
             }
         }
         for providers in &mut host.providers {
-            providers.canonical = count - 1 - providers.canonical;
+            providers.canonical = providers.canonical.map(|canonical| count - 1 - canonical);
         }
     }
     let device = storage::compile(&host).unwrap();
@@ -1156,4 +1156,279 @@ fn manual_hooks_bind_declared_inputs_whatever_the_layout_creation_order() {
     }
     // The reversal really swapped the two layouts' creation order.
     assert_eq!(positions, [true, false]);
+}
+
+/// DL-Specialize output carried through device storage, Fork and bindings.
+/// `R(x, consts.k)` is a constant view of an IDB whose fixed column has a
+/// codec; `E(1u32, y)` a literal view of an EDB; `R(x, x)` (optional) a
+/// view with a repeat.
+pub(crate) fn view_program(repeat: bool) -> syn::Result<cq_lang_datalog_round::Program> {
+    let host = view_storage(repeat)?;
+    let device = storage::compile_with(&host, quote!(symbols(Tok => TokCodec)))?;
+    let mut pipeline = cq_datalog_fork::default_pipeline();
+    let terminal = pipeline.passes.last_mut().unwrap();
+    terminal.path = syn::parse_quote!(::cq_gpu_sequence::translate_arena);
+    pipeline.passes.insert(pipeline.passes.len() - 1, syn::parse_quote!(::cq_gpu_datalog::bind_inputs));
+    let binding = pipeline.passes.len() - 2;
+    let round = cq_datalog_fork::compile_with(&device, quote!(
+        cq = #pipeline;
+        lower = 2;
+        terminals = [::cq_gpu_sequence::translate_arena => batch];
+    ))?;
+    crate::bindings::compile_with(&round, quote!(binding = #binding))
+}
+
+/// The generic Storage program of [`view_program`], before device storage.
+pub(crate) fn view_storage(repeat: bool) -> syn::Result<cq_lang_datalog_storage::Program> {
+    // `Q(a, a)` is a repeat view of a recursive IDB (its delta is read
+    // directly); `P(x, x, consts.k)` mixes a repeat and a codec constant on
+    // an input.
+    let (relations, outputs, repeat) = if repeat {
+        (quote!(relation P(a:u32,b:u32,c:Tok) = (p); relation Q(a:u32,b:u32);),
+         quote!(, Q),
+         quote!(
+            Q(*a,*b) :- P(a,b,_);
+            Q(*a,*c) :- Q(a,a), P(a,c,_);
+            T(*x) :- P(x,x,consts.k);
+         ))
+    } else {
+        (quote!(), quote!(), quote!())
+    };
+    let source = syn::parse2(quote! {
+        struct Views;
+        relation E(x:u32,y:Tok) = (e);
+        relation R(x:u32,y:Tok);
+        relation T(x:u32);
+        #relations
+        output R, T #outputs;
+        R(*x,*y) :- E(x,y);
+        R(*z,*y) :- R(z,consts.k), E(z,y);
+        T(*z) :- E(1u32,y), R(z,y);
+        #repeat
+    })?;
+    let strata = cq_datalog_stratify::compile(&source)?;
+    let strata = cq_datalog_specialize::compile(&strata)?;
+    let incremental = cq_datalog_incremental::compile(&strata)?;
+    cq_datalog_storage::compile(&incremental)
+}
+
+fn view_relation(program: &cq_lang_datalog_round::Program, base: &str) -> usize {
+    let context = &program.context;
+    (0..context.relations.len())
+        .find(|&r| context.view(r).is_some_and(|(view, _)| view.base == base && view.repeats().is_empty()))
+        .unwrap()
+}
+
+#[test]
+fn constant_view_inputs_carry_staged_fixed_values_with_the_base_codec() {
+    let program = view_program(false).unwrap();
+    let context = &program.context;
+    let inputs = crate::bindings::input_providers(&program).unwrap();
+    let staged = crate::rule_inputs::Inputs::stage(&program).unwrap();
+    for (base, codec) in [("R", Some(quote!(TokCodec))), ("E", None)] {
+        let view = view_relation(&program, base);
+        let (definition, _) = context.view(view).unwrap();
+        let fixed = staged.fixed(&definition.name.to_string()).unwrap().to_vec();
+        // Its full layouts alias their base's provider; a directly read
+        // delta aliases the P-first R delta layout's.
+        let mut reads = Vec::new();
+        for (index, layout) in context.layouts.iter().enumerate().filter(|(_, l)| l.relation == view) {
+            let base = storage::subtree(&program.storage.layouts[index]).unwrap();
+            assert_eq!(layout.provider, context.layouts[base].provider);
+            reads.push(layout.name.clone());
+        }
+        if let Some(base) = storage::direct_base(&program.storage, view) {
+            assert_eq!(context.relations[view].providers.delta, context.delta_layouts[base].provider);
+            reads.push(context.relations[view].delta.clone().unwrap());
+        }
+        assert!(!reads.is_empty());
+        for name in reads {
+            let provider = &inputs[&name.to_string()];
+            assert_eq!(provider.token, storage::RADIX_RELATION);
+            let input = provider.input.as_ref().unwrap();
+            assert_eq!(input.fixed.len(), 1);
+            assert_eq!(input.key_count, input.columns.len());
+            assert_eq!(input.columns.len(), definition.columns().len());
+            assert_eq!(input.fixed[0].value, fixed[0]);
+            assert_eq!(input.fixed[0].column.codec.as_ref().map(|c| c.to_token_stream().to_string()),
+                codec.as_ref().map(ToString::to_string));
+        }
+        match codec {
+            // A codec operand is a staged slot, listed among the encoded operands.
+            Some(_) => {
+                let value = fixed[0].to_token_stream().to_string();
+                assert!(value.contains("rule_input") && value.ends_with(". 0"), "{value}");
+            }
+            None => assert_eq!(fixed[0], syn::parse_quote!(1u32)),
+        }
+    }
+    // Every hole reading the codec view lists the operand as encoded and
+    // runs in the closure form that sees the staged local.
+    let printed = print::compile(&program).unwrap().to_token_stream().to_string();
+    let view = view_relation(&program, "R");
+    let (definition, _) = context.view(view).unwrap();
+    let operand = staged.fixed(&definition.name.to_string()).unwrap()[0].to_token_stream().to_string();
+    assert!(printed.contains(&format!("encoded [({operand} , Tok , TokCodec ,")), "{printed}");
+    let slot = operand.trim_end_matches(". 0").trim().to_owned();
+    assert!(printed.contains(&format!("let {slot} =")));
+}
+
+#[test]
+fn subtree_views_publish_no_device_work_and_alias_after_their_base() {
+    let program = view_program(false).unwrap();
+    let context = &program.context;
+    let printed = print::compile(&program).unwrap().to_token_stream().to_string();
+    assert!(!printed.contains("unreachable"));
+    let full_states = storage::FullStates::build(&program.storage).unwrap();
+    for view in (0..context.relations.len()).filter(|&r| context.view(r).is_some()) {
+        for (index, layout) in context.layouts.iter().enumerate().filter(|(_, l)| l.relation == view) {
+            let base = storage::subtree(&program.storage.layouts[index]).unwrap();
+            assert_eq!(full_states.owner(index), full_states.owner(base));
+            let host = &layout.host;
+            // No state, packing or append of its own: only host clones.
+            assert!(!printed.contains(&format!("__cq_gpu_layout_{index} ")));
+            let source = &context.layouts[full_states.owner(base)].host;
+            let clone = quote!(#host = #source.clone();).to_string();
+            assert!(printed.contains(&clone), "{clone}");
+        }
+        for (index, layout) in context.delta_layouts.iter().enumerate().filter(|(_, l)| l.relation == view) {
+            let base = storage::subtree(&program.storage.delta_layouts[index]).unwrap();
+            let (host, source) = (&layout.host, &context.delta_layouts[base].host);
+            assert!(printed.contains(&quote!(#host = #source.clone();).to_string()));
+            assert!(!printed.contains(&format!("__cq_gpu_delta_layout_{index} ")));
+        }
+        if let Some(base) = storage::direct_base(&program.storage, view) {
+            let delta = context.relations[view].delta_host.as_ref().unwrap();
+            let source = &context.delta_layouts[base].host;
+            assert!(printed.contains(&quote!(#delta = #source.clone();).to_string()));
+        }
+    }
+    // Inside R's transaction the view clones follow the base's delta rebuild.
+    let r = context.view(view_relation(&program, "R")).unwrap().1;
+    let publication = context.strata.iter().flat_map(|s| &s.publication).find(|p| p.relation == r).unwrap();
+    let code = print::publication_code_for_tests(&program, &full_states, publication).to_string();
+    let rebuild = code.rfind("with_sorted").unwrap();
+    let alias = code.rfind(". clone () ;").unwrap();
+    assert!(rebuild < alias);
+}
+
+#[test]
+fn filtered_views_project_their_base_fresh_rows_in_its_transaction() {
+    let program = view_program(true).unwrap();
+    let context = &program.context;
+    let filtered: Vec<usize> = (0..context.relations.len())
+        .filter(|&r| storage::filtered_view(&program.storage, r)).collect();
+    assert_eq!(filtered.len(), 2);
+    let printed = print::compile(&program).unwrap().to_token_stream().to_string();
+    let inputs = crate::bindings::input_providers(&program).unwrap();
+    for &view in &filtered {
+        let (definition, base) = context.view(view).unwrap();
+        // Its own records: no subtree, no fixed prefix, a sorter state.
+        for (index, layout) in context.layouts.iter().enumerate().filter(|(_, l)| l.relation == view) {
+            assert!(storage::subtree(&program.storage.layouts[index]).is_none());
+            assert!(inputs[&layout.name.to_string()].input.as_ref().unwrap().fixed.is_empty());
+            // Appended from the view's own admitted order, like a relation's.
+            let record = &program.storage.device.as_ref().unwrap().layouts[index];
+            let run = format!("__cq_gpu_admitted_{view}_{}", record.admitted_order.unwrap());
+            assert!(printed.contains(&format!("let {run} =")), "{run}");
+        }
+        let sorter = format!("let __cq_gpu_view_sorter_{view} :");
+        assert!(printed.contains(&sorter), "{sorter}");
+        // One filter over the base's fresh rows: repeats by canonical field.
+        let canonical = context.relations[base].providers.canonical.unwrap();
+        let order = &context.layouts[canonical].columns;
+        let field = |p: usize| order.iter().position(|&c| c == p).unwrap();
+        let repeats: Vec<_> = definition.repeats().into_iter().map(|(s, f)| format!("({}usize , {}usize)", field(s), field(f))).collect();
+        let call = format!("__cq_gpu_view_sorter_{view} , & __cq_gpu_fresh_{base})");
+        // Once at load for an input; once per publication site (seed, step) otherwise.
+        let calls = printed.matches(&call).count();
+        if context.relations[base].declaration.value.is_some() { assert_eq!(calls, 1, "{call}") } else { assert!(calls >= 1, "{call}") }
+        for repeat in repeats {
+            assert!(printed.contains(&repeat), "{repeat}");
+        }
+    }
+    // The mixed view of the input P reads its codec constant's pre-entry code.
+    let p = filtered.iter().copied().find(|&v| !context.view(v).unwrap().0.constants().is_empty()).unwrap();
+    let slot = crate::rule_inputs::Inputs::stage(&program).unwrap().fixed(&context.view(p).unwrap().0.name.to_string()).unwrap()[0]
+        .to_token_stream().to_string().trim_end_matches(". 0").trim().to_owned();
+    assert!(printed.contains(&format!("u64 :: from ({slot} . 1)")), "{slot}");
+    // Input constants are staged before the inputs load.
+    assert!(printed.find(&format!("let {slot} =")).unwrap() < printed.find("edb/input").unwrap());
+    // Within Q's transaction the filter follows Q's own publication and
+    // maintains the view's full layouts and direct delta from one batch.
+    let q = filtered.iter().copied().find(|&v| context.view(v).unwrap().0.constants().is_empty()).unwrap();
+    let base = context.view(q).unwrap().1;
+    let publication = context.strata.iter().flat_map(|s| &s.publication).find(|p| p.relation == base).unwrap();
+    let full_states = storage::FullStates::build(&program.storage).unwrap();
+    let code = print::publication_code_for_tests(&program, &full_states, publication).to_string();
+    let filter = code.find("filter_project").unwrap();
+    assert!(code.find("republish").unwrap() < filter);
+    let delta = context.relations[q].delta_host.as_ref().unwrap();
+    let swap = code.find(&format!("{delta} = {delta} . with_sorted")).unwrap();
+    assert!(filter < swap);
+    assert_eq!(code.matches("filter_project").count(), 1);
+}
+
+/// DL-ViewGuard through device storage, Fork, bindings and GPU print: `F(1)`
+/// is a zero-column view of an input, `M(1, 2)` (optional) one of a derived
+/// relation.
+fn guard_program(idb: bool) -> syn::Result<cq_lang_datalog_round::Program> {
+    let derived = idb.then(|| quote! {
+        M((1u32), *x) :- R(x);
+        R(*y) :- M((1u32), (2u32)), E(y, _);
+    });
+    let source = syn::parse2(quote! {
+        struct Guards;
+        relation F(f:u32) = (f);
+        relation E(x:u32,y:u32) = (e);
+        relation M(k:u32,x:u32);
+        relation R(x:u32);
+        output R;
+        R(*x) :- F((1u32)), E(x, _);
+        R(*y) :- R(x), E(x, y);
+        #derived
+    })?;
+    let strata = cq_datalog_stratify::compile(&source)?;
+    let strata = cq_datalog_specialize::compile(&strata)?;
+    let incremental = cq_datalog_incremental::compile(&strata)?;
+    let host = cq_datalog_storage::compile(&incremental)?;
+    let device = storage::compile(&host)?;
+    let mut pipeline = cq_datalog_fork::default_pipeline();
+    let terminal = pipeline.passes.last_mut().unwrap();
+    terminal.path = syn::parse_quote!(::cq_gpu_sequence::translate_arena);
+    pipeline.passes.insert(pipeline.passes.len() - 1, syn::parse_quote!(::cq_gpu_datalog::bind_inputs));
+    let binding = pipeline.passes.len() - 2;
+    let round = cq_datalog_fork::compile_with(&device, quote!(
+        cq = #pipeline;
+        lower = 2;
+        terminals = [::cq_gpu_sequence::translate_arena => batch];
+    ))?;
+    crate::bindings::compile_with(&round, quote!(binding = #binding))
+}
+
+#[test]
+fn edb_zero_column_views_gate_holes_with_a_load_time_flag() {
+    let program = guard_program(false).unwrap();
+    let guarded: Vec<_> = program.context.strata.iter()
+        .flat_map(|stratum| stratum.seeds.iter().chain(&stratum.steps))
+        .filter(|rule| !rule.guards.is_empty())
+        .collect();
+    assert_eq!(guarded.len(), 1);
+    let guard = &guarded[0].guards[0];
+    assert!(!guard.delta);
+    let flag = cq_datalog_print::guard_full(guard.relation).to_string();
+    let printed = print::compile(&program).unwrap().to_token_stream().to_string();
+    // The flag is bound once from the input's host rows and gates the hole.
+    assert_eq!(printed.matches(&format!("let ({flag} ,)")).count(), 1, "{printed}");
+    assert!(printed.contains("Rows :: rows (host) . any"), "{printed}");
+    assert!(printed.contains(&format!("true && {flag}")), "{printed}");
+}
+
+#[test]
+fn derived_zero_column_views_are_rejected_on_the_gpu() {
+    let error = guard_program(true).unwrap_err().to_string();
+    assert!(
+        error.contains("DL-ViewGuard: zero-column views of derived relations need a device count on GPU"),
+        "{error}"
+    );
 }

@@ -3,7 +3,7 @@ use cq_datalog_support::{Fresh, ensure};
 mod advice;
 /// ADM-InPlan advice carried by [`RulePlan::known`].
 pub use cq_lang_datalog_incremental::Known;
-use cq_lang_datalog_incremental::{AdviceStep, Delta, Program, Variant, contract};
+use cq_lang_datalog_incremental::{AdviceStep, Delta, Program, Variant, contract, has_delta};
 use cq_lang_datalog_strata as strata;
 /// CQ `plan(order(...))` atom selectors, shared by rule plan advice.
 pub use cq_order::OrderAtom;
@@ -58,7 +58,7 @@ pub fn compile_with_advice(
         .source
         .declarations
         .iter()
-        .filter(|d| d.value.is_none())
+        .filter(|d| has_delta(&source.source, d))
     {
         let name = fresh.id("delta");
         names.insert(symbol_name(&declaration.name), name.clone());
@@ -180,6 +180,15 @@ fn resolve_plans(
     analysis: &strata::Analysis,
     plans: &[RulePlan],
 ) -> syn::Result<BTreeMap<(usize, Option<usize>), ResolvedPlan>> {
+    // Advice names authored relations: resolve selectors on the bodies with
+    // DL-Specialize views erased, which keeps every clause at its position.
+    let erased;
+    let rules = if source.source.views.is_empty() {
+        &source.source.rules
+    } else {
+        erased = strata::views::erase(source)?;
+        &erased.source.rules
+    };
     let mut resolved = BTreeMap::new();
     for plan in plans {
         let rule = source
@@ -199,7 +208,7 @@ fn resolve_plans(
             &plan.rule,
             "plan advice cannot order a rule rewritten by invariant hoisting",
         )?;
-        let query = &source.source.rules[rule];
+        let query = &rules[rule];
         let changing = &analysis.changing_positions[rule];
         let delta = match &plan.delta {
             Some(selector) => {

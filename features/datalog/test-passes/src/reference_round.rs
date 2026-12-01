@@ -16,6 +16,18 @@ pub fn emit(program: &Program) -> syn::Result<TokenStream> {
     let context = &program.context;
     let mut fresh = Fresh::new(program);
     let mut bindings = Vec::new();
+    // DL-ViewGuard: a zero-column view has no layout; the reference keeps its
+    // full state as the set of its rows (`{()}` or empty), extended with every
+    // selected projection, and tests guards against these sets.
+    let guards: BTreeMap<usize, syn::Ident> = (0..context.relations.len())
+        .filter(|&view| {
+            context.view(view).is_some() && context.relations[view].declaration.arity() == 0
+        })
+        .map(|view| (view, fresh.id("round_view_full")))
+        .collect();
+    for full in guards.values() {
+        bindings.push(quote!(let mut #full = ::std::collections::HashSet::<()>::new();));
+    }
     for relation in &context.relations {
         if let Some(delta) = &relation.delta_host {
             let types = relation.declaration.columns.iter().map(|c| &c.ty);
@@ -55,6 +67,18 @@ pub fn emit(program: &Program) -> syn::Result<TokenStream> {
         {
             bindings.push(extend_layout(layout, &input, &mut fresh));
         }
+        // DL-FilterView: each view of the input holds its matching projection.
+        for view in context.views_of(index) {
+            let rows = fresh.id("round_view_rows");
+            let selected = view_rows(context, view, &input, &mut fresh);
+            bindings.push(quote!(let #rows = #selected;));
+            for layout in context.layouts.iter().filter(|layout| layout.relation == view) {
+                bindings.push(extend_layout(layout, &rows, &mut fresh));
+            }
+            if let Some(full) = guards.get(&view) {
+                bindings.push(quote!(#full.extend(#rows.iter().cloned());));
+            }
+        }
     }
     let mut components = Vec::new();
     for stratum in &context.strata {
@@ -64,8 +88,8 @@ pub fn emit(program: &Program) -> syn::Result<TokenStream> {
             let evaluation = hole(program, key.hole, &mut fresh)?;
             keys.push(quote!(let #name = &#evaluation;));
         }
-        let seeds = schedule(program, stratum, &stratum.seeds, &mut fresh)?;
-        let steps = schedule(program, stratum, &stratum.steps, &mut fresh)?;
+        let seeds = schedule(program, stratum, &stratum.seeds, &guards, &mut fresh)?;
+        let steps = schedule(program, stratum, &stratum.steps, &guards, &mut fresh)?;
         let deltas = stratum
             .termination
             .iter()
@@ -97,7 +121,7 @@ pub fn emit(program: &Program) -> syn::Result<TokenStream> {
         .iter()
         .map(|output| {
             let relation = &context.relations[output.relation];
-            let canonical = &context.layouts[relation.providers.canonical];
+            let canonical = &context.layouts[relation.providers.canonical_layout()];
             let host = &canonical.host;
             let row = fresh.id("round_output_row");
             let columns = (0..relation.declaration.arity()).map(|column| {
@@ -194,6 +218,7 @@ fn schedule(
     program: &Program,
     stratum: &Stratum,
     rules: &[RuleHole],
+    guards: &BTreeMap<usize, syn::Ident>,
     fresh: &mut Fresh,
 ) -> syn::Result<TokenStream> {
     let context = &program.context;
@@ -205,13 +230,20 @@ fn schedule(
             let next = &relation.next;
             let types = relation.declaration.columns.iter().map(|column| &column.ty);
             let next_canonical = &relation.next_canonical;
-            let canonical = context.layouts[relation.providers.canonical]
+            let canonical = context.layouts[relation.providers.canonical_layout()]
                 .columns
                 .iter()
                 .map(|&column| &relation.declaration.columns[column].ty);
+            let views = context.views_of(index).into_iter().map(|view| {
+                let view = &context.relations[view];
+                let next = &view.next;
+                let types = view.declaration.columns.iter().map(|column| &column.ty);
+                quote!(let mut #next = ::std::collections::HashSet::<(#(#types,)*)>::new();)
+            });
             quote!(
                 let mut #next = ::std::collections::HashSet::<(#(#types,)*)>::new();
                 let mut #next_canonical = ::std::collections::HashSet::<(#(#canonical,)*)>::new();
+                #(#views)*
             )
         })
         .collect::<Vec<_>>();
@@ -243,11 +275,33 @@ fn schedule(
                 scan_bindings.push(quote!(let #binding = &#host;));
             }
         }
-        evaluate.push(quote!(let #rows = { #(#scan_bindings)* #query };));
+        // DL-ViewGuard: a guarded hole yields no candidates unless every guard
+        // holds: the view's delta set at the delta position, else its full set.
+        let tests = rule.guards.iter().map(|guard| {
+            if guard.delta {
+                let delta = context.relations[guard.relation]
+                    .delta_host
+                    .as_ref()
+                    .expect("checked view delta");
+                quote!(!#delta.is_empty())
+            } else {
+                let full = &guards[&guard.relation];
+                quote!(!#full.is_empty())
+            }
+        });
+        evaluate.push(if rule.guards.is_empty() {
+            quote!(let #rows = { #(#scan_bindings)* #query };)
+        } else {
+            quote!(let #rows = if #(#tests)&&* {
+                #(#scan_bindings)* #query
+            } else {
+                ::std::collections::HashSet::new()
+            };)
+        });
         let relation = &context.relations[rule.head];
         let next = &relation.next;
         let next_canonical = &relation.next_canonical;
-        let canonical = &context.layouts[relation.providers.canonical];
+        let canonical = &context.layouts[relation.providers.canonical_layout()];
         let committed = &canonical.host;
         let row = fresh.id("round_candidate");
         let key = canonical.columns.iter().map(|&index| {
@@ -265,19 +319,41 @@ fn schedule(
     for transaction in &stratum.publication {
         let relation = &context.relations[transaction.relation];
         let next = &relation.next;
-        let delta = relation
-            .delta_host
-            .as_ref()
-            .expect("checked publication delta");
+        let mut fed = false;
         for operation in &transaction.operations {
+            let maintained = &context.relations[operation.view.unwrap_or(transaction.relation)];
+            let delta = maintained
+                .delta_host
+                .as_ref()
+                .expect("checked publication delta");
             match operation.kind.to_string().as_str() {
                 "full_layouts" => {
                     for &index in &operation.layouts {
                         publish.push(extend_layout(&context.layouts[index], next, fresh));
                     }
+                    // DL-FilterView: views select from the admitted rows once.
+                    if !std::mem::replace(&mut fed, true) {
+                        for view in context.views_of(transaction.relation) {
+                            let view_next = &context.relations[view].next;
+                            let selected = view_rows(context, view, next, fresh);
+                            publish.push(quote!(#view_next = #selected;));
+                            if let Some(full) = guards.get(&view) {
+                                publish.push(quote!(#full.extend(#view_next.iter().cloned());));
+                            }
+                        }
+                    }
                 }
-                "delta_swap" => publish.push(quote!(#delta = #next;)),
-                "delta_rebuild" => {
+                "view_layouts" => {
+                    for &index in &operation.layouts {
+                        let layout = &context.layouts[index];
+                        publish.push(extend_layout(layout, &maintained.next, fresh));
+                    }
+                }
+                "delta_swap" | "view_swap" => {
+                    let next = &maintained.next;
+                    publish.push(quote!(#delta = #next;));
+                }
+                "delta_rebuild" | "view_rebuild" => {
                     for &index in &operation.layouts {
                         let layout = &context.delta_layouts[index];
                         let host = &layout.host;
@@ -309,4 +385,43 @@ fn extend_layout(layout: &Layout, input: &syn::Ident, fresh: &mut Fresh) -> Toke
         quote!(#row.#index.clone())
     });
     quote!(#host.extend(#input.iter().map(|#row| (#(#columns,)*)));)
+}
+
+/// σ_P then the injective projection of the rows of `input` for view
+/// relation `view` (DL-FilterView), as a set of view rows. Constants of
+/// code-domain columns are compared through the column's domain (A-Domain).
+fn view_rows(
+    context: &round::RoundContext,
+    view: usize,
+    input: &syn::Ident,
+    fresh: &mut Fresh,
+) -> TokenStream {
+    let (definition, base) = context.view(view).expect("checked view relation");
+    let columns = &context.relations[base].declaration.columns;
+    let row = fresh.id("round_view_row");
+    let constants = definition.constants().into_iter().map(|(position, constant)| {
+        let domain = columns[position].domain.as_ref().map(|domain| &domain.expression);
+        let value = crate::reference::translate("exact", domain, quote!(#constant));
+        let position = syn::Index::from(position);
+        quote!(#row.#position == (#value))
+    });
+    let repeats = definition.repeats().into_iter().map(|(second, first)| {
+        let (second, first) = (syn::Index::from(second), syn::Index::from(first));
+        quote!(#row.#second == #row.#first)
+    });
+    let tests: Vec<_> = constants.chain(repeats).collect();
+    let projection = definition.columns().into_iter().map(|position| {
+        let position = syn::Index::from(position);
+        quote!(#row.#position.clone())
+    });
+    let types = context.relations[view]
+        .declaration
+        .columns
+        .iter()
+        .map(|column| &column.ty);
+    quote!(#input
+        .iter()
+        .filter(|#row| #((#tests))&&*)
+        .map(|#row| (#(#projection,)*))
+        .collect::<::std::collections::HashSet<(#(#types,)*)>>())
 }

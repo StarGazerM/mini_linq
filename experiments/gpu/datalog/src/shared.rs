@@ -78,6 +78,8 @@ fn body(program: &Program, component: usize, rule: &RuleHole, symbols: &Symbols)
             let r = ctx.relations.iter().position(|r| r.delta.as_ref() == Some(&atom.relation))?;
             (ctx.relations[r].delta_host.as_ref()?,r,true,&device.relations[r].word)
         };
+        // A view input is a fixed-prefix subtree only Sequence reads correctly.
+        if ctx.view(relation).is_some() { return None; }
         let decl = cq.declarations.iter().find(|d| d.name == atom.relation)?;
         if decl.columns.len() != atom.args.len() || !decl.columns.iter().all(column_ok) { return None; }
         if is_delta { delta = Some((program.storage.incremental.variants[rule.variant].delta?, host.clone())); }

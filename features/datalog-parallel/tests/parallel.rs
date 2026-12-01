@@ -524,3 +524,150 @@ fn duplicate_heavy_partitioned_and_single_task_rules_share_canonical_admission()
             });
     }
 }
+
+/// DL-FilterView in every parallel realization: constant and repeat views of
+/// a recursive relation (read as its delta in its own component and as full
+/// layouts later) and a constant view of an input, against the independent
+/// Round reference and the sequential printer.
+#[test]
+fn filtered_views_match_round_oracle_under_every_schedule() {
+    let edges: Vec<(i32, i32)> = (0..24).flat_map(|x| [(x, (3 * x + 1) % 24), (x, (x + 1) % 24)]).collect();
+    let kinds: Vec<(i32, i32)> = (0..24).map(|x| (x, if x % 3 == 0 { 7 } else { x % 5 })).collect();
+    macro_rules! run {
+        ($($pipeline:tt)*) => {{
+            let (r, s, t) = cq_datalog::datalog! {
+                pipeline { $($pipeline)* }
+                struct Views;
+                relation E(x:i32, y:i32) = (&edges);
+                relation K(x:i32, k:i32) = (&kinds);
+                relation R(x:i32, y:i32);
+                relation S(x:i32, y:i32);
+                relation T(x:i32);
+                output R, S, T;
+                R(*x, *y) :- E(x, y), K(x, 7);
+                R(*x, *z) :- R(x, 1), E(x, z);
+                R(*x, *z) :- R(x, y), E(y, z), K(y, 7);
+                R(*x, *z) :- E(z, x), R(x, 2);
+                S(*x, *y) :- R(x, y), R(y, x);
+                T(*x) :- R(x, x);
+                T(*y) :- E(x, y), R(x, 1);
+            };
+            (
+                r.into_iter().collect::<BTreeSet<_>>(),
+                s.into_iter().collect::<BTreeSet<_>>(),
+                t.into_iter().collect::<BTreeSet<_>>(),
+            )
+        }};
+    }
+    let expected = run!(print = cq_datalog_test_passes::eval_round;);
+    assert!(!expected.0.is_empty() && !expected.2.is_empty());
+    assert_eq!(run!(), expected);
+    for threads in [1, 4] {
+        rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+            macro_rules! check {
+                ($schedule:ident) => {{
+                    let actual = run!(
+                        storage_rewrites = [cq_datalog_parallel::shard_storage];
+                        round = [cq_datalog_schedule::schedule($schedule), cq_datalog_parallel::partition(threshold = 0, grain = 2)];
+                        print = cq_datalog_parallel::print_rounds;
+                    );
+                    assert_eq!(actual, expected);
+                }};
+            }
+            check!(whole);
+            check!(per_hole);
+            check!(by_head);
+            let relational = run!(
+                fork = cq_datalog::passes::fork(timing = none;);
+                storage_rewrites = [cq_datalog_parallel::shard_storage];
+                round = [cq_datalog_schedule::schedule(relational), cq_datalog_parallel::partition(threshold = 0, grain = 2)];
+                print = cq_datalog_parallel::print_rounds;
+            );
+            assert_eq!(relational, expected);
+            // Bulk (sharded and sorted-run) view layouts extend from the
+            // view's filtered rows.
+            let sharded = run!(
+                storage_rewrites = [cq_datalog_parallel::shard_storage(layouts(sharded))];
+                round = [cq_datalog_schedule::schedule(by_head), cq_datalog_parallel::partition(threshold = 0, grain = 2)];
+                print = cq_datalog_parallel::print_rounds;
+            );
+            assert_eq!(sharded, expected);
+            let runs = run!(
+                storage_rewrites = [cq_datalog_parallel::shard_storage(layouts(runs))];
+                round = [cq_datalog_parallel::partition(threshold = 0, grain = 2)];
+                print = cq_datalog_parallel::print_rounds;
+            );
+            assert_eq!(runs, expected);
+        });
+    }
+}
+
+/// DL-ViewGuard in every parallel realization: zero-column views of an input
+/// (computed once at load) and of a recursive relation (maintained in its
+/// publication, tested at the delta position and at full), true and false,
+/// against the independent Round reference and the sequential printer.
+#[test]
+fn zero_column_view_guards_match_round_oracle_under_every_schedule() {
+    let edges: Vec<(i32, i32)> = (0..12).map(|x| (x, x + 1)).collect();
+    let jumps = [(30_i32, 40_i32), (2, 50), (40, 41)];
+    for (format, trigger) in [(1_i32, 6_i32), (1, 99), (2, 6)] {
+        let formats = [(format,)];
+        let triggers = [(trigger,)];
+        macro_rules! run {
+            ($($pipeline:tt)*) => {
+                cq_datalog::datalog! {
+                    pipeline { $($pipeline)* }
+                    struct Guards;
+                    relation Format(f:i32) = (&formats);
+                    relation E(x:i32, y:i32) = (&edges);
+                    relation Trigger(x:i32) = (&triggers);
+                    relation Jump(x:i32, y:i32) = (&jumps);
+                    relation Mark(k:i32, x:i32);
+                    relation R(x:i32);
+                    output R;
+                    R((0_i32)) :- Format((1_i32)), E((0_i32), _);
+                    R(*y) :- R(x), E(x, y);
+                    Mark((1_i32), *x) :- R(x), Trigger(x);
+                    R((30_i32)) :- Mark((1_i32), (6_i32)), Format((1_i32)), E((0_i32), _);
+                    R(*y) :- Mark((1_i32), (6_i32)), R(x), Jump(x, y);
+                }
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+            };
+        }
+        let expected = run!(print = cq_datalog_test_passes::eval_round;);
+        assert_eq!(expected.is_empty(), format != 1);
+        assert_eq!(expected.contains(&(50,)), format == 1 && trigger == 6);
+        assert_eq!(run!(), expected);
+        for threads in [1, 4] {
+            rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap().install(|| {
+                macro_rules! check {
+                    ($schedule:ident) => {{
+                        let actual = run!(
+                            storage_rewrites = [cq_datalog_parallel::shard_storage];
+                            round = [cq_datalog_schedule::schedule($schedule), cq_datalog_parallel::partition(threshold = 0, grain = 2)];
+                            print = cq_datalog_parallel::print_rounds;
+                        );
+                        assert_eq!(actual, expected);
+                    }};
+                }
+                check!(whole);
+                check!(per_hole);
+                check!(by_head);
+                let relational = run!(
+                    fork = cq_datalog::passes::fork(timing = none;);
+                    storage_rewrites = [cq_datalog_parallel::shard_storage];
+                    round = [cq_datalog_schedule::schedule(relational), cq_datalog_parallel::partition(threshold = 0, grain = 2)];
+                    print = cq_datalog_parallel::print_rounds;
+                );
+                assert_eq!(relational, expected);
+                let rewritten = run!(
+                    storage_rewrites = [cq_datalog_parallel::shard_storage];
+                    round = [cq_datalog_parallel::partition];
+                    print = cq_datalog_parallel_test_passes::eval_round;
+                );
+                assert_eq!(rewritten, expected);
+            });
+        }
+    }
+}

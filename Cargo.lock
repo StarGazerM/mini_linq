@@ -416,6 +416,7 @@ version = "0.0.0"
 dependencies = [
  "cq-datalog-incremental",
  "cq-datalog-print",
+ "cq-datalog-specialize",
  "cq-datalog-storage",
  "cq-datalog-stratify",
  "cq-datalog-support",
@@ -477,6 +478,7 @@ dependencies = [
  "cq-datalog-fork",
  "cq-datalog-incremental",
  "cq-datalog-print-rounds",
+ "cq-datalog-specialize",
  "cq-datalog-storage",
  "cq-datalog-stratify",
  "cq-datalog-surface-if-let",
@@ -631,10 +633,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "cq-datalog-specialize"
+version = "0.0.0"
+dependencies = [
+ "cq-datalog-incremental",
+ "cq-datalog-stratify",
+ "cq-datalog-support",
+ "cq-lang-datalog-incremental",
+ "cq-lang-datalog-strata",
+ "cq-syntax",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "cq-datalog-storage"
 version = "0.0.0"
 dependencies = [
  "cq-datalog-incremental",
+ "cq-datalog-specialize",
  "cq-datalog-stratify",
  "cq-datalog-support",
  "cq-lang-datalog-incremental",

@@ -207,12 +207,16 @@ pub fn compile_storage_with(
     let arguments: StorageArguments = syn::parse2(arguments)?;
     storage::contract::check(source)?;
     let mut target = source.clone();
+    let idb = |declaration: &round::cq::RelationDecl| {
+        storage::incremental::has_delta(&source.incremental.strata.source, declaration)
+    };
+    // A view has no canonical layout; its layouts change only by `layouts(..)`.
     let canonical: Vec<_> = source
         .providers
         .iter()
         .zip(&source.incremental.strata.source.declarations)
         .filter(|(_, declaration)| declaration.value.is_none())
-        .map(|(provider, _)| provider.canonical)
+        .filter_map(|(provider, _)| provider.canonical)
         .collect();
     let native = arguments.layouts == LayoutChoice::Native;
     let full = target
@@ -232,9 +236,7 @@ pub fn compile_storage_with(
                 .source
                 .declarations
                 .iter()
-                .any(|declaration| {
-                    declaration.name == layout.relation && declaration.value.is_none()
-                })
+                .any(|declaration| declaration.name == layout.relation && idb(declaration))
         {
             if ![storage::provider::HASH_SET, storage::provider::HASH_MAP]
                 .iter()
@@ -312,10 +314,10 @@ pub fn check_storage(source: &storage::Program, target: &storage::Program) -> sy
         .iter()
         .enumerate()
     {
-        if declaration.value.is_none() {
-            let canonical = &target.layouts[target.providers[index].canonical];
+        // A view has no canonical layout and no admission.
+        if let (None, Some(canonical)) = (&declaration.value, target.providers[index].canonical) {
             ensure(
-                canonical.protocol == storage::LayoutProtocol::Bulk,
+                target.layouts[canonical].protocol == storage::LayoutProtocol::Bulk,
                 target,
                 "IDB canonical layouts require a sharded or sorted-run provider",
             )?;
@@ -336,7 +338,11 @@ pub fn check_storage(source: &storage::Program, target: &storage::Program) -> sy
                 .declarations
                 .iter()
                 .any(|declaration| {
-                    declaration.name == original.relation && declaration.value.is_none()
+                    declaration.name == original.relation
+                        && storage::incremental::has_delta(
+                            &source.incremental.strata.source,
+                            declaration,
+                        )
                 })
         {
             // Token identity: a base key set or grouped map becomes a sharded
@@ -505,7 +511,7 @@ pub fn check_sharded(source: &Program, target: &ShardedProgram) -> syn::Result<(
                 .context
                 .relations
                 .get(admission.relation)
-                .is_some_and(|relation| relation.declaration.value.is_none()),
+                .is_some_and(admits),
             target,
             "admission relation must be an IDB",
         )?;
@@ -534,7 +540,7 @@ pub fn check_sharded(source: &Program, target: &ShardedProgram) -> syn::Result<(
             .relations
             .iter()
             .enumerate()
-            .all(|(index, relation)| relation.declaration.value.is_some() || admitted[index]),
+            .all(|(index, relation)| !admits(relation) || admitted[index]),
         target,
         "missing admission relation",
     )?;
@@ -607,21 +613,24 @@ pub fn check_sharded(source: &Program, target: &ShardedProgram) -> syn::Result<(
             (&publication.delta_layouts, &source.context.delta_layouts),
         ] {
             let mut covered = vec![false; layouts.len()];
+            // A view's layouts are published in its base member's transaction.
+            let published = |layout: &round::Layout| {
+                stratum.members.contains(&source.context.owner(layout.relation))
+            };
             for &index in indexes {
                 ensure(
-                    layouts
-                        .get(index)
-                        .is_some_and(|layout| stratum.members.contains(&layout.relation)),
+                    layouts.get(index).is_some_and(published),
                     target,
-                    "publication layout is not a stratum member",
+                    "publication layout is not a stratum member or one of its views",
                 )?;
                 ensure(!covered[index], target, "duplicate publication layout")?;
                 covered[index] = true;
             }
             ensure(
-                layouts.iter().enumerate().all(|(index, layout)| {
-                    !stratum.members.contains(&layout.relation) || covered[index]
-                }),
+                layouts
+                    .iter()
+                    .enumerate()
+                    .all(|(index, layout)| !published(layout) || covered[index]),
                 target,
                 "missing publication layout",
             )?;
@@ -661,7 +670,7 @@ fn certificate(program: &Program, arguments: Arguments) -> ShardCertificate {
             .relations
             .iter()
             .enumerate()
-            .filter(|(_, relation)| relation.declaration.value.is_none())
+            .filter(|(_, relation)| admits(relation))
             .map(|(relation, _)| Admission {
                 relation,
                 hash: syn::parse_quote!(full_tuple),
@@ -680,7 +689,9 @@ fn certificate(program: &Program, arguments: Arguments) -> ShardCertificate {
                     layouts
                         .iter()
                         .enumerate()
-                        .filter(|(_, layout)| component.members.contains(&layout.relation))
+                        .filter(|(_, layout)| {
+                            component.members.contains(&program.context.owner(layout.relation))
+                        })
                         .map(|(index, _)| index)
                         .collect()
                 };
@@ -699,17 +710,19 @@ fn certificate(program: &Program, arguments: Arguments) -> ShardCertificate {
 fn check_providers(program: &Program) -> syn::Result<()> {
     let tokens = &program.storage.tokens;
     for relation in &program.context.relations {
-        if relation.declaration.value.is_none() {
+        if admits(relation) {
             // Layout providers are checked below; admission needs a bulk canonical.
             ensure(
                 program
                     .context
                     .layouts
-                    .get(relation.providers.canonical)
+                    .get(relation.providers.canonical_layout())
                     .is_some_and(|layout| layout.protocol == storage::LayoutProtocol::Bulk),
                 program,
                 "sharded Round requires a sharded or sorted-run canonical layout for each IDB",
             )?;
+        }
+        if relation.delta.is_some() {
             ensure(
                 relation.providers.delta.token == storage::provider::ROWS_VEC
                     && relation.providers.next.token == storage::provider::ROWS_VEC,
@@ -727,11 +740,11 @@ fn check_providers(program: &Program) -> syn::Result<()> {
         .iter()
         .chain(&program.context.delta_layouts)
     {
-        let declaration = &program.context.relations[layout.relation].declaration;
+        let relation = &program.context.relations[layout.relation];
         let token = &layout.provider.token;
         let eligible = if layout.protocol == storage::LayoutProtocol::Bulk {
             (token == SHARDED_LAYOUT || token == RUN_LAYOUT)
-                && declaration.value.is_none()
+                && relation.delta.is_some()
                 && layout.key > 0
         } else {
             storage::provider::lookup(tokens, token)?.admission
@@ -744,6 +757,12 @@ fn check_providers(program: &Program) -> syn::Result<()> {
         )?;
     }
     Ok(())
+}
+
+/// Whether a relation is admitted: an IDB that is not a DL-Specialize view
+/// (a view has no canonical layout and no admission).
+fn admits(relation: &round::Relation) -> bool {
+    relation.declaration.value.is_none() && relation.providers.canonical.is_some()
 }
 
 /// Parallel runtime tokens, declared by partition (DL-ShardedAdmission).

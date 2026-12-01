@@ -1,0 +1,273 @@
+use cq_datalog_specialize as specialize;
+use cq_datalog_stratify::{self as stratify, invariants};
+use cq_lang_datalog_strata::source::{BodyItem, Program as Source, views::Slot};
+use cq_lang_datalog_strata::{Program, contract};
+use quote::ToTokens;
+
+fn source() -> Source {
+    syn::parse_quote! {
+        struct Filtered;
+        relation E(k:u32, x:u32, y:u32) = (edges);
+        relation R(x:u32, y:u32);
+        relation T(x:u32);
+        output R, T;
+        R(*x, *y) :- E(8u32, x, y);
+        R(*x, *z) :- R(x, y), E(consts.s_LOAD, y, z);
+        R(*x, *x) :- E(_, x, x);
+        R(*a, *b) :- E(8u32, a, b), R(b, _);
+        R(*x, *y) :- E(k, x, y), R(k, _);
+        T(*x) :- R(x, 5u32), !E(8u32, x, _);
+        T(*x) :- R(x, y), E(_, y, (y + 1));
+    }
+}
+
+fn atom(program: &Program, rule: usize, position: usize) -> &cq_syntax::Atom {
+    let BodyItem::Positive { atom } = &program.source.rules[rule].body[position] else {
+        panic!("positive atom expected")
+    };
+    atom
+}
+
+fn specialized() -> (Program, Program) {
+    let before = stratify::compile(&source()).unwrap();
+    let after = specialize::compile(&before).unwrap();
+    (before, after)
+}
+
+#[test]
+fn constants_repeats_and_shared_patterns_read_views() {
+    let (before, after) = specialized();
+    let views = &after.source.views;
+    assert_eq!(views.len(), 4);
+    // A literal constant; the wildcard-free columns keep E's column order.
+    assert_eq!(views[0].name, "__cq_view_E_0");
+    assert_eq!(views[0].args, syn::parse_quote!(8u32, x, y));
+    assert_eq!(atom(&after, 0, 0).relation, "__cq_view_E_0");
+    assert_eq!(atom(&after, 0, 0).args, syn::parse_quote!(x, y));
+    // A host constant is its own pattern.
+    assert_eq!(views[1].name, "__cq_view_E_1");
+    assert_eq!(views[1].args, syn::parse_quote!(consts.s_LOAD, x, y));
+    assert_eq!(atom(&after, 1, 1).args, syn::parse_quote!(y, z));
+    // A repeat drops its second occurrence; the wildcard stays a column.
+    assert_eq!(views[2].args, syn::parse_quote!(k, x, x));
+    assert_eq!(views[2].slots(), [Slot::Column, Slot::Column, Slot::Repeat(1)]);
+    assert_eq!(views[2].columns(), [0, 1]);
+    assert_eq!(views[2].fixed(), [2]);
+    assert_eq!(atom(&after, 2, 0).args, syn::parse_quote!(_, x));
+    // An identical pattern shares its view.
+    assert_eq!(atom(&after, 3, 0).relation, "__cq_view_E_0");
+    assert_eq!(atom(&after, 3, 0).args, syn::parse_quote!(a, b));
+    // A view of an IDB.
+    assert_eq!(views[3].name, "__cq_view_R_0");
+    assert_eq!(views[3].args, syn::parse_quote!(x, 5u32));
+    assert_eq!(views[3].fixed(), [1]);
+    assert_eq!(atom(&after, 5, 0).args, syn::parse_quote!(x));
+    // Unchanged: distinct variables and `_`, negations, heads, and a
+    // rule-dependent expression (it names `y`, so it is no constant).
+    for (rule, position) in [(1, 0), (3, 1), (4, 0), (4, 1), (6, 0), (6, 1)] {
+        assert_eq!(
+            after.source.rules[rule].body[position],
+            before.source.rules[rule].body[position]
+        );
+    }
+    assert_eq!(after.source.rules[5].body[1], before.source.rules[5].body[1]);
+    for rule in 0..before.source.rules.len() {
+        assert_eq!(after.source.rules[rule].head, before.source.rules[rule].head);
+    }
+    // Declarations: R's columns at the column positions, no value.
+    let declaration = after
+        .source
+        .declarations
+        .iter()
+        .find(|declaration| declaration.name == "__cq_view_E_2")
+        .unwrap();
+    let names: Vec<_> = declaration.columns.iter().map(|column| column.name.to_string()).collect();
+    assert_eq!(names, ["k", "x"]);
+    assert!(declaration.value.is_none());
+    assert_eq!(after.components, before.components);
+}
+
+#[test]
+fn views_roundtrip_erase_and_take_their_base_component() {
+    let (before, after) = specialized();
+    let parsed: Program = syn::parse2(after.to_token_stream()).unwrap();
+    assert_eq!(parsed, after);
+    specialize::check(&before, &parsed).unwrap();
+    cq_lang_datalog_strata::check_rewrite(&before, &parsed).unwrap();
+    cq_lang_datalog_strata::source::check_rewrite(&before.source, &parsed.source).unwrap();
+    assert_eq!(cq_lang_datalog_strata::views::erase(&parsed).unwrap(), before);
+    let analysis = contract::check(&parsed).unwrap();
+    let index = |name: &str| analysis.positions[name];
+    assert_eq!(analysis.component[index("__cq_view_E_0")], None);
+    assert_eq!(analysis.component[index("__cq_view_R_0")], analysis.component[index("R")]);
+    assert!(analysis.components.iter().flatten().all(|&member| member != index("__cq_view_R_0")));
+    // The view occurrence is changing exactly when R's was.
+    let original = contract::check(&before).unwrap();
+    assert_eq!(analysis.changing_positions, original.changing_positions);
+}
+
+#[test]
+fn views_get_deltas_iff_their_base_does_and_no_variants() {
+    let (before, after) = specialized();
+    let incremental = cq_datalog_incremental::compile(&after).unwrap();
+    let reparsed: cq_lang_datalog_incremental::Program =
+        syn::parse2(incremental.to_token_stream()).unwrap();
+    cq_lang_datalog_incremental::contract::check(&reparsed).unwrap();
+    let deltas: Vec<_> = incremental.deltas.iter().map(|delta| delta.relation.to_string()).collect();
+    assert_eq!(deltas, ["R", "T", "__cq_view_R_0"]);
+    let original = cq_datalog_incremental::compile(&before).unwrap();
+    let shape = |program: &cq_lang_datalog_incremental::Program| {
+        program.variants.iter().map(|variant| (variant.rule, variant.delta)).collect::<Vec<_>>()
+    };
+    assert_eq!(shape(&incremental), shape(&original));
+    let analysis = cq_lang_datalog_incremental::contract::check(&reparsed).unwrap();
+    // T's rule over the R view is a seed: T's component follows R's.
+    assert!(analysis.changing_positions[5].is_empty());
+    // A missing view delta, or one for an EDB view, is rejected.
+    let mut missing = incremental.clone();
+    missing.deltas.retain(|delta| delta.relation != "__cq_view_R_0");
+    assert!(cq_lang_datalog_incremental::contract::check(&missing).is_err());
+    let mut extra = incremental;
+    extra.deltas.push(cq_lang_datalog_incremental::Delta {
+        relation: syn::parse_quote!(__cq_view_E_0),
+        name: syn::parse_quote!(__cq_datalog_delta_99),
+    });
+    assert!(cq_lang_datalog_incremental::contract::check(&extra).is_err());
+}
+
+#[test]
+fn recursive_view_occurrence_is_changing_and_reads_its_delta() {
+    let source: Source = syn::parse_quote! {
+        struct Recursive;
+        relation E(x:u32, y:u32) = (edges);
+        relation R(x:u32, y:u32);
+        output R;
+        R(*x, *y) :- E(x, y);
+        R(*x, *z) :- R(x, 3u32), E(x, z);
+    };
+    let before = stratify::compile(&source).unwrap();
+    let after = specialize::compile(&before).unwrap();
+    assert_eq!(contract::check(&after).unwrap().changing_positions[1], [0]);
+    let incremental = cq_datalog_incremental::compile(&after).unwrap();
+    let delta = incremental
+        .deltas
+        .iter()
+        .find(|delta| delta.relation == "__cq_view_R_0")
+        .unwrap();
+    let variant = incremental.variants.iter().find(|variant| variant.rule == 1).unwrap();
+    assert_eq!(variant.delta, Some(0));
+    let BodyItem::Positive { atom } = &variant.query.body[0] else { panic!() };
+    assert_eq!(atom.relation, delta.name);
+    assert_eq!(atom.args, syn::parse_quote!(x));
+}
+
+#[test]
+fn unfiltered_programs_are_unchanged() {
+    let source: Source = syn::parse_quote! {
+        struct Plain;
+        relation E(x:u32, y:u32) = (edges);
+        relation R(x:u32, y:u32);
+        output R;
+        R(*x, *y) :- E(x, y);
+        R(*x, *z) :- R(x, y), E(y, z), !E(z, 3u32);
+    };
+    let before = stratify::compile(&source).unwrap();
+    let after = specialize::compile(&before).unwrap();
+    assert_eq!(after, before);
+    assert_eq!(after.to_token_stream().to_string(), before.to_token_stream().to_string());
+}
+
+#[test]
+fn specialization_follows_invariant_hoisting() {
+    let source: Source = syn::parse_quote! {
+        struct Hoisted;
+        relation Seed(x:i32,y:i32) = (seed);
+        relation Edge(k:u8,x:i32,y:i32) = (edges);
+        relation Block(x:i32) = (blocked);
+        relation Reach(x:i32,y:i32);
+        output Reach;
+        Reach(*x,*y) :- Seed(x,y);
+        Reach(*x,*z) :- Reach(x,y), Edge(1u8,y,z), !Block(z);
+    };
+    let before = stratify::compile(&source).unwrap();
+    let hoisted = invariants::compile(&before).unwrap();
+    assert_eq!(hoisted.source.invariants.len(), 1);
+    let after = specialize::compile(&hoisted).unwrap();
+    assert_eq!(after.source.views.len(), 1);
+    // The helper's frozen input reads the view; the certificate is unchanged.
+    assert_eq!(after.source.invariants, hoisted.source.invariants);
+    let parsed: Program = syn::parse2(after.to_token_stream()).unwrap();
+    specialize::check(&hoisted, &parsed).unwrap();
+    cq_lang_datalog_strata::check_rewrite(&hoisted, &parsed).unwrap();
+    cq_datalog_incremental::compile(&parsed).unwrap();
+    // Hoisting refuses to run on specialized strata.
+    assert!(invariants::compile(&after).is_err());
+}
+
+#[test]
+fn checker_rejects_wrong_columns() {
+    let (before, after) = specialized();
+    let mut forged = after.clone();
+    let declaration = forged
+        .source
+        .declarations
+        .iter_mut()
+        .find(|declaration| declaration.name == "__cq_view_E_0")
+        .unwrap();
+    declaration.columns = declaration.columns.iter().rev().cloned().collect();
+    assert!(contract::check(&forged).is_err());
+    assert!(specialize::check(&before, &forged).is_err());
+    let mut forged = after.clone();
+    let declaration = forged
+        .source
+        .declarations
+        .iter_mut()
+        .find(|declaration| declaration.name == "__cq_view_E_2")
+        .unwrap();
+    // Dropping the wildcard's column breaks injectivity.
+    declaration.columns = declaration.columns.iter().skip(1).cloned().collect();
+    assert!(contract::check(&forged).is_err());
+    // A read passing the wrong column arguments.
+    let mut forged = after;
+    let BodyItem::Positive { atom } = &mut forged.source.rules[0].body[0] else { panic!() };
+    atom.args = syn::parse_quote!(y, x);
+    assert!(specialize::check(&before, &forged).is_err());
+}
+
+#[test]
+fn checker_rejects_a_missing_substitution() {
+    let (before, after) = specialized();
+    let mut forged = after.clone();
+    forged.source.rules[3] = before.source.rules[3].clone();
+    contract::check(&forged).unwrap();
+    assert!(specialize::check(&before, &forged).is_err());
+    // A substitution of an unfiltered atom is equally rejected.
+    let mut forged = after;
+    let BodyItem::Positive { atom } = &mut forged.source.rules[4].body[0] else { panic!() };
+    atom.relation = syn::parse_quote!(__cq_view_E_0);
+    atom.args = syn::parse_quote!(x, y);
+    assert!(specialize::check(&before, &forged).is_err());
+}
+
+#[test]
+fn checker_rejects_a_view_head_or_negated_view() {
+    let (before, after) = specialized();
+    let mut forged = after.clone();
+    forged
+        .source
+        .rules
+        .push(syn::parse_quote!(__cq_view_E_0(*x, *y) :- E(8u32, x, y);));
+    forged.source.labels.push(None);
+    assert!(contract::check(&forged).is_err());
+    assert!(specialize::check(&before, &forged).is_err());
+    let mut forged = after.clone();
+    forged.source.rules[5].body[1] = syn::parse_quote!(!__cq_view_E_0(x, _));
+    assert!(contract::check(&forged).is_err());
+    // A view must filter, and a constant may not name a view variable.
+    let mut forged = after.clone();
+    forged.source.views[0].args = syn::parse_quote!(k, x, y);
+    assert!(contract::check(&forged).is_err());
+    let mut forged = after;
+    forged.source.views[0].args = syn::parse_quote!((x + 1), x, y);
+    assert!(contract::check(&forged).is_err());
+}

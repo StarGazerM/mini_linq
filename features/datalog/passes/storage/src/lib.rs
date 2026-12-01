@@ -7,10 +7,15 @@
 //! layout keyed by all columns is a payload-free hash set; the others are
 //! grouped hash maps. Every negation projection records the default `hash_set`
 //! Fx key-set provider; Storage rewrites may select another and fork copies it.
+//! A DL-Specialize view gets its read layouts like any relation, each a
+//! filtered layout (`view: Some(ViewLayout { base: None })`, DL-FilterView)
+//! maintained with its base, and no canonical layout. A zero-column view gets
+//! no layout at all: its occurrences are guard reads (DL-ViewGuard).
 use cq_datalog_support::ensure;
 use cq_lang_datalog_incremental as incremental;
 use cq_lang_datalog_storage::{
-    BodyItem, Hasher, Layout, Policy, Program, Provider, Providers, provider,
+    BodyItem, Hasher, Layout, Policy, Program, Provider, Providers, VIEW_OF_BASE, ViewLayout,
+    provider,
 };
 use cq_syntax::symbol_name;
 use std::collections::BTreeSet;
@@ -80,12 +85,14 @@ fn rows(declaration: &cq_syntax::RelationDecl) -> Provider {
 }
 /// Default providers (DL-LayoutProtocol): a layout keyed by every column has no
 /// payload, so it is a `hash_set`; other layouts are `hash_map`s grouping their
-/// payload rows by key. Both record the default Fx hasher.
+/// payload rows by key. Both record the default Fx hasher. A view's layout is
+/// filtered and maintained with its base.
 fn layout(
     declaration: &cq_syntax::RelationDecl,
     columns: Vec<usize>,
     key: usize,
     delta: bool,
+    view: bool,
 ) -> Layout {
     let token = if key == columns.len() {
         provider::hash_set()
@@ -107,18 +114,21 @@ fn layout(
             ty,
         },
         hasher: Hasher::Fx,
-        maintenance: if delta {
+        maintenance: if view {
+            syn::Ident::new(VIEW_OF_BASE, proc_macro2::Span::call_site())
+        } else if delta {
             syn::parse_quote!(replace_each_run)
         } else {
             syn::parse_quote!(admitted_rows)
         },
+        view: view.then_some(ViewLayout { base: None }),
     }
 }
 /// Formal rule DL-Canonical: read layouts first, then one canonical member per relation.
 fn choose_layouts(
     source: &incremental::Program,
     analysis: &incremental::Analysis,
-) -> (Vec<Layout>, Vec<Layout>, Vec<usize>) {
+) -> (Vec<Layout>, Vec<Layout>, Vec<Option<usize>>) {
     let mut layouts = Vec::new();
     let mut delta_layouts = Vec::new();
     let mut seen = BTreeSet::new();
@@ -146,7 +156,9 @@ fn choose_layouts(
             } else {
                 &atom.relation
             };
-            if (!is_delta || key != 0 || position != 0 || factored)
+            // DL-ViewGuard: a zero-column view gets no layouts, only guard reads.
+            if !source.strata.source.guard(relation)
+                && (!is_delta || key != 0 || position != 0 || factored)
                 && seen.insert((is_delta, symbol_name(relation), keys.clone(), key))
             {
                 let selected = if is_delta {
@@ -156,7 +168,8 @@ fn choose_layouts(
                 };
                 let declaration =
                     &source.strata.source.declarations[analysis.positions[&symbol_name(relation)]];
-                let mut layout = layout(declaration, keys, key, is_delta);
+                let view = source.strata.source.view(relation).is_some();
+                let mut layout = layout(declaration, keys, key, is_delta, view);
                 layout.relation = relation.clone();
                 selected.push(layout);
             }
@@ -167,6 +180,7 @@ fn choose_layouts(
     // all-column key: reuse a full layout already keyed by all columns, else
     // complete it in identity order. An input relation without those consumers
     // names its first read layout; one with no read gets an empty-key layout.
+    // A view has none of these consumers and no canonical layout.
     let canonical = source
         .strata
         .source
@@ -174,6 +188,9 @@ fn choose_layouts(
         .iter()
         .enumerate()
         .map(|(index, declaration)| {
+            if source.strata.source.view(&declaration.name).is_some() {
+                return None;
+            }
             let name = symbol_name(&declaration.name);
             let complete_key = analysis.component[index].is_some()
                 || source.strata.source.outputs.iter().any(|output| *output == declaration.name)
@@ -183,7 +200,7 @@ fn choose_layouts(
                     })
                 });
             let arity = declaration.arity();
-            layouts
+            Some(layouts
                 .iter()
                 .position(|layout| symbol_name(&layout.relation) == name && layout.key == arity)
                 .or_else(|| {
@@ -193,9 +210,9 @@ fn choose_layouts(
                 })
                 .unwrap_or_else(|| {
                     let key = if complete_key { arity } else { 0 };
-                    layouts.push(layout(declaration, (0..arity).collect(), key, false));
+                    layouts.push(layout(declaration, (0..arity).collect(), key, false, false));
                     layouts.len() - 1
-                })
+                }))
         })
         .collect();
     (layouts, delta_layouts, canonical)

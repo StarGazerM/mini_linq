@@ -3724,6 +3724,64 @@ pub mod device {
         unsafe { (offset(run, first), offset(run, last)) }
     }
 
+    /// Formal rule GPU-FixedPrefix: the root domain of a fixed-prefix input,
+    /// the summed slot intervals (one search per run, plain or packed) of
+    /// the leading `count` key fields bound to `values`. Zero when a value
+    /// lies outside its field's domain.
+    /// # Safety
+    /// As [`encode_prefix`]; `view` must describe live runs on this device.
+    #[inline(always)]
+    pub unsafe fn prefix_rows<W: Word, O: OffsetWord>(
+        view: RadixLayoutView<W, O>,
+        values: *const i64,
+        count: u32,
+    ) -> u64 {
+        let (low, high, fits) = unsafe { encode_prefix(view, values, count) };
+        let mut total = 0;
+        if fits {
+            let mut index = 0;
+            while index < view.keys.run_count {
+                let (first, last) = unsafe { interval(run(view.keys, index), low, high) };
+                total += last - first;
+                index += 1;
+            }
+        }
+        total
+    }
+
+    /// Formal rule GPU-FixedPrefix: [`locate_key`] over the concatenation of
+    /// every run's slot interval of the fixed prefix (the domain counted by
+    /// [`prefix_rows`]). Returns `run_count` for a position past its end.
+    /// # Safety
+    /// As [`prefix_rows`].
+    #[inline(always)]
+    pub unsafe fn locate_prefix<W: Word, O: OffsetWord>(
+        view: RadixLayoutView<W, O>,
+        values: *const i64,
+        count: u32,
+        mut position: u64,
+    ) -> (u32, RowCursor) {
+        let (low, high, fits) = unsafe { encode_prefix(view, values, count) };
+        let mut index = 0;
+        while fits && index < view.keys.run_count {
+            let descriptor = unsafe { run(view.keys, index) };
+            let (first, last) = unsafe { interval(descriptor, low, high) };
+            if position < last - first {
+                let slot = first + position;
+                #[cfg(feature = "packed-radix")]
+                let slot = unsafe { resolve_slot(descriptor, slot) };
+                return (index, slot);
+            }
+            position -= last - first;
+            index += 1;
+        }
+        #[cfg(feature = "packed-radix")]
+        let missing = RowCursor::plain(std::ptr::null::<W>());
+        #[cfg(not(feature = "packed-radix"))]
+        let missing = 0;
+        (view.keys.run_count, missing)
+    }
+
     /// Whether a run older than `before` holds `key`.
     #[inline(always)]
     unsafe fn older<W: Word, O: OffsetWord>(
@@ -4678,5 +4736,58 @@ mod set_representation_tests {
         assert_eq!(crate::work_counters().merges, 1);
         crate::reset_work_counters();
         assert_eq!(crate::work_counters(), crate::WorkCounters::default());
+    }
+}
+
+#[cfg(test)]
+mod fixed_prefix_tests {
+    use super::{device, RadixKeysView, RadixLayoutView, RadixRunView};
+    use crate::{Column, Packing};
+
+    /// GPU-FixedPrefix: the root domain is the union of every run's slot
+    /// interval of the fixed prefix, addressed in run order, and a position
+    /// past it names no run.
+    #[test]
+    fn fixed_prefix_roots_concatenate_per_run_intervals() {
+        let packing = Packing::with_columns(&[Column::U32, Column::I32]).unwrap();
+        let fields = packing.packed_fields().collect::<Vec<_>>();
+        let runs_rows: [Vec<[i128; 2]>; 3] = [
+            vec![[1, -4], [2, -1], [2, 0], [2, 7], [3, 1]],
+            vec![[0, 0], [1, 9]],
+            vec![[2, -9], [2, 3], [4, 4]],
+        ];
+        let words: Vec<Vec<u64>> = runs_rows.iter()
+            .map(|rows| rows.iter().map(|row| packing.pack::<u64>(row).unwrap()).collect())
+            .collect();
+        let offsets: Vec<Vec<u64>> = runs_rows.iter().map(|rows| (0..=rows.len() as u64).collect()).collect();
+        let runs: Vec<_> = words.iter().zip(&offsets).map(|(keys, offsets)| RadixRunView {
+            keys: keys.as_ptr(), offsets: offsets.as_ptr(), directory: std::ptr::null(),
+            keys_len: keys.len() as u64, items: keys.len() as u64, radix_bits: 0, unit_offsets: 0,
+        }).collect();
+        let view = RadixLayoutView {
+            keys: RadixKeysView { runs: runs.as_ptr(), run_count: runs.len() as u32, reserved: 0, items: 10, snapshot: 1 },
+            fields: fields.as_ptr(), field_count: fields.len() as u32, bits: packing.bits(),
+            count: std::ptr::null(),
+        };
+        for fixed in [0i64, 1, 2, 3, 4, 5, -1] {
+            let expected: Vec<(u32, i64)> = runs_rows.iter().enumerate()
+                .flat_map(|(run, rows)| rows.iter().filter(|row| row[0] == fixed as i128)
+                    .map(move |row| (run as u32, row[1] as i64)))
+                .collect();
+            let values = [fixed];
+            let rows = unsafe { device::prefix_rows(view, values.as_ptr(), 1) };
+            assert_eq!(rows, expected.len() as u64, "prefix {fixed}");
+            for (position, &(run, second)) in expected.iter().enumerate() {
+                let (index, cursor) = unsafe { device::locate_prefix(view, values.as_ptr(), 1, position as u64) };
+                assert_eq!(index, run);
+                assert_eq!(unsafe { device::decode_key(view, index, cursor, 0) }, fixed);
+                assert_eq!(unsafe { device::decode_key(view, index, cursor, 1) }, second);
+            }
+            assert_eq!(unsafe { device::locate_prefix(view, values.as_ptr(), 1, rows) }.0, view.keys.run_count);
+        }
+        // Both fields fixed: an exact key, as membership reads it.
+        let values = [2i64, 3];
+        assert_eq!(unsafe { device::prefix_rows(view, values.as_ptr(), 2) }, 1);
+        assert_eq!(unsafe { device::locate_prefix(view, values.as_ptr(), 2, 0) }.0, 2);
     }
 }

@@ -168,7 +168,7 @@ fn rule<'a>(target: &'a round::Program, head: &str) -> &'a round::RuleHole {
 }
 
 fn canonical(target: &round::Program, head: usize) -> &round::Layout {
-    &target.context.layouts[target.context.relations[head].providers.canonical]
+    &target.context.layouts[target.context.relations[head].providers.canonical_layout()]
 }
 
 #[test]
@@ -406,8 +406,9 @@ fn non_identity_canonical_order_permutes_the_committed_key() {
         hasher: storage::Hasher::Fx,
         maintenance: syn::parse_quote!(admitted_rows),
         protocol: storage::LayoutProtocol::Set,
+        view: None,
     });
-    source.providers[pair].canonical = index;
+    source.providers[pair].canonical = Some(index);
     storage::contract::check(&source).unwrap();
     let target = compile(&source).unwrap();
     let rule = rule(&target, "Twice");

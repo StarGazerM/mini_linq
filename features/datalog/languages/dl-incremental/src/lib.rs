@@ -6,6 +6,8 @@
 //! An occurrence-order certificate may permute clauses wherever their variables
 //! are bound. Delta positions refer to source order; erasure restores that
 //! order before comparison. Opaque total Rust imposes no written-order chain.
+//! DL-Specialize views head no rule, so they produce no variants; an `R_P`
+//! occurrence is changing iff R's would be, and reads `R_P`'s own delta.
 use cq_datalog_support::{Fresh, ensure};
 pub use cq_lang_datalog_strata as strata;
 use cq_syntax::symbol_name;
@@ -357,6 +359,19 @@ impl ToTokens for AdviceStep {
 pub struct Delta {
     pub relation: Ident,
     pub name: Ident,
+}
+/// Whether a declared relation has a delta: an IDB, or a DL-Specialize view
+/// whose base is an IDB (`R_P` has a delta iff R has one). A view of an EDB
+/// is EDB-like: it never changes during evaluation.
+pub fn has_delta(program: &source::Program, declaration: &cq_syntax::RelationDecl) -> bool {
+    declaration.value.is_none()
+        && program.view(&declaration.name).is_none_or(|view| {
+            let base = symbol_name(&view.base);
+            program
+                .declarations
+                .iter()
+                .any(|declaration| symbol_name(&declaration.name) == base && declaration.value.is_none())
+        })
 }
 fn number(input: ParseStream<'_>) -> syn::Result<usize> {
     input.parse::<syn::LitInt>()?.base10_parse()
@@ -728,9 +743,9 @@ pub mod contract {
         for delta in &program.deltas {
             let index = graph.index(&delta.relation)?;
             ensure(
-                p.declarations[index].value.is_none(),
+                has_delta(p, &p.declarations[index]),
                 &delta.relation,
-                "delta declarations must name IDB relations",
+                "delta declarations must name IDB relations or views of IDB relations",
             )?;
             ensure(
                 deltas
@@ -747,7 +762,7 @@ pub mod contract {
         }
         for declaration in &p.declarations {
             ensure(
-                declaration.value.is_some() || deltas.contains_key(&symbol_name(&declaration.name)),
+                !has_delta(p, declaration) || deltas.contains_key(&symbol_name(&declaration.name)),
                 declaration,
                 "missing IDB delta declaration",
             )?;

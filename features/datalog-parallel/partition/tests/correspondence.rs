@@ -396,7 +396,7 @@ fn partition_requires_sharded_canonical_vector_deltas_and_admissible_layouts() {
     let mutations: &[fn(&mut Program)] = &[
         // A native (set) canonical layout is valid storage, but not sharded admission.
         |program| {
-            let canonical = program.storage.providers[2].canonical;
+            let canonical = program.storage.providers[2].canonical_layout();
             let provider: round::storage::Provider = syn::parse_quote!(
                 @hash_set as ::std::collections::HashSet<(i32, i32,), ::std::hash::BuildHasherDefault<::cq_datalog::rustc_hash::FxHasher>>
             );

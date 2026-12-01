@@ -69,6 +69,7 @@ pub fn alternate_storage(source: &storage::Program) -> syn::Result<storage::Prog
             hasher: storage::Hasher::Keyed,
             maintenance: old.maintenance.clone(),
             protocol: storage::LayoutProtocol::GroupedMap,
+            view: old.view.clone(),
         };
         // The fixed publication policy maintains every declared layout, even
         // one no longer referenced. A key-zero scan is legal at every binding.

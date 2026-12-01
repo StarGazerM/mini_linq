@@ -43,7 +43,9 @@ impl UnionProject {
         };
         let schema = |name: &Ident| {
             let input = providers.get(&name.to_string())?;
-            (input.token == crate::storage::RADIX_RELATION).then_some(input.input.as_ref()?)
+            // A fixed-prefix (view) input is not a plain two-column radix.
+            let schema = input.input.as_ref()?;
+            (input.token == crate::storage::RADIX_RELATION && schema.fixed.is_empty()).then_some(schema)
         };
         let (left, right) = (schema(&a.relation)?, schema(&b.relation)?);
         let head = &p.storage.device.as_ref()?.relations.get(rule.head)?.input;

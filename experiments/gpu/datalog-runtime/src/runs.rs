@@ -764,26 +764,7 @@ impl SetOps<'_> {
 
     /// Stable flagged selection of `unique`'s rows into `output`, with one count readback.
     fn select_flagged<W: Word>(&self, unique: &SortedBatch<W>, flags: &Buffer<u32>, output: Buffer<W>) -> Result<SortedBatch<W>> {
-        let rows = unique.len();
-        let cub = rccl_cub::cuda::Program::load(self.pool.context())?;
-        let launch = cub.on(self.pool.stream())?;
-        // SAFETY: the select scatter writes its count word.
-        let mut count = unsafe { Native::<u64>::uninit(self.pool, 1)? };
-        let mut workspace = rccl_cub::thrust_integration::compaction_workspace_in(
-            self.pool.resource(),
-            &launch,
-            rows,
-        )?;
-        rccl_cub::thrust_integration::device_select_flagged(
-            &launch,
-            DeviceSliceRead::new(unique.buffer.ptr().cast_const()),
-            DeviceSliceRead::new(flags.ptr()),
-            DeviceSliceWrite::new(output.ptr()),
-            count.get_mut(),
-            rows,
-            &mut workspace,
-        )?;
-        let fresh = read_count(self.pool, count.get())?;
+        let fresh = select_flagged_into(self.pool, &unique.buffer, flags, unique.len(), &output)?;
         // SAFETY: stable selection preserves sorted uniqueness of the input.
         unsafe { SortedBatch::from_sorted(output, fresh) }
     }
@@ -841,6 +822,31 @@ impl SetOps<'_> {
         // SAFETY: merging disjoint sorted unique runs produces a sorted unique run.
         unsafe { SortedBatch::from_sorted(output.0, rows) }
     }
+}
+
+/// Stable flagged selection of `input[..rows]` into `output` on `pool`'s
+/// stream, returning the selected count with one count readback.
+pub(crate) fn select_flagged_into<W: Word>(
+    pool: &Arc<Pool>, input: &Buffer<W>, flags: &Buffer<u32>, rows: usize, output: &Buffer<W>,
+) -> Result<usize> {
+    if rows > input.len() || rows > flags.len() || rows > output.len() {
+        return Err("flagged selection exceeds its buffers".into());
+    }
+    let cub = rccl_cub::cuda::Program::load(pool.context())?;
+    let launch = cub.on(pool.stream())?;
+    // SAFETY: the select scatter writes its count word.
+    let mut count = unsafe { Native::<u64>::uninit(pool, 1)? };
+    let mut workspace = rccl_cub::thrust_integration::compaction_workspace_in(pool.resource(), &launch, rows)?;
+    rccl_cub::thrust_integration::device_select_flagged(
+        &launch,
+        DeviceSliceRead::new(input.ptr().cast_const()),
+        DeviceSliceRead::new(flags.ptr()),
+        DeviceSliceWrite::new(output.ptr()),
+        count.get_mut(),
+        rows,
+        &mut workspace,
+    )?;
+    read_count(pool, count.get())
 }
 
 type DeviceBuffer<T> = rccl_memory::DeviceBuffer<'static, T, &'static MemoryResource>;

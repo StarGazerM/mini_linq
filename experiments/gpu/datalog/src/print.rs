@@ -124,10 +124,11 @@ fn memory_snapshot(
     arenas: &[usize],
     stage: &str,
 ) -> TokenStream {
-    let entries = indices.iter().map(|&index| {
+    // A view owns no device memory: its layouts alias its base's states.
+    let entries = indices.iter().filter(|&&index| context.relations[index].providers.canonical.is_some()).map(|&index| {
         let relation = &context.relations[index];
         let name = relation.declaration.name.to_string();
-        let canonical = local("layout", relation.providers.canonical);
+        let canonical = local("layout", relation.providers.canonical.expect("filtered to non-view relations"));
         let arena = local("arena", index);
         let arena_bytes = if arenas.contains(&index) {
             quote!(#arena.allocated_bytes())
@@ -168,7 +169,7 @@ fn admission(
     candidates: &Ident,
     fresh: &Ident,
 ) -> TokenStream {
-    let canonical = context.relations[index].providers.canonical;
+    let canonical = context.relations[index].providers.canonical.expect("WF-DL-Storage: a non-view relation has a canonical layout");
     let threads = device(program).layouts[canonical].permutation_threads;
     let state = local("layout", canonical);
     let packing = local("packing", index);
@@ -189,7 +190,7 @@ fn admission(
 
 /// Materialize each recorded admitted order once; full and delta views share it.
 fn admitted_orders(program: &Program, index: usize, fresh: &Ident) -> TokenStream {
-    let canonical = program.context.relations[index].providers.canonical;
+    let canonical = program.context.relations[index].providers.canonical.expect("WF-DL-Storage: a non-view relation has a canonical layout");
     let threads = device(program).layouts[canonical].permutation_threads;
     let state = local("layout", canonical);
     let packing = local("layout_packing", canonical);
@@ -247,6 +248,179 @@ fn full_layouts(
     Ok(quote!(#(#updates)* #(#aliases)*))
 }
 
+/// Formal rule DL-SubtreeView (GPU print): a subtree view layout has no device
+/// work. After its base publishes, each view host re-clones the Arc-backed
+/// host it aliases: a full layout its base's full-state owner, a delta layout
+/// its base delta layout, and a directly read view delta the P-first R delta
+/// layout (an unread view delta stays empty).
+fn view_operation(
+    program: &Program,
+    full_states: &FullStates,
+    operation: &round::PublicationOp,
+) -> syn::Result<TokenStream> {
+    let context = &program.context;
+    let view = operation.view.ok_or_else(|| {
+        syn::Error::new_spanned(&operation.kind, "view publication operation without a view")
+    })?;
+    let alias = |delta: bool, j: usize| -> syn::Result<TokenStream> {
+        let (layouts, records) = if delta {
+            (&context.delta_layouts, &program.storage.delta_layouts)
+        } else {
+            (&context.layouts, &program.storage.layouts)
+        };
+        let base = crate::storage::subtree(&records[j]).ok_or_else(|| {
+            syn::Error::new_spanned(&layouts[j].name, "constant-only view layout is not a recorded subtree")
+        })?;
+        let source = if delta { &layouts[base].host } else { &layouts[full_states.owner(j)].host };
+        ensure(delta || full_states.owner(j) == full_states.owner(base), &layouts[j].name, "view alias differs from its base's owner")?;
+        let host = &layouts[j].host;
+        Ok(quote!(#host = #source.clone();))
+    };
+    Ok(match operation.kind.to_string().as_str() {
+        "view_layouts" => operation.layouts.iter().map(|&j| alias(false, j)).collect::<syn::Result<TokenStream>>()?,
+        "view_rebuild" => operation.layouts.iter().map(|&j| alias(true, j)).collect::<syn::Result<TokenStream>>()?,
+        "view_swap" => match crate::storage::direct_base(&program.storage, view) {
+            Some(base) => {
+                let delta = context.relations[view].delta_host.as_ref().expect("checked view delta");
+                let source = &context.delta_layouts[base].host;
+                quote!(#delta = #source.clone();)
+            }
+            None => quote!(),
+        },
+        _ => unreachable!("checked view publication operation"),
+    })
+}
+
+/// GPU-FilterView constants of each filtered view, by view relation:
+/// `(base position, packed field ordinal)`, read after rule-input staging.
+pub(crate) struct ViewFilters(BTreeMap<usize, Vec<(usize, TokenStream)>>);
+impl ViewFilters {
+    pub(crate) fn new(program: &Program, inputs: &mut crate::rule_inputs::Inputs) -> Self {
+        let context = &program.context;
+        Self((0..context.relations.len())
+            .filter(|&relation| crate::storage::filtered_view(&program.storage, relation))
+            .map(|relation| {
+                let (view, _) = context.view(relation).expect("a filtered view is a view");
+                (relation, inputs.filter_constants(&cq_syntax::symbol_name(&view.name)))
+            })
+            .collect())
+    }
+}
+
+/// Formal rule GPU-FilterView (GPU print): a filtered view (DL-FilterView) is
+/// maintained in its base's transaction from the base's fresh rows `fresh`
+/// (canonical order): `filter_project` builds the view's fresh batch once,
+/// in relation order, and the same admitted-order and publication machinery
+/// as a relation's maintains its full layouts (`view_layouts`), replaces its
+/// delta (`view_swap`) and rebuilds its delta layouts (`view_rebuild`).
+fn filtered_view(
+    program: &Program,
+    full_states: &FullStates,
+    filters: &ViewFilters,
+    base: usize,
+    view: usize,
+    fresh: &Ident,
+    operations: &[&round::PublicationOp],
+) -> syn::Result<TokenStream> {
+    let context = &program.context;
+    let (definition, _) = context.view(view).ok_or_else(|| {
+        syn::Error::new_spanned(program, "filtered view operation names a non-view relation")
+    })?;
+    let canonical = context.relations[base].providers.canonical.ok_or_else(|| {
+        syn::Error::new_spanned(&definition.base, "a filtered view's base has no canonical layout")
+    })?;
+    // The base's fresh rows are in its canonical order.
+    let order = &context.layouts[canonical].columns;
+    let field = |position: usize| order.iter().position(|&column| column == position).expect("complete canonical heading");
+    let constants = filters.0.get(&view).into_iter().flatten().map(|(position, ordinal)| {
+        let field = field(*position);
+        quote!((#field, #ordinal))
+    });
+    let repeats = definition.repeats().into_iter().map(|(second, first)| {
+        let (second, first) = (field(second), field(first));
+        quote!((#second, #first))
+    });
+    let projection = definition.columns().into_iter().map(field);
+    let source = local("layout_packing", canonical);
+    let sorter = local("view_sorter", view);
+    let packing = local("packing", view);
+    let view_fresh = local("fresh", view);
+    let record = &device(program).relations[view];
+    let threads = crate::storage::relation_state(&program.storage, view)?.permutation_threads;
+    let orders = record.admitted_orders.iter().enumerate().map(|(k, order)| {
+        let name = admitted_name(view, k);
+        let permutation = &order.permutation;
+        match order.certificate.to_string().as_str() {
+            "sorted_unique" => quote!(let #name = #view_fresh.clone();),
+            // SAFETY: the checked full-heading bijection preserves uniqueness.
+            "unique_permutation" => quote!(let #name = unsafe {
+                #sorter.reorder_unique(&#packing, &#view_fresh, &[#(#permutation),*], #threads)?
+            };),
+            _ => unreachable!("checked admitted input certificate"),
+        }
+    });
+    let mut maintained = Vec::new();
+    for operation in operations {
+        maintained.push(match operation.kind.to_string().as_str() {
+            "view_layouts" => full_layouts(program, full_states, context, view, &operation.layouts)?,
+            "view_swap" => {
+                let delta = context.relations[view].delta_host.as_ref().ok_or_else(|| {
+                    syn::Error::new_spanned(&definition.name, "view delta replacement without a delta")
+                })?;
+                let run = admitted_name(view, record.relation_order);
+                quote!(#delta = #delta.with_sorted(#run.clone(), #sorter.params())?;)
+            }
+            "view_rebuild" => operation.layouts.iter().map(|&j| {
+                let host = &context.delta_layouts[j].host;
+                let state = local("delta_layout", j);
+                let run = admitted_name(view, device(program).delta_layouts[j].admitted_order.expect("checked admitted order"));
+                quote!(#host = #host.with_sorted(#run.clone(), #state.params())?;)
+            }).collect(),
+            _ => unreachable!("checked view publication operation"),
+        });
+    }
+    Ok(quote!({
+        // SAFETY: the base's fresh rows are distinct keys in its canonical
+        // packing; DL-Specialize projections of matching rows are injective.
+        let #view_fresh = unsafe {
+            ::gpu_datalog_runtime::ViewFilter::new(
+                &#source, &[#(#constants),*], &[#(#repeats),*], &[#(#projection),*],
+            )?.filter_project(&#sorter, &#fresh)?
+        };
+        #(#orders)*
+        #(#maintained)*
+    }))
+}
+
+/// Maintain the full layouts of `relation`'s views after its full layouts
+/// publish `fresh` outside a recorded transaction (EDB loading, a sweep).
+fn view_refresh(
+    program: &Program,
+    full_states: &FullStates,
+    filters: &ViewFilters,
+    relation: usize,
+    fresh: &Ident,
+) -> syn::Result<TokenStream> {
+    let context = &program.context;
+    context.views_of(relation).into_iter().map(|view| {
+        let layouts: Vec<usize> = context.layouts.iter().enumerate()
+            .filter(|(_, layout)| layout.relation == view).map(|(j, _)| j).collect();
+        if layouts.is_empty() {
+            return Ok(TokenStream::new());
+        }
+        let operation = round::PublicationOp {
+            kind: Ident::new("view_layouts", proc_macro2::Span::call_site()),
+            layouts,
+            view: Some(view),
+        };
+        if crate::storage::filtered_view(&program.storage, view) {
+            filtered_view(program, full_states, filters, relation, view, fresh, &[&operation])
+        } else {
+            view_operation(program, full_states, &operation)
+        }
+    }).collect()
+}
+
 /// One publication's admission, either serial (its own one-slot summary) or
 /// split around the single summary observation of the whole publication cut.
 struct AdmissionCode {
@@ -259,6 +433,7 @@ struct AdmissionCode {
 fn publication_code(
     program: &Program,
     full_states: &FullStates,
+    filters: &ViewFilters,
     index_in_stratum: usize,
     transaction: &round::Publication,
     phase: &str,
@@ -271,7 +446,7 @@ fn publication_code(
     let packing = local("packing", i);
     let candidates = local("candidates", i);
     let fresh = local("fresh", i);
-    let threads = device(program).layouts[relation.providers.canonical].permutation_threads;
+    let threads = device(program).layouts[relation.providers.canonical.expect("WF-DL-Storage: a non-view relation has a canonical layout")].permutation_threads;
     let order = &record.admitted_orders[0].columns;
     let permutation = match record.candidate_order.to_string().as_str() {
         "canonical" => quote!(::core::option::Option::None),
@@ -280,8 +455,13 @@ fn publication_code(
     };
     let orders = admitted_orders(program, i, &fresh);
     let relation_name = relation.declaration.name.to_string();
-    let canonical = local("layout", relation.providers.canonical);
+    let canonical = local("layout", relation.providers.canonical.expect("WF-DL-Storage: a non-view relation has a canonical layout"));
     let mut operations = Vec::new();
+    // View maintenance follows every base operation of the transaction: an
+    // alias reads the base's published full and rebuilt delta hosts, and a
+    // filtered view's operations share its one projected batch.
+    let mut views = Vec::new();
+    let mut filtered: Vec<(usize, Vec<&round::PublicationOp>)> = Vec::new();
     for operation in &transaction.operations {
         operations.push(match operation.kind.to_string().as_str() {
             "full_layouts" => full_layouts(program, full_states, context, i, &operation.layouts)?,
@@ -307,8 +487,22 @@ fn publication_code(
                 });
                 quote!(#(#rebuilds)*)
             }
+            "view_layouts" | "view_swap" | "view_rebuild" => {
+                match operation.view.filter(|&view| crate::storage::filtered_view(&program.storage, view)) {
+                    Some(view) => match filtered.iter_mut().find(|(v, _)| *v == view) {
+                        Some((_, operations)) => operations.push(operation),
+                        None => filtered.push((view, vec![operation])),
+                    },
+                    None => views.push(view_operation(program, full_states, operation)?),
+                }
+                continue;
+            }
             _ => unreachable!("checked publication operation"),
         });
+    }
+    operations.extend(views);
+    for (view, view_operations) in &filtered {
+        operations.push(filtered_view(program, full_states, filters, i, *view, &fresh, view_operations)?);
     }
     let size = local("admit_input_len", i);
     let start = quote! {
@@ -794,15 +988,33 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
         .map(|r| r.hole).filter(|i| !observes_witnesses && !replaced.contains_key(i)
             && crate::bindings::set_replay_safe(&program.holes[*i].cq)).collect();
     // Manual replacements may publish other heads; shared sinks consume a
-    // group producer. Those stay unconditional.
+    // group producer. Those stay unconditional, so neither may carry a guard.
     let required = required_inputs(program);
     let mut gates = vec![None; program.holes.len()];
     for rule in context.strata.iter().flat_map(|s| s.seeds.iter().chain(&s.steps)) {
+        // DL-ViewGuard (GPU print): a guard is the load-time flag of a
+        // zero-column view of an input; device storage rejects any other.
+        let mut guards = Vec::new();
+        for guard in &rule.guards {
+            let edb = context.view(guard.relation)
+                .is_some_and(|(_, base)| context.relations[base].declaration.value.is_some());
+            ensure(
+                !guard.delta && edb,
+                &context.relations[guard.relation].declaration.name,
+                "DL-ViewGuard: zero-column views of derived relations need a device count on GPU",
+            )?;
+            guards.push(cq_datalog_print::guard_full(guard.relation));
+        }
         if replaced.contains_key(&rule.hole) || shared_sinks.contains_key(&rule.hole) {
+            ensure(
+                guards.is_empty(),
+                &program.holes[rule.hole].cq.name,
+                "DL-ViewGuard: a guarded hole cannot be a manual replacement or a shared sink",
+            )?;
             continue;
         }
         let hosts = required[rule.variant].values();
-        gates[rule.hole] = Some(quote!(true #(&& !#hosts.is_empty())*));
+        gates[rule.hole] = Some(quote!(true #(&& #guards)* #(&& !#hosts.is_empty())*));
     }
     // Each hole is a separate function item: rustc type-checks a closure with
     // its enclosing body, so closures would keep the whole program one query.
@@ -811,13 +1023,28 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
     let mut hole_items = Vec::new();
     let mut hole_index = 0usize;
     let origins = crate::bindings::hole_origins(program);
+    // Beside the Sequence dumps, record which rule version each rule hole
+    // runs, so dumps of differently specialized builds match by rule label.
+    if let Some(directory) = std::env::var_os("CQ_GPU_SEQUENCE_DUMP") {
+        let mut rows = vec!["hole\tlabel\tdelta".to_owned()];
+        for rule in context.strata.iter().flat_map(|stratum| stratum.seeds.iter().chain(&stratum.steps)) {
+            let (label, phase, _) = crate::bindings::rule_version(program, rule);
+            let name = &program.holes[rule.hole].cq.name;
+            rows.push(format!("{name}\t{label}\t{phase}"));
+        }
+        let path = std::path::PathBuf::from(directory).join(format!("{}.round-holes.tsv", context.round_name));
+        std::fs::write(&path, rows.join("\n") + "\n").map_err(|err| {
+            syn::Error::new_spanned(program, format!("cannot dump Round holes to {}: {err}", path.display()))
+        })?;
+    }
     let holes = cq_datalog_print::splice_with(program, |hole| {
         let index = hole_index;
         hole_index += 1;
         if let Some(sink) = shared_sinks.remove(&index) { return Ok(sink); }
         let mut cq = hole.cq.clone();
         let encoded = rule_inputs.lower(&mut cq)?;
-        let standalone = !reads_environment(&cq);
+        // Staged view constants are read by the generated input reads.
+        let standalone = !reads_environment(&cq) && !rule_inputs.reads_staged_view(&cq);
         let mut parameters = Vec::new();
         if standalone {
             for declaration in &mut cq.declarations {
@@ -830,6 +1057,9 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
         }
         let generate = || {
             let mut pipeline = hole.invocation_pipeline()?;
+            for pass in &mut pipeline.passes {
+                pass.arguments = rule_inputs.respan(std::mem::take(&mut pass.arguments));
+            }
             let terminal = pipeline.passes.last_mut().expect("checked GPU batch terminal");
             let (choice, ordinary) = crate::union_project::split(&crate::shared::unpack(&terminal.arguments)?.1)?;
             terminal.arguments = ordinary;
@@ -931,6 +1161,17 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
         };
         Ok(invocation)
     })?;
+    // GPU-FilterView constants are staged rule inputs. A filtered view of an
+    // input is maintained while the input loads, so its staged constants are
+    // then defined before the loads rather than before the strata.
+    let filters = ViewFilters::new(program, &mut rule_inputs);
+    let early_inputs = (0..context.relations.len()).any(|relation| {
+        crate::storage::filtered_view(&program.storage, relation)
+            && context.view(relation).is_some_and(|(view, base)| {
+                context.relations[base].declaration.value.is_some()
+                    && rule_inputs.stages(&cq_syntax::symbol_name(&view.name))
+            })
+    });
     // Setup and output run through the same partitioned runners as strata, so
     // the program body keeps only the owning locals rather than every
     // relation's construction, upload, permutation and error path.
@@ -997,6 +1238,9 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
         .zip(&device.delta_layouts)
         .enumerate()
     {
+        if crate::storage::subtree(&program.storage.delta_layouts[index]).is_some() {
+            continue;
+        }
         let (state, packing, host) = (
             local("delta_layout", index),
             local("delta_packing", index),
@@ -1019,6 +1263,13 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             })?;
         ));
     }
+    // A subtree view delta layout aliases its base delta layout's host.
+    for (index, layout) in context.delta_layouts.iter().enumerate() {
+        if let Some(base) = crate::storage::subtree(&program.storage.delta_layouts[index]) {
+            let (host, source) = (&layout.host, &context.delta_layouts[base].host);
+            initialize.push(quote!(let mut #host = #source.clone();));
+        }
+    }
     for (index, (relation, record)) in context.relations.iter().zip(&device.relations).enumerate() {
         let packing = local("packing", index);
         let packing_init = &record.packing;
@@ -1028,17 +1279,38 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                 Ok(#packing_init)
             })?;
         ));
-        if let Some(delta) = &relation.delta_host {
-            let (ty, init) = (&relation.providers.delta.ty, &relation.providers.delta_init);
-            let active_bits = &device.layouts[relation.providers.canonical].active_bits;
+        // GPU-FilterView sorts a filtered view's projected rows with an empty
+        // full-key set state of its relation-order record.
+        if crate::storage::filtered_view(&program.storage, index) {
+            let state = crate::storage::relation_state(&program.storage, index)?;
+            let (sorter, ty, init) = (local("view_sorter", index), &state.state, &state.state_init);
             let runner = program_runner();
             initialize.push(quote!(
-                let mut #delta: #ty = #runner(#[inline] || -> ::gpu_datalog_runtime::Result<#ty> {
-                    let __cq_gpu_active_bits = #active_bits;
+                let #sorter: #ty = #runner(#[inline] || -> ::gpu_datalog_runtime::Result<#ty> {
                     Ok(#init)
                 })?;
             ));
         }
+        let Some(delta) = &relation.delta_host else { continue };
+        if let Some(base) = crate::storage::direct_base(&program.storage, index) {
+            // A directly read view delta aliases its P-first R delta layout.
+            let source = &context.delta_layouts[base].host;
+            initialize.push(quote!(let mut #delta = #source.clone();));
+            continue;
+        }
+        // An unread view delta has no canonical layout and stays empty.
+        let active_bits = match relation.providers.canonical {
+            Some(canonical) => device.layouts[canonical].active_bits.clone(),
+            None => crate::storage::active_bits(&record.input.columns.iter().map(|column| &column.storage).collect::<Vec<_>>()),
+        };
+        let (ty, init) = (&relation.providers.delta.ty, &relation.providers.delta_init);
+        let runner = program_runner();
+        initialize.push(quote!(
+            let mut #delta: #ty = #runner(#[inline] || -> ::gpu_datalog_runtime::Result<#ty> {
+                let __cq_gpu_active_bits = #active_bits;
+                Ok(#init)
+            })?;
+        ));
     }
     // EDB loading is one admission against the empty canonical layout followed
     // by publication into every full layout of the relation.
@@ -1063,11 +1335,48 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             .map(|(j, _)| j)
             .collect::<Vec<_>>();
         let publish = full_layouts(program, &full_states, context, index, &layouts)?;
+        let views = view_refresh(program, &full_states, &filters, index, &fresh)?;
         let runner = program_runner();
+        // DL-ViewGuard: each zero-column view of this input is a host flag,
+        // computed once here from the input's host value by the view's pattern.
+        let guards: Vec<usize> = context.views_of(index).into_iter()
+            .filter(|&view| cq_datalog_print::is_guard(context, view)).collect();
+        if guards.is_empty() {
+            initialize.push(quote!(
+                #runner(#[inline] || -> ::gpu_datalog_runtime::Result<()> {
+                    __cq_gpu_edb_phase("edb/input", #name);
+                    let host = &(#expression);
+                    __cq_gpu_edb_phase("edb/pack", #name);
+                    let words = ::cq_storage::rows::Rows::rows(host)
+                        .map(<(#(#columns,)*) as ::gpu_datalog_runtime::ScalarTuple>::pack_row::<#word>)
+                        .collect::<::std::vec::Vec<_>>();
+                    __cq_gpu_edb_phase("edb/upload", #name);
+                    let #upload = ::gpu_datalog_runtime::Buffer::from_host_async(__cq_gpu_pool.clone(), &words)?;
+                    __cq_gpu_edb_phase("edb/admit", #name);
+                    #admit
+                    __cq_gpu_edb_phase("edb/orders", #name);
+                    #orders
+                    __cq_gpu_edb_phase("edb/publish", #name);
+                    #publish
+                    #views
+                    Ok(())
+                })?;
+            ));
+            continue;
+        }
+        let constants = guards.iter().flat_map(|&view| cq_datalog_print::view_constants_of(context, view));
+        let flags: Vec<_> = guards.iter().map(|&view| cq_datalog_print::guard_full(view)).collect();
+        let tests = guards.iter().map(|&view| {
+            let (test, _) = cq_datalog_print::view_filter(context, view, round::AnswerColumn::Borrowed);
+            quote!(::cq_storage::rows::Rows::rows(host).any(|row| #test))
+        });
+        let flag_types = flags.iter().map(|_| quote!(bool));
         initialize.push(quote!(
-            #runner(#[inline] || -> ::gpu_datalog_runtime::Result<()> {
+            #(#constants)*
+            let (#(#flags,)*) = #runner(#[inline] || -> ::gpu_datalog_runtime::Result<(#(#flag_types,)*)> {
                 __cq_gpu_edb_phase("edb/input", #name);
                 let host = &(#expression);
+                let __cq_gpu_guards = (#(#tests,)*);
                 __cq_gpu_edb_phase("edb/pack", #name);
                 let words = ::cq_storage::rows::Rows::rows(host)
                     .map(<(#(#columns,)*) as ::gpu_datalog_runtime::ScalarTuple>::pack_row::<#word>)
@@ -1080,7 +1389,8 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                 #orders
                 __cq_gpu_edb_phase("edb/publish", #name);
                 #publish
-                Ok(())
+                #views
+                Ok(__cq_gpu_guards)
             })?;
         ));
     }
@@ -1128,9 +1438,9 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                 lanes.insert(i, lanes.len() % 4);
             }
         }
-        let (seed_groups, seed) = phase(program, &full_states, index, round::schedule::SEED, &holes, &shared_epochs, &private, &gates, &lanes)?;
+        let (seed_groups, seed) = phase(program, &full_states, &filters, index, round::schedule::SEED, &holes, &shared_epochs, &private, &gates, &lanes)?;
         let seed = quote!(#seed_runner(#[inline] || -> ::gpu_datalog_runtime::Result<()> { #seed Ok(()) })?;);
-        let (step_groups, step) = phase(program, &full_states, index, round::schedule::STEP, &holes, &shared_epochs, &private, &gates, &lanes)?;
+        let (step_groups, step) = phase(program, &full_states, &filters, index, round::schedule::STEP, &holes, &shared_epochs, &private, &gates, &lanes)?;
         let step = quote!(#step_runner(#[inline] || -> ::gpu_datalog_runtime::Result<()> { #step Ok(()) })?;);
         let lengths = stratum
             .termination
@@ -1161,7 +1471,8 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                 let orders = admitted_orders(program, relation, &fresh);
                 let layouts = context.layouts.iter().enumerate()
                     .filter(|(_, layout)| layout.relation == relation).map(|(j, _)| j).collect::<Vec<_>>();
-                let publish = full_layouts(program, &full_states, context, relation, &layouts)?;
+                let mut publish = full_layouts(program, &full_states, context, relation, &layouts)?;
+                publish.extend(view_refresh(program, &full_states, &filters, relation, &fresh)?);
                 quote!(
                     {
                         // Link-time registration (`sweep::linked`): only
@@ -1234,7 +1545,7 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
     }
     let outputs = context.outputs.iter().map(|output| {
         let relation = &context.relations[output.relation];
-        let canonical = &context.layouts[relation.providers.canonical];
+        let canonical = &context.layouts[relation.providers.canonical.expect("WF-DL-Storage: a non-view relation has a canonical layout")];
         let host = &canonical.host;
         let at = &device.relations[output.relation].output_permutation;
         let fields = relation.declaration.columns.iter().zip(at).map(|(declared, position)| {
@@ -1271,6 +1582,7 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
         quote!(#host.trace_full_state(#relation, #index, #owner);)
     });
     let input_setup = rule_inputs.setup();
+    let (early_setup, input_setup) = if early_inputs { (input_setup, TokenStream::new()) } else { (TokenStream::new(), input_setup) };
     syn::parse2(quote!({
         #packed_aliases
         #(#hole_items)*
@@ -1289,6 +1601,7 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             let mut __cq_gpu_memory_usage = if __cq_gpu_trace_memory {
                 ::std::vec![::gpu_datalog_runtime::MemoryUse::default(); #relation_count]
             } else { ::std::vec::Vec::new() };
+            #early_setup
             #(#initialize)*
             #initialized
             #input_setup
@@ -1339,6 +1652,10 @@ fn required_inputs(program: &Program) -> Vec<BTreeMap<(bool, usize), &Ident>> {
     let context = &program.context;
     let mut inputs = vec![BTreeMap::new(); program.storage.incremental.variants.len()];
     for read in &program.storage.reads {
+        // DL-ViewGuard: a guard read has no host to test for emptiness.
+        if storage::guard_read(&read.kind).is_some() {
+            continue;
+        }
         let (full, relation, host) = if read.kind == "direct" {
             (false, read.index, context.relations[read.index].delta_host.as_ref().expect("checked delta"))
         } else {
@@ -1484,6 +1801,7 @@ fn head_attempts(
 fn phase(
     program: &Program,
     full_states: &FullStates,
+    filters: &ViewFilters,
     index: usize,
     phase: &str,
     holes: &[TokenStream],
@@ -1774,7 +2092,7 @@ fn phase(
                 let arena = local("arena", rel);
                 let candidates = local("candidates", rel);
                 let packing = local("packing", rel);
-                let canonical = local("layout", context.relations[rel].providers.canonical);
+                let canonical = local("layout", context.relations[rel].providers.canonical.expect("WF-DL-Storage: a non-view relation has a canonical layout"));
                 let record = &device.relations[rel];
                 let order = &record.admitted_orders[0].columns;
                 let permutation = if record.candidate_order == "canonical" { quote!(None) }
@@ -1795,14 +2113,14 @@ fn phase(
         // before that read). Two publications to one canonical state must
         // serialize: the second subtracts the first's installed keys.
         let txns = &epoch.publications;
-        let canon = |p: &&round::Publication| program.context.relations[p.relation].providers.canonical;
+        let canon = |p: &&round::Publication| program.context.relations[p.relation].providers.canonical.expect("WF-DL-Storage: a non-view relation has a canonical layout");
         let distinct = txns.iter().map(canon).collect::<BTreeSet<_>>().len() == txns.len();
         if txns.len() == 1 || !distinct {
             for txn in txns {
-                steps.push(publication_code(program, full_states, index, txn, phase, cut_relation.is_some())?.serial);
+                steps.push(publication_code(program, full_states, filters, index, txn, phase, cut_relation.is_some())?.serial);
             }
         } else {
-            let code = txns.iter().map(|p| publication_code(program, full_states, index, p, phase, false))
+            let code = txns.iter().map(|p| publication_code(program, full_states, filters, index, p, phase, false))
                 .collect::<syn::Result<Vec<_>>>()?;
             let width = code.len();
             let prepare = code.iter().map(|p| &p.prepare);
@@ -1866,4 +2184,18 @@ mod alias_tests {
         let error = aliases.insert(&name, &[&other], || panic!("colliding definition")).unwrap_err();
         assert!(error.to_string().contains("alias collision"));
     }
+}
+
+/// One transaction's publication tokens, for printer contract tests.
+#[cfg(test)]
+pub(crate) fn publication_code_for_tests(
+    program: &Program,
+    full_states: &FullStates,
+    transaction: &round::Publication,
+) -> TokenStream {
+    let mut inputs = crate::rule_inputs::Inputs::stage(program).expect("checked rule inputs");
+    let filters = ViewFilters::new(program, &mut inputs);
+    publication_code(program, full_states, &filters, 0, transaction, round::schedule::STEP, false)
+        .expect("checked publication")
+        .publish
 }

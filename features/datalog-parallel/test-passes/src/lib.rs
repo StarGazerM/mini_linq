@@ -51,6 +51,16 @@ pub fn reorder_publication(input: proc_macro::TokenStream) -> proc_macro::TokenS
             for publication in &mut stratum.publication {
                 let mut full = Vec::new();
                 let mut delta = Vec::new();
+                let views = |kind: &str| {
+                    publication
+                        .operations
+                        .iter()
+                        .filter(|operation| operation.kind == kind)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                };
+                let (view_layouts, view_swaps, view_rebuilds) =
+                    (views("view_layouts"), views("view_swap"), views("view_rebuild"));
                 for operation in &publication.operations {
                     if operation.kind == "full_layouts" {
                         full.extend(operation.layouts.iter().copied());
@@ -58,23 +68,30 @@ pub fn reorder_publication(input: proc_macro::TokenStream) -> proc_macro::TokenS
                         delta.extend(operation.layouts.iter().copied());
                     }
                 }
+                let operation = |kind: syn::Ident, layouts: Vec<usize>| {
+                    cq_lang_datalog_round::PublicationOp {
+                        kind,
+                        layouts,
+                        view: None,
+                    }
+                };
                 let mut operations: Vec<cq_lang_datalog_round::PublicationOp> = full
                     .into_iter()
                     .rev()
-                    .map(|index| {
-                        syn::parse_quote!(
-                            kind { full_layouts } layouts { [{#index}] }
-                        )
-                    })
+                    .map(|index| operation(syn::parse_quote!(full_layouts), vec![index]))
                     .collect();
-                operations.push(syn::parse_quote!(
-                    kind { delta_swap } layouts { [] }
-                ));
-                operations.extend(delta.into_iter().rev().map(|index| {
-                    syn::parse_quote!(
-                        kind { delta_rebuild } layouts { [{#index}] }
-                    )
-                }));
+                // DL-FilterView: view maintenance keeps its place after the
+                // base's corresponding operations.
+                operations.extend(view_layouts);
+                operations.push(operation(syn::parse_quote!(delta_swap), Vec::new()));
+                operations.extend(view_swaps);
+                operations.extend(
+                    delta
+                        .into_iter()
+                        .rev()
+                        .map(|index| operation(syn::parse_quote!(delta_rebuild), vec![index])),
+                );
+                operations.extend(view_rebuilds);
                 publication.operations = operations;
             }
         }

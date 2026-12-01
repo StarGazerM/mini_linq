@@ -267,3 +267,30 @@ fn incremental_accepts_step_and_smallest_advice() {
     assert_eq!(parsed.plans[0].smallest[0].len(), 2);
     assert_eq!(parsed.plans[1].delta.as_ref().unwrap().occurrence, Some(0));
 }
+
+#[test]
+fn specialization_runs_after_stratify_and_after_hoisting() {
+    let expanded = expand(source()).unwrap().to_string();
+    assert!(expanded.contains("cq_datalog :: passes :: specialize"));
+    let source: cq_lang_datalog_source::Program = syn::parse_quote! {
+        struct Hoisted;
+        relation Seed(x:i32,y:i32) = (seed);
+        relation Edge(k:u8,x:i32,y:i32) = (edges);
+        relation Block(x:i32) = (blocked);
+        relation Reach(x:i32,y:i32);
+        output Reach;
+        Reach(*x,*y) :- Seed(x,y);
+        Reach(*x,*z) :- Reach(x,y), Edge(1u8,y,z), !Block(z);
+    };
+    let strata = cq_datalog_stratify::compile(&source).unwrap();
+    let specialized = cq_datalog_specialize::compile(&strata).unwrap();
+    assert_eq!(specialized.source.views.len(), 1);
+    let expected = cq_datalog_specialize::compile(
+        &cq_datalog_stratify::invariants::compile(&strata).unwrap(),
+    )
+    .unwrap();
+    let hoisted = hoist_invariants(&specialized).unwrap();
+    assert_eq!(hoisted, expected);
+    assert_eq!(hoisted.source.invariants.len(), 1);
+    assert_eq!(hoist_invariants(&strata).unwrap(), cq_datalog_stratify::invariants::compile(&strata).unwrap());
+}

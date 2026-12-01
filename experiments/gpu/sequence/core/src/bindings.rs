@@ -20,15 +20,29 @@ fn carrier(carriers: &BTreeMap<String, syn::Type>, column: &str) -> syn::Result<
         .ok_or_else(|| error("GPU-RadixProvider: column lacks a recorded device carrier"))
 }
 
+/// The fixed-prefix width of a radix input instance (GPU-FixedPrefix).
+fn fixed_width(provider: &cq_lang_structures::Provider) -> usize {
+    provider.input.as_ref().map_or(0, |input| input.fixed.len())
+}
+
+/// Physical key storage of a radix input: its fixed fields, then its columns.
+fn physical_types(input: &cq_lang_structures::provider::InputSchema) -> Vec<syn::Type> {
+    input.fixed.iter().map(|field| &field.column)
+        .chain(&input.columns)
+        .map(|column| column.storage.clone())
+        .collect()
+}
+
 fn relation_read(provider: &cq_lang_structures::Provider, host: &str) -> syn::Result<RadixRelationRead> {
     let input = provider.input.as_ref().ok_or_else(|| error("GPU-RadixRelation: missing input schema"))?;
     let advice = provider.radix.as_ref().ok_or_else(|| error("GPU-RadixRelation: missing radix advice"))?;
     if input.key_count != input.columns.len() || advice.offset != syn::parse_quote!(u64) {
         return Err(error("GPU-RadixRelation: full-key set reads require all columns and u64 offsets"));
     }
+    let fixed = input.fixed.len();
     Ok(RadixRelationRead {
         provider: provider.clone(),
-        key_types: input.columns.iter().map(|column| column.storage.clone()).collect(),
+        key_types: physical_types(input),
         word: advice.word.clone(),
         word_capture: RadixWordCapture::InputView { host: host.to_owned() },
         offset: advice.offset.clone(),
@@ -36,8 +50,37 @@ fn relation_read(provider: &cq_lang_structures::Provider, host: &str) -> syn::Re
             ratio: advice.ratio, radix_bits: advice.radix_bits,
             merge_tile_rows: advice.merge_tile, block_threads: crate::BLOCK_THREADS,
         },
-        fields: (0..input.columns.len()).collect(),
+        fields: (fixed..fixed + input.columns.len()).collect(),
     })
+}
+
+/// Formal rule GPU-FixedPrefix: a radix input's fixed fields are closed
+/// capture operands (no row column is free in a value) typed like capture
+/// values: each field's logical type identity has one encoding across the
+/// program's input declarations (GPU-CodecIdentity, which records them).
+fn check_fixed_prefix(
+    physical: &cq_lang_structures::physical::Program,
+    structures: &cq_lang_structures::Program,
+    structure_analysis: &cq_lang_structures::Analysis,
+    input: &cq_lang_structures::provider::InputSchema,
+) -> syn::Result<()> {
+    if input.fixed.is_empty() {
+        return Ok(());
+    }
+    let columns: BTreeSet<String> = structure_analysis.physical.rows.values()
+        .flat_map(|row| row.types.keys().cloned())
+        .collect();
+    let codecs = crate::runs::Codecs::check(physical, structures, &structure_analysis.physical.rows)?;
+    for field in &input.fixed {
+        if !cq_lang_structures::syntax::rust::free_variables(&field.value).dependencies(&columns).is_empty() {
+            return Err(error("GPU-FixedPrefix: a fixed value reads a row column"));
+        }
+        let id = field.column.logical_type_id;
+        if field.column.codec_id != codecs.codec_id(id) || field.column.codec.as_ref() != codecs.get(id) {
+            return Err(error("GPU-FixedPrefix: a fixed value's codec differs from its logical type's declaration"));
+        }
+    }
+    Ok(())
 }
 
 /// Whether the Sequence lookup `(name, keys)` is the bound-prefix read of a
@@ -444,13 +487,18 @@ pub(crate) fn select(
                     )
                     .collect()
             };
+            // GPU-FixedPrefix: physical fields `0..fixed` are the fixed
+            // prefix; logical column `i` is physical field `fixed + i`.
+            let fixed = fixed_width(&result.relation_inputs[&origin.host].provider);
+            let fields: Vec<usize> = payload.iter()
+                .map(|column| fixed + source.iter().position(|c| c == column).unwrap()).collect();
             let materialization = (!leading).then(|| {
                 let input = &result.relation_inputs[&origin.host];
-                let permutation: Vec<_> = payload.iter()
-                    .map(|column| source.iter().position(|c| c == column).unwrap()).collect();
+                // The fixed prefix stays leading: the permuted subtree is the same.
+                let permutation: Vec<_> = (0..fixed).chain(fields.iter().copied()).collect();
                 let mut provider = input.provider.clone();
                 let schema = provider.input.as_mut().expect("recorded relation schema");
-                schema.columns = permutation.iter().map(|&index| schema.columns[index].clone()).collect();
+                schema.columns = fields.iter().map(|&index| schema.columns[index - fixed].clone()).collect();
                 let key_types = &input.key_types;
                 let active_bits = syn::parse_quote!(
                     0u32 #(+ <#key_types as ::gpu_datalog_runtime::Scalar>::COLUMN.bits())*
@@ -473,7 +521,7 @@ pub(crate) fn select(
                     keys,
                     radix: {
                         let mut fact = result.relation_inputs[&origin.host].clone();
-                        fact.fields = payload.iter().map(|column| source.iter().position(|c| c == column).unwrap()).collect();
+                        fact.fields = fields;
                         fact
                     },
                     payload,
@@ -534,10 +582,11 @@ pub(crate) fn check(
             .ok_or_else(|| error("GPU-RadixRelation: missing input schema"))?;
         let advice = keyed.provider.radix.as_ref()
             .ok_or_else(|| error("GPU-RadixRelation: missing radix advice"))?;
+        let fixed = input.fixed.len();
         if read.provider != keyed.provider
             || input.key_count != input.columns.len()
-            || read.key_types != input.columns.iter().map(|column| column.storage.clone()).collect::<Vec<_>>()
-            || read.fields != (0..input.columns.len()).collect::<Vec<_>>()
+            || read.key_types != physical_types(input)
+            || read.fields != (fixed..fixed + input.columns.len()).collect::<Vec<_>>()
             || read.word != advice.word || read.offset != advice.offset
             || !matches!(&read.word_capture, RadixWordCapture::InputView { host: source } if source == host)
             || read.offset != syn::parse_quote!(u64)
@@ -547,6 +596,7 @@ pub(crate) fn check(
         {
             return Err(error("GPU-RadixRelation: stale full-key input read facts"));
         }
+        check_fixed_prefix(physical, structures, structure_analysis, input)?;
     }
     if records.relation_inputs.keys().cloned().collect::<BTreeSet<_>>() != input_hosts {
         return Err(error("GPU-RadixRelation: extraneous input read facts"));
@@ -694,14 +744,16 @@ pub(crate) fn check(
     for lookup in records.native.values() {
         let source = records.relation_inputs.get(&lookup.host)
             .ok_or_else(|| error("GPU-RadixRelation: lookup has no retained input"))?;
+        // GPU-FixedPrefix: logical column `i` is physical field `fixed + i`.
+        let fixed = fixed_width(&source.provider);
         if lookup.radix.provider != source.provider || lookup.radix.key_types != source.key_types
             || lookup.radix.word != source.word || lookup.radix.offset != source.offset
             || lookup.radix.word_capture != source.word_capture
             || lookup.radix.params != source.params
             || lookup.radix.fields.len() != lookup.payload.len()
-            || lookup.source.len() != source.key_types.len()
+            || lookup.source.len() + fixed != source.key_types.len()
             || lookup.radix.fields.iter().zip(&lookup.payload)
-                .any(|(field, column)| lookup.source.get(*field) != Some(column))
+                .any(|(field, column)| field.checked_sub(fixed).and_then(|field| lookup.source.get(field)) != Some(column))
         {
             return Err(error("GPU-RadixRelation: stale key-field read mapping"));
         }
@@ -737,25 +789,26 @@ pub(crate) fn check(
                 || materialization.permutation_threads != crate::BLOCK_THREADS
                 || materialization.provider.radix != source.provider.radix
                 || materialization.params != source.params
-                || materialization.permutation != lookup.radix.fields
+                || materialization.permutation != (0..fixed).chain(lookup.radix.fields.iter().copied()).collect::<Vec<_>>()
             {
                 return Err(error(
                     "GPU-NativeAbi: materialization names an undeclared provider or unsupported run parameters",
                 ));
             }
             let unique: BTreeSet<_> = order.iter().copied().collect();
-            if unique != (0..lookup.source.len()).collect()
-                || order.len() != lookup.source.len()
+            if unique != (0..fixed + lookup.source.len()).collect()
+                || order.len() != fixed + lookup.source.len()
                 || order
                     .iter()
+                    .skip(fixed)
                     .zip(&lookup.payload)
-                    .any(|(index, column)| &lookup.source[*index] != column)
+                    .any(|(index, column)| lookup.source.get(index.wrapping_sub(fixed)) != Some(column))
             {
                 return Err(error("GPU-NativeAbi: incomplete provider permutation"));
             }
             let input = source.provider.input.as_ref().expect("checked source schema");
             let mut schema = input.clone();
-            schema.columns = order.iter().map(|&index| input.columns[index].clone()).collect();
+            schema.columns = order[fixed..].iter().map(|&index| input.columns[index - fixed].clone()).collect();
             let types = order.iter().map(|&index| &source.key_types[index]);
             let word = &source.word;
             let offset = &source.offset;

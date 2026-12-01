@@ -66,6 +66,32 @@ fn host_value(index: usize) -> TokenStream {
     quote!(#read!())
 }
 
+/// Formal rule GPU-FixedPrefix: the host i64 key-field value of a fixed
+/// leading field, through the same closed-value encodings as a recorded
+/// `Capture::Value` of that logical type and codec: the Datalog rule's
+/// pre-entry code, or the declared codec; an identity value is its storage
+/// carrier's Scalar encoding (rustc checks the logical carrier).
+pub(crate) fn fixed_value(field: &cq_lang_structures::provider::FixedField,
+    query: &cq_lang_structures::syntax::Captures, rule: Option<&crate::DatalogRule>,
+) -> syn::Result<TokenStream> {
+    let cq_lang_structures::provider::FixedField { value, column } = field;
+    let (logical, storage) = (&column.logical, &column.storage);
+    Ok(match (rule, &column.codec) {
+        (Some(rule), Some(codec)) => {
+            let saved = rule.code(query, value, logical, codec)?;
+            quote!(i64::from(#saved))
+        }
+        (None, Some(codec)) => {
+            let (_, code) = value_carrier(value, logical, Some(codec));
+            quote!(i64::from(#code))
+        }
+        (_, None) => quote!(<#storage as ::gpu_datalog_runtime::Scalar>::encode(&{
+            let value: &#logical = &(#value);
+            ::core::clone::Clone::clone(value)
+        })),
+    })
+}
+
 /// Print recorded captures in parameter order.
 pub(crate) fn print(records: &cq_lang_sequence::gpu::realization::Captures,
     device_bindings: Option<&crate::DeviceCaptureBindings>, rule: Option<&crate::DatalogRule>,

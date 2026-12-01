@@ -50,7 +50,7 @@ fn delta_binds_only_at_its_written_positive_position() {
     assert_eq!(target.incremental.variants[1].delta, Some(1));
     // Existing all-column-keyed reads are the canonical layouts; none is added.
     let canonical: Vec<_> = target.providers.iter().map(|p| p.canonical).collect();
-    assert_eq!(canonical, [2, 1, 3]);
+    assert_eq!(canonical, [Some(2), Some(1), Some(3)]);
     check(&strata, &target).unwrap();
     let mut wrong = target.clone();
     wrong.layouts[0].columns = vec![1, 0, 2];
@@ -93,7 +93,7 @@ fn constants_are_keys_but_wildcards_repeats_and_lets_do_not_prebind_variables() 
         ]
     );
     let canonical: Vec<_> = target.providers.iter().map(|p| p.canonical).collect();
-    assert_eq!(canonical, [1, 4]);
+    assert_eq!(canonical, [Some(1), Some(4)]);
     contract::check(&target).unwrap();
 }
 
@@ -224,12 +224,12 @@ fn inputs_get_an_all_column_layout_only_when_returned_or_negated() {
     );
     // A read-only input names its read layout; no membership layout is added.
     let canonical: Vec<_> = target.providers.iter().map(|p| p.canonical).collect();
-    assert_eq!(canonical, [0, 2, 3, 4, 5]);
+    assert_eq!(canonical, [Some(0), Some(2), Some(3), Some(4), Some(5)]);
     let changes: &[fn(&mut Program)] = &[
         // A returned input must be enumerated through an all-column key.
-        |p| p.providers[1].canonical = 1,
+        |p| p.providers[1].canonical = Some(1),
         // A canonical layout belongs to its own relation.
-        |p| p.providers[0].canonical = 4,
+        |p| p.providers[0].canonical = Some(4),
     ];
     for change in changes {
         let mut changed = target.clone();
@@ -268,14 +268,14 @@ fn default_providers_record_concrete_types_in_declaration_order() {
     });
     let expected: Vec<cq_lang_datalog_storage::Providers> = vec![
         syn::parse_quote! {
-            canonical { 1 }
+            canonical { [1] }
             delta { @rows_vec as ::std::vec::Vec<(i32, u64,)> }
             next { @rows_vec as ::std::vec::Vec<(i32, u64,)> }
             delta_init { ::std::vec::Vec::new() }
             next_init { ::std::vec::Vec::new() }
         },
         syn::parse_quote! {
-            canonical { 2 }
+            canonical { [2] }
             delta { @rows_vec as ::std::vec::Vec<(u64, i32,)> }
             next { @rows_vec as ::std::vec::Vec<(u64, i32,)> }
             delta_init { ::std::vec::Vec::new() }

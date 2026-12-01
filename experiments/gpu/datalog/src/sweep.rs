@@ -54,6 +54,10 @@ pub(crate) fn plan(program: &Program, index: usize) -> Option<(usize, TokenStrea
             _ => return None,
         };
         let target = find(&atom.relation)?;
+        // A view occurrence reads a fixed-prefix subtree, not a plain layout.
+        if context.view(target).is_some() {
+            return None;
+        }
         let names = variables(atom)?;
         if target == relation {
             if !positive || recursive.is_some() {
@@ -76,17 +80,17 @@ pub(crate) fn plan(program: &Program, index: usize) -> Option<(usize, TokenStrea
     }
     // Field index, in a relation's canonical layout, of its column `column`.
     let field = |relation: usize, column: usize| {
-        let canonical = context.relations[relation].providers.canonical;
+        let canonical = context.relations[relation].providers.canonical.expect("WF-DL-Storage: a non-view relation has a canonical layout");
         context.layouts[canonical].columns.iter().position(|&c| c == column)
     };
-    let host = |relation: usize| &context.layouts[context.relations[relation].providers.canonical].host;
+    let host = |relation: usize| &context.layouts[context.relations[relation].providers.canonical.expect("WF-DL-Storage: a non-view relation has a canonical layout")].host;
     let point_field = field(relation, point)?;
     // Key fields in the closed relation's packed order, with their variables.
-    let fields = context.layouts[context.relations[relation].providers.canonical].columns.len();
+    let fields = context.layouts[context.relations[relation].providers.canonical.expect("WF-DL-Storage: a non-view relation has a canonical layout")].columns.len();
     let keys: Vec<(usize, &String)> = (0..fields)
         .filter(|&f| f != point_field)
         .map(|f| {
-            let column = context.layouts[context.relations[relation].providers.canonical].columns[f];
+            let column = context.layouts[context.relations[relation].providers.canonical.expect("WF-DL-Storage: a non-view relation has a canonical layout")].columns[f];
             (f, &head[column])
         })
         .collect();
@@ -117,7 +121,7 @@ pub(crate) fn plan(program: &Program, index: usize) -> Option<(usize, TokenStrea
         }));
     }
     let edges = edges?;
-    let canonical = context.relations[relation].providers.canonical;
+    let canonical = context.relations[relation].providers.canonical.expect("WF-DL-Storage: a non-view relation has a canonical layout");
     let state = format_ident!("__cq_gpu_layout_{}", canonical);
     let rows = host(relation);
     let key_fields = keys.iter().map(|(f, _)| *f);

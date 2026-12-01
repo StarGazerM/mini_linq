@@ -437,3 +437,27 @@ fn parallel_target_without_eligible_scans_does_not_invent_work() {
     let record = export::export_datalog(source, &program, &plans, configuration).unwrap();
     record.check().unwrap();
 }
+
+/// DL-ViewGuard: fork removes a zero-column view occurrence from the hole's
+/// CQ body, so a hole occurrence maps to the variant position it keeps.
+#[test]
+fn guarded_holes_map_occurrences_past_removed_guards() {
+    let source = r#"
+        struct Guarded;
+        relation Format(f:i32) = (formats);
+        relation Edge(x:i32,y:i32) = (edges);
+        relation Elf();
+        relation Out(x:i32,y:i32);
+        output Out;
+        Keep: Out(*x,*y) :- Elf(), Edge(x,y);
+        view Elf = Format((1_i32));
+    "#;
+    let record = export::compile_datalog(source, config()).unwrap();
+    let rule = record.holes.iter().find(|h| matches!(h.origin, Origin::Rule { .. })).unwrap();
+    assert_eq!(rule.occurrences.len(), 1);
+    let occurrence = &rule.occurrences[0];
+    assert_eq!(occurrence.source_path, [1]);
+    assert_eq!(occurrence.logical_relation, "Edge");
+    assert_eq!(occurrence.demand.as_ref().unwrap().kind, "full");
+    assert_eq!(export::parse_json(&record.canonical_json().unwrap()).unwrap(), record);
+}

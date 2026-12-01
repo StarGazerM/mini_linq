@@ -92,6 +92,7 @@ members = [
     "features/datalog/passes/incremental",
     "features/datalog/passes/print-rounds",
     "features/datalog/passes/schedule",
+    "features/datalog/passes/specialize",
     "features/datalog/passes/storage",
     "features/datalog/passes/stratify",
     "features/datalog/passes/surface-if-let",
@@ -217,6 +218,7 @@ default-members = [
     "features/datalog/passes/incremental",
     "features/datalog/passes/print-rounds",
     "features/datalog/passes/schedule",
+    "features/datalog/passes/specialize",
     "features/datalog/passes/storage",
     "features/datalog/passes/stratify",
     "features/datalog/passes/surface-if-let",
@@ -316,6 +318,7 @@ cq-datalog-macros = { version = "0.0.0", path = "features/datalog/facade/macros"
 cq-datalog-print = { version = "0.0.0", path = "features/datalog/print" }
 cq-datalog-print-rounds = { version = "0.0.0", path = "features/datalog/passes/print-rounds" }
 cq-datalog-schedule = { version = "0.0.0", path = "features/datalog/passes/schedule" }
+cq-datalog-specialize = { version = "0.0.0", path = "features/datalog/passes/specialize" }
 cq-datalog-storage = { version = "0.0.0", path = "features/datalog/passes/storage" }
 cq-datalog-stratify = { version = "0.0.0", path = "features/datalog/passes/stratify" }
 cq-datalog-support = { version = "0.0.0", path = "features/datalog/support" }

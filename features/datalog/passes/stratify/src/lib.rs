@@ -11,7 +11,10 @@ pub fn compile(source: &source::Program) -> syn::Result<strata::Program> {
         .declarations
         .iter()
         .enumerate()
-        .filter(|(_, declaration)| declaration.value.is_none())
+        // DL-Specialize views are no component members.
+        .filter(|(_, declaration)| {
+            declaration.value.is_none() && source.view(&declaration.name).is_none()
+        })
         .map(|(index, _)| index)
         .collect();
     let mut components = Vec::new();

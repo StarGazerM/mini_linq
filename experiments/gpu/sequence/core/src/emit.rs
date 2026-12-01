@@ -931,8 +931,10 @@ impl<'a> Compiler<'a> {
     }
 
     /// GPU-RadixEncodedProbe of a radix provider over the leading bound key
-    /// fields `keys`, encoded once: binds `(__low, __high, __fits)`. A key
-    /// named by `bound` reads that expression instead of its row slot.
+    /// fields `keys`, encoded once: binds `(__low, __high, __fits)`. Each
+    /// encoded field reads one value expression: a fixed leading value of the
+    /// provider (GPU-FixedPrefix), then each key's row slot, or `bound`'s
+    /// expression for the key it names.
     fn radix_probe(
         &self,
         provider: &str,
@@ -945,17 +947,17 @@ impl<'a> Compiler<'a> {
                 "GPU-RadixProvider: lookup keys are not a checked leading key prefix",
             ));
         }
-        let columns = order[..keys.len()]
-            .iter()
-            .map(|key| match &bound {
-                Some((column, value)) if column == key => Ok(value.clone()),
+        let mut columns = self.rows.fixed_prefix(provider);
+        for key in &order[..keys.len()] {
+            columns.push(match &bound {
+                Some((column, value)) if column == key => value.clone(),
                 _ => {
                     let slot = self.slot(key)?;
-                    Ok(quote!(__row[#slot] as i64))
+                    quote!(__row[#slot] as i64)
                 }
-            })
-            .collect::<syn::Result<Vec<_>>>()?;
-        let count = keys.len() as u32;
+            });
+        }
+        let count = columns.len() as u32;
         Ok(quote! {
             let __values: [i64; #count as usize] = [#(#columns),*];
             let (__low, __high, __fits) = ::gpu_datalog_runtime::radix_run::device::encode_prefix(
@@ -1259,6 +1261,9 @@ impl<'a> Compiler<'a> {
                 let length = format_ident!("__cq_store_length_{prior}");
                 self.rows.use_parameter(&length);
                 quote!(#length)
+            } else if let Some(domain) = self.rows.fixed_domain(source) {
+                // GPU-FixedPrefix: the whole source is its fixed prefix's rows.
+                domain
             } else {
                 let length = format_ident!("{provider}_length");
                 quote!(#length)
@@ -1278,8 +1283,11 @@ impl<'a> Compiler<'a> {
             let exact = if radix {
                 keys.len() == order.len()
             } else {
-                self.analysis.gpu_bindings.native.get(provider)
-                    .is_some_and(|p| p.radix.key_types.len() == keys.len())
+                // GPU-FixedPrefix: the fixed values complete the physical key.
+                self.analysis.gpu_bindings.native.get(provider).is_some_and(|p| {
+                    let fixed = p.radix.provider.input.as_ref().map_or(0, |input| input.fixed.len());
+                    p.radix.key_types.len() == fixed + keys.len()
+                })
             };
             if exact {
                 let probe = self.radix_probe(provider, keys, None)?;
@@ -1494,11 +1502,14 @@ impl<'a> Compiler<'a> {
             let run = format_ident!("__cq_run_{provider}");
             // Full-key set rows are decoded from key descriptors, never item lanes.
             // DECODE V: P6 radix relation payload reconstructs demanded key fields for relational consumers without opaque-Rust read authorization.
+            // GPU-FixedPrefix: fixed fields precede the provider payload.
+            let fixed = self.rows.fixed_width(provider);
             let assignments = payload
                 .iter()
                 .enumerate()
                 .filter(|(_, column)| !bound.contains(column))
                 .map(|(index, column)| {
+                    let index = fixed + index;
                     let slot = self.slot(column)?;
                     Ok(quote! {
                         __row[#slot] = ::gpu_datalog_runtime::radix_run::device::decode_key(
@@ -3206,6 +3217,11 @@ pub(crate) fn translate_with_metadata(
                         quote!(__row),
                         Some(&source_live),
                     )?);
+                    // GPU-FixedPrefix: the group launches over the input's
+                    // whole layout; positions past the prefix's rows are dead.
+                    if let Some(dead) = compiler.rows.fixed_dead(&chain.source) {
+                        load.extend(quote!(if #dead { __live = false; }));
+                    }
                     compiler.rows.source_len(&chain.source)?
                 };
                 for operation in chain.operations.iter().filter(|_| printed_tiles.is_none()) {
@@ -3873,6 +3889,7 @@ pub(crate) fn translate_with_metadata(
                     .stored
                     .iter()
                     .any(|stored| stored.result == *source || stored.name == *source)
+                && !compiler.rows.fixed_source(source)
                 && whole_lengths.insert(provider)
             {
                 let length = format_ident!("{provider}_length");
@@ -3923,31 +3940,35 @@ pub(crate) fn translate_with_metadata(
         let mut dispatch_share: Option<ShareSites> = None;
         // GPU-RootSelect: the select kernel's per-row test, its chain domain,
         // and the row planner's parameter uses for that test.
-        let mut root_select: Option<(TokenStream, syn::Ident, syn::Ident, Option<syn::Ident>)> = None;
+        let mut root_select: Option<(TokenStream, syn::Ident, syn::Ident, Option<syn::Ident>, Option<TokenStream>)> = None;
         let mut select_uses = BTreeSet::new();
         for (chain_index, chain) in chains.iter().enumerate() {
             let domain = format_ident!("__cq_domain_{chain_index}");
             let enabled = format_ident!("__cq_enabled_{chain_index}");
             let condition = &chain.condition;
-            let (source_length, count) = if let Some((prior, _)) = compiler
+            let (source_length, count, fixed) = if let Some((prior, _)) = compiler
                 .stored
                 .iter()
                 .enumerate()
                 .find(|(_, store)| store.name == dispatch.outer_store)
             {
                 let length = format_ident!("__cq_store_length_{prior}");
-                (quote!(#length), None)
+                (quote!(#length), None, None)
             } else {
                 let source = analysis
                     .results
                     .get(&dispatch.outer_store)
                     .map(String::as_str)
                     .unwrap_or(&dispatch.outer_store);
-                compiler.rows.source_domain(source)?
+                let (length, count) = compiler.rows.source_domain(source)?;
+                (length, count, compiler.rows.fixed_domain(source))
             };
             // GPU-SelectedCount: the host launches over a selected source's
             // capacity; the kernel's domain is the selection's device count.
             let count_shadow = count.as_ref().map(|count| quote!(let #domain: u32 = *#count;));
+            // GPU-FixedPrefix: the host launches over the input's whole
+            // layout; each block's domain is its fixed prefix's rows.
+            let fixed_shadow = fixed.map(|rows| quote!(let #domain: u32 = (#rows) as u32;));
             parameters.extend([abi_parameter(domain.clone(), syn::parse_quote!(u32)), abi_parameter(enabled.clone(), syn::parse_quote!(bool))]);
             arguments.extend([abi_argument(domain.clone(), quote!(#domain)), abi_argument(enabled.clone(), quote!(#enabled))]);
             host_domains.push(quote! {
@@ -4081,7 +4102,7 @@ pub(crate) fn translate_with_metadata(
                     parameters.push(abi_parameter(id.clone(), syn::parse_quote!(*const u32)));
                     arguments.push(abi_argument(id.clone(), quote!(#id.ptr() as *const u32)));
                 }
-                root_select = Some((test, domain.clone(), enabled.clone(), count.clone()));
+                root_select = Some((test, domain.clone(), enabled.clone(), count.clone(), fixed_shadow.clone()));
                 // A frontier's pass 0 stripes selected slots over its root
                 // tiles in warp-sized chunks when it can. When striped
                 // (bit 31 of the block's `__tile_slot`, set at the root loop),
@@ -4430,7 +4451,7 @@ pub(crate) fn translate_with_metadata(
                         let #tile: u32 = ((#domain as u64).div_ceil((__blocks as u64).max(1)).clamp(1, #max_rows)) as u32;
                     }
                 }
-                (None, cq_lang_sequence::gpu::Partition::Spread { max_rows }) if count.is_some() => {
+                (None, cq_lang_sequence::gpu::Partition::Spread { max_rows }) if count.is_some() || fixed_shadow.is_some() => {
                     let max_rows = *max_rows as u64;
                     quote! {
                         let #tile: u32 = ((#domain as u64).div_ceil((__blocks as u64).max(1)).clamp(1, #max_rows)) as u32;
@@ -4442,10 +4463,12 @@ pub(crate) fn translate_with_metadata(
                 let #domain = #domain.min(__cq_chunk_last).saturating_sub(__cq_chunk_first);
             });
             // GPU-FactorRoot: group ends search the root's own (absolute,
-            // unchunked) rows, not a selected count or a chunk domain.
+            // unchunked) rows, not a selected count or a chunk domain. A
+            // fixed-prefix root's own rows are its prefix's rows.
             let factor_rows = generator.factor.take().map(|_| quote!(let __cq_factor_rows: u64 = #domain as u64;));
             bodies.push(quote! {
                 if #enabled {
+                    #fixed_shadow
                     #factor_rows
                     #count_shadow
                     #select_shadow
@@ -4711,7 +4734,7 @@ pub(crate) fn translate_with_metadata(
         kernels.push(dispatch_abi.definition());
         // GPU-RootSelect: the select kernel (one warp-aggregated append per
         // warp of kept root positions) and its launch before the dispatch.
-        let select_launch = if let Some((test, domain, enabled, count)) = &root_select {
+        let select_launch = if let Some((test, domain, enabled, count, fixed_shadow)) = &root_select {
             let name = format_ident!("__cq_sequence_select_{index}_{module_name}");
             let count_shadow = count.as_ref().map(|count| quote!(let #domain: u32 = *#count;));
             let mut declarations = parameters.clone();
@@ -4725,6 +4748,7 @@ pub(crate) fn translate_with_metadata(
             }
             let body = quote! {
                 unsafe {
+                    #fixed_shadow
                     #count_shadow
                     let __lane = ::cuda_device::warp::lane_id();
                     let __below = ::cuda_device::warp::lanemask_lt();
@@ -7383,4 +7407,241 @@ mod tests {
             }
         }
     }
+
+    /// The printed program of a checked stack (no expansion counters). The
+    /// module's expansion ordinal is a process-wide counter (test order), so
+    /// its digits, and the partition derived from them, print as `N`.
+    fn emitted(stack: Stack) -> String {
+        let Stack { physical, structures, program } = stack;
+        let program = crate::runs::record_representation(&physical, &structures, &program).unwrap();
+        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let tokens = super::translate_observed(&physical, &structures, &program, &analysis, Terminal::Columns, false).unwrap();
+        let text = quote::quote!(#tokens).to_string();
+        let mut normalized = String::with_capacity(text.len());
+        let mut rest = text.as_str();
+        while let Some(at) = ["__cq_sequence_kernels_", "partition_"].iter()
+            .filter_map(|prefix| rest.find(prefix).map(|at| (at, prefix.len())))
+            .min()
+        {
+            let (at, length) = at;
+            let mut end = at + length;
+            if rest[..end].ends_with("kernels_") {
+                end += 17; // the 16-digit fingerprint and its separator
+            }
+            normalized.push_str(&rest[..end]);
+            rest = rest[end..].trim_start_matches(|c: char| c.is_ascii_digit());
+            normalized.push('N');
+        }
+        normalized.push_str(rest);
+        normalized
+    }
+
+    /// FNV-1a: a stable 64-bit digest of printed code.
+    fn digest(text: &str) -> u64 {
+        text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        })
+    }
+
+    /// Stacks rooted at radix relation inputs `d(b)` and `r(a,b)`, read by
+    /// every keyed form; with `fixed`, each input carries one fixed leading
+    /// field (GPU-FixedPrefix) and the same logical columns.
+    fn radix_stack(form: &str, fixed: bool) -> Stack {
+        let (d_fixed, d_type, r_fixed, r_type) = if fixed {
+            (quote::quote!(; fixed [(5u32): u32 => u32]), quote::quote!(u32,),
+             quote::quote!(; fixed [(7u32): u32 => u32]), quote::quote!(u32,))
+        } else {
+            Default::default()
+        };
+        let d = quote::quote!(@radix_relation input { keys 1; columns [i32 => i32] #d_fixed } radix { word u64; offset u64; ratio 4; radix_bits 0; merge_tile 32 } as ::gpu_datalog_runtime::RadixLayout<(#d_type i32,),(),u64,u64,()>);
+        let d2 = quote::quote!(@radix_relation input { keys 2; columns [i32 => i32, i32 => i32] #d_fixed } radix { word u64; offset u64; ratio 4; radix_bits 0; merge_tile 32 } as ::gpu_datalog_runtime::RadixLayout<(#d_type i32,i32),(),u64,u64,()>);
+        let r = quote::quote!(@radix_relation input { keys 2; columns [i32 => i32, i32 => i32] #r_fixed } radix { word u64; offset u64; ratio 4; radix_bits 0; merge_tile 32 } as ::gpu_datalog_runtime::RadixLayout<(#r_type i32,i32),(),u64,u64,()>);
+        let declarations = quote::quote! {
+            providers { radix_relation = ::gpu_datalog_runtime::RadixLayout<_, (), _, u64, ()> { reads [exact, range, membership, resident, distinct], build typed, abi radix_relation }; radix_set = ::gpu_datalog_runtime::RadixLayout<::gpu_datalog_runtime::radix_run::EncodedRow, (), ::gpu_datalog_runtime::radix_run::PackedRow, u64, ()> { reads [distinct, resident], build inferred }; }
+        };
+        let set = quote::quote!(@radix_set as ::gpu_datalog_runtime::RadixLayout<::gpu_datalog_runtime::radix_run::EncodedRow, (), ::gpu_datalog_runtime::radix_run::PackedRow, u64, ()>);
+        let tokens = match form {
+            // A permuted (materialized) lookup and a leading (borrowed) one.
+            "permuted" | "leading" => {
+                let key = if form == "permuted" { quote::quote!(b) } else { quote::quote!(a) };
+                quote::quote! {
+                    physical {
+                        relation Driver(#key:i32) = (&data.driver);
+                        relation R(a:i32,b:i32) = (&data.r);
+                        d = pipe rename Driver {#key -> #key};
+                        r = let rename R {a -> a,b -> b};
+                        joined = pipe probe first [#key] d,r;
+                        result = let canon project joined keep {a,b};
+                        return result as answer(a,b);
+                    }
+                    structures { #declarations
+                        d host scan = #d [];
+                        r host scan = #r [];
+                        r = #r [#key];
+                        result rows = #set;
+                        result canon = rows;
+                    }
+                    sequence {
+                        input = store rows d;
+                        index = store rows r;
+                        result_rows = store canon map result flatten lookup r [#key] flatten tile 256 input;
+                        output count;
+                    }
+                    graded gpu { input at host; index at host; result_rows at host.device; }
+                }
+            }
+            // Membership on the complete key and on a key prefix.
+            "member" | "prefix_member" => {
+                // The driver binds exactly the semijoin's keys.
+                let (names, columns, driver): (Vec<syn::Ident>, _, _) = if form == "member" {
+                    (vec![syn::parse_quote!(a), syn::parse_quote!(b)], quote::quote!(a:i32,b:i32), &d2)
+                } else {
+                    (vec![syn::parse_quote!(a)], quote::quote!(a:i32), &d)
+                };
+                let keys = quote::quote!(#(#names),*);
+                quote::quote! {
+                    physical {
+                        relation Driver(#columns) = (&data.driver);
+                        relation R(a:i32,b:i32) = (&data.r);
+                        d = pipe rename Driver {#(#names -> #names),*};
+                        r = let rename R {a -> a,b -> b};
+                        present = pipe semi eager [#keys] d,r;
+                        result = let canon project present keep {#keys};
+                        return result as answer(#keys);
+                    }
+                    structures { #declarations
+                        d host scan = #driver [];
+                        r host scan = #r [];
+                        r = #r [#keys];
+                        result rows = #set;
+                        result canon = rows;
+                    }
+                    sequence {
+                        input = store rows d;
+                        index = store rows r;
+                        result_rows = store canon map result compact present lookup r [#keys] flatten tile 256 input;
+                        output count;
+                    }
+                    graded gpu { input at host; index at host; result_rows at host.device; }
+                }
+            }
+            // A root scan alone.
+            "root" => quote::quote! {
+                physical {
+                    relation R(a:i32,b:i32) = (&data.r);
+                    r = pipe rename R {a -> a,b -> b};
+                    result = let canon project r keep {a};
+                    return result as answer(a);
+                }
+                structures { #declarations
+                    r host scan = #r [];
+                    result rows = #set;
+                    result canon = rows;
+                }
+                sequence {
+                    input = store rows r;
+                    result_rows = store canon map result flatten tile 256 input;
+                    output count;
+                }
+                graded gpu { input at host; result_rows at host.device; }
+            },
+            _ => unreachable!(),
+        };
+        syn::parse2(tokens).unwrap()
+    }
+
+    const RADIX_FORMS: [&str; 5] = ["permuted", "leading", "member", "prefix_member", "root"];
+
+    /// GPU-FixedPrefix: without `fixed`, the printed program of every radix
+    /// form is byte-identical to the base printer's (digests recorded from
+    /// `ee2b0c9f`, before fixed prefixes existed).
+    #[test]
+    fn programs_without_fixed_prefix_print_byte_identically() {
+        let digests: Vec<_> = RADIX_FORMS.iter()
+            .map(|form| (*form, digest(&emitted(radix_stack(form, false)))))
+            .collect();
+        eprintln!("{digests:x?}");
+        assert_eq!(digests, GOLDEN_DIGESTS);
+    }
+
+    /// GPU-FixedPrefix as a root and as a lookup target: every keyed read
+    /// prepends the input's fixed values, decoded fields shift past them,
+    /// a permutation keeps them leading, and the root domain is computed in
+    /// the kernel from the per-run intervals (no host readback).
+    #[test]
+    fn fixed_prefix_inputs_prepend_fixed_values_to_every_read() {
+        let permuted = emitted(radix_stack("permuted", true));
+        // Fixed values are encoded once at setup and passed by value.
+        assert!(permuted.contains("let __cq_fixed_Driver_0 : i64 = < u32 as :: gpu_datalog_runtime :: Scalar > :: encode"));
+        assert!(permuted.contains("let __cq_fixed_R_0 : i64 ="));
+        assert!(permuted.contains("view_on (& __cq_pool) ? , __cq_fixed_Driver_0 , __cq_fixed_R_0 ,"));
+        // Root: positions address the fixed prefix's concatenated intervals,
+        // and each block computes that domain in the kernel.
+        assert!(permuted.contains("radix_run :: device :: locate_prefix (__cq_sequence_runs_Driver , __fixed . as_ptr () , 1u32"));
+        assert!(permuted.contains("let __cq_domain_0 : u32 = (unsafe { let __fixed : [i64 ; 1u32 as usize] = [__cq_fixed_Driver_0] ; :: gpu_datalog_runtime :: radix_run :: device :: prefix_rows (__cq_sequence_runs_Driver"));
+        assert!(!permuted.contains("locate_key"));
+        assert!(permuted.contains("decode_key (__cq_sequence_runs_Driver , __run_index , __run_position , 1usize as u32)"));
+        // Lookup: the permuted provider keeps the fixed field leading.
+        assert!(permuted.contains("permuted_provider :: < (u32 , i32 , i32 ,) > (& __cq_pool , & [0usize , 2usize , 1usize]"));
+        assert!(permuted.contains("let __values : [i64 ; 2u32 as usize] = [__cq_fixed_R_0 , __code_"));
+        // Its payload decodes physical fields past the fixed prefix.
+        assert!(permuted.contains("decode_key (__cq_native_view_r , __cq_run_r , (__child_position) as u64 , 2usize as u32)"));
+        let leading = emitted(radix_stack("leading", true));
+        assert!(leading.contains("let __values : [i64 ; 2u32 as usize] = [__cq_fixed_R_0 , __code_"));
+        assert!(!leading.contains("permuted_provider"));
+        // Membership: the fixed value completes the exact physical key.
+        let member = emitted(radix_stack("member", true));
+        assert!(member.contains("let __values : [i64 ; 3u32 as usize] = [__cq_fixed_R_0 , __code_"));
+        assert!(member.contains("radix_run :: device :: contains (__cq_sequence_runs_R . keys , __low)"));
+        let prefix = emitted(radix_stack("prefix_member", true));
+        assert!(prefix.contains("let __values : [i64 ; 2u32 as usize] = [__cq_fixed_R_0 , __code_"));
+        assert!(!prefix.contains("radix_run :: device :: contains"));
+        let root = emitted(radix_stack("root", true));
+        assert!(root.contains("radix_run :: device :: prefix_rows (__cq_sequence_runs_R"));
+        assert!(root.contains("radix_run :: device :: locate_prefix (__cq_sequence_runs_R"));
+        for form in RADIX_FORMS {
+            let plain = emitted(radix_stack(form, false));
+            assert!(!plain.contains("__cq_fixed") && !plain.contains("prefix_rows") && !plain.contains("locate_prefix"));
+        }
+    }
+
+    /// GPU-FixedPrefix checker: a fixed value is a closed operand whose
+    /// logical type has one encoding.
+    #[test]
+    fn fixed_prefix_values_are_closed_and_typed_like_captures() {
+        let check = |stack: Stack| {
+            let Stack { physical, structures, program } = stack;
+            let program = crate::runs::record_representation(&physical, &structures, &program)?;
+            cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).map(|_| ())
+        };
+        check(radix_stack("root", true)).unwrap();
+        fn input(stack: &mut Stack) -> &mut cq_lang_structures::provider::InputSchema {
+            let cq_lang_structures::Structure::Host { keyed, .. } = &mut stack.structures.structures.entries[0].structure
+            else { unreachable!() };
+            keyed.provider.input.as_mut().unwrap()
+        }
+        let mut reads_row = radix_stack("root", true);
+        input(&mut reads_row).fixed[0].value = syn::parse_quote!(a);
+        let message = check(reads_row).unwrap_err().to_string();
+        assert!(message.contains("GPU-FixedPrefix: a fixed value reads a row column"), "{message}");
+        // The fixed field claims column `a`'s logical identity with a codec.
+        let mut recoded = radix_stack("root", true);
+        let schema = input(&mut recoded);
+        let column = &mut schema.fixed[0].column;
+        column.logical_type_id = schema.columns[0].logical_type_id;
+        column.codec = Some(syn::parse_quote!(OtherCodec));
+        column.codec_id = Some(cq_lang_structures::CodecId(41));
+        let message = check(recoded).unwrap_err().to_string();
+        assert!(message.contains("conflicting codecs") || message.contains("GPU-FixedPrefix"), "{message}");
+    }
+
+    /// FNV-1a digests of the base printer's (`ee2b0c9f`) programs for
+    /// `RADIX_FORMS`, computed by this module's `emitted` and `digest`.
+    const GOLDEN_DIGESTS: [(&str, u64); 5] = [
+        ("permuted", 0xfc1b_e5e0_bab3_64ab),
+        ("leading", 0xde23_c7a3_a1a5_add9),
+        ("member", 0x9619_a630_16c0_31c8),
+        ("prefix_member", 0x0e64_0f3d_4985_5119),
+        ("root", 0x69cf_eee1_2e9f_c0ff),
+    ];
 }

@@ -141,7 +141,7 @@ fn negation(atom: &cq_syntax::Atom, key: &KeySet) -> BodyItem {
 /// The synthetic in-plan admission read `!C(x̄)`: the head relation's committed
 /// canonical layout over the complete head key, in canonical column order.
 fn admission_negation(context: &RoundContext, head: usize, args: &[syn::Expr]) -> BodyItem {
-    let canonical = &context.layouts[context.relations[head].providers.canonical];
+    let canonical = &context.layouts[context.relations[head].providers.canonical_layout()];
     let name = &canonical.name;
     let args = canonical.columns.iter().map(|&column| &args[column]);
     syn::parse_quote!(!#name(#(#args),*))
@@ -160,7 +160,7 @@ fn use_layouts(
                 "recorded read is not a positive occurrence",
             ));
         };
-        if read.kind == "direct" {
+        if read.kind == "direct" || storage::guard_read(&read.kind).is_some() {
             continue;
         }
         let layouts = if read.kind == "delta" {
@@ -175,6 +175,40 @@ fn use_layouts(
         atom.relation = layout.name.clone();
     }
     Ok(())
+}
+/// DL-ViewGuard: the variant's guard reads (zero-column view occurrences) in
+/// variant order, as body positions and hole guards. They have no CQ input.
+fn guards(storage: &storage::Program, variant: usize) -> (Vec<usize>, Vec<HoleGuard>) {
+    let mut reads: Vec<_> = storage
+        .reads
+        .iter()
+        .filter(|read| read.variant == variant)
+        .filter_map(|read| {
+            storage::guard_read(&read.kind).map(|delta| {
+                (
+                    read.position,
+                    HoleGuard {
+                        relation: read.index,
+                        delta,
+                    },
+                )
+            })
+        })
+        .collect();
+    reads.sort_by_key(|(position, _)| *position);
+    reads.into_iter().unzip()
+}
+/// Remove the body items at the ascending `positions` from `query`.
+fn without_positions(query: &round::cq::Query, positions: &[usize]) -> round::cq::Query {
+    let mut query = query.clone();
+    query.body = query
+        .body
+        .into_iter()
+        .enumerate()
+        .filter(|(position, _)| !positions.contains(position))
+        .map(|(_, item)| item)
+        .collect();
+    query
 }
 
 fn scan_source(query: &round::cq::Query, context: &RoundContext) -> Option<InputSource> {
@@ -371,6 +405,58 @@ fn host_decls(
         .into_iter()
         .collect())
 }
+/// A member's publication transaction (WF-DL-Round, DL-FilterView): its full
+/// layouts, then each view's full layouts; its delta replacement, then each
+/// view's; its delta layouts, then each view's. A view has no transaction of
+/// its own: it is maintained from its base's admitted rows.
+fn publication(context: &RoundContext, relation: usize) -> Publication {
+    let owned = |layouts: &[Layout], relation: usize| -> Vec<usize> {
+        layouts
+            .iter()
+            .enumerate()
+            .filter(|(_, layout)| layout.relation == relation)
+            .map(|(index, _)| index)
+            .collect()
+    };
+    let operation = |kind: &str, layouts: Vec<usize>, view: Option<usize>| PublicationOp {
+        kind: Ident::new(kind, proc_macro2::Span::call_site()),
+        layouts,
+        view,
+    };
+    let views = context.views_of(relation);
+    // The canonical layout is a full layout, so this is never empty.
+    let mut operations = vec![operation(
+        "full_layouts",
+        owned(&context.layouts, relation),
+        None,
+    )];
+    for &view in &views {
+        let full = owned(&context.layouts, view);
+        if !full.is_empty() {
+            operations.push(operation("view_layouts", full, Some(view)));
+        }
+    }
+    operations.push(operation("delta_swap", Vec::new(), None));
+    operations.extend(
+        views
+            .iter()
+            .map(|&view| operation("view_swap", Vec::new(), Some(view))),
+    );
+    let delta = owned(&context.delta_layouts, relation);
+    if !delta.is_empty() {
+        operations.push(operation("delta_rebuild", delta, None));
+    }
+    for &view in &views {
+        let delta = owned(&context.delta_layouts, view);
+        if !delta.is_empty() {
+            operations.push(operation("view_rebuild", delta, Some(view)));
+        }
+    }
+    Publication {
+        relation,
+        operations,
+    }
+}
 /// Lower variants and key projections, retaining the recorded schedule.
 fn construct(
     source: &storage::Program,
@@ -471,7 +557,7 @@ fn construct(
                 let relation = analysis.positions[&symbol_name(id)];
                 Output {
                     relation,
-                    conversion: if source.layouts[source.providers[relation].canonical].protocol
+                    conversion: if source.layouts[source.providers[relation].canonical_layout()].protocol
                         == storage::LayoutProtocol::Bulk
                     {
                         syn::parse_quote!(borrowed_cloned_into_iter)
@@ -484,6 +570,7 @@ fn construct(
         observer: source.incremental.strata.source.observer.clone(),
         observer_name: fresh.id("observer"),
         round_name: fresh.id("round"),
+        views: source.incremental.strata.source.views.clone(),
     };
     let mut holes: Vec<round::cq::Program> = Vec::new();
     let mut unit_type_id = None;
@@ -501,41 +588,7 @@ fn construct(
             ],
             publication: members
                 .iter()
-                .map(|&relation| {
-                    let full: Vec<_> = context
-                        .layouts
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, layout)| layout.relation == relation)
-                        .map(|(index, _)| index)
-                        .collect();
-                    let delta: Vec<_> = context
-                        .delta_layouts
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, layout)| layout.relation == relation)
-                        .map(|(index, _)| index)
-                        .collect();
-                    // The canonical layout is a full layout, so this is never empty.
-                    let mut operations = vec![PublicationOp {
-                        kind: syn::parse_quote!(full_layouts),
-                        layouts: full,
-                    }];
-                    operations.push(PublicationOp {
-                        kind: syn::parse_quote!(delta_swap),
-                        layouts: Vec::new(),
-                    });
-                    if !delta.is_empty() {
-                        operations.push(PublicationOp {
-                            kind: syn::parse_quote!(delta_rebuild),
-                            layouts: delta,
-                        });
-                    }
-                    Publication {
-                        relation,
-                        operations,
-                    }
-                })
+                .map(|&relation| publication(&context, relation))
                 .collect(),
             termination: members.clone(),
             termination_test: syn::parse_quote!(sum_delta_lengths),
@@ -550,6 +603,15 @@ fn construct(
             }
             let mut query = variant.query.clone();
             use_layouts(&mut query, &context, source, variant_index)?;
+            // DL-ViewGuard: zero-column view occurrences leave the CQ query and
+            // become hole guards tested on the host.
+            let (guarded, guards) = guards(source, variant_index);
+            query = without_positions(&query, &guarded);
+            ensure(
+                query.body.iter().any(|item| matches!(item, BodyItem::Positive { .. })),
+                &variant.query,
+                "DL-ViewGuard: every positive atom of this rule is a zero-column view; a rule hole needs a positive read",
+            )?;
             for item in &mut query.body {
                 let BodyItem::Negation(negative) = item else {
                     continue;
@@ -592,7 +654,7 @@ fn construct(
                     };
                     let name = fresh.id("key_hole");
                     // Completed relations are scanned through their canonical layout.
-                    let canonical = &context.layouts[source.providers[relation].canonical];
+                    let canonical = &context.layouts[source.providers[relation].canonical_layout()];
                     let source_name = &canonical.name;
                     let variables: Vec<_> = source.incremental.strata.source.declarations[relation]
                         .columns
@@ -687,7 +749,9 @@ fn construct(
             // Formal rule DL-Fanout over the variant's source relations and
             // the program's recorded EDB keys.
             let strata_source = &source.incremental.strata.source;
-            let fanout = round::fanout(&variant.query, &|relation| strata_source.keys(relation));
+            let fanout = round::fanout(&without_positions(&variant.query, &guarded), &|relation| {
+                strata_source.keys(relation)
+            });
             let level = known_admission(
                 &query,
                 variant.known,
@@ -740,7 +804,8 @@ fn construct(
                     .iter()
                     .enumerate()
                     .filter_map(|(position, item)| {
-                        matches!(item, BodyItem::Positive { .. }).then_some(variant.order[position])
+                        (matches!(item, BodyItem::Positive { .. }) && !guarded.contains(&position))
+                            .then_some(variant.order[position])
                     })
                     .collect(),
                 authored: variant.authored,
@@ -771,6 +836,7 @@ fn construct(
                 scan,
                 known,
                 fanout,
+                guards,
             };
             if variant.delta.is_some() {
                 stratum.steps.push(rule);

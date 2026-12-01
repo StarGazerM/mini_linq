@@ -180,6 +180,7 @@ impl Symbols {
                     codec: self.codec(column.logical_type_id).cloned(),
                 })
                 .collect(),
+            fixed: Vec::new(),
         }
     }
 
@@ -334,7 +335,7 @@ fn rows(types: &[&Type]) -> Provider {
 }
 
 /// The default Storage relation providers, keeping the source's canonical layout.
-fn default_provider(types: &[&Type], canonical: usize) -> Providers {
+fn default_provider(types: &[&Type], canonical: Option<usize>) -> Providers {
     Providers {
         canonical,
         delta: rows(types),
@@ -351,7 +352,7 @@ fn device_provider(
     logical: &[&Type],
     device: &[&Type],
     edb: bool,
-    canonical: usize,
+    canonical: Option<usize>,
     ratio: usize,
 ) -> syn::Result<Providers> {
     if edb {
@@ -407,7 +408,7 @@ fn empty_view(provider: &Type, ratio: usize, radix_bits: u32, merge_tile_rows: u
         }, __cq_gpu_active_bits)?)
 }
 
-fn active_bits(types: &[&Type]) -> Expr {
+pub(crate) fn active_bits(types: &[&Type]) -> Expr {
     syn::parse_quote!(0u32 #(+ <#types as ::gpu_datalog_runtime::Scalar>::COLUMN.bits())*)
 }
 
@@ -509,6 +510,113 @@ fn admitted_order(
     index
 }
 
+/// The layout of `base` among `layouts` that a subtree view with fixed width
+/// `fixed` can alias: an R layout (not itself a view layout) in exactly
+/// `order`, keyed by at least the fixed prefix.
+fn subtree_base(layouts: &[storage::Layout], base: &Ident, order: &[usize], fixed: usize) -> Option<usize> {
+    let base = cq_syntax::symbol_name(base);
+    layouts.iter().position(|layout| {
+        layout.view.is_none()
+            && cq_syntax::symbol_name(&layout.relation) == base
+            && layout.columns == order
+            && layout.key >= fixed
+    })
+}
+
+/// Whether `relation` is a view with a repeat, realized as a filtered view
+/// (DL-FilterView) whose rows GPU-FilterView projects from its base's.
+pub(crate) fn filtered_view(program: &Program, relation: usize) -> bool {
+    let source = &program.incremental.strata.source;
+    source.declarations.get(relation)
+        .and_then(|declaration| source.view(&declaration.name))
+        .is_some_and(|view| !view.repeats().is_empty())
+}
+
+/// The relation-order full-key set state of `relation`'s device record: the
+/// sorter of a filtered view's projected rows and the radix advice of its
+/// direct delta read. Derived from the record, so it adds no fact to check.
+pub(crate) fn relation_state(program: &Program, relation: usize) -> syn::Result<DeviceState> {
+    let device = program.device.as_ref()
+        .ok_or_else(|| syn::Error::new_spanned(program, "missing device storage records"))?;
+    let input = device.relations[relation].input.clone();
+    let types = input.columns.iter().map(|column| &column.storage).collect::<Vec<_>>();
+    device_state(layout_type(&types), input.clone(), device.ratio)
+}
+
+/// The R delta layout serving a constant-only view's direct delta read: R's
+/// rows ordered by the fixed prefix, then the view columns in view order.
+/// `None` for a non-view, a view with a repeat, or an unread view delta.
+pub(crate) fn direct_base(program: &Program, relation: usize) -> Option<usize> {
+    let source = &program.incremental.strata.source;
+    let view = source.view(&source.declarations.get(relation)?.name)?;
+    if !view.repeats().is_empty() || !direct_read(program, relation) {
+        return None;
+    }
+    let fixed = view.fixed();
+    let order: Vec<usize> = fixed.iter().copied().chain(view.columns()).collect();
+    subtree_base(&program.delta_layouts, &view.base, &order, fixed.len())
+}
+
+/// Formal rule DL-SubtreeView, the device realization choice: every full and
+/// delta layout of a view whose pattern has only constants becomes the
+/// fixed-prefix subtree of an R layout of the same lifetime ordered
+/// `View::fixed() ++ map(view layout columns)`. An existing R layout in that
+/// order is reused; otherwise one keyed `fixed + view key` is appended with
+/// R's ordinary maintenance. A directly read view delta is served by the
+/// P-first R delta layout in view column order, appended when absent. Views
+/// with a repeat keep their filtered realization (`base: None`).
+fn subtree_views(target: &mut Program, analysis: &storage::Analysis) {
+    let source = target.incremental.strata.source.clone();
+    for view in &source.views {
+        if !view.repeats().is_empty() {
+            continue;
+        }
+        let fixed = view.fixed();
+        let columns = view.columns();
+        let name = cq_syntax::symbol_name(&view.name);
+        for delta in [false, true] {
+            let maintenance = if delta { "replace_each_run" } else { "admitted_rows" };
+            for index in 0..if delta { target.delta_layouts.len() } else { target.layouts.len() } {
+                let layouts = if delta { &mut target.delta_layouts } else { &mut target.layouts };
+                if cq_syntax::symbol_name(&layouts[index].relation) != name {
+                    continue;
+                }
+                let order: Vec<usize> = fixed.iter().copied()
+                    .chain(layouts[index].columns.iter().map(|&column| columns[column]))
+                    .collect();
+                let key = fixed.len() + layouts[index].key;
+                let base = subtree_base(layouts, &view.base, &order, fixed.len())
+                    .unwrap_or_else(|| append(layouts, &view.base, order, key, maintenance));
+                layouts[index].view = Some(storage::ViewLayout { base: Some(base) });
+            }
+        }
+        let relation = analysis.positions[&name];
+        if direct_read(target, relation) {
+            let order: Vec<usize> = fixed.iter().copied().chain(columns.iter().copied()).collect();
+            if subtree_base(&target.delta_layouts, &view.base, &order, fixed.len()).is_none() {
+                let key = order.len();
+                append(&mut target.delta_layouts, &view.base, order, key, "replace_each_run");
+            }
+        }
+    }
+}
+
+/// Append an ordinary R layout; its device provider is assigned with the rest.
+fn append(layouts: &mut Vec<storage::Layout>, relation: &Ident, columns: Vec<usize>, key: usize, maintenance: &str) -> usize {
+    let (provider, hasher, protocol) = default_layout(&[], 0);
+    layouts.push(storage::Layout {
+        relation: relation.clone(),
+        columns,
+        key,
+        provider,
+        hasher,
+        maintenance: Ident::new(maintenance, proc_macro2::Span::call_site()),
+        protocol,
+        view: None,
+    });
+    layouts.len() - 1
+}
+
 /// Realize a default Storage program on the device: every layout becomes a
 /// bulk-maintained full-key `RadixLayout` set, and every
 /// relation, layout and negative key set records its state and initializers.
@@ -522,6 +630,7 @@ fn realize(source: &Program, symbols: &Symbols, ratio: usize) -> syn::Result<Pro
             .collect()
     };
     let mut target = source.clone();
+    subtree_views(&mut target, &analysis);
     for token in device_tokens() {
         provider::declare(&mut target.tokens, token);
     }
@@ -598,7 +707,14 @@ fn realize(source: &Program, symbols: &Symbols, ratio: usize) -> syn::Result<Pro
         negative.hasher = Hasher::None;
     }
     for (index, record) in relations.iter_mut().enumerate() {
-        let canonical = &target.layouts[target.providers[index].canonical].columns;
+        // A filtered view (DL-FilterView) has no canonical layout: its rows
+        // are admitted in relation order by GPU-FilterView's projection.
+        let identity: Vec<usize> = (0..declarations[index].arity()).collect();
+        let canonical = match target.providers[index].canonical {
+            Some(canonical) => &target.layouts[canonical].columns,
+            None if filtered_view(&target, index) => &identity,
+            None => continue,
+        };
         admitted_order(record, canonical, canonical);
         let relation_order = (0..declarations[index].arity()).collect::<Vec<_>>();
         record.candidate_order = if canonical == &relation_order {
@@ -623,6 +739,31 @@ fn realize(source: &Program, symbols: &Symbols, ratio: usize) -> syn::Result<Pro
             }
         }
     }
+    // A subtree view layout is an alias of its base's device state: the same
+    // record and provider, read through the view's fixed prefix.
+    for (program_layouts, states) in [(&mut target.layouts, &mut layouts), (&mut target.delta_layouts, &mut delta_layouts)] {
+        for index in 0..program_layouts.len() {
+            if let Some(storage::ViewLayout { base: Some(base) }) = program_layouts[index].view {
+                // The view's own logical input stays (WF-DL-Storage); every
+                // physical fact is its base's.
+                let input = states[index].input.clone();
+                states[index] = states[base].clone();
+                states[index].input = input;
+                program_layouts[index].provider = program_layouts[base].provider.clone();
+            }
+        }
+    }
+    // A directly read view delta holds its P-first R delta layout's rows.
+    for index in 0..declarations.len() {
+        if let Some(base) = direct_base(&target, index) {
+            let ty = target.delta_layouts[base].provider.ty.clone();
+            let init = empty_view(&ty, ratio, 0, 32, 256);
+            let view = instance(RADIX_RELATION, ty);
+            let providers = &mut target.providers[index];
+            (providers.delta, providers.next) = (view.clone(), view);
+            (providers.delta_init, providers.next_init) = (init.clone(), init);
+        }
+    }
     target.device = Some(DeviceStorage {
         providers: vec![cq_gpu_sequence_core::providers::declaration(RADIX_RELATION)],
         symbols: symbols.0.clone(),
@@ -639,13 +780,24 @@ fn realize(source: &Program, symbols: &Symbols, ratio: usize) -> syn::Result<Pro
     Ok(target)
 }
 
-/// Restore default providers and erase the device records.
-fn restore(target: &Program) -> syn::Result<Program> {
+/// Restore default providers and erase the device records. With the source's
+/// layout counts, appended subtree bases are erased too; every view layout
+/// returns to the generic filtered record.
+fn restore(target: &Program, lengths: Option<(usize, usize)>) -> syn::Result<Program> {
     let analysis = storage::contract::check(target)?;
     let declarations = &target.incremental.strata.source.declarations;
     let mut source = target.clone();
     source.device = None;
     source.tokens.retain(|token| token.token != RADIX_RELATION);
+    if let Some((full, delta)) = lengths {
+        source.layouts.truncate(full);
+        source.delta_layouts.truncate(delta);
+    }
+    for layout in source.layouts.iter_mut().chain(&mut source.delta_layouts) {
+        if let Some(view) = &mut layout.view {
+            view.base = None;
+        }
+    }
     for (provider, declaration) in source.providers.iter_mut().zip(declarations) {
         let types = declaration
             .columns
@@ -692,8 +844,22 @@ pub fn check(source: &Program, target: &Program) -> syn::Result<()> {
         "device storage requires a source without device records",
     )?;
     check_device(target)?;
+    // Appended layouts exist only as subtree bases of view layouts or as the
+    // P-first R delta layout of a directly read view delta.
+    let based = |layouts: &[storage::Layout], index: usize| {
+        layouts.iter().any(|layout| layout.view == Some(storage::ViewLayout { base: Some(index) }))
+    };
     ensure(
-        restore(target)? == *source,
+        (source.layouts.len()..target.layouts.len()).all(|index| based(&target.layouts, index))
+            && (source.delta_layouts.len()..target.delta_layouts.len()).all(|index| {
+                based(&target.delta_layouts, index)
+                    || (0..target.providers.len()).any(|relation| direct_base(target, relation) == Some(index))
+            }),
+        target,
+        "device storage appends only subtree view bases",
+    )?;
+    ensure(
+        restore(target, Some((source.layouts.len(), source.delta_layouts.len())))? == *source,
         target,
         "device storage changed logical, read, layout, negative, policy, certificate, or default provider records",
     )
@@ -780,8 +946,59 @@ pub fn check_device(program: &Program) -> syn::Result<()> {
             program,
             "inconsistent relation storage ABI or initializer",
         )?;
-        let canonical = &program.layouts[providers.canonical].columns;
+        if let Some(view) = program.incremental.strata.source.view(&declaration.name) {
+            // DL-ViewGuard (device choice): a zero-column view of an input is a
+            // host flag computed once at load. One of a derived relation would
+            // change every round, which needs a device count; there is none.
+            let base = cq_syntax::symbol_name(&view.base);
+            ensure(
+                !view.columns().is_empty()
+                    || program.incremental.strata.source.declarations.iter().any(|declaration| {
+                        cq_syntax::symbol_name(&declaration.name) == base && declaration.value.is_some()
+                    }),
+                &view.name,
+                "DL-ViewGuard: zero-column views of derived relations need a device count on GPU",
+            )?;
+            // Formal rule DL-SubtreeView (device choice): every layout of a
+            // constant-only view is a subtree; a view with a repeat is a
+            // filtered view (DL-FilterView) with its own device records,
+            // maintained by GPU-FilterView in its base's transaction.
+            let constant_only = view.repeats().is_empty();
+            ensure(
+                program.layouts.iter().chain(&program.delta_layouts)
+                    .filter(|layout| analysis.positions[&cq_syntax::symbol_name(&layout.relation)] == index)
+                    .all(|layout| subtree(layout).is_some() == constant_only),
+                program,
+                "device storage realizes exactly the constant-only view layouts as subtrees",
+            )?;
+            if constant_only {
+                // A directly read view delta is a view of its P-first R delta layout.
+                let ty = match direct_base(program, index) {
+                    Some(base) => program.delta_layouts[base].provider.ty.clone(),
+                    None => layout_type(&types),
+                };
+                let init = empty_view(&ty, advice.ratio, 0, 32, 256);
+                ensure(
+                    providers.delta.token == RADIX_RELATION
+                        && providers.next.token == RADIX_RELATION
+                        && providers.delta.ty == ty
+                        && providers.next.ty == ty
+                        && providers.delta_init == init
+                        && providers.next_init == init,
+                    program,
+                    "view row views must use the declared device token and their direct base's schema",
+                )?;
+                continue;
+            }
+        }
+        // A filtered view's admitted orders are certified against its
+        // relation order, which GPU-FilterView produces.
         let identity = (0..declaration.arity()).collect::<Vec<_>>();
+        let canonical = match providers.canonical {
+            Some(canonical) => &program.layouts[canonical].columns,
+            None if filtered_view(program, index) => &identity,
+            None => continue,
+        };
         ensure(
             relation.output_permutation.len() == canonical.len()
                 && relation.output_permutation.iter().enumerate().all(|(column, &position)| {
@@ -852,11 +1069,10 @@ pub fn check_device(program: &Program) -> syn::Result<()> {
             )?;
         }
     }
-    for (layout, state) in program
-        .layouts
+    let lifetimes = [(&program.layouts, &advice.layouts), (&program.delta_layouts, &advice.delta_layouts)];
+    for (layouts, (layout, state)) in lifetimes
         .iter()
-        .zip(&advice.layouts)
-        .chain(program.delta_layouts.iter().zip(&advice.delta_layouts))
+        .flat_map(|layouts| layouts.0.iter().zip(layouts.1).map(move |pair| (layouts, pair)))
     {
         let declaration =
             &declarations[analysis.positions[&cq_syntax::symbol_name(&layout.relation)]];
@@ -874,6 +1090,18 @@ pub fn check_device(program: &Program) -> syn::Result<()> {
             "every device layout must use its declared bulk provider",
         )?;
         check_input(&state.input, &logical, logical.len(), &symbols, program)?;
+        if let Some(storage::ViewLayout { base: Some(base) }) = layout.view {
+            // DL-SubtreeView: the base's record read through the view's own
+            // logical input; the base is checked as an ordinary layout
+            // (WF-DL-Storage checks its P-first order).
+            ensure(
+                layouts.0.get(base).is_some_and(|base| base.provider == layout.provider)
+                    && layouts.1.get(base).is_some_and(|base| aliases(state, base)),
+                program,
+                "a subtree view layout must alias its base's device provider and state",
+            )?;
+            continue;
+        }
         check_state(state, advice.ratio, program)?;
         let relation = &advice.relations[analysis.positions[&cq_syntax::symbol_name(&layout.relation)]];
         ensure(
@@ -901,7 +1129,7 @@ pub fn check_device(program: &Program) -> syn::Result<()> {
         check_input(&state.input, &logical, logical.len(), &symbols, program)?;
         check_state(state, advice.ratio, program)?;
     }
-    storage::contract::check(&restore(program)?)?;
+    storage::contract::check(&restore(program, None)?)?;
     Ok(())
 }
 
@@ -1008,17 +1236,27 @@ impl FullStates {
         })?;
         let mut owners = Vec::with_capacity(program.layouts.len());
         for (index, layout) in program.layouts.iter().enumerate() {
+            if subtree(layout).is_some() {
+                // Resolved below: its base may follow it.
+                owners.push(index);
+                continue;
+            }
             let compatible = |other: usize| {
                 let candidate = &program.layouts[other];
                 candidate.relation == layout.relation
                     && candidate.columns == layout.columns
                     && device.layouts[other] == device.layouts[index]
             };
-            let owner = program.providers.iter().map(|provider| provider.canonical)
+            let owner = program.providers.iter().filter_map(|provider| provider.canonical)
                 .find(|&canonical| compatible(canonical))
                 .or_else(|| (0..index).find(|&prior| compatible(prior)).map(|prior| owners[prior]))
                 .unwrap_or(index);
             owners.push(owner);
+        }
+        for (index, layout) in program.layouts.iter().enumerate() {
+            if let Some(base) = subtree(layout) {
+                owners[index] = owners[base];
+            }
         }
         let table = Self { owners };
         table.check(program)?;
@@ -1031,6 +1269,10 @@ impl FullStates {
 
     /// Check the supplied certificate, without replaying owner selection.
     /// Alternative representatives are legal except that canonicals own themselves.
+    ///
+    /// Formal rule DL-DeviceSharedOrder: a subtree view layout (DL-SubtreeView)
+    /// is exactly an alias of its base layout's owner, with that owner's
+    /// device record; it never owns a state.
     pub(crate) fn check(&self, program: &Program) -> syn::Result<()> {
         let device = program.device.as_ref().ok_or_else(|| {
             syn::Error::new_spanned(program, "full-state sharing requires device storage")
@@ -1044,6 +1286,15 @@ impl FullStates {
             ensure(owner < self.owners.len(), program, "full-state owner is out of range")?;
             ensure(self.owners[owner] == owner, program, "full-state owners must be roots")?;
             let (logical, physical) = (&program.layouts[index], &program.layouts[owner]);
+            ensure(subtree(physical).is_none(), program, "a subtree view layout never owns a full state")?;
+            if let Some(base) = subtree(logical) {
+                ensure(
+                    self.owners.get(base) == Some(&owner)
+                        && aliases(&device.layouts[index], &device.layouts[owner]),
+                    program, "a subtree view layout must alias its base's full-state owner and device record",
+                )?;
+                continue;
+            }
             ensure(
                 logical.relation == physical.relation
                     && logical.columns == physical.columns
@@ -1051,14 +1302,31 @@ impl FullStates {
                 program, "shared full states require identical relation, order and device ABI",
             )?;
         }
-        for provider in &program.providers {
+        for canonical in program.providers.iter().filter_map(|provider| provider.canonical) {
             ensure(
-                self.owners.get(provider.canonical) == Some(&provider.canonical),
+                self.owners.get(canonical) == Some(&canonical),
                 program, "canonical layouts must retain their physical state identity",
             )?;
         }
         Ok(())
     }
+}
+
+/// The base of a subtree view layout (DL-SubtreeView), in the same vector.
+pub(crate) fn subtree(layout: &storage::Layout) -> Option<usize> {
+    layout.view.as_ref().and_then(|view| view.base)
+}
+
+/// Formal rule DL-SubtreeView (device record): a subtree view layout's state
+/// is its base's, except that its input is the view's logical suffix of the
+/// base input (the fixed prefix is supplied by value, GPU-FixedPrefix).
+pub(crate) fn aliases(view: &DeviceState, base: &DeviceState) -> bool {
+    let mut aliased = view.clone();
+    aliased.input = base.input.clone();
+    aliased == *base
+        && view.input.key_count == view.input.columns.len()
+        && view.input.fixed.is_empty()
+        && base.input.columns.ends_with(&view.input.columns)
 }
 
 #[cfg(test)]
@@ -1074,7 +1342,7 @@ mod sharing_tests {
             strata {}
             incremental { scheme seminaive_covering; }
         }).unwrap();
-        let canonical = source.providers[0].canonical;
+        let canonical = source.providers[0].canonical.expect("WF-DL-Storage: a non-view relation has a canonical layout");
         let mut prefix = source.layouts[canonical].clone();
         prefix.key = 1;
         let ty: Type = syn::parse_quote!(i32);
@@ -1106,6 +1374,117 @@ mod sharing_tests {
         assert!(invalid.check(&target).is_err());
         invalid.owners.pop();
         assert!(invalid.check(&target).is_err());
+    }
+
+    fn view_of(program: &Program, layout: &storage::Layout) -> Option<storage::incremental::strata::source::View> {
+        program.incremental.strata.source.view(&layout.relation).cloned()
+    }
+
+    #[test]
+    fn subtree_views_reuse_or_append_their_p_first_base() {
+        let host = crate::print_tests::view_storage(false).unwrap();
+        let target = compile_with(&host, quote!(symbols(Tok => TokCodec))).unwrap();
+        for (layouts, before) in [(&target.layouts, host.layouts.len()), (&target.delta_layouts, host.delta_layouts.len())] {
+            for layout in layouts.iter() {
+                let Some(view) = view_of(&target, layout) else { continue };
+                let base = &layouts[subtree(layout).expect("every constant view layout is a subtree")];
+                let columns = view.columns();
+                let order: Vec<_> = view.fixed().into_iter()
+                    .chain(layout.columns.iter().map(|&column| columns[column])).collect();
+                assert_eq!((base.relation.to_string(), &base.columns), (view.base.to_string(), &order));
+                assert_eq!(base.key, view.fixed().len() + layout.key);
+                assert!(base.view.is_none());
+            }
+            // Appended layouts are bases of some view read, maintained like R's own.
+            for appended in &layouts[before..] {
+                assert!(appended.view.is_none());
+                assert!(appended.maintenance == "admitted_rows" || appended.maintenance == "replace_each_run");
+            }
+        }
+        // `E(1u32, y)` reuses E's existing (x, y) layout; `R(x, consts.k)`'s
+        // direct delta read appends R's (y, x) delta layout.
+        let reused = target.layouts.iter().find(|l| view_of(&target, l).is_some_and(|v| v.base == "E")).unwrap();
+        assert!(subtree(reused).unwrap() < host.layouts.len());
+        assert_eq!(target.delta_layouts.len(), host.delta_layouts.len() + 1);
+        let r = target.incremental.strata.source.declarations.iter()
+            .position(|d| target.incremental.strata.source.view(&d.name).is_some_and(|v| v.base == "R"))
+            .unwrap();
+        let base = direct_base(&target, r).unwrap();
+        assert_eq!(base, host.delta_layouts.len());
+        assert_eq!(target.delta_layouts[base].columns, vec![1, 0]);
+        assert_eq!(target.delta_layouts[base].maintenance, "replace_each_run");
+        assert_eq!(target.providers[r].delta.ty, target.delta_layouts[base].provider.ty);
+        check(&host, &target).unwrap();
+        // Mutations: a base outside the fixed-prefix order, an orphan appended
+        // layout, a view state that is not its base's, a filtered view.
+        let view = target.layouts.iter().position(|l| subtree(l).is_some()).unwrap();
+        let mut wrong_base = target.clone();
+        // E's (x, y) layout 0 is keyed by no column, so not by the fixed prefix.
+        assert_eq!(wrong_base.layouts[0].key, 0);
+        wrong_base.layouts[view].view = Some(storage::ViewLayout { base: Some(0) });
+        assert!(check(&host, &wrong_base).is_err());
+        let mut orphan = target.clone();
+        let extra = orphan.delta_layouts[base].clone();
+        orphan.delta_layouts.push(extra);
+        let state = orphan.device.as_ref().unwrap().delta_layouts[base].clone();
+        orphan.device.as_mut().unwrap().delta_layouts.push(state);
+        assert!(check(&host, &orphan).is_err());
+        let mut detached = target.clone();
+        detached.device.as_mut().unwrap().layouts[view].radix_bits += 1;
+        assert!(check_device(&detached).is_err());
+        let mut filtered = target.clone();
+        filtered.layouts[view].view = Some(storage::ViewLayout { base: None });
+        assert!(check_device(&filtered).is_err());
+        // A view with a repeat keeps its filtered layouts and gets its own
+        // relation-order records; a subtree claim for it is rejected.
+        let repeat = crate::print_tests::view_storage(true).unwrap();
+        let target = compile_with(&repeat, quote!(symbols(Tok => TokCodec))).unwrap();
+        let source = &target.incremental.strata.source;
+        let filtered: Vec<usize> = (0..source.declarations.len()).filter(|&r| filtered_view(&target, r)).collect();
+        assert_eq!(filtered.len(), 2);
+        let device = target.device.as_ref().unwrap();
+        for &view in &filtered {
+            let order = &device.relations[view].admitted_orders[0];
+            assert_eq!(order.columns, (0..source.declarations[view].arity()).collect::<Vec<_>>());
+            assert_eq!(order.certificate, "sorted_unique");
+        }
+        let layout = target.layouts.iter().position(|l| {
+            filtered.iter().any(|&v| source.declarations[v].name == l.relation)
+        }).unwrap();
+        assert!(target.layouts[layout].view == Some(storage::ViewLayout { base: None }));
+        let mut claimed = target.clone();
+        claimed.layouts[layout].view = Some(storage::ViewLayout { base: Some(0) });
+        assert!(check_device(&claimed).is_err());
+        let mut stale = target.clone();
+        stale.device.as_mut().unwrap().layouts[layout].admitted_order = None;
+        assert!(check_device(&stale).is_err());
+    }
+
+    #[test]
+    fn full_states_alias_subtree_views_to_their_base_owner() {
+        let program = crate::print_tests::view_program(false).unwrap().storage;
+        let table = FullStates::build(&program).unwrap();
+        let view = program.layouts.iter().position(|l| subtree(l).is_some()).unwrap();
+        let base = subtree(&program.layouts[view]).unwrap();
+        assert_eq!(table.owner(view), table.owner(base));
+        assert_ne!(table.owner(view), view);
+        // The view as its own owner, or as the owner of its base, is rejected.
+        let mut own = table.clone();
+        own.owners[view] = view;
+        assert!(own.check(&program).is_err());
+        let mut inverted = table.clone();
+        inverted.owners[view] = view;
+        inverted.owners[base] = view;
+        assert!(inverted.check(&program).is_err());
+        // A view record that differs from its owner's is not an alias.
+        let mut changed = program.clone();
+        changed.device.as_mut().unwrap().layouts[view].merge_tile_rows += 1;
+        assert!(table.check(&changed).is_err());
+        // An ordinary layout of another relation may not alias like a view.
+        let other = program.layouts.iter().position(|l| l.relation != program.layouts[base].relation && subtree(l).is_none()).unwrap();
+        let mut foreign = table.clone();
+        foreign.owners[other] = table.owner(base);
+        assert!(foreign.check(&program).is_err());
     }
 }
 
@@ -1215,7 +1594,7 @@ mod tests {
         let word = word_type([&ty, &ty]).unwrap();
         let device = target.device.as_ref().unwrap();
         assert_eq!(
-            device.layouts[target.providers[0].canonical].state,
+            device.layouts[target.providers[0].canonical.expect("WF-DL-Storage: a non-view relation has a canonical layout")].state,
             syn::parse_quote!(
                 ::gpu_datalog_runtime::DeviceRadixRun<#word, u64, ()>
             )
@@ -1371,7 +1750,7 @@ mod tests {
     fn admitted_order_certificates_share_full_and_delta_sorting() {
         let mut source = source();
         let reach = 2;
-        let mut extra = source.layouts[source.providers[reach].canonical].clone();
+        let mut extra = source.layouts[source.providers[reach].canonical.expect("WF-DL-Storage: a non-view relation has a canonical layout")].clone();
         extra.columns.reverse();
         extra.key = 0;
         let ty: Type = syn::parse_quote!(i32);
@@ -1397,7 +1776,7 @@ mod tests {
         // The checker validates its certificate rather than replaying selection.
         let mut alternative = target.clone();
         let device = alternative.device.as_mut().unwrap();
-        let canonical = alternative.providers[reach].canonical;
+        let canonical = alternative.providers[reach].canonical.expect("WF-DL-Storage: a non-view relation has a canonical layout");
         let mut redundant = device.relations[reach].admitted_orders[0].clone();
         redundant.certificate = syn::parse_quote!(unique_permutation);
         let index = device.relations[reach].admitted_orders.len();
@@ -1466,7 +1845,7 @@ mod tests {
         assert_eq!(idb.delta_init, idb.next_init);
         let device = target.device.as_ref().unwrap();
         assert_eq!(
-            device.layouts[idb.canonical].state,
+            device.layouts[idb.canonical.expect("WF-DL-Storage: a non-view relation has a canonical layout")].state,
             syn::parse_quote!(::gpu_datalog_runtime::DeviceRadixRun<#word, u64, ()>)
         );
         assert_eq!(device.layouts.len(), target.layouts.len());
@@ -1738,7 +2117,7 @@ mod tests {
             assert!(check(&source, &changed).is_err(), "target {index}");
         }
         let mut wrong_width = target.clone();
-        let canonical = wrong_width.providers[0].canonical;
+        let canonical = wrong_width.providers[0].canonical.expect("WF-DL-Storage: a non-view relation has a canonical layout");
         wrong_width.device.as_mut().unwrap().layouts[canonical].state =
             syn::parse_quote!(::gpu_datalog_runtime::DeviceRadixRun<u128, u64, ()>);
         assert!(check(&source, &wrong_width).is_err());
@@ -1865,10 +2244,10 @@ mod tests {
         let word = word_type([&ty, &ty]).unwrap();
         let device = target.device.as_ref().unwrap();
         assert_eq!(
-            device.layouts[target.providers[0].canonical].state,
+            device.layouts[target.providers[0].canonical.expect("WF-DL-Storage: a non-view relation has a canonical layout")].state,
             syn::parse_quote!(::gpu_datalog_runtime::DeviceRadixRun<#word, u64, ()>)
         );
-        assert_eq!(device.layouts[target.providers[2].canonical].word, word);
+        assert_eq!(device.layouts[target.providers[2].canonical.expect("WF-DL-Storage: a non-view relation has a canonical layout")].word, word);
         let layout = layout_type(&[&ty, &ty]);
         assert_eq!(
             target.layouts[0].provider,

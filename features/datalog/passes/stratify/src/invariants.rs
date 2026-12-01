@@ -23,6 +23,11 @@ pub fn compile(source: &Program) -> syn::Result<Program> {
         source,
         "invariant materialization requires fresh strata before seminaive",
     )?;
+    ensure(
+        source.source.views.is_empty(),
+        source,
+        "invariant materialization precedes DL-Specialize",
+    )?;
     let mut target = source.clone();
     for (rule, query) in source.source.rules.iter().enumerate() {
         let head = analysis.positions[&symbol_name(&query.head.relation)];
