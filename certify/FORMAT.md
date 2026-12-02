@@ -85,7 +85,9 @@ GEN  ::= (range EXPR EXPR) | (range= EXPR EXPR)   ; lo..hi, lo..=hi
 
 `testkit/cq-testkit/src/certify.rs` (`cq_testkit::certify`, shared by both
 exporters and `cargo xtask certify`) translates `syn::Expr` syntactically.
-These identity readings are the encoder's, not the verified code's:
+These identity readings are the encoder's, not the verified code's; the
+token-text reading (`parser/Raw.v`, section "Token text") defines the same
+readings in Rocq:
 
 * `x.to_owned()`, `x.clone()`, `Clone::clone(x)` (also fully qualified as
   `::core::clone::Clone::clone(x)`, as the recursion surface emits it),
@@ -98,6 +100,74 @@ These identity readings are the encoder's, not the verified code's:
   is dropped, and `_` binds nothing;
 * any other syntax is rejected: the case is listed in `unsupported.tsv` with
   the reason, never guessed.
+
+## Token text (`parser/`)
+
+`certify ra-validate-tokens CQ_TOKENS RA_TOKENS` reads the two observer
+payloads of a real compile directly: the `stringify!` text of the `cq` and the
+`relational_plan` boundary (`cargo xtask certify` writes them as
+`cq.tokens` and `relational_plan.tokens`). The reading is Rocq code, extracted
+with the validator:
+
+1. `parser/Lexer.v`: text to tokens. Whitespace only separates tokens. A
+   multi-character operator (`::`, `..=`, `..`, `==`, `!=`, `<=`, `>=`, `&&`,
+   `||`) is one token only when its characters are adjacent, as proc-macro2's
+   joint spacing that syn requires; `- >` and `->` are both `-` `>`. `r#x` is
+   the name `x`. Integer literals are read as their value (decimal, `0x`,
+   `0o`, `0b`, `_` separators, an integer-type suffix dropped); float,
+   string and character literals are out of the fragment.
+2. `parser/Grammar.vy`: tokens to raw syntax. It follows the syn `Parse`
+   impls of `cq-lang-ra`, `cq-syntax` and `cq-lang-cq` on the fragment:
+   relation declarations (column types, logical ids, values and host
+   declarations are not read; a code domain `in [id] (D)` is out of the
+   fragment), captures, every RA′ operator but `group`, the CQ query with
+   atoms, negations, `where`, `if`, `let`, `for`, `|`/`else` blocks and an
+   authored `capture { .. }` clause, and Rust expressions with syn's
+   precedence (`||` < `&&` < comparisons < `+ -` < `* / %` < unary
+   `- ! *` < method call and call). A `where` predicate is such an
+   expression whose comparisons may also be `t in [e, ..]`, `t in lo..hi`
+   or `t in lo..=hi` (the lower bound of a range not starting with `[`).
+3. `parser/Raw.v`: raw syntax to the certified syntax (`RA.v`,
+   `Surface.v`, `RustFragment.v`), with the identity readings listed below
+   for the encoder (`lower_expr`, `lower_gen`, `path_constant`,
+   `is_identity_call`). RA′ select conditions are split as
+   `Theta::push_constraint` does (a one-branch `or` is its conjuncts, `x = y`
+   and `x = literal` are equalities); a rename constant naming a variable is
+   out of the fragment; the plan's declarations are all but the output
+   head's. In the CQ, a capture reference (`let p = capture c`, `if capture
+   c`) is out of the fragment; in RA′ it reads as the capture's name, as the
+   encoder reads it.
+
+Anything the grammar does not derive is an out-of-fragment syntax error naming
+the offending token (exit 3), never a guess.
+
+## Surface CQ (`theories/Surface.v`)
+
+The program as parsed from the `cq` payload, before normalisation.
+`certify normalize FILE` prints its CQ_NF (`Normalize.normalize`);
+`certify ra-validate-surface FILE RA_FILE` normalises and validates
+(exit 0 accepted, 1 rejected, 2 malformed, 3 outside the normaliser's fragment).
+The `(db ...)`/`(params ...)` fields are optional here.
+
+```
+(surface
+  (decls (R c0 c1 ...) ...)                 ; ALL declarations, the head's output included
+  (program (squery (rel NAME) (head HARG ...) (body SITEM ...) (captures CAPTURE ...))))
+HARG  ::= (name x) | (expr EXPR)            ; bare head name | computed operand (literals too)
+SITEM ::= (atom R SARG ...) | (not R SARG ...)
+        | (where SPRED) | (if EXPR) | (let x|_ EXPR) | (for x|_ GEN)
+        | (union (SITEM ...) (SITEM ...) ...) | (fallback (SITEM ...) (SITEM ...) ...)
+SARG  ::= (name x) | _ | (lit VALUE) | (expr EXPR)   ; bare path | `_` | literal | other Rust
+STERM ::= (name x) | (lit VALUE) | (expr EXPR)       ; `where` operand (parentheses stripped)
+SPRED ::= (cmp OP STERM STERM)                       ; OP ::= = | != | < | <= | > | >=
+        | (in STERM STERM ...)                       ; x in [t, ...]
+        | (range STERM STERM STERM) | (range= STERM STERM STERM)   ; x in a..b / a..=b
+        | (and SPRED SPRED) | (or SPRED SPRED)
+```
+
+Name resolution (query variable or host name), the parser's `where`
+normalisations, A-Capture, atom canonicalisation, A-CaptureRef and the head
+are done by the verified normaliser, not by the reader.
 
 ## Output
 

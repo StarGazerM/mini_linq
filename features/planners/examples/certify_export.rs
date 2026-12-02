@@ -23,6 +23,12 @@
 //! The Rust verdict is `cq_planners::check(source, target)`: the written-order
 //! reference compared with the target by `ra::check_rewrite`.
 //!
+//! Next to each document it writes the program's token text
+//! (`{name}.cq.tokens` for the source CQ, `{name}.{planner}.ra.tokens` for each
+//! plan: `ToTokens`, printed by proc-macro2), which validate.sh reads back with
+//! `certify ra-text-check` to compare certify's token-text reading with the
+//! encoder.
+//!
 //! `OUT_DIR/manifest.tsv`: `name planner cq_file ra_file rust_verdict rust_detail`.
 //! `OUT_DIR/unsupported.tsv`: `name planner reason` for sources or plans that
 //! are outside certify's fragment or that the planner refused.
@@ -133,6 +139,7 @@ impl Export {
         database: &BTreeMap<String, Vec<Vec<String>>>,
         parameters: &BTreeMap<String, String>,
     ) {
+        self.write(&format!("{name}.cq.tokens"), &quote::ToTokens::to_token_stream(program).to_string());
         let cq_file = match cq_document(program, database, parameters) {
             Ok(text) => self.write(&format!("{name}.cq.sexp"), &text),
             Err(reason) => return self.unsupported(name, "*", &format!("CQ_NF: {reason}")),
@@ -168,6 +175,10 @@ impl Export {
             match ra_document(&plan, database, parameters) {
                 Ok(text) => {
                     let ra_file = self.write(&format!("{name}.{planner}.ra.sexp"), &text);
+                    self.write(
+                        &format!("{name}.{planner}.ra.tokens"),
+                        &quote::ToTokens::to_token_stream(&plan).to_string(),
+                    );
                     writeln!(self.manifest, "{name}\t{planner}\t{cq_file}\t{ra_file}\t{verdict}\t{detail}").unwrap();
                 }
                 Err(reason) => self.unsupported(name, &planner, &format!("RA': {reason}")),

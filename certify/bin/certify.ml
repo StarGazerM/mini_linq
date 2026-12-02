@@ -11,7 +11,25 @@
    reason on stderr; 2 usage or malformed input.
 
    nf CQ_FILE RA_FILE prints the two normal forms ra-validate compares
-   (diagnostic, [Concrete.debug_nfs]; not part of any theorem). *)
+   (diagnostic, [Concrete.debug_nfs]; not part of any theorem).
+
+   Token text (the observer's stringify! payload, parser/README in
+   certify/README.md "Token text"): the reading is the extracted
+   [Text.read_ra] (lexer, verified Menhir parser, raw-syntax reading).
+   ra-validate-tokens CQ_TOKENS RA_TOKENS validates a real compile from its two
+   payload texts ([Tokens.validate_tokens_sound]: reading, verified
+   normalisation of the surface CQ, verified validation).  Exit status: 0
+   accepted; 1 rejected; 2 usage or unreadable input; 3 a payload is out of
+   the fragment, with the reason on stderr.
+   ra-validate-text CQ_FILE RA_TOKENS validates the RA′ token text against a
+   CQ_NF document ([Text.ra_validate_text_sound]).  Exit status: 0 accepted;
+   1 rejected; 2 usage or unreadable input; 3 the token text is out of the
+   fragment, with the reason on stderr.
+   read-text (cq | ra) TOKENS (diagnostic) exits 0 when the token text
+   reads in the fragment and 3 when it does not.
+   ra-text-check RA_TOKENS RA_FILE (diagnostic) exits 0 when the token text
+   reads as the same plan as the S-expression document, 1 when it does not,
+   3 when the token text is out of the fragment. *)
 
 module C = Certified
 
@@ -85,6 +103,76 @@ let validate cq_path ra_path =
       Printf.eprintf "certify: rejected: %s\n" reason;
       exit 1
 
+let load_text path =
+  try read_file path with Sys_error m ->
+    Printf.eprintf "certify: %s\n" m;
+    exit 2
+
+let out_of_fragment path reason =
+  Printf.eprintf "certify: %s: out of fragment: %s\n" path reason;
+  exit 3
+
+(* The CQ_NF program of a (cq ...) document. *)
+let load_query path =
+  try
+    let case = Decode.case "cq" (Sexp.parse (read_file path)) in
+    let q = Decode.query (match case.program with
+        | [ Sexp.List (Sexp.Atom "query" :: fields) ] -> fields
+        | _ -> raise (Sexp.Error "expected (program (query ...))")) in
+    { C.decls = case.decls; query_of = q }
+  with
+  | Sexp.Error m ->
+      Printf.eprintf "certify: %s: %s\n" path m;
+      exit 2
+  | Sys_error m ->
+      Printf.eprintf "certify: %s\n" m;
+      exit 2
+
+let print_verdict = function
+  | None -> print_endline "accepted"
+  | Some reason ->
+      Printf.eprintf "certify: rejected: %s\n" reason;
+      exit 1
+
+let validate_text cq_path ra_tokens =
+  let q = load_query cq_path in
+  match C.ra_validate_text q (load_text ra_tokens) with
+  | C.Inr reason -> out_of_fragment ra_tokens reason
+  | C.Inl verdict -> print_verdict verdict
+
+let ra_text_check ra_tokens ra_path =
+  match C.read_ra (load_text ra_tokens) with
+  | C.Inr reason -> out_of_fragment ra_tokens reason
+  | C.Inl p ->
+      let case =
+        try Decode.case "ra" (Sexp.parse (read_file ra_path)) with Sexp.Error m ->
+          Printf.eprintf "certify: %s: %s\n" ra_path m;
+          exit 2
+      in
+      let expected = Decode.plan case.decls (match case.program with
+          | [ Sexp.List (Sexp.Atom "plan" :: fields) ] -> fields
+          | _ -> raise (Sexp.Error "expected (program (plan ...))")) in
+      if p = expected then print_endline "equal"
+      else begin
+        prerr_endline "certify: the token text and the document read as different plans";
+        exit 1
+      end
+
+let validate_tokens cq_tokens ra_tokens =
+  let cq = load_text cq_tokens and ra = load_text ra_tokens in
+  match C.validate_tokens cq ra with
+  | C.Inr reason -> Printf.eprintf "certify: out of fragment: %s\n" reason; exit 3
+  | C.Inl verdict -> print_verdict verdict
+
+let read_text kind path =
+  let text = load_text path in
+  let reason = match kind with
+    | "cq" -> (match C.read_cq text with C.Inl _ -> None | C.Inr m -> Some m)
+    | _ -> (match C.read_ra text with C.Inl _ -> None | C.Inr m -> Some m) in
+  match reason with
+  | None -> print_endline "read"
+  | Some m -> out_of_fragment path m
+
 (* Diagnostics: the normal forms compared by ra-validate. *)
 let rec int_of_nat = function C.O -> 0 | C.S n -> 1 + int_of_nat n
 
@@ -134,12 +222,54 @@ let nf cq_path ra_path =
       print_endline "== W(q)"; List.iter (fun d -> print_endline (show_disj "" d)) n1;
       print_endline "== p"; List.iter (fun d -> print_endline (show_disj "" d)) n2
 
+(* Surface CQ (FORMAT.md "Surface CQ"): [SurfaceConcrete.normalize_surface],
+   then [Concrete.ra_validate]; [SurfaceConcrete.ra_validate_surface_sound].
+   Exit status: 0 accepted; 1 rejected; 2 usage or malformed input; 3 the
+   surface program is outside the normaliser's fragment (reason on stderr). *)
+let load_surface path =
+  try Surface.program (Sexp.parse (read_file path)) with
+  | Sexp.Error m -> Printf.eprintf "certify: %s: %s\n" path m; exit 2
+  | Sys_error m -> Printf.eprintf "certify: %s\n" m; exit 2
+
+let normalize_cmd path =
+  match C.normalize_surface (load_surface path) with
+  | C.NOk q -> print_endline (Surface.pr_program q)
+  | C.NErr m -> Printf.eprintf "certify: out of fragment: %s\n" m; exit 3
+
+let validate_surface surface_path ra_path =
+  let s = load_surface surface_path in
+  let p =
+    try
+      let ra_case = Decode.case "ra" (Sexp.parse (read_file ra_path)) in
+      Decode.plan ra_case.Decode.decls (match ra_case.Decode.program with
+          | [ Sexp.List (Sexp.Atom "plan" :: fields) ] -> fields
+          | _ -> raise (Sexp.Error "expected (program (plan ...))"))
+    with
+    | Sexp.Error m -> Printf.eprintf "certify: %s: %s\n" ra_path m; exit 2
+    | Sys_error m -> Printf.eprintf "certify: %s\n" m; exit 2
+  in
+  match C.normalize_surface s with
+  | C.NErr m -> Printf.eprintf "certify: out of fragment: normalize: %s\n" m; exit 3
+  | C.NOk q -> (
+      match C.ra_validate q p with
+      | None -> print_endline "accepted"
+      | Some reason -> Printf.eprintf "certify: rejected: %s\n" reason; exit 1)
+
 let () =
   match Sys.argv with
   | [| _; "nf"; cq; ra |] -> nf cq ra
   | [| _; "eval-cq"; path |] -> run "cq" path
   | [| _; "eval-ra"; path |] -> run "ra" path
   | [| _; "ra-validate"; cq; ra |] -> validate cq ra
+  | [| _; "ra-validate-surface"; surface; ra |] -> validate_surface surface ra
+  | [| _; "normalize"; surface |] -> normalize_cmd surface
+  | [| _; "ra-validate-text"; cq; ra |] -> validate_text cq ra
+  | [| _; "ra-validate-tokens"; cq; ra |] -> validate_tokens cq ra
+  | [| _; "ra-text-check"; ra_tokens; ra |] -> ra_text_check ra_tokens ra
+  | [| _; "read-text"; ("cq" | "ra" as kind); path |] -> read_text kind path
   | _ ->
-      prerr_endline "usage: certify (eval-cq | eval-ra) FILE | certify ra-validate CQ_FILE RA_FILE";
+      prerr_endline
+        "usage: certify (eval-cq | eval-ra) FILE | certify ra-validate CQ_FILE RA_FILE\n\
+        \       certify ra-validate-tokens CQ_TOKENS RA_TOKENS | certify ra-validate-text CQ_FILE RA_TOKENS\n\
+        \       certify ra-text-check RA_TOKENS RA_FILE | certify read-text (cq | ra) TOKENS";
       exit 2

@@ -1,7 +1,7 @@
 (coq.extraction
  (prelude Extract)
  (extracted_modules certified)
- (theories Stdlib MiniLinq))
+ (theories Stdlib MenhirLib MiniLinq MiniLinqParser))
 
 (library
  (name certified)

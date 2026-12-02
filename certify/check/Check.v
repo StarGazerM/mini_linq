@@ -3,6 +3,8 @@
 
 From MiniLinq Require Import Premises Rows Relational RustFragment Certify.
 From MiniLinq Require CQ RA NF Symbolic Written Validate Concrete.
+From MiniLinq Require Surface Normalize NormalizeSound SurfaceConcrete.
+From MiniLinqParser Require Grammar Text Tokens.
 
 Print Assumptions Relational.constraint_holds_sound.
 Print Assumptions CQ.atom_match_spec.
@@ -37,3 +39,25 @@ Print Assumptions Validate.validate_sound.
 Print Assumptions Concrete.payload_eqb_sound.
 Print Assumptions Concrete.ra_validate.
 Print Assumptions Concrete.ra_validate_sound.
+Print Assumptions Grammar.ra_text_correct.
+Print Assumptions Grammar.ra_text_complete.
+Print Assumptions Grammar.cq_text_correct.
+Print Assumptions Grammar.cq_text_complete.
+Print Assumptions Text.read_ra_sound.
+Print Assumptions Text.ra_meaning_unique.
+Print Assumptions Text.read_cq_sound.
+Print Assumptions Text.cq_meaning_unique.
+Print Assumptions Text.ra_validate_text_sound.
+Print Assumptions Tokens.validate_tokens_sound.
+Print Assumptions NormalizeSound.caps_fix.
+Print Assumptions NormalizeSound.parse_den.
+Print Assumptions NormalizeSound.sim_atom.
+Print Assumptions NormalizeSound.sim_block.
+Print Assumptions NormalizeSound.n_item_ok.
+Print Assumptions NormalizeSound.n_top_ok.
+Print Assumptions NormalizeSound.n_head_ok.
+Print Assumptions NormalizeSound.normalize_sound.
+Print Assumptions SurfaceConcrete.normalize_surface.
+Print Assumptions SurfaceConcrete.ra_validate_surface.
+Print Assumptions SurfaceConcrete.normalize_surface_sound.
+Print Assumptions SurfaceConcrete.ra_validate_surface_sound.

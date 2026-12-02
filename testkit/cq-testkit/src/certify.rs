@@ -578,3 +578,123 @@ fn operator(op: &ra::Operator) -> Result<String> {
         Operator::Group(_) => return Err("aggregation (group)".into()),
     })
 }
+
+// ---------------------------------------------------------------------------
+// Surface CQ (certify/FORMAT.md "Surface CQ"): the program as parsed, before
+// `cq::normal::normalize`. Test tooling for `certify ra-validate-surface`;
+// the trusted reading of real payloads is certify's own token-text parser.
+
+/// The `(surface ...)` document of `program` (not normalised).
+pub fn surface_document(program: &cq::Program) -> Result<String> {
+    let query = &program.query;
+    if query.group.is_some() {
+        return Err("aggregation (group)".into());
+    }
+    let decls = decls(program.declarations.iter());
+    let head = query
+        .head
+        .args
+        .iter()
+        .map(|a| match cq::rust::variable(a) {
+            Some(v) => Ok(format!("(name {})", name(v))),
+            None => Ok(format!("(expr {})", rexpr(a)?)),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let body = query.body.iter().map(surface_item).collect::<Result<Vec<_>>>()?;
+    Ok(format!(
+        "(surface\n (decls {decls})\n (program (squery (rel {}) (head {}) (body {}) {})))\n",
+        name(&query.head.relation),
+        head.join(" "),
+        body.join(" "),
+        captures(&query.captures)?
+    ))
+}
+
+fn surface_arg(argument: &syn::Expr) -> Result<String> {
+    if matches!(argument, syn::Expr::Infer(_)) {
+        Ok("_".into())
+    } else if let Some(v) = cq::rust::variable(argument) {
+        Ok(format!("(name {})", name(v)))
+    } else if cq_syntax::equality::literal(argument) {
+        Ok(format!("(lit {})", literal(argument)?))
+    } else {
+        Ok(format!("(expr {})", rexpr(argument)?))
+    }
+}
+
+fn surface_term(t: &Term) -> Result<String> {
+    Ok(match t {
+        Term::Variable(v) => format!("(name {})", name(v)),
+        Term::Literal(l) => format!("(lit {})", literal(l)?),
+        Term::Closed(e) => match cq::rust::variable(cq_syntax::rust::unparen(e)) {
+            Some(v) => format!("(name {})", name(v)),
+            None => format!("(expr {})", rexpr(e)?),
+        },
+    })
+}
+
+fn surface_pred(c: &Constraint) -> Result<String> {
+    Ok(match c {
+        Constraint::Compare { left, comparison: op, right } => {
+            format!("(cmp {} {} {})", comparison(op), surface_term(left)?, surface_term(right)?)
+        }
+        Constraint::Between { term, low, high } => {
+            format!("(range= {} {} {})", surface_term(term)?, surface_term(low)?, surface_term(high)?)
+        }
+        Constraint::In { term, literals } => {
+            let values = literals.iter().map(|l| Ok(format!("(lit {})", literal(l)?))).collect::<Result<Vec<_>>>()?;
+            format!("(in {} {})", surface_term(term)?, values.join(" "))
+        }
+        Constraint::Or(branches) => {
+            let conj = |branch: &Vec<Constraint>| -> Result<String> {
+                let mut parts = branch.iter().map(surface_pred).collect::<Result<Vec<_>>>()?.into_iter();
+                let first = parts.next().ok_or("empty conjunction")?;
+                Ok(parts.fold(first, |acc, p| format!("(and {acc} {p})")))
+            };
+            let mut parts = branches.iter().map(conj).collect::<Result<Vec<_>>>()?.into_iter();
+            let first = parts.next().ok_or("empty disjunction")?;
+            parts.fold(first, |acc, p| format!("(or {acc} {p})"))
+        }
+    })
+}
+
+fn surface_item(item: &cq::BodyItem) -> Result<String> {
+    use cq::BodyItem;
+    Ok(match item {
+        BodyItem::Positive { atom } => {
+            let args = atom.args.iter().map(surface_arg).collect::<Result<Vec<_>>>()?;
+            format!("(atom {} {})", name(&atom.relation), args.join(" "))
+        }
+        BodyItem::Negation(negation) => {
+            let args = negation.atom.args.iter().map(surface_arg).collect::<Result<Vec<_>>>()?;
+            format!("(not {} {})", name(&negation.atom.relation), args.join(" "))
+        }
+        BodyItem::Equality(e) => surface_item(&BodyItem::Constraint(Constraint::from_equality(e)))?,
+        BodyItem::Constraint(c) => format!("(where {})", surface_pred(c)?),
+        BodyItem::Filter(f) if f.capture.is_none() => format!("(if {})", rexpr(&f.condition)?),
+        BodyItem::Let(l) if l.capture.is_none() => {
+            format!("(let {} {})", single_binder(&l.pattern)?, rexpr(&l.expression)?)
+        }
+        BodyItem::For(f) => format!("(for {} {})", single_binder(&f.pattern)?, rgen(&f.expression)?),
+        BodyItem::Filter(_) | BodyItem::Let(_) => return Err("capture reference".into()),
+        BodyItem::Block(b) => {
+            let kind = match b.kind {
+                cq::blocks::Kind::Union => "union",
+                cq::blocks::Kind::Fallback => "fallback",
+            };
+            let branches = b
+                .branches
+                .iter()
+                .map(|branch| {
+                    Ok(format!(
+                        "({})",
+                        branch.body.iter().map(surface_item).collect::<Result<Vec<_>>>()?.join(" ")
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            format!("({kind} {})", branches.join(" "))
+        }
+        BodyItem::Aggregate(_) => return Err("aggregate clause".into()),
+        BodyItem::Extension { .. } => return Err("unexpanded extension clause".into()),
+    })
+}

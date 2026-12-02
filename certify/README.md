@@ -33,8 +33,13 @@ The scripts call `opam exec --switch=mini-linq`.
 | `theories/Written.v` | W = `written`: CQ_NF to written-order RA′, `written_sound` |
 | `theories/Validate.v` | `validate` / `validate_reason` (normalisation, checked homomorphisms, mutual containment), `validate_sound` |
 | `theories/Concrete.v` | payload equality and `ra_validate` for the concrete host, `ra_validate_sound` |
-| `extracted/Extract.v` | OCaml extraction of `cq_answers`, `ra_answers`, `ra_validate` and the diagnostic `debug_nfs` |
-| `bin/` | `certify eval-cq FILE`, `certify eval-ra FILE`, `certify ra-validate CQ_FILE RA_FILE`, `certify nf CQ_FILE RA_FILE` (diagnostic: prints the two normal forms the validator compares); S-expression reader (untrusted) |
+| `parser/Lexer.v` | lexer of observer token text (a `stringify!` payload) into tokens, in Rocq |
+| `parser/Grammar.vy` | Menhir grammar (Rocq back end) of the `relational_plan` and `cq` token text; the generated parser is checked by MenhirLib |
+| `parser/Raw.v` | the raw syntax the grammar builds, and its reading into RA′ (`lower_plan`) and the surface CQ (`lower_query`) |
+| `parser/Text.v` | `read_ra` / `read_cq`, `ra_meaning` / `cq_meaning`, `read_*_sound`, `*_meaning_unique`, `ra_validate_text_sound` |
+| `parser/Tokens.v` | `validate_tokens` (both payload texts → verdict), `validate_tokens_sound` |
+| `extracted/Extract.v` | OCaml extraction of `cq_answers`, `ra_answers`, `ra_validate`, the diagnostic `debug_nfs` and the token-text readers and validators |
+| `bin/` | `certify eval-cq FILE`, `certify eval-ra FILE`, `certify ra-validate CQ_FILE RA_FILE`, `certify nf CQ_FILE RA_FILE` (diagnostic: prints the two normal forms the validator compares), `certify ra-validate-tokens CQ_TOKENS RA_TOKENS`, `certify ra-validate-text CQ_FILE RA_TOKENS`, and the diagnostics `certify ra-text-check RA_TOKENS RA_FILE` and `certify read-text (cq\|ra) TOKENS`; S-expression reader (untrusted) |
 | `check/Check.v` | `Print Assumptions` for every main definition and theorem |
 | `FORMAT.md` | the input format and the encoder's Rust-to-fragment mapping |
 | `../testkit/cq-testkit/src/certify.rs` | `cq_testkit::certify`: the one CQ_NF / RA′ → S-expression encoder, used by both exporters and `cargo xtask certify` |
@@ -268,7 +273,9 @@ The recorded findings 1–4 below are kept as they are:
 * the Phase 1 base: Rocq, extraction, OCaml, the S-expression reader and
   decoder, and the Rocq specification of CQ_NF, RA′ and the Rust fragment;
 * the exporter's syntax mapping (`FORMAT.md`);
-* `cq::normal::normalize`, because the validator starts from CQ_NF.
+* `cq::normal::normalize`, because the validator starts from CQ_NF — except on
+  the surface path (`certify ra-validate-surface`, section "Verified normaliser"),
+  where the Rocq normaliser `Normalize.normalize` replaces it.
 
 ### Results (`validate.sh`, run 2026-12-02)
 
@@ -354,8 +361,14 @@ cargo xtask certify triangle union_two --planner P1 --planner P2
 ```
 
 It builds `certify` with dune (opam switch `mini-linq`) unless `CERTIFY` names the
-binary. Output: `features/workloads/target/mini-linq-certify/summary.tsv`
-(`case suite pipeline queues verdict reason`) for the run, and
+binary. Each payload pair is validated on two paths: the token-text path
+`certify ra-validate-tokens cq.tokens relational_plan.tokens` (section "Token
+text") and, for comparison, the encoder path (syn re-parse, `cq::normal`,
+`cq_testkit::certify`, `certify ra-validate`). The run lists every case whose
+two verdicts differ and fails if there is one. Output:
+`features/workloads/target/mini-linq-certify/summary.tsv`
+(`case suite pipeline queues verdict reason token_verdict token_reason`,
+`verdict` being the encoder path's) for the run, and
 `<pipeline>/summary.tsv` plus `<pipeline>/<case>/` (payloads `*.tokens`,
 documents `cq.sexp` / `ra.sexp`, observer diagnostics) per pipeline.
 
@@ -397,7 +410,8 @@ is a separate expansion, so this relies on the passes being deterministic
 functions of their input. Two runs of the default pipeline gave byte-identical
 payloads, documents and verdicts.
 
-**Trusted for these verdicts:**
+**Trusted for the encoder-path verdicts** (the token-text path's trusted base
+is in section "Token text"):
 * the observation: `resolve_prefix` and the observer emission in the facade,
   the `certify_payload!` receiver and the reading of cargo's JSON, the xtask's
   extraction of the case's `compile!` invocation and of its pipeline entries,
@@ -429,16 +443,18 @@ them). A warm run takes 2–10 s per pipeline.
 | `order(transfer)` | 56 | 0 | 2 | 0 | 0 | 0 |
 | `order(le)` | 56 | 0 | 2 | 0 | 0 | 0 |
 | `order(prefix connected, coarse)` | 56 | 0 | 2 | 0 | 0 | 0 |
-| `order(prefix connected, fine)` | 55 | 0 | 2 | 1 | 0 | 0 |
+| `order(prefix connected, fine)` | 56 | 0 | 2 | 0 | 0 | 0 |
 | `order(prefix greedy, coarse)` | 56 | 0 | 2 | 0 | 0 | 0 |
-| `order(prefix greedy, fine)` | 55 | 0 | 2 | 1 | 0 | 0 |
+| `order(prefix greedy, fine)` | 56 | 0 | 2 | 0 | 0 | 0 |
 | `order(elimination, coarse)` | 56 | 0 | 2 | 0 | 0 | 0 |
-| `order(elimination, fine)` | 55 | 0 | 2 | 1 | 0 | 0 |
+| `order(elimination, fine)` | 56 | 0 | 2 | 0 | 0 | 0 |
 | `passes::plan(no_reduce)` | 56 | 0 | 2 | 0 | 0 | 0 |
 
-Totals: 754 case verdicts, 725 accepted (764 validated CQ_NF/RA′ pairs: the
-3 recursion cases have two queues), 0 rejected, 26 out of fragment, 3
-observation failures. The accepted plans are 275 distinct (case, RA′) pairs.
+Totals: 754 case verdicts, 728 accepted, 0 rejected, 26 out of fragment, 0
+observation failures; token-text and encoder verdicts agree on every case.
+Before commit 93f41ad7, `union_project` failed to compile under the three
+`fine` planners (below); the first run had 725 accepted (275 distinct
+(case, RA′) pairs) and 3 observation failures.
 
 * **Out of fragment (every pipeline):** `correlated_exists` (an `if` guard
   whose Rust block holds the nested subquery compile: `Expr::Macro`) and
@@ -455,14 +471,16 @@ observation failures. The accepted plans are 275 distinct (case, RA′) pairs.
   both queues are certified; the fixpoint loop is surface Rust, not certified.
   Their head arguments `::core::clone::Clone::clone(x)` use the encoder's
   identity reading (`FORMAT.md`).
-* **Observation failures:** `union_project` under `order(prefix connected,
+* **Observation failures, fixed by 93f41ad7:** `union_project` under `order(prefix connected,
   fine)`, `order(prefix greedy, fine)` and `order(elimination, fine)`. The real
-  compile fails in the plan pass: `result r16: union block #2 branch 0:
+  compile failed in the plan pass: `result r16: union block #2 branch 0:
   projection correlations differ from source`, raised by
   `cq_planners_plan::check` (`cq-lang-ra/src/structural.rs:1267`, the
   split-view comparison of the written-order reference check). The lowering
-  check accepts the same plans. Classification: incompleteness of the Rust
-  checker, not a planner bug. The plans of `compile_valuation` +
+  check accepted the same plans. Root cause: the branch-as-subprogram rebuild in
+  `structural/blocks.rs` `View::node` cloned Rust nodes with the original row
+  views instead of their rebuilt input's (`Structure::rust`), so a correct
+  split read looked like a sibling-view read. The plans of `compile_valuation` +
   `cq_relational_lowering::compile` for these three planners are accepted by
   `certify ra-validate` against the CQ_NF; on A = {(1,1),(2,0),(3,5)},
   B = {(3,1),(4,-1),(5,2)} `eval-ra` and `eval-cq` both give {1, 3, 5}.
@@ -481,6 +499,83 @@ configurations and compiles per file. The xtask reads only a single literal
 those macros. The positive cores of ten of them (`retail_h03`, `retail_h05`,
 `retail_h07`, `retail_h08`, `retail_h09`, `retail_h21_positive`, `retail_d19`,
 `retail_d27`, `retail_d72_inner`, `retail_d85`) are catalog cases.
+
+## Token text: reading the observer payloads (`parser/`)
+
+`certify ra-validate-tokens CQ_TOKENS RA_TOKENS` validates a real compile from
+the two observer payloads as `stringify!` printed them, with no Rust in
+between. Everything from the text to the verdict is Rocq code, extracted with
+the validator:
+
+1. `parser/Lexer.v`: text → tokens (FORMAT.md "Token text").
+2. `parser/Grammar.vy`: tokens → raw syntax. Menhir's Rocq back end
+   (`menhir --coq`, opam `menhir` / `coq-menhirlib` 20250912 in the
+   `mini-linq` switch) generates `Grammar.v`. The grammar is LR(1) with no
+   conflict; the generated automaton is checked at build time by
+   MenhirLib's safety and completeness validators (`Grammar.safe`,
+   `Grammar.complete`, by `eq_refl`), so Menhir itself is not trusted.
+3. `parser/Raw.v`: raw syntax → `RA.plan` (`lower_plan`) and
+   `Surface.sprogram` (`lower_query`), with the encoder's identity readings
+   as Rocq definitions. What the grammar does not derive or `Raw.v` does not
+   read is an out-of-fragment error (exit 3) naming the token or the reason.
+4. `parser/Tokens.v`: `validate_tokens` = `read_cq`, the verified normaliser
+   `SurfaceConcrete.normalize_surface` (an `NErr` is out of fragment),
+   `read_ra`, `Concrete.ra_validate`.
+
+**Theorems** (closed; `check.sh` lists them):
+* `Grammar.ra_text_correct` / `cq_text_correct`, `ra_text_complete` /
+  `cq_text_complete`: MenhirLib's soundness and completeness of the generated
+  parser with respect to the grammar.
+* `Text.read_ra_sound`, `Text.read_cq_sound`: an accepted reading is a
+  meaning of the text (`ra_meaning` / `cq_meaning`): the lexer's tokens
+  followed by end-of-input have a parse tree in the grammar whose raw syntax
+  reads as the plan / surface program. The proof that the parse consumed the
+  whole token list (`whole_word`) uses that end-of-input occurs only at the
+  end of the two start rules, checked over every production
+  (`all_prod_ok`).
+* `Text.ra_meaning_unique`, `Text.cq_meaning_unique`: a text has at most one
+  meaning.
+* `Text.ra_validate_text_sound`: RA′ token text against a CQ_NF document
+  (`certify ra-validate-text CQ_FILE RA_TOKENS`).
+* `Tokens.validate_tokens_sound`: if `validate_tokens cq ra` accepts, the
+  texts have meanings `s` and `p`, and for every database with
+  `db_wf (sinputs s) db = true`, every parameter row on which the plan's
+  host-once captures evaluate, and every tuple,
+  `RA.answers_den … p … t <-> sanswers_den … s … t`
+  (via `SurfaceConcrete.ra_validate_surface_sound`, section "Verified
+  normaliser").
+
+**Agreement with the encoder path.**
+* `cargo xtask certify --all`, default plus the 12 planner variants of
+  "Results" (run 2026-12-02): 754 case verdicts on each path, token text
+  728 accept / 0 reject / 26 out of fragment, encoder the same, 0 cases
+  where they differ (767 accepted payload pairs; recursion cases have two).
+  The 26 are `correlated_exists` and `correlated_scalar`: syntax errors at
+  the `{` of the nested `observe_cq!` / `plan!` invocation on the token-text
+  path, `Expr::Macro` / `Expr::MethodCall` on the encoder path.
+* Each of the 767 RA′ payloads of those runs that the encoder encodes reads
+  as exactly the plan the encoder produced (`certify ra-text-check`,
+  structural equality of the extracted values).
+* `validate.sh 20`: every exported plan's `ToTokens` text (printed by
+  proc-macro2, with different spacing than rustc) reads as its document: 1230
+  of 1230. 82 of the 85 exported source CQs read; the other 3 are the
+  aggregation sources (out of fragment on both paths).
+
+**Trusted base of a token-text verdict:**
+* the observation, as for the encoder path (the facade's observer emission,
+  `certify_payload!` and rustc's `stringify!` printing, the reading of
+  cargo's JSON, the xtask's extraction of the invocation, the determinism of
+  the passes up to the plan pass);
+* the Rocq specification: `Lexer.v`, the grammar and its actions
+  (`Grammar.vy`), `Raw.v`, and the semantics `Surface.v`, `RA.v`,
+  `RustFragment.v` (with `Relational.v`);
+* Rocq, MenhirLib (a Rocq library, checked by Rocq), extraction (including
+  `ExtrOcamlNativeString` and the lazy extraction of MenhirLib's token
+  stream), OCaml, and `bin/certify.ml`'s file reading and exit codes.
+
+**Leave the trusted base** for these verdicts: the syn parsers that re-read
+the payloads, the encoder `cq_testkit::certify`, `cq::normal::normalize` and
+`cq::normal::check`, and certify's S-expression reader and decoder.
 
 ## Trusted base (Phase 1)
 
@@ -623,3 +718,41 @@ premises):
 * a fallback's emptiness test on the projected rather than the full branch
   result (cq_semantics.rs:122-125);
 * `Environment` (`scope[..]`) as metadata (ir_ra.tex:157-159).
+
+## Verified normaliser (`theories/Surface.v`, `Normalize.v`, `NormalizeSound.v`, `SurfaceConcrete.v`)
+
+`Surface.v` defines the surface CQ observed at the `cq` boundary and its
+written-order denotation (`sanswers_den`, citing ir_cq.tex / denotation.tex per
+construct). `Normalize.normalize` realises `cq::normal::normalize` for the
+non-aggregate fragment (A-Capture, A-Variable/Repeat/Wildcard/Closed/Local,
+A-Prefix realised as A-Local, `where` parsing and resolution, A-CaptureRef,
+the head, A-Domain's comparison orientation); A-Alias is not realised (the
+validator compares meanings). Theorems (closed, in `check/Check.v`):
+
+* `NormalizeSound.normalize_sound`: `normalize s = NOk q` implies, for every
+  database and every parameter row under which the captures of `q` evaluate,
+  `CQ.answers_den q <-> Surface.sanswers_den s`.
+* `SurfaceConcrete.ra_validate_surface_sound`: `ra_validate_surface s p = None`
+  implies, for every `db_wf` database and parameter row under which the plan's
+  captures evaluate, `RA.answers_den p <-> Surface.sanswers_den s`.
+
+The capture premise is the totality premise (denotation.tex:101-104) for the
+host-once captures: A-CaptureRef evaluates a branch `let`/`if` once on the host,
+so a panic there would empty every answer rather than one branch.
+
+Findings while realising the normaliser:
+
+* **A-Capture hoisted a `let` that a branch atom rebinds (fixed in this
+  branch).** `capturable` (`cq-lang-cq/src/normal.rs`) and `check_query`'s
+  capture check (`cq-lang-cq/src/lib.rs`) used `blocks::bound`, which omits
+  branch-local atom variables; WF-Capture and A-Capture quantify over every
+  query binder. `answer(x, k) :- let k:i32 = 5, { R(x, k) } | { S(x) };` was
+  hoisted to `capture { let k = 5; }` with `R(x, k)` binding `k` freely; both
+  CQ checks accepted it and only the RA′ contract rejected the compile, with a
+  misleading error at the `let`. `blocks::binders` now collects every binder;
+  the union, fallback and nested forms compile to the oracle answers
+  (`facade/mini-linq/tests/blocks.rs`).
+* `domain::translate` orients comparisons (`capture <= x` becomes `x >=
+  capture`) even without code domains (domain.rs:220-250); ir_cq.tex gives
+  A-Domain only the code-domain role. Meaning-preserving; `Normalize.canon`
+  mirrors it.

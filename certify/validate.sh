@@ -12,7 +12,9 @@
 #    checker accepts and certify rejects (incompleteness), and every plan
 #    certify accepts and the Rust checker rejects;
 # 4. for every accepted plan, compares `certify eval-ra` with `certify eval-cq`
-#    on the exported data (a consistency check of the export and decoder).
+#    on the exported data (a consistency check of the export and decoder);
+# 5. reads every plan's token text back with `certify ra-text-check` and
+#    reports any plan whose token-text reading differs from its document.
 # Each certify call is bounded by CERTIFY_TIMEOUT (default 60 s).
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -50,7 +52,12 @@ while IFS=$'\t' read -r name planner cq ra rust detail; do
         esac
         reason="${reason#certify: }"; reason="${reason#rejected: }"; answers=-
     fi
-    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$planner" "$rust" "$verdict" "$answers" "$reason" >>"$results"
+    if text=$(timeout "$limit" "$certify" ra-text-check "$out/${ra%.sexp}.tokens" "$out/$ra" 2>&1); then
+        text=equal
+    else
+        text="text-$?: ${text#certify: }"
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$name" "$planner" "$rust" "$verdict" "$answers" "$reason" "$text" >>"$results"
 done <"$out/manifest.tsv"
 
 echo "== per planner: accepted / rejected / timeout / malformed / out-of-fragment"
@@ -74,4 +81,7 @@ echo "== certify accepts, Rust rejects"
 awk -F'\t' '$3=="reject" && $4=="accept"' "$results"
 echo "== accepted plans whose eval-ra and eval-cq answers differ"
 awk -F'\t' '$5=="DIFFER"' "$results"
+echo "== token text: plans whose reading differs from the document"
+awk -F'\t' '$7!="equal"' "$results"
+echo "token text read as the document: $(awk -F'\t' '$7=="equal"' "$results" | wc -l) of $(wc -l <"$results")"
 echo "results: $results"

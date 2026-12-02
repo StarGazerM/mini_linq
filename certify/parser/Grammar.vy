@@ -1,0 +1,513 @@
+(* Grammar of the observer token text at the `relational_plan` (ra_text) and
+   `cq` (cq_text) boundaries: the stringify! of an RA′ / CQ program, lexed by
+   Lexer.v.  It follows the syn Parse impls of languages/cq-lang-ra
+   (Program, Plan, Definition, Operator, Output), languages/cq-syntax
+   (RelationDecl, Captures, algebra.rs, constraint.rs Term/Constraint/Theta)
+   and languages/cq-lang-cq (Program, Query, BodyItem, Block; a `where`
+   predicate is a Rust expression whose comparisons may also be
+   memberships, as constraint.rs parse_where reads it), restricted to the
+   certified fragment.  Rust expressions follow syn's precedence for the
+   operators of the fragment.  Anything else is a syntax error, reported as
+   out of fragment.
+
+   Built with `menhir --coq`: the generated parser is checked by MenhirLib's
+   validators (LR(1), no conflicts; soundness, completeness, unambiguity).
+   Semantic actions only build the raw syntax of Raw.v. *)
+
+%{
+From Stdlib Require Import List String ZArith.
+Import ListNotations.
+From MiniLinq Require Import Relational RustFragment.
+From MiniLinq Require RA.
+From MiniLinqParser Require Import Raw.
+%}
+
+%token<string> IDENT
+%token<Z> INT
+%token OTHERLIT KEYWORD OTHERPUNCT
+%token SEMI COMMA COLON COLON2 EQ EQEQ NE LT LE GT GE PLUS MINUS STAR SLASH PERCENT BANG
+%token ANDAND OROR PIPE AMP DOT DOTDOT DOTDOTEQ AT POUND UNDERSCORE
+%token LPAREN RPAREN LBRACK RBRACK LBRACE RBRACE EOF
+%token AS ELSE FALSE FOR IF IN LET MUT PUB STRUCT TRUE WHERE
+%token RELATIONAL RELATION CAPTURE RENAME CONSTANTS UNIT NATURAL_JOIN SEMIJOIN WITH PROJECT KEEP
+%token SELECT GUARD BIND SCOPE UNION BLOCK FREE INTERFACE FALLBACK OVER DOMAIN ANTI OUTPUT
+%token BETWEEN AND OR
+
+%start<rplan> ra_text
+%start<rquery> cq_text
+
+%type<string> name
+%type<list string> names names1
+%type<unit> tok_plain ty_tok tt tts group ty_item ty_items angle_item angle_items rest_item decl_rest
+%type<unit> ty_annot vis
+%type<list decl> decls
+%type<decl> decl
+%type<list string> columns
+%type<string> column
+%type<list rcapture> captures cap_items
+%type<rcapture> cap_item
+%type<bool * rx> cap_value
+%type<bool> cap_flag for_flag
+%type<rpat> pat
+%type<list rpat> cparams
+%type<list (string * rop)> defs
+%type<rop> op
+%type<list (string * string)> mappings
+%type<string * string> mapping
+%type<list (string * rterm)> constants consts
+%type<string * rterm> const
+%type<option (list string)> scope
+%type<option RA.origin> origin
+%type<option string> over domain
+%type<list rconstraint> theta conj_body
+%type<rconstraint> cons atomic
+%type<list (list rconstraint)> disj
+%type<list rconstraint> conj
+%type<rterm> term
+%type<value> lit
+%type<list value> lits
+%type<comparison> rel_cmp rust_cmp
+%type<rx> expr closure range_e or_e and_e cmp_e add_e mul_e unary_e postfix_e primary block
+%type<rx> add_nb mul_nb unary_nb postfix_nb primary_nb
+%type<list (rpat * rx)> stmts
+%type<list rx> exprs
+%type<bool * list string> path
+%type<list ritem> items1
+%type<ritem> item
+%type<list rx> atom_args
+%type<string * list rx> atom
+%type<list (list ritem)> union_branches fallback_branches
+%type<list ritem> branch
+%type<string * list rx> head
+
+%%
+
+(* ------------------------------------------------------------------ *)
+(* RA′: Program ::= "relational" "{" RelationDecl* Captures Definition* Output "}" *)
+
+ra_text:
+| RELATIONAL LBRACE decls captures defs OUTPUT name AS name LPAREN exprs RPAREN SEMI RBRACE EOF
+    { RPlan $3 $4 $5 $7 $9 $11 }
+
+defs:
+|               { [] }
+| name EQ op SEMI defs { ($1, $3) :: $5 }
+
+op:
+| UNIT                                         { OUnit }
+| RENAME name LBRACE mappings RBRACE constants { ORename $2 $4 $6 }
+| NATURAL_JOIN name WITH name                  { ONaturalJoin $2 $4 }
+| SEMIJOIN name WITH name                      { OSemijoin $2 $4 }
+| PROJECT name KEEP LBRACE names RBRACE        { OProject $2 $5 }
+| SELECT name IF LPAREN theta RPAREN           { OSelect $2 $5 }
+| GUARD name IF cap_flag LPAREN expr RPAREN scope
+    { OGuard $2 $4 $6 $8 }
+| BIND name WITH for_flag pat ty_annot EQ cap_flag LPAREN expr RPAREN scope
+    { OBind $2 $4 $5 $8 $10 $12 }
+| UNION names1 origin                          { OUnion $2 $3 }
+| ANTI LBRACK names RBRACK name COMMA name     { OAnti $3 $5 $7 }
+
+cap_flag:
+|         { false }
+| CAPTURE { true }
+
+for_flag:
+|     { false }
+| FOR { true }
+
+scope:
+|                            { None }
+| SCOPE LBRACK names RBRACK  { Some $3 }
+
+origin:
+|  { None }
+| BLOCK FREE LBRACK names RBRACK INTERFACE LBRACK names RBRACK FALLBACK over domain
+    { Some (RA.Origin $4 $8 true $11 $12) }
+| BLOCK FREE LBRACK names RBRACK INTERFACE LBRACK names RBRACK over domain
+    { Some (RA.Origin $4 $8 false $10 $11) }
+
+over:
+|           { None }
+| OVER name { Some $2 }
+
+domain:
+|             { None }
+| DOMAIN name { Some $2 }
+
+mappings:
+|                         { [] }
+| mapping                 { [$1] }
+| mapping COMMA mappings  { $1 :: $3 }
+
+mapping:
+| name MINUS GT name { ($1, $4) }
+
+constants:
+|                                  { [] }
+| CONSTANTS LBRACE consts RBRACE   { $3 }
+
+consts:
+|                    { [] }
+| const              { [$1] }
+| const COMMA consts { $1 :: $3 }
+
+const:
+| name EQ term { ($1, $3) }
+
+(* Theta: conjunction of constraints, `,`-separated, trailing `,` allowed. *)
+theta:
+|                  { [] }
+| cons             { [$1] }
+| cons COMMA theta { $1 :: $3 }
+
+(* Constraint::parse: a parenthesised disjunction of conjunctions, or atomic. *)
+cons:
+| atomic { $1 }
+| disj   { Or $1 }
+
+disj:
+| conj         { [$1] }
+| conj OR disj { $1 :: $3 }
+
+conj:
+| LPAREN conj_body RPAREN { $2 }
+
+conj_body:
+| cons               { [$1] }
+| cons AND conj_body { $1 :: $3 }
+
+atomic:
+| term BETWEEN term AND term   { Between $1 $3 $5 }
+| term IN LBRACE lits RBRACE   { Member $1 $4 }
+| term rel_cmp term            { Compare $1 $2 $3 }
+
+(* Term::parse: `@(e)`, an identifier, or a literal (`-` numeric literal). *)
+term:
+| AT LPAREN expr RPAREN { TClosed $3 }
+| name                  { TVar $1 }
+| lit                   { TLit $1 }
+
+lit:
+| INT       { VInt $1 }
+| MINUS INT { VInt (Z.opp $2) }
+| TRUE      { VBool true }
+| FALSE     { VBool false }
+
+lits:
+| lit            { [$1] }
+| lit COMMA      { [$1] }
+| lit COMMA lits { $1 :: $3 }
+
+(* Comparison::parse; Rust `==` is rejected in relational syntax. *)
+rel_cmp:
+| EQ { CEq }
+| NE { CNe }
+| LT { CLt }
+| LE { CLe }
+| GT { CGt }
+| GE { CGe }
+
+(* ------------------------------------------------------------------ *)
+(* CQ: Program ::= Vis "struct" Ident ";" RelationDecl* Query
+       Query   ::= Atom ":-" BodyItem ("," BodyItem)* Captures ";"      *)
+
+cq_text:
+| vis STRUCT name SEMI decls head COLON MINUS items1 captures SEMI EOF
+    { RQuery $5 (fst $6) (snd $6) $9 $10 }
+
+vis:
+|                         { tt }
+| PUB                     { tt }
+| PUB LPAREN tts RPAREN   { tt }
+
+head:
+| name LPAREN exprs RPAREN { ($1, $3) }
+
+items1:
+| item              { [$1] }
+| item COMMA items1 { $1 :: $3 }
+
+item:
+| atom                         { IAtom (fst $1) (snd $1) }
+| BANG atom                    { INeg (fst $2) (snd $2) }
+| WHERE expr                   { IWhere $2 }
+| IF expr                      { IIf $2 }
+| LET pat ty_annot EQ expr     { ILet $2 $5 }
+| FOR pat ty_annot IN expr     { IFor $2 $5 }
+| branch PIPE union_branches   { IUnion ($1 :: $3) }
+| branch ELSE fallback_branches { IFallback ($1 :: $3) }
+
+atom:
+| name LPAREN atom_args RPAREN { ($1, $3) }
+
+atom_args:
+| exprs { $1 }
+
+branch:
+| LBRACE items1 RBRACE { $2 }
+
+union_branches:
+| branch                      { [$1] }
+| branch PIPE union_branches  { $1 :: $3 }
+
+fallback_branches:
+| branch                         { [$1] }
+| branch ELSE fallback_branches  { $1 :: $3 }
+
+(* ------------------------------------------------------------------ *)
+(* Shared: declarations and captures *)
+
+decls:
+|             { [] }
+| decl decls  { $1 :: $2 }
+
+(* RelationDecl: the value `= (e)` and host declarations are not read. *)
+decl:
+| RELATION name LPAREN columns RPAREN decl_rest SEMI { ($2, $4) }
+
+columns:
+|                        { [] }
+| column                 { [$1] }
+| column COMMA columns   { $1 :: $3 }
+
+(* ColumnDecl: the type and its logical id are not read; a code domain
+   `in [id] (D)` is out of the fragment. *)
+column:
+| name COLON ty_items { $1 }
+
+decl_rest:
+|                     { tt }
+| rest_item decl_rest { tt }
+
+rest_item:
+| tok_plain { tt } | COMMA { tt } | LT { tt } | GT { tt } | EQ { tt } | group { tt }
+
+captures:
+|                                 { [] }
+| CAPTURE LBRACE cap_items RBRACE { $3 }
+
+cap_items:
+|                         { [] }
+| cap_item SEMI cap_items { $1 :: $3 }
+
+cap_item:
+| LET pat ty_annot EQ cap_value { RCapLet $2 (fst $5) (snd $5) }
+| IF cap_value                  { RCapIf (fst $2) (snd $2) }
+
+(* IF-Capture `capture c`: exactly one capture binder. *)
+cap_value:
+| expr          { (false, $1) }
+| CAPTURE name  { (true, XPath false [$2]) }
+
+pat:
+| name       { PName $1 }
+| MUT name   { PName $2 }
+| UNDERSCORE { PWild }
+
+ty_annot:
+|                { tt }
+| COLON ty_items { tt }
+
+(* A Rust type, not read: tokens up to `,` `;` `=` `in` or a closing
+   delimiter, with `<..>` nesting. *)
+ty_items:
+| ty_item          { tt }
+| ty_item ty_items { tt }
+
+ty_item:
+| ty_tok                { tt }
+| group                 { tt }
+| LT angle_items GT     { tt }
+
+angle_items:
+|                         { tt }
+| angle_item angle_items  { tt }
+
+angle_item:
+| ty_tok { tt } | IN { tt } | COMMA { tt } | EQ { tt } | SEMI { tt } | group { tt }
+| LT angle_items GT { tt }
+
+group:
+| LPAREN tts RPAREN { tt }
+| LBRACK tts RBRACK { tt }
+| LBRACE tts RBRACE { tt }
+
+tts:
+|        { tt }
+| tt tts { tt }
+
+tt:
+| tok_plain { tt } | COMMA { tt } | SEMI { tt } | LT { tt } | GT { tt } | EQ { tt } | group { tt }
+
+tok_plain:
+| ty_tok { tt } | IN { tt }
+
+ty_tok:
+| IDENT { tt } | INT { tt } | OTHERLIT { tt } | KEYWORD { tt } | OTHERPUNCT { tt }
+| COLON { tt } | COLON2 { tt } | EQEQ { tt } | NE { tt } | LE { tt } | GE { tt }
+| PLUS { tt } | MINUS { tt } | STAR { tt } | SLASH { tt } | PERCENT { tt } | BANG { tt }
+| ANDAND { tt } | OROR { tt } | PIPE { tt } | AMP { tt } | DOT { tt } | DOTDOT { tt }
+| DOTDOTEQ { tt } | AT { tt } | POUND { tt } | UNDERSCORE { tt }
+| AS { tt } | ELSE { tt } | FALSE { tt } | FOR { tt } | LET { tt } | MUT { tt }
+| PUB { tt } | STRUCT { tt } | TRUE { tt } | WHERE { tt } | IF { tt }
+| RELATIONAL { tt } | RELATION { tt } | CAPTURE { tt } | RENAME { tt } | CONSTANTS { tt }
+| UNIT { tt } | NATURAL_JOIN { tt } | SEMIJOIN { tt } | WITH { tt } | PROJECT { tt }
+| KEEP { tt } | SELECT { tt } | GUARD { tt } | BIND { tt } | SCOPE { tt } | UNION { tt }
+| BLOCK { tt } | FREE { tt } | INTERFACE { tt } | FALLBACK { tt } | OVER { tt }
+| DOMAIN { tt } | ANTI { tt } | OUTPUT { tt } | BETWEEN { tt } | AND { tt } | OR { tt }
+
+(* Identifiers: syn's Ident accepts the language's contextual keywords;
+   `relation`, `capture` and `output` delimit lists and are not names here. *)
+name:
+| IDENT { $1 }
+| RELATIONAL { "relational"%string } | RENAME { "rename"%string }
+| CONSTANTS { "constants"%string } | UNIT { "unit"%string }
+| NATURAL_JOIN { "natural_join"%string } | SEMIJOIN { "semijoin"%string }
+| WITH { "with"%string } | PROJECT { "project"%string } | KEEP { "keep"%string }
+| SELECT { "select"%string } | GUARD { "guard"%string } | BIND { "bind"%string }
+| SCOPE { "scope"%string } | UNION { "union"%string } | BLOCK { "block"%string }
+| FREE { "free"%string } | INTERFACE { "interface"%string } | FALLBACK { "fallback"%string }
+| OVER { "over"%string } | DOMAIN { "domain"%string } | ANTI { "anti"%string }
+| BETWEEN { "between"%string } | AND { "and"%string } | OR { "or"%string }
+
+names:
+|                   { [] }
+| name              { [$1] }
+| name COMMA names  { $1 :: $3 }
+
+names1:
+| name               { [$1] }
+| name COMMA names1  { $1 :: $3 }
+
+(* ------------------------------------------------------------------ *)
+(* Rust expressions (syn precedence): closure < range < || < && <
+   comparison (non-associative) < + - < * / % < unary < postfix. *)
+
+expr:
+| range_e { $1 }
+| closure { $1 }
+
+closure:
+| PIPE cparams PIPE expr { XClosure $2 $4 }
+
+cparams:
+| pat               { [$1] }
+| pat COMMA cparams { $1 :: $3 }
+
+range_e:
+| or_e                  { $1 }
+| or_e DOTDOT or_e      { XRange $1 $3 false }
+| or_e DOTDOTEQ or_e    { XRange $1 $3 true }
+
+or_e:
+| and_e            { $1 }
+| or_e OROR and_e  { XBinary BOr $1 $3 }
+
+and_e:
+| cmp_e              { $1 }
+| and_e ANDAND cmp_e { XBinary BAnd $1 $3 }
+
+(* `t in [e, ..]`, `t in lo..hi`, `t in lo..=hi`: relational membership of
+   CQ's `where` (not Rust; Raw.v reads it only in a `where` predicate). *)
+cmp_e:
+| add_e                          { $1 }
+| add_e rust_cmp add_e           { XBinary (BCmp $2) $1 $3 }
+| add_e IN LBRACK exprs RBRACK   { XIn $1 $4 }
+| add_e IN add_nb DOTDOT add_e   { XInRange $1 $3 $5 false }
+| add_e IN add_nb DOTDOTEQ add_e { XInRange $1 $3 $5 true }
+
+rust_cmp:
+| EQEQ { CEq }
+| NE   { CNe }
+| LT   { CLt }
+| LE   { CLe }
+| GT   { CGt }
+| GE   { CGe }
+
+add_e:
+| mul_e              { $1 }
+| add_e PLUS mul_e   { XBinary (BArith Add) $1 $3 }
+| add_e MINUS mul_e  { XBinary (BArith Sub) $1 $3 }
+
+mul_e:
+| unary_e                 { $1 }
+| mul_e STAR unary_e      { XBinary (BArith Mul) $1 $3 }
+| mul_e SLASH unary_e     { XBinary (BArith Div) $1 $3 }
+| mul_e PERCENT unary_e   { XBinary (BArith Rem) $1 $3 }
+
+unary_e:
+| postfix_e       { $1 }
+| MINUS unary_e   { XUnary UNeg $2 }
+| BANG unary_e    { XUnary UNot $2 }
+| STAR unary_e    { XUnary UDeref $2 }
+
+postfix_e:
+| primary                                    { $1 }
+| postfix_e DOT name LPAREN exprs RPAREN     { XMethod $1 $3 $5 }
+| postfix_e LPAREN exprs RPAREN              { XCall $1 $3 }
+
+primary:
+| INT                              { XInt $1 }
+| TRUE                             { XBool true }
+| FALSE                            { XBool false }
+| UNDERSCORE                       { XWild }
+| path                             { XPath (fst $1) (snd $1) }
+| path BANG LBRACK exprs RBRACK    { XMacro (fst $1) (snd $1) $4 }
+| path BANG LPAREN exprs RPAREN    { XMacro (fst $1) (snd $1) $4 }
+| path BANG LBRACE exprs RBRACE    { XMacro (fst $1) (snd $1) $4 }
+| LPAREN expr RPAREN               { XParen $2 }
+| LBRACK exprs RBRACK              { XArray $2 }
+| block                            { $1 }
+
+(* The lower bound of a membership range does not begin with `[`, so that
+   `t in [..]` is a list (the same expressions, without that start). *)
+add_nb:
+| mul_nb              { $1 }
+| add_nb PLUS mul_e   { XBinary (BArith Add) $1 $3 }
+| add_nb MINUS mul_e  { XBinary (BArith Sub) $1 $3 }
+
+mul_nb:
+| unary_nb                 { $1 }
+| mul_nb STAR unary_e      { XBinary (BArith Mul) $1 $3 }
+| mul_nb SLASH unary_e     { XBinary (BArith Div) $1 $3 }
+| mul_nb PERCENT unary_e   { XBinary (BArith Rem) $1 $3 }
+
+unary_nb:
+| postfix_nb      { $1 }
+| MINUS unary_e   { XUnary UNeg $2 }
+| BANG unary_e    { XUnary UNot $2 }
+| STAR unary_e    { XUnary UDeref $2 }
+
+postfix_nb:
+| primary_nb                                 { $1 }
+| postfix_nb DOT name LPAREN exprs RPAREN    { XMethod $1 $3 $5 }
+| postfix_nb LPAREN exprs RPAREN             { XCall $1 $3 }
+
+primary_nb:
+| INT                              { XInt $1 }
+| TRUE                             { XBool true }
+| FALSE                            { XBool false }
+| UNDERSCORE                       { XWild }
+| path                             { XPath (fst $1) (snd $1) }
+| path BANG LBRACK exprs RBRACK    { XMacro (fst $1) (snd $1) $4 }
+| path BANG LPAREN exprs RPAREN    { XMacro (fst $1) (snd $1) $4 }
+| path BANG LBRACE exprs RBRACE    { XMacro (fst $1) (snd $1) $4 }
+| LPAREN expr RPAREN               { XParen $2 }
+| block                            { $1 }
+
+block:
+| LBRACE stmts expr RBRACE { XBlock $2 $3 }
+
+stmts:
+|                                    { [] }
+| LET pat ty_annot EQ expr SEMI stmts { ($2, $5) :: $7 }
+
+path:
+| name               { (false, [$1]) }
+| COLON2 name        { (true, [$2]) }
+| path COLON2 name   { (fst $1, app (snd $1) [$3]) }
+
+exprs:
+|                  { [] }
+| expr             { [$1] }
+| expr COMMA exprs { $1 :: $3 }

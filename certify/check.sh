@@ -16,12 +16,12 @@ fi
 run dune build -j 4
 
 if grep -nE '^\s*(Axiom|Axioms|Parameter|Parameters|Conjecture)\b|\bAdmitted\.|\badmit\b' \
-        theories/*.v extracted/*.v; then
+        theories/*.v extracted/*.v parser/*.v parser/*.vy; then
     echo "certify: forbidden vernacular above" >&2
     exit 1
 fi
 
-out=$(run coqc -q -Q _build/default/theories MiniLinq -o "$(mktemp -d)/Check.vo" check/Check.v)
+out=$(run coqc -q -Q _build/default/theories MiniLinq -Q _build/default/parser MiniLinqParser -o "$(mktemp -d)/Check.vo" check/Check.v)
 expected=$(grep -c '^Print Assumptions' check/Check.v)
 closed=$(grep -c 'Closed under the global context' <<<"$out" || true)
 if [ "$closed" -ne "$expected" ]; then

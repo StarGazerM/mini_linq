@@ -1,0 +1,260 @@
+(** * Lexer for observer token text
+
+    The input is the [stringify!] of a payload: proc-macro tokens printed by
+    rustc with spaces between most tokens.  Whitespace separates tokens and
+    carries no other meaning.  A multi-character operator is one token only
+    when its characters are adjacent ([::], [..=], [..], [==], [!=], [<=],
+    [>=], [&&], [||]); this is proc-macro2's [Spacing::Joint], which is what
+    syn requires to read them.  Every other punctuation character is its own
+    token ([- >] and [->] are both [MINUS GT], as syn's [Token![-]
+    Token![>]] reads them).
+
+    Identifiers: [r#x] is the identifier [x] (cq_syntax [symbol_name]) and
+    never a keyword; syn's Rust keywords are [KEYWORD] unless the grammar uses
+    them; the languages' contextual keywords have their own tokens (the
+    grammar accepts most of them as names again).  Integer literals: decimal,
+    [0x], [0o], [0b], with [_] separators and an optional integer-type suffix,
+    read as their value (syn [base10_digits]).  Floats, strings, characters
+    and lifetimes are [OTHERLIT]: they are outside the fragment.  Any other
+    character (including non-ASCII outside a literal) is a lexical error. *)
+
+From Stdlib Require Import List String Ascii ZArith Bool.
+Import ListNotations.
+From MiniLinqParser Require Import Grammar.
+
+Local Open Scope char_scope.
+Local Open Scope bool_scope.
+
+Definition char_in (c lo hi : ascii) : bool := Ascii.leb lo c && Ascii.leb c hi.
+Definition is_digit (c : ascii) : bool := char_in c "0" "9".
+Definition is_ident_start (c : ascii) : bool := char_in c "a" "z" || char_in c "A" "Z" || Ascii.eqb c "_".
+Definition is_ident_char (c : ascii) : bool := is_ident_start c || is_digit c.
+Definition is_space (c : ascii) : bool :=
+  Ascii.eqb c " " || Ascii.eqb c "009" || Ascii.eqb c "010" || Ascii.eqb c "013".
+
+Fixpoint span (p : ascii -> bool) (l : list ascii) : list ascii * list ascii :=
+  match l with
+  | c :: l' => if p c then let '(a, b) := span p l' in (c :: a, b) else ([], l)
+  | [] => ([], [])
+  end.
+
+Local Open Scope string_scope.
+
+Definition rust_keywords : list string :=
+  ["abstract"; "async"; "await"; "become"; "box"; "break"; "const"; "continue"; "crate";
+   "do"; "dyn"; "enum"; "extern"; "final"; "fn"; "impl"; "loop"; "macro"; "match";
+   "mod"; "move"; "override"; "priv"; "ref"; "return"; "Self"; "self"; "static";
+   "super"; "trait"; "try"; "type"; "typeof"; "unsafe"; "unsized"; "use"; "virtual";
+   "while"; "yield"].
+
+Definition word_table : list (string * token) :=
+  [("_", UNDERSCORE tt); ("as", AS tt); ("else", ELSE tt); ("false", FALSE tt); ("for", FOR tt);
+   ("if", IF tt); ("in", IN tt); ("let", LET tt); ("mut", MUT tt); ("pub", PUB tt);
+   ("struct", STRUCT tt); ("true", TRUE tt); ("where", WHERE tt);
+   ("relational", RELATIONAL tt); ("relation", RELATION tt); ("capture", CAPTURE tt);
+   ("rename", RENAME tt); ("constants", CONSTANTS tt); ("unit", UNIT tt);
+   ("natural_join", NATURAL_JOIN tt); ("semijoin", SEMIJOIN tt); ("with", WITH tt);
+   ("project", PROJECT tt); ("keep", KEEP tt); ("select", SELECT tt); ("guard", GUARD tt);
+   ("bind", BIND tt); ("scope", SCOPE tt); ("union", UNION tt); ("block", BLOCK tt);
+   ("free", FREE tt); ("interface", INTERFACE tt); ("fallback", FALLBACK tt);
+   ("over", OVER tt); ("domain", DOMAIN tt); ("anti", ANTI tt); ("output", OUTPUT tt);
+   ("between", BETWEEN tt); ("and", AND tt); ("or", OR tt)].
+
+Definition word (w : string) : token :=
+  match find (fun e => String.eqb (fst e) w) word_table with
+  | Some (_, t) => t
+  | None => if existsb (String.eqb w) rust_keywords then KEYWORD tt else IDENT w
+  end.
+
+(** ** Integer literals *)
+
+Definition digit_value (c : ascii) : Z :=
+  let n := Z.of_N (N_of_ascii c) in
+  if is_digit c then n - 48
+  else if char_in c "a" "f" then n - 87
+  else if char_in c "A" "F" then n - 55
+  else 99.
+
+Definition int_suffixes : list string :=
+  [""; "i8"; "i16"; "i32"; "i64"; "i128"; "isize"; "u8"; "u16"; "u32"; "u64"; "u128"; "usize"].
+
+Local Open Scope char_scope.
+
+(** The digits of [l] in [base] (with [_] separators) and the rest. *)
+Definition int_digits (base : Z) (l : list ascii) : list ascii * list ascii :=
+  span (fun c => Ascii.eqb c "_" || (is_ident_char c && (digit_value c <? base)%Z)) l.
+
+(** [Some z] when the word [w] (digits, letters, [_]) is an integer literal. *)
+Definition int_literal (w : list ascii) : option Z :=
+  let '(base, body) :=
+    match w with
+    | "0" :: "x" :: r => (16%Z, r)
+    | "0" :: "o" :: r => (8%Z, r)
+    | "0" :: "b" :: r => (2%Z, r)
+    | _ => (10%Z, w)
+    end in
+  let '(ds, suffix) := int_digits base body in
+  let ds := filter (fun c => negb (Ascii.eqb c "_")) ds in
+  if (match ds with [] => true | _ => false end)
+     || negb (existsb (String.eqb (string_of_list_ascii suffix)) int_suffixes)%string
+  then None
+  else Some (fold_left (fun z c => z * base + digit_value c)%Z ds 0%Z).
+
+(** ** Literals that are outside the fragment *)
+
+(** The rest of a string literal after its opening quote. *)
+Fixpoint skip_string (l : list ascii) : option (list ascii) :=
+  match l with
+  | [] => None
+  | "\" :: _ :: l' => skip_string l'
+  | """" :: l' => Some l'
+  | _ :: l' => skip_string l'
+  end.
+
+(** The rest after a ['] that starts a character literal or a lifetime. *)
+Definition skip_quote (l : list ascii) : option (list ascii) :=
+  match l with
+  | "\" :: l' =>
+      match span (fun c => negb (Ascii.eqb c "'")) l' with
+      | (_, "'" :: r) => Some r
+      | _ => None
+      end
+  | _ :: "'" :: r => Some r
+  | c :: r => if is_ident_start c then Some (snd (span is_ident_char r)) else None
+  | [] => None
+  end.
+
+(** ** Punctuation *)
+
+Definition punct (l : list ascii) : option (token * list ascii) :=
+  match l with
+  | ":" :: ":" :: r => Some (COLON2 tt, r)
+  | "." :: "." :: "=" :: r => Some (DOTDOTEQ tt, r)
+  | "." :: "." :: "." :: r => Some (OTHERPUNCT tt, r)
+  | "." :: "." :: r => Some (DOTDOT tt, r)
+  | "=" :: "=" :: r => Some (EQEQ tt, r)
+  | "!" :: "=" :: r => Some (NE tt, r)
+  | "<" :: "=" :: r => Some (LE tt, r)
+  | ">" :: "=" :: r => Some (GE tt, r)
+  | "&" :: "&" :: r => Some (ANDAND tt, r)
+  | "|" :: "|" :: r => Some (OROR tt, r)
+  | c :: r =>
+      option_map (fun t => (t, r))
+        (if Ascii.eqb c ":" then Some (COLON tt)
+         else if Ascii.eqb c "." then Some (DOT tt)
+         else if Ascii.eqb c "=" then Some (EQ tt)
+         else if Ascii.eqb c "!" then Some (BANG tt)
+         else if Ascii.eqb c "<" then Some (LT tt)
+         else if Ascii.eqb c ">" then Some (GT tt)
+         else if Ascii.eqb c "&" then Some (AMP tt)
+         else if Ascii.eqb c "|" then Some (PIPE tt)
+         else if Ascii.eqb c ";" then Some (SEMI tt)
+         else if Ascii.eqb c "," then Some (COMMA tt)
+         else if Ascii.eqb c "+" then Some (PLUS tt)
+         else if Ascii.eqb c "-" then Some (MINUS tt)
+         else if Ascii.eqb c "*" then Some (STAR tt)
+         else if Ascii.eqb c "/" then Some (SLASH tt)
+         else if Ascii.eqb c "%" then Some (PERCENT tt)
+         else if Ascii.eqb c "@" then Some (AT tt)
+         else if Ascii.eqb c "#" then Some (POUND tt)
+         else if Ascii.eqb c "(" then Some (LPAREN tt)
+         else if Ascii.eqb c ")" then Some (RPAREN tt)
+         else if Ascii.eqb c "[" then Some (LBRACK tt)
+         else if Ascii.eqb c "]" then Some (RBRACK tt)
+         else if Ascii.eqb c "{" then Some (LBRACE tt)
+         else if Ascii.eqb c "}" then Some (RBRACE tt)
+         else if Ascii.eqb c "?" || Ascii.eqb c "^" || Ascii.eqb c "~" || Ascii.eqb c "$"
+         then Some (OTHERPUNCT tt)
+         else None)
+  | [] => None
+  end.
+
+(** ** One token *)
+
+(** The next token and the rest of the input; [None] on a lexical error.
+    Whitespace has already been skipped and [l] is not empty. *)
+Definition next (l : list ascii) : option (token * list ascii) :=
+  match l with
+  | "r" :: "#" :: c :: r =>
+      if is_ident_start c then
+        let '(w, rest) := span is_ident_char (c :: r) in Some (IDENT (string_of_list_ascii w), rest)
+      else None
+  | """" :: r => option_map (fun rest => (OTHERLIT tt, rest)) (skip_string r)
+  | "'" :: r => option_map (fun rest => (OTHERLIT tt, rest)) (skip_quote r)
+  | c :: r =>
+      if is_ident_start c then
+        let '(w, rest) := span is_ident_char l in Some (word (string_of_list_ascii w), rest)
+      else if is_digit c then
+        let '(w, rest) := span is_ident_char l in
+        match rest with
+        | "." :: d :: rest' =>
+            if is_digit d then Some (OTHERLIT tt, snd (span is_ident_char rest'))
+            else if Ascii.eqb d "." || is_ident_start d then
+              Some (match int_literal w with Some z => INT z | None => OTHERLIT tt end, rest)
+            else Some (OTHERLIT tt, d :: rest')
+        | ["."] => Some (OTHERLIT tt, [])
+        | _ => Some (match int_literal w with Some z => INT z | None => OTHERLIT tt end, rest)
+        end
+      else punct l
+  | [] => None
+  end.
+
+Fixpoint lex_list (fuel : nat) (l : list ascii) (acc : list token) : option (list token) :=
+  match fuel with
+  | O => None
+  | S fuel' =>
+      match l with
+      | [] => Some (rev acc)
+      | c :: r =>
+          if is_space c then lex_list fuel' r acc
+          else match next l with
+               | Some (t, rest) => lex_list fuel' rest (t :: acc)
+               | None => None
+               end
+      end
+  end.
+
+(** Every step consumes at least one character, so [length + 1] steps suffice. *)
+Definition lex (s : string) : option (list token) :=
+  let l := list_ascii_of_string s in lex_list (S (List.length l)) l [].
+
+(** ** Printing a token in an error message (diagnostic only) *)
+
+Local Open Scope string_scope.
+
+Definition token_text (t : token) : string :=
+  match t with
+  | IDENT x => x
+  | INT _ => "integer literal"
+  | OTHERLIT _ => "non-integer literal"
+  | KEYWORD _ => "Rust keyword"
+  | OTHERPUNCT _ => "punctuation"
+  | EOF _ => "end of input"
+  | SEMI _ => ";" | COMMA _ => "," | COLON _ => ":" | COLON2 _ => "::" | EQ _ => "="
+  | EQEQ _ => "==" | NE _ => "!=" | LT _ => "<" | LE _ => "<=" | GT _ => ">" | GE _ => ">="
+  | PLUS _ => "+" | MINUS _ => "-" | STAR _ => "*" | SLASH _ => "/" | PERCENT _ => "%"
+  | BANG _ => "!" | ANDAND _ => "&&" | OROR _ => "||" | PIPE _ => "|" | AMP _ => "&"
+  | DOT _ => "." | DOTDOT _ => ".." | DOTDOTEQ _ => "..=" | AT _ => "@" | POUND _ => "#"
+  | UNDERSCORE _ => "_" | LPAREN _ => "(" | RPAREN _ => ")" | LBRACK _ => "["
+  | RBRACK _ => "]" | LBRACE _ => "{" | RBRACE _ => "}"
+  | t => match find (fun e => match snd e, t with
+                              | AS _, AS _ | ELSE _, ELSE _ | FALSE _, FALSE _ | FOR _, FOR _
+                              | IF _, IF _ | IN _, IN _ | LET _, LET _ | MUT _, MUT _
+                              | PUB _, PUB _ | STRUCT _, STRUCT _ | TRUE _, TRUE _
+                              | WHERE _, WHERE _ | RELATIONAL _, RELATIONAL _
+                              | RELATION _, RELATION _ | CAPTURE _, CAPTURE _
+                              | RENAME _, RENAME _ | CONSTANTS _, CONSTANTS _ | UNIT _, UNIT _
+                              | NATURAL_JOIN _, NATURAL_JOIN _ | SEMIJOIN _, SEMIJOIN _
+                              | WITH _, WITH _ | PROJECT _, PROJECT _ | KEEP _, KEEP _
+                              | SELECT _, SELECT _ | GUARD _, GUARD _ | BIND _, BIND _
+                              | SCOPE _, SCOPE _ | UNION _, UNION _ | BLOCK _, BLOCK _
+                              | FREE _, FREE _ | INTERFACE _, INTERFACE _
+                              | FALLBACK _, FALLBACK _ | OVER _, OVER _ | DOMAIN _, DOMAIN _
+                              | ANTI _, ANTI _ | OUTPUT _, OUTPUT _ | BETWEEN _, BETWEEN _
+                              | AND _, AND _ | OR _, OR _ => true
+                              | _, _ => false
+                              end) word_table with
+         | Some (w, _) => w
+         | None => "?"
+         end
+  end.

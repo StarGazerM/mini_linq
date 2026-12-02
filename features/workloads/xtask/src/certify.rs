@@ -34,16 +34,23 @@
 //! dropped, which observes the default queue, as `explain` does. `--planner
 //! PATH(ARGS)` replaces or adds `plan = PATH(ARGS);`.
 //!
-//! The observed CQ is normalised by `cq::normal::normalize` (and checked by
-//! `cq::normal::check`) inside `cq_testkit::certify::cq_document`: certify
-//! starts from CQ_NF, so `normalize` stays trusted. Both payloads are encoded
-//! by `cq_testkit::certify` and validated by `certify ra-validate CQ RA`,
-//! bounded by 60 s.
+//! Every pair of payloads is validated on two paths, each bounded by 60 s:
+//!
+//! * the token-text path: `certify ra-validate-tokens CQ_TOKENS RA_TOKENS`
+//!   reads the two payload texts itself (certify/README.md, "Token text"):
+//!   lexer, MenhirLib-validated parser and the CQ normaliser are Rocq code;
+//! * the encoder path, kept for comparison: the payloads are re-parsed with
+//!   syn, the CQ is normalised by `cq::normal::normalize` (and checked by
+//!   `cq::normal::check`) inside `cq_testkit::certify::cq_document`, both are
+//!   encoded by `cq_testkit::certify` and validated by `certify ra-validate
+//!   CQ RA`.
 //!
 //! Output: `target/mini-linq-certify/summary.tsv` (this run) and
 //! `target/mini-linq-certify/<pipeline>/summary.tsv` with one line per case:
-//! `case suite pipeline queues verdict reason`, verdict one of `accept`,
+//! `case suite pipeline queues verdict reason token_verdict token_reason`
+//! (`verdict` is the encoder path's), each verdict one of `accept`,
 //! `reject`, `out-of-fragment`, `observation-failure`, `timeout`, `malformed`.
+//! The run lists every case whose two verdicts differ.
 //! `queues` counts the queues the case's compile runs (a recursion surface
 //! runs one per rule); they are paired in expansion order, and the case verdict
 //! is the most severe of theirs. A mispairing cannot produce an accept: the
@@ -394,8 +401,11 @@ pub fn run(arguments: Vec<String>, repository_root: &Path) -> Result<()> {
     }
     let observed = observe(&out, &roots, &bins)?;
 
-    let mut summary = String::from("case\tsuite\tpipeline\tqueues\tverdict\treason\n");
+    let mut summary =
+        String::from("case\tsuite\tpipeline\tqueues\tverdict\treason\ttoken_verdict\ttoken_reason\n");
     let mut counts: Vec<BTreeMap<&'static str, usize>> = vec![BTreeMap::new(); pipelines.len()];
+    let mut token_counts: Vec<BTreeMap<&'static str, usize>> = vec![BTreeMap::new(); pipelines.len()];
+    let mut disagreements = Vec::new();
     for (p, pipeline) in pipelines.iter().enumerate() {
         let directory = out.join(&pipeline.directory);
         if directory.exists() {
@@ -405,20 +415,36 @@ pub fn run(arguments: Vec<String>, repository_root: &Path) -> Result<()> {
         for (source, query) in sources.iter().zip(&queries) {
             let case_directory = directory.join(source.name);
             fs::create_dir_all(&case_directory)?;
-            let (queues, verdict) = match query {
-                Err(error) => (0, Verdict::Observation(format!("catalog source: {error}"))),
+            let (queues, verdict, token_verdict) = match query {
+                Err(error) => {
+                    let failure = format!("catalog source: {error}");
+                    (0, Verdict::Observation(failure.clone()), Verdict::Observation(failure))
+                }
                 Ok(_) => certify_case(&certify, &case_directory, |boundary| {
                     &observed[&bin_name(source.name, p, boundary)]
                 })?,
             };
             *counts[p].entry(verdict.name()).or_default() += 1;
+            *token_counts[p].entry(token_verdict.name()).or_default() += 1;
+            if verdict.name() != token_verdict.name() {
+                disagreements.push(format!(
+                    "{}\t{}\tencoder {}\ttoken text {}\t{}",
+                    pipeline.label,
+                    source.name,
+                    verdict.name(),
+                    token_verdict.name(),
+                    token_verdict.reason()
+                ));
+            }
             let line = format!(
-                "{}\t{}\t{}\t{queues}\t{}\t{}\n",
+                "{}\t{}\t{}\t{queues}\t{}\t{}\t{}\t{}\n",
                 source.name,
                 source.suite,
                 pipeline.label,
                 verdict.name(),
-                verdict.reason()
+                verdict.reason(),
+                token_verdict.name(),
+                token_verdict.reason()
             );
             lines.push_str(&line);
             print!("{line}");
@@ -428,20 +454,34 @@ pub fn run(arguments: Vec<String>, repository_root: &Path) -> Result<()> {
     }
     fs::write(out.join("summary.tsv"), &summary)?;
 
-    println!();
-    print!("{:<48}", "pipeline");
-    for verdict in VERDICTS {
-        print!(" {verdict:>19}");
-    }
-    println!();
-    for (pipeline, counts) in pipelines.iter().zip(&counts) {
-        print!("{:<48}", pipeline.label);
+    for (title, counts) in [("token text", &token_counts), ("encoder (comparison)", &counts)] {
+        println!();
+        print!("{:<48}", format!("pipeline: {title}"));
         for verdict in VERDICTS {
-            print!(" {:>19}", counts.get(verdict).copied().unwrap_or(0));
+            print!(" {verdict:>19}");
         }
         println!();
+        for (pipeline, counts) in pipelines.iter().zip(counts) {
+            print!("{:<48}", pipeline.label);
+            for verdict in VERDICTS {
+                print!(" {:>19}", counts.get(verdict).copied().unwrap_or(0));
+            }
+            println!();
+        }
+    }
+    println!();
+    if disagreements.is_empty() {
+        println!("token-text and encoder verdicts agree on every case");
+    } else {
+        println!("token-text and encoder verdicts differ on {} cases:", disagreements.len());
+        for line in &disagreements {
+            println!("  {line}");
+        }
     }
     println!("summary: {}", out.join("summary.tsv").display());
+    if !disagreements.is_empty() {
+        return Err("token-text and encoder verdicts differ".into());
+    }
     Ok(())
 }
 
@@ -449,15 +489,17 @@ fn bin_name(case: &str, pipeline: usize, boundary: &str) -> String {
     format!("{case}--p{pipeline}--{boundary}")
 }
 
-/// Normalise and encode each observed CQ, encode its RA′ and run `certify
-/// ra-validate` on the pair. A surface extension (recursion) may compile
-/// several queues; they are paired in expansion order. Returns the number of
-/// queues and the case verdict: the most severe verdict of its queues.
+/// Validate each pair of observed payloads on both paths: `certify
+/// ra-validate-tokens` on the token text, and the encoder path (normalise and
+/// encode the CQ, encode the RA′, `certify ra-validate`). A surface extension
+/// (recursion) may compile several queues; they are paired in expansion
+/// order. Returns the number of queues and the case verdicts of the encoder
+/// and the token-text path: per path, the most severe verdict of its queues.
 fn certify_case<'a>(
     certify: &Path,
     directory: &Path,
     observed: impl Fn(&str) -> &'a Result<Vec<String>, String>,
-) -> Result<(usize, Verdict)> {
+) -> Result<(usize, Verdict, Verdict)> {
     let mut observations = Vec::new();
     for boundary in BOUNDARIES {
         match observed(boundary) {
@@ -470,37 +512,47 @@ fn certify_case<'a>(
             Err(diagnostic) => {
                 fs::write(directory.join(format!("{boundary}.error.txt")), diagnostic)?;
                 let first = diagnostic.lines().next().unwrap_or_default();
-                return Ok((0, Verdict::Observation(format!("{boundary}: {first}"))));
+                let failure = format!("{boundary}: {first}");
+                return Ok((0, Verdict::Observation(failure.clone()), Verdict::Observation(failure)));
             }
         }
     }
     let (sources, plans) = (observations[0], observations[1]);
     if sources.len() != plans.len() {
-        return Ok((
-            0,
-            Verdict::Observation(format!("{} CQ payloads but {} RA′ payloads", sources.len(), plans.len())),
-        ));
+        let failure = format!("{} CQ payloads but {} RA′ payloads", sources.len(), plans.len());
+        return Ok((0, Verdict::Observation(failure.clone()), Verdict::Observation(failure)));
     }
     let count = sources.len();
-    let mut verdict = Verdict::Accept;
+    let (mut verdict, mut token_verdict) = (Verdict::Accept, Verdict::Accept);
     for (i, (source, plan)) in sources.iter().zip(plans).enumerate() {
         let next = certify_query(certify, directory, i, count, source, plan)?;
-        if next.rank() > verdict.rank() {
-            verdict = match next {
-                _ if count == 1 => next,
-                Verdict::Reject(reason) => Verdict::Reject(format!("queue {}/{count}: {reason}", i + 1)),
-                Verdict::OutOfFragment(reason) => {
-                    Verdict::OutOfFragment(format!("queue {}/{count}: {reason}", i + 1))
-                }
-                Verdict::Observation(reason) => {
-                    Verdict::Observation(format!("queue {}/{count}: {reason}", i + 1))
-                }
-                Verdict::Malformed(reason) => Verdict::Malformed(format!("queue {}/{count}: {reason}", i + 1)),
-                other => other,
-            };
-        }
+        verdict = most_severe(verdict, next, i, count);
+        let next = validate(
+            certify,
+            "ra-validate-tokens",
+            &directory.join(file_name("cq", i, count, "tokens")),
+            &directory.join(file_name("relational_plan", i, count, "tokens")),
+        )?;
+        token_verdict = most_severe(token_verdict, next, i, count);
     }
-    Ok((count, verdict))
+    Ok((count, verdict, token_verdict))
+}
+
+/// The case verdict so far and queue `index`'s verdict: the more severe,
+/// labelled with its queue when the case has several.
+fn most_severe(verdict: Verdict, next: Verdict, index: usize, count: usize) -> Verdict {
+    if next.rank() <= verdict.rank() {
+        return verdict;
+    }
+    let queue = |reason: String| format!("queue {}/{count}: {reason}", index + 1);
+    match next {
+        _ if count == 1 => next,
+        Verdict::Reject(reason) => Verdict::Reject(queue(reason)),
+        Verdict::OutOfFragment(reason) => Verdict::OutOfFragment(queue(reason)),
+        Verdict::Observation(reason) => Verdict::Observation(queue(reason)),
+        Verdict::Malformed(reason) => Verdict::Malformed(queue(reason)),
+        other => other,
+    }
 }
 
 fn file_name(stem: &str, index: usize, count: usize, extension: &str) -> String {
@@ -541,13 +593,15 @@ fn certify_query(
     let ra_file = directory.join(file_name("ra", index, count, "sexp"));
     fs::write(&cq_file, cq_text)?;
     fs::write(&ra_file, ra_text)?;
-    validate(certify, &cq_file, &ra_file)
+    validate(certify, "ra-validate", &cq_file, &ra_file)
 }
 
-/// `certify ra-validate CQ RA`, bounded: a timeout is never an accept.
-fn validate(certify: &Path, cq_file: &Path, ra_file: &Path) -> Result<Verdict> {
+/// `certify ra-validate CQ RA` or `certify ra-validate-tokens CQ RA`,
+/// bounded: a timeout is never an accept. Exit 3 of the token-text command
+/// is an out-of-fragment payload.
+fn validate(certify: &Path, command: &str, cq_file: &Path, ra_file: &Path) -> Result<Verdict> {
     let mut child = Command::new(certify)
-        .arg("ra-validate")
+        .arg(command)
         .arg(cq_file)
         .arg(ra_file)
         .stdout(Stdio::null())
@@ -579,6 +633,7 @@ fn validate(certify: &Path, cq_file: &Path, ra_file: &Path) -> Result<Verdict> {
         None => Verdict::Timeout,
         Some(Some(0)) => Verdict::Accept,
         Some(Some(1)) => Verdict::Reject(reason),
+        Some(Some(3)) if command == "ra-validate-tokens" => Verdict::OutOfFragment(reason),
         Some(code) => Verdict::Malformed(format!("exit {code:?}: {reason}")),
     })
 }
