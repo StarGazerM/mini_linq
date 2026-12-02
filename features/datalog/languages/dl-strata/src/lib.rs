@@ -121,7 +121,7 @@ pub mod contract {
         } = source::contract::check(&program.source)?;
         check_strata(program, &graph)?;
         // Certificates precede DL-Specialize: check them on the erased views.
-        if program.source.views.is_empty() {
+        if !program.source.specialized() {
             invariants::check(program, &graph)?;
         } else if !program.source.invariants.is_empty() {
             let erased = views::erase(program)?;
@@ -188,9 +188,11 @@ pub fn check_rewrite(source: &Program, target: &Program) -> syn::Result<()> {
 // The stage runner has already checked both language contracts.
 fn check_rewrite_admitted(source: &Program, target: &Program) -> syn::Result<()> {
     // DL-Specialize: admitted exactly when erasing the views restores the source.
-    if !source.source.views.is_empty() || !target.source.views.is_empty() {
+    if source.source.specialized() || target.source.specialized() {
         ensure(
-            source.source.views.is_empty() || source.source.views == target.source.views,
+            !source.source.specialized()
+                || (source.source.views == target.source.views
+                    && source.source.specializations == target.source.specializations),
             target,
             "strata rewrite changed existing view decisions",
         )?;

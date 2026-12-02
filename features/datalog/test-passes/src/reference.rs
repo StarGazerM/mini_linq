@@ -5,7 +5,12 @@ use proc_macro2::TokenStream;
 use quote::quote;
 use std::collections::BTreeMap;
 
+/// The reference meaning of a DL-Specialize program is its erasure: views
+/// substituted back to their bases and specialized rules replaced by their
+/// sources (`views::erase`), so no reference evaluates a view relation.
 pub fn emit(program: &source::Program) -> syn::Result<TokenStream> {
+    source::contract::check(program)?;
+    let program = &source::views::erase(program)?;
     let analysis = source::contract::check(program)?;
     let mut ranks = vec![0; program.declarations.len()];
     // Least signed dependency ranks, not the production SCC stratifier. All
@@ -26,7 +31,10 @@ pub fn emit(program: &source::Program) -> syn::Result<TokenStream> {
     emit_ranked(program, &ranks)
 }
 
+/// As [`emit`], in the recorded component order of the erased Strata program.
 pub fn emit_strata(program: &cq_lang_datalog_strata::Program) -> syn::Result<TokenStream> {
+    cq_lang_datalog_strata::contract::check(program)?;
+    let program = &cq_lang_datalog_strata::views::erase(program)?;
     let analysis = cq_lang_datalog_strata::contract::check(program)?;
     let mut ranks = vec![0; program.source.declarations.len()];
     for (rank, members) in analysis.components.iter().enumerate() {

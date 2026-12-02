@@ -277,10 +277,10 @@ pub struct Layout {
     pub view: Option<ViewLayout>,
 }
 /// How a view layout is realized. `base: None` is a filtered layout of the
-/// view, fed with the projection of its base's matching admitted rows
+/// view, fed with the rows its view holes compute from its base
 /// (DL-FilterView). `base: Some(i)` is the subtree of the base relation's
 /// layout `layouts[i]` (`delta_layouts[i]` for a delta layout) whose columns
-/// start with the view's fixed positions (DL-SubtreeView).
+/// start with the view's constant positions (DL-SubtreeView).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewLayout {
     pub base: Option<usize>,
@@ -288,6 +288,27 @@ pub struct ViewLayout {
 /// Maintenance of every view layout: never published on its own, maintained
 /// inside its base relation's publication transaction.
 pub const VIEW_OF_BASE: &str = "view_of_base";
+impl Program {
+    /// DL-FilterView: whether `relation` is a view whose rows are maintained
+    /// from its base (by Round view holes): a view with columns (a zero-column
+    /// view is a DL-ViewGuard proposition) not realized entirely as subtrees,
+    /// i.e. one with no layout or with a filtered layout.
+    pub fn filtered_view(&self, relation: &Ident) -> bool {
+        let source = &self.incremental.strata.source;
+        if source.view(relation).is_none() || source.guard(relation) {
+            return false;
+        }
+        let name = symbol_name(relation);
+        let mut layouts = self
+            .layouts
+            .iter()
+            .chain(&self.delta_layouts)
+            .filter(|layout| symbol_name(&layout.relation) == name)
+            .peekable();
+        layouts.peek().is_none()
+            || layouts.any(|layout| matches!(layout.view, Some(ViewLayout { base: None })))
+    }
+}
 /// DL-ViewGuard: the read kinds of a zero-column view occurrence.
 /// It has no layout; its read records the view relation as `index`, no
 /// columns, and whether the occurrence is the variant's delta position.

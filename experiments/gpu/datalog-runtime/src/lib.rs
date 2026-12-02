@@ -23,7 +23,6 @@ mod runs;
 pub mod shared_prefix;
 mod stats;
 pub mod sweep;
-pub mod view_filter;
 pub mod union_project;
 pub mod word;
 pub use arena::{concatenate_batches, CandidateArena, CandidateBatch, CandidateLease, EpochCut, EpochMember, Lanes};
@@ -37,7 +36,6 @@ pub use radix_run::{
     SourceItemColumns, SourceLane,
 };
 pub use runs::{AdmissionCounts, AdmissionSnapshot, PendingAdmission, SortedBatch};
-pub use view_filter::{field_ordinal, ViewFilter};
 pub use stats::{
     readback_count, record_readback, release_at_stratum_boundary, reset_work_counters,
     profile_enter, profile_report, profiling, trace_kernels, trace_memory, trace_work,

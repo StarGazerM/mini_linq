@@ -66,7 +66,7 @@ pub(crate) fn input_providers(
             return subtree(index, &relation.providers.delta, &state.input, &device.delta_layouts[base]).map(Some);
         }
         // A filtered view's delta has no canonical layout: its radix advice
-        // is its relation-order record's (GPU-FilterView sorts into it).
+        // is its relation-order record's (GPU-ViewHole sorts into it).
         let advice = match relation.providers.canonical {
             Some(canonical) => device.layouts[canonical].clone(),
             None if crate::storage::filtered_view(&program.storage, index) => {
@@ -111,18 +111,25 @@ pub(crate) fn input_providers(
             let state = &device.negations[crate::print::negation(program, component, key)?];
             inputs.insert(key.name.to_string(), provider(&key.provider, &state.input, &state.word, state)?);
         }
-        for rule in stratum.seeds.iter().chain(&stratum.steps) {
-            if let Some(scan) = &rule.scan {
-                let input = match scan.source {
-                    InputSource::Delta(index) => delta_input(index)?.ok_or_else(|| {
-                        syn::Error::new_spanned(&scan.binding, "delta scan of a relation without a device delta input")
-                    })?,
-                    InputSource::Layout(index) => layout_input(false, index)?,
-                    InputSource::DeltaLayout(index) => layout_input(true, index)?,
-                };
-                inputs.insert(scan.binding.to_string(), input);
-            }
+        let scans = stratum.seeds.iter().chain(&stratum.steps).filter_map(|rule| rule.scan.as_ref())
+            .chain(stratum.view_holes.iter().map(|entry| &entry.scan));
+        for scan in scans {
+            let input = match scan.source {
+                InputSource::Delta(index) => delta_input(index)?.ok_or_else(|| {
+                    syn::Error::new_spanned(&scan.binding, "delta scan of a relation without a device delta input")
+                })?,
+                InputSource::Layout(index) => layout_input(false, index)?,
+                InputSource::DeltaLayout(index) => layout_input(true, index)?,
+            };
+            inputs.insert(scan.binding.to_string(), input);
         }
+    }
+    // GPU-ViewHole: a view load scans its base's canonical layout.
+    for entry in &context.view_loads {
+        let InputSource::Layout(index) = entry.scan.source else {
+            return Err(syn::Error::new_spanned(&entry.scan.binding, "a view load scans its base's canonical layout"));
+        };
+        inputs.insert(entry.scan.binding.to_string(), layout_input(false, index)?);
     }
     Ok(inputs)
 }

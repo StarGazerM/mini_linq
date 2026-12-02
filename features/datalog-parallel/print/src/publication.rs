@@ -1,6 +1,6 @@
 //! Hybrid publication with exclusive ownership of each original native layout.
 use cq_datalog_partition::{LayoutOwnership, PublicationBarrier, ShardCertificate};
-use cq_lang_datalog_round::{Publication, RoundContext};
+use cq_lang_datalog_round::{Program, Publication, Stratum};
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
 use syn::Ident;
@@ -19,27 +19,30 @@ pub fn early_members(
 }
 
 pub fn phase_publication(
-    context: &RoundContext,
+    program: &Program,
+    holes: &[TokenStream],
     barrier: &PublicationBarrier,
     certificate: &ShardCertificate,
     schedule: &cq_lang_datalog_round::schedule::StratumSchedule,
     phase: &str,
 ) -> Vec<TokenStream> {
     let early = early_members(schedule, phase);
-    publication(context, barrier, certificate, &early)
+    publication(program, holes, barrier, certificate, &early)
 }
 
-/// Publish a completed member in one task, after its last reader has joined.
-/// It is a publication of its own (PS-After): it ticks the clock.
+/// Publish a completed member of `stratum` in one task, after its last reader
+/// has joined. It is a publication of its own (PS-After): it ticks the clock.
 pub fn member(
-    context: &RoundContext,
+    program: &Program,
+    holes: &[TokenStream],
+    stratum: &Stratum,
     publication: &Publication,
     certificate: &ShardCertificate,
 ) -> TokenStream {
-    let next = &context.relations[publication.relation].next;
+    let next = &program.context.relations[publication.relation].next;
     let threshold = certificate.threshold;
     let inline = Ident::new("__cq_publication_inline", Span::mixed_site());
-    let operations = operations(context, publication, certificate, &inline);
+    let operations = operations(program, holes, stratum, publication, certificate, &inline);
     let tick = cq_datalog_print::publication_tick();
     quote!({
         let #inline = #next.len() < #threshold || ::rayon::current_num_threads() == 1;
@@ -49,19 +52,21 @@ pub fn member(
 }
 
 pub fn publication(
-    context: &RoundContext,
+    program: &Program,
+    holes: &[TokenStream],
     barrier: &PublicationBarrier,
     certificate: &ShardCertificate,
     excluded: &[usize],
 ) -> Vec<TokenStream> {
-    context.strata[barrier.stratum]
+    let stratum = &program.context.strata[barrier.stratum];
+    stratum
         .publication
         .iter()
         .filter(|publication| {
             barrier.relations.contains(&publication.relation)
                 && !excluded.contains(&publication.relation)
         })
-        .map(|publication| member(context, publication, certificate))
+        .map(|publication| member(program, holes, stratum, publication, certificate))
         .collect()
 }
 
@@ -71,15 +76,20 @@ fn task(owner: usize) -> Ident {
 }
 
 /// Formal rule P-DL-PublicationOrder: Execute the recorded operations in order, joining each layout operation before the next.
-/// DL-FilterView: the member's first full-layout phase also runs one task
-/// that feeds every view's `next` from the member's admitted rows; the view
-/// operations that follow read only those filtered rows.
+/// The member's first full-layout phase also runs one task per filtered view
+/// binding its `next` to the view hole's answer (DL-FilterView,
+/// [`cq_datalog_print::view_answers`]) and one task feeding every
+/// zero-column view's `next` (DL-ViewGuard); the view operations that follow
+/// read only those fresh view rows.
 fn operations(
-    context: &RoundContext,
+    program: &Program,
+    holes: &[TokenStream],
+    stratum: &Stratum,
     publication: &Publication,
     certificate: &ShardCertificate,
     inline: &Ident,
 ) -> TokenStream {
+    let context = &program.context;
     let relation = &context.relations[publication.relation];
     let full = |layouts: &[usize], next: &Ident| -> Vec<(Ident, TokenStream)> {
         layouts
@@ -103,7 +113,9 @@ fn operations(
             })
             .collect()
     };
-    let mut feed = Some(cq_datalog_print::view_feed(context, publication.relation));
+    let mut feed = Some(cq_datalog_print::guard_feed(context, publication.relation));
+    let mut answers =
+        Some(cq_datalog_print::view_answers(program, holes, stratum, publication.relation));
     let mut operations = Vec::new();
     for operation in &publication.operations {
         let maintained = &context.relations[operation.view.unwrap_or(publication.relation)];
@@ -121,7 +133,18 @@ fn operations(
                         quote!(for row in &#next { #feed }),
                     ));
                 }
-                layout_phase(updates, inline)
+                let mut views = Vec::new();
+                for (view, rows) in answers.take().into_iter().flatten() {
+                    let (next, provider, init) =
+                        (&view.next, &view.providers.next.ty, &view.providers.next_init);
+                    views.push(quote!(let mut #next: #provider = #init;));
+                    updates.push((
+                        format_ident!("__cq_publish_{}", next, span = Span::mixed_site()),
+                        quote!(#next = #rows;),
+                    ));
+                }
+                let phase = layout_phase(updates, inline);
+                quote!(#(#views)* #phase)
             }
             "view_layouts" => layout_phase(full(&operation.layouts, &maintained.next), inline),
             "delta_swap" | "view_swap" => cq_datalog_print::delta_swap(maintained),

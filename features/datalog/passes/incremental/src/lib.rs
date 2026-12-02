@@ -180,10 +180,11 @@ fn resolve_plans(
     analysis: &strata::Analysis,
     plans: &[RulePlan],
 ) -> syn::Result<BTreeMap<(usize, Option<usize>), ResolvedPlan>> {
-    // Advice names authored relations: resolve selectors on the bodies with
-    // DL-Specialize views erased, which keeps every clause at its position.
+    // Advice names authored relations and clauses: resolve selectors on the
+    // bodies with DL-Specialize erased, then map each selected clause to its
+    // specialized clause (dropped and hoisted `where` clauses are not atoms).
     let erased;
-    let rules = if source.source.views.is_empty() {
+    let rules = if !source.source.specialized() {
         &source.source.rules
     } else {
         erased = strata::views::erase(source)?;
@@ -208,7 +209,14 @@ fn resolve_plans(
             &plan.rule,
             "plan advice cannot order a rule rewritten by invariant hoisting",
         )?;
-        let query = &rules[rule];
+        let query = &source.source.rules[rule];
+        let clauses = strata::source::views::clause_map(&rules[rule], query);
+        let resolve = |selector: &OrderAtom| -> syn::Result<usize> {
+            let position = selector.resolve_in(&rules[rule].body)?;
+            clauses[position].ok_or_else(|| {
+                syn::Error::new_spanned(&selector.relation, "advice selects a clause removed by DL-Specialize")
+            })
+        };
         let changing = &analysis.changing_positions[rule];
         let delta = match &plan.delta {
             Some(selector) => {
@@ -217,7 +225,7 @@ fn resolve_plans(
                     &selector.relation,
                     "delta advice selects a whole occurrence, not subatom columns",
                 )?;
-                let position = selector.resolve_in(&query.body)?;
+                let position = resolve(selector)?;
                 ensure(
                     changing.contains(&position),
                     &selector.relation,
@@ -244,7 +252,7 @@ fn resolve_plans(
         for selector in &plan.order {
             // Whole-occurrence advice retains its established permutation.
             // Step advice stays attached to original positions until CQ lowering.
-            let position = selector.resolve_in(&query.body)?;
+            let position = resolve(selector)?;
             ensure(
                 matches!(query.body[position], BodyItem::Positive { .. })
                     && prefix.contains(&position),
@@ -287,7 +295,7 @@ fn resolve_plans(
                         &selector.relation,
                         "smallest selects whole occurrences",
                     )?;
-                    let position = selector.resolve_in(&query.body)?;
+                    let position = resolve(selector)?;
                     ensure(
                         prefix.contains(&position),
                         &selector.relation,

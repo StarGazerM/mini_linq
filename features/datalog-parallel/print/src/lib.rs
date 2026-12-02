@@ -53,24 +53,26 @@ pub fn compile(program: &cq_datalog_partition::ShardedProgram) -> syn::Result<sy
                 &source,
             )
         },
-        |context, _| {
+        |target, holes, _| {
             let barrier = program
                 .certificate
                 .publication
                 .iter()
                 .find(|barrier| barrier.stratum == stratum_index)
                 .expect("checked complete publication barriers");
-            let schedule = &program.round.schedule.strata[stratum_index];
+            let schedule = &target.schedule.strata[stratum_index];
             stratum_index += 1;
             let seed = publication::phase_publication(
-                context,
+                target,
+                holes,
                 barrier,
                 &program.certificate,
                 schedule,
                 round::schedule::SEED,
             );
             let step = publication::phase_publication(
-                context,
+                target,
+                holes,
                 barrier,
                 &program.certificate,
                 schedule,
@@ -405,7 +407,8 @@ fn evaluate(
                             .iter()
                             .find(|publication| publication.relation == *head)
                             .expect("checked member publication");
-                        let publish = publication::member(context, record, certificate);
+                        let publish =
+                            publication::member(program, holes, stratum, record, certificate);
                         quote!(#body let #next = ::core::mem::take(#next_ref); #publish)
                     } else {
                         body.clone()
@@ -886,7 +889,8 @@ mod tests {
         let waves = waves.to_string();
         let admit = admit.to_string();
         let barrier = publication::phase_publication(
-            context,
+            &sharded.round,
+            &holes,
             &sharded.certificate.publication[0],
             &sharded.certificate,
             schedule,

@@ -576,6 +576,7 @@ mod tests {
             observer: ident("before_step"),
             key_scope: ident("component"),
             loop_form: ident("while_nonempty"),
+            view_holes: Vec::new(),
         }
     }
     fn wave(phase: &str, holes: &[usize]) -> Wave {

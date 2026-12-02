@@ -523,13 +523,13 @@ fn subtree_base(layouts: &[storage::Layout], base: &Ident, order: &[usize], fixe
     })
 }
 
-/// Whether `relation` is a view with a repeat, realized as a filtered view
-/// (DL-FilterView) whose rows GPU-FilterView projects from its base's.
+/// Whether `relation` is a view with a repeat or a predicate, realized as a
+/// filtered view (DL-FilterView) maintained from its base's rows.
 pub(crate) fn filtered_view(program: &Program, relation: usize) -> bool {
     let source = &program.incremental.strata.source;
     source.declarations.get(relation)
         .and_then(|declaration| source.view(&declaration.name))
-        .is_some_and(|view| !view.repeats().is_empty())
+        .is_some_and(|view| !view.repeats().is_empty() || !view.predicates.is_empty())
 }
 
 /// The relation-order full-key set state of `relation`'s device record: the
@@ -545,11 +545,11 @@ pub(crate) fn relation_state(program: &Program, relation: usize) -> syn::Result<
 
 /// The R delta layout serving a constant-only view's direct delta read: R's
 /// rows ordered by the fixed prefix, then the view columns in view order.
-/// `None` for a non-view, a view with a repeat, or an unread view delta.
+/// `None` for a non-view, a view with a repeat or predicate, or an unread view delta.
 pub(crate) fn direct_base(program: &Program, relation: usize) -> Option<usize> {
     let source = &program.incremental.strata.source;
     let view = source.view(&source.declarations.get(relation)?.name)?;
-    if !view.repeats().is_empty() || !direct_read(program, relation) {
+    if !view.repeats().is_empty() || !view.predicates.is_empty() || !direct_read(program, relation) {
         return None;
     }
     let fixed = view.fixed();
@@ -564,11 +564,11 @@ pub(crate) fn direct_base(program: &Program, relation: usize) -> Option<usize> {
 /// order is reused; otherwise one keyed `fixed + view key` is appended with
 /// R's ordinary maintenance. A directly read view delta is served by the
 /// P-first R delta layout in view column order, appended when absent. Views
-/// with a repeat keep their filtered realization (`base: None`).
+/// with a repeat or a predicate keep their filtered realization (`base: None`).
 fn subtree_views(target: &mut Program, analysis: &storage::Analysis) {
     let source = target.incremental.strata.source.clone();
     for view in &source.views {
-        if !view.repeats().is_empty() {
+        if !view.repeats().is_empty() || !view.predicates.is_empty() {
             continue;
         }
         let fixed = view.fixed();
@@ -708,7 +708,7 @@ fn realize(source: &Program, symbols: &Symbols, ratio: usize) -> syn::Result<Pro
     }
     for (index, record) in relations.iter_mut().enumerate() {
         // A filtered view (DL-FilterView) has no canonical layout: its rows
-        // are admitted in relation order by GPU-FilterView's projection.
+        // are admitted in relation order by its GPU-ViewHole sort.
         let identity: Vec<usize> = (0..declarations[index].arity()).collect();
         let canonical = match target.providers[index].canonical {
             Some(canonical) => &target.layouts[canonical].columns,
@@ -960,10 +960,11 @@ pub fn check_device(program: &Program) -> syn::Result<()> {
                 "DL-ViewGuard: zero-column views of derived relations need a device count on GPU",
             )?;
             // Formal rule DL-SubtreeView (device choice): every layout of a
-            // constant-only view is a subtree; a view with a repeat is a
-            // filtered view (DL-FilterView) with its own device records,
-            // maintained by GPU-FilterView in its base's transaction.
-            let constant_only = view.repeats().is_empty();
+            // constant-only view without predicates is a subtree; a view with
+            // a repeat or a predicate is a filtered view (DL-FilterView) with
+            // its own device records, maintained by GPU-ViewHole in its base's
+            // transaction.
+            let constant_only = view.repeats().is_empty() && view.predicates.is_empty();
             ensure(
                 program.layouts.iter().chain(&program.delta_layouts)
                     .filter(|layout| analysis.positions[&cq_syntax::symbol_name(&layout.relation)] == index)
@@ -992,7 +993,7 @@ pub fn check_device(program: &Program) -> syn::Result<()> {
             }
         }
         // A filtered view's admitted orders are certified against its
-        // relation order, which GPU-FilterView produces.
+        // relation order, which GPU-ViewHole produces.
         let identity = (0..declaration.arity()).collect::<Vec<_>>();
         let canonical = match providers.canonical {
             Some(canonical) => &program.layouts[canonical].columns,

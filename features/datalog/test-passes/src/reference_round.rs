@@ -67,17 +67,25 @@ pub fn emit(program: &Program) -> syn::Result<TokenStream> {
         {
             bindings.push(extend_layout(layout, &input, &mut fresh));
         }
-        // DL-FilterView: each view of the input holds its matching projection.
+        // DL-ViewGuard: each zero-column view of the input holds its match.
         for view in context.views_of(index) {
-            let rows = fresh.id("round_view_rows");
-            let selected = view_rows(context, view, &input, &mut fresh);
-            bindings.push(quote!(let #rows = #selected;));
-            for layout in context.layouts.iter().filter(|layout| layout.relation == view) {
-                bindings.push(extend_layout(layout, &rows, &mut fresh));
-            }
             if let Some(full) = guards.get(&view) {
-                bindings.push(quote!(#full.extend(#rows.iter().cloned());));
+                let selected = guard_rows(context, view, &input, &mut fresh);
+                bindings.push(quote!(#full.extend(#selected);));
             }
+        }
+    }
+    // DL-FilterView: each filtered view's full rows are its view load's
+    // answer over its base's canonical layout, once the EDBs are loaded.
+    for entry in &context.view_loads {
+        let InputSource::Layout(canonical) = entry.scan.source else {
+            unreachable!("checked view load scans its base's canonical layout")
+        };
+        let rows = fresh.id("round_view_rows");
+        let answer = view_hole(program, entry, &context.layouts[canonical].host, &mut fresh)?;
+        bindings.push(quote!(let #rows = #answer;));
+        for layout in context.layouts.iter().filter(|layout| layout.relation == entry.view) {
+            bindings.push(extend_layout(layout, &rows, &mut fresh));
         }
     }
     let mut components = Vec::new();
@@ -234,12 +242,16 @@ fn schedule(
                 .columns
                 .iter()
                 .map(|&column| &relation.declaration.columns[column].ty);
-            let views = context.views_of(index).into_iter().map(|view| {
-                let view = &context.relations[view];
-                let next = &view.next;
-                let types = view.declaration.columns.iter().map(|column| &column.ty);
-                quote!(let mut #next = ::std::collections::HashSet::<(#(#types,)*)>::new();)
-            });
+            // DL-ViewGuard: a zero-column view's `next` collects its matches;
+            // a filtered view's is bound to its view hole's answer.
+            let views = context
+                .views_of(index)
+                .into_iter()
+                .filter(|view| guards.contains_key(view))
+                .map(|view| {
+                    let next = &context.relations[view].next;
+                    quote!(let mut #next = ::std::collections::HashSet::<()>::new();)
+                });
             quote!(
                 let mut #next = ::std::collections::HashSet::<(#(#types,)*)>::new();
                 let mut #next_canonical = ::std::collections::HashSet::<(#(#canonical,)*)>::new();
@@ -320,26 +332,46 @@ fn schedule(
         let relation = &context.relations[transaction.relation];
         let next = &relation.next;
         let mut fed = false;
+        // DL-FilterView: once the member's full layouts are maintained, each
+        // filtered view's `next` is its view hole's answer over the member's
+        // admitted rows (the delta this transaction publishes).
+        let mut answers = Vec::new();
+        for entry in &stratum.view_holes {
+            if context.owner(entry.view) != transaction.relation {
+                continue;
+            }
+            let InputSource::Delta(base) = entry.scan.source else {
+                unreachable!("checked view hole scans its base delta")
+            };
+            let view_next = &context.relations[entry.view].next;
+            let answer = view_hole(program, entry, &context.relations[base].next, fresh)?;
+            answers.push(quote!(let #view_next = #answer;));
+        }
+        let mut answers = Some(answers);
         for operation in &transaction.operations {
             let maintained = &context.relations[operation.view.unwrap_or(transaction.relation)];
             let delta = maintained
                 .delta_host
                 .as_ref()
                 .expect("checked publication delta");
+            if operation.kind != "full_layouts"
+                && let Some(answers) = answers.take()
+            {
+                publish.extend(answers);
+            }
             match operation.kind.to_string().as_str() {
                 "full_layouts" => {
                     for &index in &operation.layouts {
                         publish.push(extend_layout(&context.layouts[index], next, fresh));
                     }
-                    // DL-FilterView: views select from the admitted rows once.
+                    // DL-ViewGuard: zero-column views select from the admitted rows once.
                     if !std::mem::replace(&mut fed, true) {
                         for view in context.views_of(transaction.relation) {
+                            let Some(full) = guards.get(&view) else { continue };
                             let view_next = &context.relations[view].next;
-                            let selected = view_rows(context, view, next, fresh);
+                            let selected = guard_rows(context, view, next, fresh);
                             publish.push(quote!(#view_next = #selected;));
-                            if let Some(full) = guards.get(&view) {
-                                publish.push(quote!(#full.extend(#view_next.iter().cloned());));
-                            }
+                            publish.push(quote!(#full.extend(#view_next.iter().cloned());));
                         }
                     }
                 }
@@ -387,10 +419,28 @@ fn extend_layout(layout: &Layout, input: &syn::Ident, fresh: &mut Fresh) -> Toke
     quote!(#host.extend(#input.iter().map(|#row| (#(#columns,)*)));)
 }
 
-/// σ_P then the injective projection of the rows of `input` for view
-/// relation `view` (DL-FilterView), as a set of view rows. Constants of
-/// code-domain columns are compared through the column's domain (A-Domain).
-fn view_rows(
+/// Formal rule DL-FilterView (reference realization): the answer of view hole
+/// `entry` with its scan binding bound to `scan` (the base's admitted rows or
+/// its canonical layout), as a set of view rows. The hole's CQ is the only
+/// evaluation of the view's pattern and predicates.
+fn view_hole(
+    program: &Program,
+    entry: &round::ViewHole,
+    scan: &syn::Ident,
+    fresh: &mut Fresh,
+) -> syn::Result<TokenStream> {
+    let binding = &entry.scan.binding;
+    let query = hole(program, entry.hole, fresh)?;
+    Ok(quote!({
+        let #binding = &#scan;
+        #query
+    }))
+}
+
+/// DL-ViewGuard: the rows (`()` at most once) of zero-column view `view`
+/// over the base rows of `input`: σ of its constants and repeats. Constants
+/// of code-domain columns are compared through the column's domain (A-Domain).
+fn guard_rows(
     context: &round::RoundContext,
     view: usize,
     input: &syn::Ident,
@@ -410,18 +460,9 @@ fn view_rows(
         quote!(#row.#second == #row.#first)
     });
     let tests: Vec<_> = constants.chain(repeats).collect();
-    let projection = definition.columns().into_iter().map(|position| {
-        let position = syn::Index::from(position);
-        quote!(#row.#position.clone())
-    });
-    let types = context.relations[view]
-        .declaration
-        .columns
-        .iter()
-        .map(|column| &column.ty);
     quote!(#input
         .iter()
         .filter(|#row| #((#tests))&&*)
-        .map(|#row| (#(#projection,)*))
-        .collect::<::std::collections::HashSet<(#(#types,)*)>>())
+        .map(|_| ())
+        .collect::<::std::collections::HashSet<()>>())
 }

@@ -59,17 +59,15 @@ pub(crate) struct Inputs {
     // caller's Rust scope below establishes identity without a conversion.
     primitives: BTreeSet<Ident>,
     /// Each view's constants by view name: GPU-FixedPrefix fixed values of a
-    /// constant-only view, GPU-FilterView constants of a filtered view.
+    /// constant-only view.
     views: BTreeMap<String, ViewConstants>,
     /// Hole input declaration names that read a constant-only view.
     reads: BTreeMap<String, String>,
 }
 /// A view's constants in `View::constants()` order, placed like the atom
-/// arguments they replaced, with the slots they read and their packed
-/// field ordinals (a codec constant's pre-entry code).
+/// arguments they replaced, with the slots they read.
 struct ViewConstants {
     values: Vec<Expr>,
-    ordinals: Vec<(usize, TokenStream)>,
     slots: BTreeSet<usize>,
     encoded: BTreeSet<usize>,
 }
@@ -92,7 +90,7 @@ impl Inputs {
 
     /// Name every slot deterministically: authored rules first, then the
     /// constants of each view (DL-Specialize removed them from the rules;
-    /// GPU-FixedPrefix and GPU-FilterView read them as staged values).
+    /// GPU-FixedPrefix reads them as staged values).
     pub(crate) fn stage(program: &Program) -> syn::Result<Self> {
         let src = &program.storage.incremental.strata.source;
         let mut fresh = Fresh::new(src);
@@ -110,31 +108,15 @@ impl Inputs {
                 .ok_or_else(|| error(&label, &view.base, "missing view base schema"))?;
             let mut scope = Scope { inputs: &mut inputs, label: &label, vars: BTreeMap::new(),
                 encoded: BTreeSet::new(), touched: BTreeSet::new() };
-            let (mut values, mut ordinals) = (Vec::new(), Vec::new());
+            let mut values = Vec::new();
             for (position, constant) in view.constants() {
                 let carrier = Carrier::column(&base.columns[position], &scope.inputs.symbols);
                 let mut value = constant.clone();
                 scope.expr(&mut value, Some(&carrier))?;
-                let ordinal = match &carrier.codec {
-                    // A codec constant is always a staged slot `(value, code)`.
-                    Some(_) => {
-                        let slot = scope.inputs.slots.iter().find(|slot| {
-                            let name = &slot.name;
-                            value == parse_quote!(#name.0)
-                        }).ok_or_else(|| error(&label, constant, "codec constant is not a staged slot"))?;
-                        let name = &slot.name;
-                        quote!(u64::from(#name.1))
-                    }
-                    None => {
-                        let ty = &carrier.ty;
-                        quote!(::gpu_datalog_runtime::field_ordinal::<#ty>(&(#value)))
-                    }
-                };
                 values.push(value);
-                ordinals.push((position, ordinal));
             }
             let (slots, encoded) = (scope.touched, scope.encoded);
-            inputs.views.insert(cq_syntax::symbol_name(&view.name), ViewConstants { values, ordinals, slots, encoded });
+            inputs.views.insert(cq_syntax::symbol_name(&view.name), ViewConstants { values, slots, encoded });
         }
         let context = &program.context;
         let staged: BTreeSet<String> = src.views.iter().filter(|view| view.repeats().is_empty())
@@ -171,19 +153,6 @@ impl Inputs {
         self.views.get(view).map(|constants| &constants.values[..])
     }
 
-    /// GPU-FilterView: the `(base position, packed field ordinal)` of each
-    /// constant of `view`, evaluated in the program body after staging. Their
-    /// slots become live.
-    pub(crate) fn filter_constants(&mut self, view: &str) -> Vec<(usize, TokenStream)> {
-        let Some(constants) = self.views.get(view) else { return Vec::new() };
-        for &slot in &constants.slots {
-            self.slots[slot].live = true;
-            if let Some(id) = self.slots[slot].carrier.primitive() { self.primitives.insert(id); }
-        }
-        constants.ordinals.clone()
-    }
-
-    /// Whether `view`'s constants read a staged slot.
     /// Re-resolve staged slot names in tokens recorded by an earlier macro
     /// expansion (Round binding's fixed values) to this printer's own slot
     /// identifiers, which `setup` defines: identifiers carry their hygiene.
@@ -201,10 +170,6 @@ impl Inputs {
             }
             token => token,
         }).collect()
-    }
-
-    pub(crate) fn stages(&self, view: &str) -> bool {
-        self.views.get(view).is_some_and(|constants| !constants.slots.is_empty())
     }
 
     /// Whether a hole reads a view whose fixed values name staged slots: its

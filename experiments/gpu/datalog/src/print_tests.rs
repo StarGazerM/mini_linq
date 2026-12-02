@@ -1322,7 +1322,7 @@ fn filtered_views_project_their_base_fresh_rows_in_its_transaction() {
     let printed = print::compile(&program).unwrap().to_token_stream().to_string();
     let inputs = crate::bindings::input_providers(&program).unwrap();
     for &view in &filtered {
-        let (definition, base) = context.view(view).unwrap();
+        let (_, base) = context.view(view).unwrap();
         // Its own records: no subtree, no fixed prefix, a sorter state.
         for (index, layout) in context.layouts.iter().enumerate().filter(|(_, l)| l.relation == view) {
             assert!(storage::subtree(&program.storage.layouts[index]).is_none());
@@ -1334,39 +1334,52 @@ fn filtered_views_project_their_base_fresh_rows_in_its_transaction() {
         }
         let sorter = format!("let __cq_gpu_view_sorter_{view} :");
         assert!(printed.contains(&sorter), "{sorter}");
-        // One filter over the base's fresh rows: repeats by canonical field.
+        // GPU-ViewHole: the view's fresh rows are its view hole's answer,
+        // concatenated in the view packing and sorted known-unique, unless
+        // the base's fresh batch is empty.
+        let load = context.view_loads.iter().find(|e| e.view == view).unwrap();
         let canonical = context.relations[base].providers.canonical.unwrap();
-        let order = &context.layouts[canonical].columns;
-        let field = |p: usize| order.iter().position(|&c| c == p).unwrap();
-        let repeats: Vec<_> = definition.repeats().into_iter().map(|(s, f)| format!("({}usize , {}usize)", field(s), field(f))).collect();
-        let call = format!("__cq_gpu_view_sorter_{view} , & __cq_gpu_fresh_{base})");
+        assert_eq!(load.scan.source, cq_lang_datalog_round::InputSource::Layout(canonical));
+        let bind = format!("let {} = & {} ;", load.scan.binding, context.layouts[canonical].host);
+        let sort = format!("__cq_gpu_view_sorter_{view} . sort_known_unique (& buffer , buffer . len ())");
+        let skip = format!("let __cq_gpu_fresh_{view} = if __cq_gpu_fresh_{base} . is_empty ()");
+        let concatenate = format!("(__cq_gpu_pool . clone () , & __cq_gpu_packing_{view} , & [batch])");
+        let (sorts, skips) = (printed.matches(&sort).count(), printed.matches(&skip).count());
+        assert_eq!(sorts, skips);
+        assert_eq!(printed.matches(&concatenate).count(), sorts);
         // Once at load for an input; once per publication site (seed, step) otherwise.
-        let calls = printed.matches(&call).count();
-        if context.relations[base].declaration.value.is_some() { assert_eq!(calls, 1, "{call}") } else { assert!(calls >= 1, "{call}") }
-        for repeat in repeats {
-            assert!(printed.contains(&repeat), "{repeat}");
+        if context.relations[base].declaration.value.is_some() {
+            assert_eq!(sorts, 1, "{sort}");
+            assert_eq!(printed.matches(&bind).count(), 1, "{bind}");
+        } else {
+            assert!(sorts >= 1, "{sort}");
+            let delta = context.strata.iter().flat_map(|s| &s.view_holes).find(|e| e.view == view).unwrap();
+            let bind = format!("let {} = & {} ;", delta.scan.binding, context.relations[base].delta_host.as_ref().unwrap());
+            assert!(printed.contains(&bind), "{bind}");
         }
     }
-    // The mixed view of the input P reads its codec constant's pre-entry code.
+    // The mixed view of the input P stages its codec constant for its hole.
     let p = filtered.iter().copied().find(|&v| !context.view(v).unwrap().0.constants().is_empty()).unwrap();
     let slot = crate::rule_inputs::Inputs::stage(&program).unwrap().fixed(&context.view(p).unwrap().0.name.to_string()).unwrap()[0]
         .to_token_stream().to_string().trim_end_matches(". 0").trim().to_owned();
-    assert!(printed.contains(&format!("u64 :: from ({slot} . 1)")), "{slot}");
     // Input constants are staged before the inputs load.
     assert!(printed.find(&format!("let {slot} =")).unwrap() < printed.find("edb/input").unwrap());
-    // Within Q's transaction the filter follows Q's own publication and
+    // Within Q's transaction the view hole follows Q's own publication and
     // maintains the view's full layouts and direct delta from one batch.
     let q = filtered.iter().copied().find(|&v| context.view(v).unwrap().0.constants().is_empty()).unwrap();
     let base = context.view(q).unwrap().1;
     let publication = context.strata.iter().flat_map(|s| &s.publication).find(|p| p.relation == base).unwrap();
     let full_states = storage::FullStates::build(&program.storage).unwrap();
     let code = print::publication_code_for_tests(&program, &full_states, publication).to_string();
-    let filter = code.find("filter_project").unwrap();
-    assert!(code.find("republish").unwrap() < filter);
+    let entry = context.strata.iter().flat_map(|s| &s.view_holes).find(|e| e.view == q).unwrap();
+    let invocation = format!("__cq_gpu_hole_{} (", entry.hole);
+    let hole = code.find(&invocation).unwrap();
+    assert!(code.find("republish").unwrap() < hole);
     let delta = context.relations[q].delta_host.as_ref().unwrap();
     let swap = code.find(&format!("{delta} = {delta} . with_sorted")).unwrap();
-    assert!(filter < swap);
-    assert_eq!(code.matches("filter_project").count(), 1);
+    assert!(hole < swap);
+    assert_eq!(code.matches(&invocation).count(), 1);
+    assert_eq!(code.matches("sort_known_unique").count(), 1);
 }
 
 /// DL-ViewGuard through device storage, Fork, bindings and GPU print: `F(1)`

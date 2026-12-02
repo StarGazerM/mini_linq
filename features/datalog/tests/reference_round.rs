@@ -134,3 +134,28 @@ fn surface_if_let_reaches_recorded_native_generators() {
     };
     assert_eq!(result, HashSet::from([(5,)]));
 }
+
+#[test]
+fn source_and_strata_references_evaluate_hoisted_predicate_views_erased() {
+    // The recursive rule's `where x < 5` is hoisted into a filtered view of
+    // Reach (DL-Specialize); the Source and Strata references retained inside
+    // Round evaluate the erased program, so they see every Reach row.
+    macro_rules! evaluate {
+        ($($configuration:tt)*) => {
+            cq_datalog::datalog! {
+                pipeline { $($configuration)* }
+                struct Hoisted;
+                relation Seed(x:i32) = ([(0_i32,)]);
+                relation Reach(x:i32);
+                output Reach;
+                Reach(*x) :- Seed(x);
+                Reach(*x + 1) :- Reach(x), where x < 5;
+            }.into_iter().collect::<HashSet<_>>()
+        };
+    }
+    let expected: HashSet<_> = (0..=5).map(|x| (x,)).collect();
+    assert_eq!(evaluate! { print = cq_datalog_test_passes::eval_source_from_round; }, expected);
+    assert_eq!(evaluate! { print = cq_datalog_test_passes::eval_strata_from_round; }, expected);
+    assert_eq!(evaluate! { print = cq_datalog_test_passes::eval_round; }, expected);
+    assert_eq!(evaluate!(), expected);
+}
