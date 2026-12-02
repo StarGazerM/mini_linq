@@ -616,6 +616,12 @@ struct Stored {
     packed: Option<Vec<String>>,
 }
 
+struct RangeProbe {
+    bounds: TokenStream,
+    payload: TokenStream,
+    view: syn::Ident,
+}
+
 struct Compiler<'a> {
     physical: &'a cq_lang_structures::physical::Program,
     structures: &'a cq_lang_structures::Program,
@@ -1242,6 +1248,63 @@ impl<'a> Compiler<'a> {
             })
             .collect::<syn::Result<Vec<_>>>()?;
         Ok(quote!(#(#copy)*))
+    }
+
+    /// Fuse conjunctive column bounds from this particular continuation into
+    /// its empty-key expansion. Keep every predicate at its original site:
+    /// conditions on other fields and opaque guards remain residuals.
+    fn range_probe(&self, provider: &str, rest: &[Operation], parent: &DeviceRow)
+        -> syn::Result<Option<RangeProbe>>
+    {
+        let records = &self.analysis.gpu_bindings.realization.range_probes;
+        if records.is_empty() { return Ok(None); }
+        let Some(source) = self.rows.whole_lookups.get(provider) else { return Ok(None) };
+        if self.stored.iter().any(|s| s.result == *source || s.name == *source) {
+            return Ok(None); // Flat publications do not advertise radix order.
+        }
+        let mut bounds = Vec::new();
+        for op in rest {
+            match op {
+                Operation::Tile | Operation::Flatten => {}
+                Operation::Map(name, input) => {
+                    for definition in self.rows.map_definitions(name, input)?.iter().rev() {
+                        if let Some(cuts) = records.get(&symbol_name(&definition.name)) {
+                            for cut in cuts.iter().filter(|cut| cut.provider == *source) {
+                                let other = self.slot(&cut.parent)?;
+                                let lower = cut.side == cq_lang_sequence::gpu::realization::Side::Lower;
+                                if parent.0.contains_key(&other) {
+                                    bounds.push((lower, other, lower != cut.inclusive));
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        if bounds.is_empty() { return Ok(None); }
+        let Some((field, scalar, view, extent)) = self.rows.ordered_source(source) else { return Ok(None) };
+        let searches = bounds.iter().map(|&(lower, other, after_equal)| {
+            let edge = if lower { quote!(lo) } else { quote!(hi) };
+            quote!(#edge = ::gpu_datalog_runtime::radix_run::device::partition_field(
+                #view, __range_run, #field, lo, hi, __row[#other] as i64, #after_equal);)
+        });
+        Ok(Some(RangeProbe {
+            payload: self.rows.run_payload(source),
+            bounds: quote! {
+                let (mut __begin, mut __end) = (0u32, 0u32);
+                if __live {
+                    let (mut lo, mut hi) = #extent;
+                    if <#scalar as ::gpu_datalog_runtime::Scalar>::ORDERED { #(#searches)* }
+                    if hi > u32::MAX as u64 {
+                        ::cq_gpu_sequence_runtime::device::flag_overflow(__meta.add(2));
+                    } else {
+                        (__begin, __end) = (lo as u32, hi as u32);
+                    }
+                }
+            },
+            view,
+        }))
     }
 
     fn lookup(
@@ -2087,9 +2150,13 @@ impl Kernel<'_, '_> {
                 negated,
                 smallest,
             } => {
-                let lookup = match smallest {
-                    Some(probe) => self.compiler.smallest_lookup(probe)?,
-                    None => self.compiler.lookup(provider, keys, *membership)?,
+                let range = if keys.is_empty() && !membership && smallest.is_none() {
+                    self.compiler.range_probe(provider, rest, row)?
+                } else { None };
+                let lookup = match (smallest, &range) {
+                    (Some(probe), _) => self.compiler.smallest_lookup(probe)?,
+                    (_, Some(range)) => range.bounds.clone(),
+                    _ => self.compiler.lookup(provider, keys, *membership)?,
                 };
                 let lookup = row.rewrite(lookup)?;
                 if *membership {
@@ -2189,11 +2256,12 @@ impl Kernel<'_, '_> {
                 let tile = strip
                     .rows
                     .ok_or_else(|| error("GPU-Launch: expansion strip lacks its batch rows"))?;
-                let payload = match smallest {
-                    Some(probe) => self
+                let payload = match (smallest, &range) {
+                    (_, Some(range)) => range.payload.clone(),
+                    (Some(probe), _) => self
                         .compiler
                         .smallest_payload(probe, quote!(__child_position))?,
-                    None => self
+                    _ => self
                         .compiler
                         .payload(provider, keys, quote!(__child_position))?,
                 };
@@ -2243,10 +2311,11 @@ impl Kernel<'_, '_> {
                     #count_children
                 };
                 // The run a run provider's expansion reads is part of its state.
-                let run = (smallest.is_none()
-                    && (self.compiler.rows.run_provider(provider)
+                let run = if range.is_some() { Some(format_ident!("__range_run")) } else {
+                    (smallest.is_none() && (self.compiler.rows.run_provider(provider)
                         || self.compiler.rows.radix_provider(provider).is_some()))
-                .then(|| format_ident!("__cq_run_{provider}"));
+                        .then(|| format_ident!("__cq_run_{provider}"))
+                };
                 let tile_u64 = tile as u64;
                 // Formal rule GPU-ChildSlice: blocks revisit the prefix through
                 // this scan, then visit disjoint intervals. The continuation
@@ -2448,7 +2517,10 @@ impl Kernel<'_, '_> {
                     ),
                 };
                 if let Some(run) = &run {
-                    let view = self.compiler.rows.provider(provider)?.0;
+                    let view = match &range {
+                        Some(range) => range.view.clone(),
+                        None => self.compiler.rows.provider(provider)?.0,
+                    };
                     // Run bounds are uniform descriptor metadata: every lane
                     // executes every run's existing segmented collective
                     // (GPU-RadixCursor for radix providers). A block resuming
@@ -3066,6 +3138,17 @@ pub(crate) fn translate_with_metadata(
                 path.display()
             ))
         })?;
+        if !analysis.gpu_bindings.realization.range_probes.is_empty() {
+            let mut plan = String::from("predicate\tprovider\tfield\tside\tparent\tinclusive\n");
+            for (predicate, cuts) in &analysis.gpu_bindings.realization.range_probes {
+                for cut in cuts {
+                    use std::fmt::Write;
+                    writeln!(plan, "{predicate}\t{}\t{}\t{:?}\t{}\t{}", cut.provider, cut.field,
+                        cut.side, cut.parent, cut.inclusive).expect("String writer");
+                }
+            }
+            std::fs::write(path.with_extension("ranges.tsv"), plan).map_err(|err| error(err.to_string()))?;
+        }
     }
     let realization = &analysis.gpu_bindings.realization;
     if realization.steps.len() != program.sequence.definitions.len() {

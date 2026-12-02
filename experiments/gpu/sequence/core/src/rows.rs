@@ -78,6 +78,9 @@ struct RunSource {
     /// `(slot, physical key field)`: fixed fields precede the logical ones.
     reads: Vec<(usize, usize)>,
     length: TokenStream,
+    /// Logical/storage identity of the first varying field; encoded symbols
+    /// need an order certificate and cannot use this access path.
+    ordered_lead: Option<Type>,
     /// GPU-FixedPrefix kernel scalars of the input's fixed leading fields.
     fixed: Vec<Ident>,
 }
@@ -851,6 +854,10 @@ impl Rows {
                     RunSource {
                         view: view.clone(),
                         reads,
+                        ordered_lead: analysis.gpu_bindings.relation_inputs[&origin_host].provider
+                            .input.as_ref().and_then(|schema| schema.columns.first())
+                            .filter(|col| col.codec.is_none() && col.logical == col.storage)
+                            .map(|col| col.storage.clone()),
                         length: quote!(#host_length),
                         fixed: fixed.clone(),
                     },
@@ -1431,6 +1438,40 @@ impl Rows {
     /// every field of its supplied layout; `None` for any other source.
     pub(crate) fn run_source_fields(&self, name: &str) -> Option<&[(usize, usize)]> {
         self.run_sources.get(name).map(|source| source.reads.as_slice())
+    }
+
+    /// `source` is a full-key set of lexicographically sorted radix runs.
+    /// Return its leading varying slot and the range available in each run.
+    pub(crate) fn ordered_source(&self, source: &str) -> Option<(u32, &Type, Ident, TokenStream)> {
+        let source = self.run_sources.get(source)?;
+        let &(_, field) = source.reads.first()?;
+        let scalar = source.ordered_lead.as_ref()?;
+        let view = &source.view;
+        self.use_parameter(view);
+        let extent = if source.fixed.is_empty() {
+            quote!((0u64, ::gpu_datalog_runtime::radix_run::device::run(#view.keys, __range_run).keys_len))
+        } else {
+            let (values, count) = self.fixed_values(&source.fixed);
+            quote!({
+                let values: [i64; #count as usize] = #values;
+                let (lo, hi, fits) = ::gpu_datalog_runtime::radix_run::device::encode_prefix(
+                    #view, values.as_ptr(), #count);
+                if fits { ::gpu_datalog_runtime::radix_run::device::interval(
+                    ::gpu_datalog_runtime::radix_run::device::run(#view.keys, __range_run), lo, hi)
+                } else { (0, 0) }
+            })
+        };
+        Some((field as u32, scalar, view.clone(), extent))
+    }
+
+    pub(crate) fn run_payload(&self, source: &str) -> TokenStream {
+        let source = &self.run_sources[source];
+        let view = &source.view;
+        let reads = source.reads.iter().map(|&(slot, field)| quote! {
+            __row[#slot] = ::gpu_datalog_runtime::radix_run::device::decode_key(
+                #view, __range_run, __child_position as u64, #field as u32);
+        });
+        quote!(#(#reads)*)
     }
 
     pub fn source_len(&self, name: &str) -> syn::Result<TokenStream> {
