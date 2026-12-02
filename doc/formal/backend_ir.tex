@@ -1670,6 +1670,26 @@ the bounds by binary search over \code{run\_count} in the kernel, with no host
 synchronization and no extra kernel, and tiles cover the concatenated interval
 lengths.
 
+\paragraph{Correlated range reads.}
+When an unkeyed occurrence compares a fresh column $c$ to an already
+bound variable, Storage may select $c$ as its first varying field; the
+equality key remains empty. In each full-key radix run, after any fixed
+prefix, $c$ is monotone in its scalar order. For a parent $p$ write $I_j$
+for its fixed-prefix interval in run $j$ (the entire run without a prefix).
+\begin{mathpar}
+\Rule{GPU-RangeProbe}{\mathsf{flatten}(\mathsf{lookup}(R,[],p))\quad
+ R\text{ sorted on }c\text{ in each }I_j\quad
+ C(p,c)\text{ a conjunction of necessary, scalar-order-compatible bounds}}
+ {\sigma_{C(p,c)}(p\times R)=
+   \biguplus_j\{p\}\times \rho_j[I_j\cap\mathrm{range}_c(C,p)]}
+\end{mathpar}
+Intersect each lower (upper) bound by advancing the begin (reducing the
+end) with binary search. Use lower-bound for $\ge$ and $<$, upper-bound
+for $>$ and $\le$; thus no sentinel or endpoint successor is needed.
+Each run-local half-open interval feeds the ordinary segmented expansion,
+including shared child work. Residual predicates still execute; opaque
+guards, disjunctions and codecs without an order witness imply no bound.
+
 \paragraph{Filtered views.} A view whose pattern $P$ has a repeat
 $c_j=c_i$, possibly mixed with constants, is not a subtree of any base order;
 the GPU realizes it as a filtered view layout, \code{ViewLayout \{ base: None \}}.

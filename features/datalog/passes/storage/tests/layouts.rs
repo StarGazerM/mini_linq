@@ -125,6 +125,23 @@ fn disconnected_full_reads_are_scans_and_negative_reads_have_separate_policy() {
 }
 
 #[test]
+fn correlated_bounds_order_the_rhs_without_claiming_an_equality_key() {
+    let (_, plan) = scheduled(syn::parse_quote! {
+        struct Windows;
+        relation Windows(lo:i64, hi:i64) = (windows);
+        relation Hits(id:i64, x:i64) = (hits);
+        relation Out(id:i64);
+        output Out;
+        Out(*id) :- Windows(lo,hi), Hits(id,x), where hi > x, where lo <= x;
+    });
+    let read = &plan.reads[1];
+    let rhs = &plan.layouts[read.index];
+    assert_eq!(rhs.relation, "Hits");
+    assert_eq!(rhs.key, 0);
+    assert_eq!(read.columns, [1, 0]);
+}
+
+#[test]
 fn independent_strata_and_empty_idbs_are_explicit() {
     let (strata, target) = scheduled(syn::parse_quote! {
         struct Empty;

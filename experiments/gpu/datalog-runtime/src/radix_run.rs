@@ -3384,6 +3384,51 @@ pub mod device {
         }
     }
 
+    /// Formal rule GPU-RangeProbe: partition a run-local interval on its
+    /// first varying field. `after_equal` selects upper rather than lower
+    /// bound. Transform the probe once to the field's monotone radix ordinal;
+    /// a probe outside a narrowed field's domain selects an endpoint directly.
+    /// # Safety
+    /// `index`, `field` and `[begin,end)` must address this live snapshot;
+    /// the field must be sorted throughout the supplied interval.
+    #[inline(always)]
+    pub unsafe fn partition_field<W: Word, O: OffsetWord>(
+        view: RadixLayoutView<W, O>, index: u32, field: u32,
+        mut begin: u64, mut end: u64, value: i64, after_equal: bool,
+    ) -> u64 {
+        let descriptor = unsafe { *view.fields.add(field as usize) };
+        let mask = u64::MAX >> (64 - descriptor.bits);
+        let ordinal = if descriptor.signed != 0 {
+            let bias = 1u64 << (descriptor.bits - 1);
+            if descriptor.bits < 64 {
+                if value < -(bias as i64) { return begin; }
+                if value >= bias as i64 { return end; }
+            }
+            (value as u64).wrapping_add(bias)
+        } else {
+            if value as u64 > mask { return end; }
+            value as u64
+        };
+        #[cfg(not(feature = "packed-radix"))]
+        let run = unsafe { run(view.keys, index) };
+        while begin < end {
+            let mid = begin + (end - begin) / 2;
+            #[cfg(not(feature = "packed-radix"))]
+            let key = unsafe { (*run.keys.add(mid as usize)).extract(descriptor.shift, descriptor.bits) };
+            #[cfg(feature = "packed-radix")]
+            let key = {
+                let (code, base) = unsafe { mid.codes(view, index, field, descriptor) };
+                base + code
+            };
+            if key < ordinal || (after_equal && key == ordinal) {
+                begin = mid + 1;
+            } else {
+                end = mid;
+            }
+        }
+        begin
+    }
+
     /// `a - b` for `a >= b`, lane-wise with borrow.
     #[inline(always)]
     pub fn difference<W: Word>(a: W, b: W) -> W {
@@ -4743,6 +4788,37 @@ mod set_representation_tests {
 mod fixed_prefix_tests {
     use super::{device, RadixKeysView, RadixLayoutView, RadixRunView};
     use crate::{Column, Packing};
+
+    #[test]
+    fn correlated_range_matches_a_bag_filter_at_signed_and_unsigned_edges() {
+        for (column, values) in [
+            (Column::I64, vec![i64::MIN, -1, 0, 0, 9, i64::MAX]),
+            (Column::U64, vec![0, 1, 1, i64::MAX, i64::MIN, -1]),
+        ] {
+            let number = |v: i64| if column == Column::I64 { v as i128 } else { v as u64 as i128 };
+            let packing = Packing::with_columns(&[column]).unwrap();
+            let fields = packing.packed_fields().collect::<Vec<_>>();
+            let words: Vec<_> = values.iter().map(|&v| packing.pack::<u64>(&[number(v)]).unwrap()).collect();
+            let run = RadixRunView::<u64, u64> {
+                keys: words.as_ptr(), offsets: std::ptr::null(), directory: std::ptr::null(),
+                keys_len: words.len() as u64, items: words.len() as u64, radix_bits: 0, unit_offsets: 1,
+            };
+            let view = RadixLayoutView {
+                keys: RadixKeysView { runs: &run, run_count: 1, reserved: 0, items: run.items, snapshot: 1 },
+                fields: fields.as_ptr(), field_count: 1, bits: packing.bits(), count: std::ptr::null(),
+            };
+            for &lo in &values { for &hi in &values {
+                for strict_lo in [false, true] { for inclusive_hi in [false, true] {
+                    let first = unsafe { device::partition_field(view, 0, 0, 0, run.keys_len, lo, strict_lo) };
+                    let end = unsafe { device::partition_field(view, 0, 0, first, run.keys_len, hi, inclusive_hi) };
+                    let expected: Vec<_> = values.iter().copied().filter(|&x|
+                        (number(x) > number(lo) || (!strict_lo && x == lo)) &&
+                        (number(x) < number(hi) || (inclusive_hi && x == hi))).collect();
+                    assert_eq!(&values[first as usize..end as usize], expected);
+                }}
+            }}
+        }
+    }
 
     /// GPU-FixedPrefix: the root domain is the union of every run's slot
     /// interval of the fixed prefix, addressed in run order, and a position

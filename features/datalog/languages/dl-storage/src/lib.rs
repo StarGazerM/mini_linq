@@ -422,7 +422,25 @@ pub fn read_columns(
         let direct = columns.iter().copied().eq(0..columns.len());
         return (columns, 0, !direct);
     }
-    let (columns, key) = key_columns(atom, bound);
+    let (mut columns, key) = key_columns(atom, bound);
+    if key == 0 && !bound.is_empty() {
+        // A scan still has no equality key. Give an ordered realization a
+        // layout whose first varying field is the correlated range column.
+        let mut first = None;
+        for item in &variant.query.body {
+            if let BodyItem::Constraint(condition) = item {
+                condition.column_bounds(&mut |lo, hi, _| {
+                    let field = if bound.contains(&symbol_name(lo)) { hi } else if
+                        bound.contains(&symbol_name(hi)) { lo } else { return };
+                    if first.is_none() {
+                        first = atom.args.iter().position(|arg| cq_syntax::rust::variable(arg) == Some(field));
+                    }
+                });
+                if first.is_some() { break; }
+            }
+        }
+        if let Some(first) = first { columns[..=first].rotate_right(1); }
+    }
     (columns, key, false)
 }
 /// Choose the default written-order occurrence bindings and default `hash_set`
