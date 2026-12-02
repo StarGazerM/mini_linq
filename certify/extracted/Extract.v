@@ -12,4 +12,5 @@ Extraction "certified" cq_answers ra_answers ra_validate debug_nfs
   read_ra read_cq ra_validate_text validate_tokens
   normalize_surface ra_validate_surface
   read_ix read_physical Physical.erase ix_validate physical_validate exact_plan
-  validate_physical_tokens.
+  validate_physical_tokens
+  grouped_nf validate_nform nform_answers normalize_any.

@@ -19,14 +19,17 @@ verified** and is part of the trusted base until Phase 2 replaces it (see
   (program PROGRAM))
 ```
 
-`VALUE` is a decimal integer (optionally negative, arbitrary size) or `true` /
-`false`. Every declared relation must appear in `db` and every tuple must have
+`VALUE` is a decimal integer (optionally negative, arbitrary size), `true` /
+`false`, or an `Option` value `none` / `(some VALUE)` (the result of a `min` /
+`max` fold). Every declared relation must appear in `db` and every tuple must have
 the declared width; otherwise `certify` reports no answer.
 
 ## CQ normal form (`theories/CQ.v`)
 
 ```
-PROGRAM ::= (query (head x ...) (body ITEM ...) (captures CAPTURE ...))
+PROGRAM ::= (query (head x ...) (body ITEM ...) (captures CAPTURE ...) [GROUP])
+GROUP   ::= (group (valuation x ...) (keys k ...) (aggs AGG ...))   ; cq::group::HeadGroup
+AGG     ::= (name KIND) | (name KIND x)        ; KIND ::= count | sum | min | max; the type is dropped
 ITEM    ::= (atom R ARG ...)               ; positive atom, ARG ::= (var x) | (lit VALUE)
           | (not R NARG ...)               ; negated atom, NARG ::= TERM | _
           | (identity x (var y))           ; normalisation identity x = y
@@ -47,6 +50,14 @@ PRED    ::= (cmp OP TERM TERM)             ; OP ::= = | != | < | <= | > | >=
 
 Head names are row variables or capture/parameter names.
 
+With a `group` record (the CQ_NF of a grouped head, normal.rs:236-246) the head
+names keys and aggregate results.  Its meaning (`SurfaceConcrete.grouped_nf`,
+`Group.ganswers`): the answers of the query with head `valuation ++ extra` are
+the distinct valuations, `extra` being the keys and aggregate arguments outside
+the valuation (captures: one host value each); they are grouped by the keys,
+and each group gives one answer (one answer with no group key at all, also on
+empty input).
+
 ## RA′ (`theories/RA.v`)
 
 ```
@@ -60,6 +71,7 @@ OP      ::= (unit)
           | (bind r x EXPR SCOPE) | (bind-for r x GEN SCOPE)
           | (union (r ...) ORIGIN)
           | (anti (x ...) l r)
+          | (group r (k ...) (AGG ...))                 ; group r by [k, ..] { name : T = KIND(x); .. }
 SCOPE   ::= none | (x ...)                 ; recorded `scope[..]`, not meaning
 ORIGIN  ::= none | (block (free x ...) (interface x ...) (fallback true|false)
                           (over NAME|none) (domain NAME|none))   ; recorded, not meaning
@@ -120,7 +132,8 @@ with the validator:
    impls of `cq-lang-ra`, `cq-syntax` and `cq-lang-cq` on the fragment:
    relation declarations (column types, logical ids, values and host
    declarations are not read; a code domain `in [id] (D)` is out of the
-   fragment), captures, every RA′ operator but `group`, the CQ query with
+   fragment), captures, every RA′ operator (`group` included: its fold
+   types are not read), the CQ query with
    atoms, negations, `where`, `if`, `let`, `for`, `|`/`else` blocks and an
    authored `capture { .. }` clause, and Rust expressions with syn's
    precedence (`||` < `&&` < comparisons < `+ -` < `* / %` < unary
@@ -154,6 +167,8 @@ The `(db ...)`/`(params ...)` fields are optional here.
   (decls (R c0 c1 ...) ...)                 ; ALL declarations, the head's output included
   (program (squery (rel NAME) (head HARG ...) (body SITEM ...) (captures CAPTURE ...))))
 HARG  ::= (name x) | (expr EXPR)            ; bare head name | computed operand (literals too)
+                                            ; (the S-expression reader has no aggregate head;
+                                            ;  the token text reads one, Surface.SHAgg)
 SITEM ::= (atom R SARG ...) | (not R SARG ...)
         | (where SPRED) | (if EXPR) | (let x|_ EXPR) | (for x|_ GEN)
         | (union (SITEM ...) (SITEM ...) ...) | (fallback (SITEM ...) (SITEM ...) ...)
@@ -172,7 +187,7 @@ are done by the verified normaliser, not by the reader.
 ## Output
 
 `certify` prints the answer set, one tuple per line as `(v1 v2 ...)`, sorted and
-without duplicates. Exit status: `0` answers printed; `2` usage; `3` the
+without duplicates (an `Option` value as `none` / `(some v)`). Exit status: `0` answers printed; `2` usage; `3` the
 interpreter returned no answer (malformed input, or a Rust evaluation outside
 the totality premise such as division by zero); `4` unreadable input.
 

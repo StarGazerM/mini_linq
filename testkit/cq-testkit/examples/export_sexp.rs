@@ -171,10 +171,20 @@ impl Export {
             .and_then(|(database, parameters)| cq_document(&program, &database, &parameters));
         match document {
             Ok(text) => {
+                // A min/max fold is `Option<T>`; the reference holds the
+                // inner value of a (nonempty) group, certify writes `(some v)`.
+                let types = case.output_types();
                 let reference: Result<Vec<Vec<String>>> = case
                     .reference()
                     .iter()
-                    .map(|row| row.iter().map(typed_value).collect())
+                    .map(|row| {
+                        row.iter()
+                            .zip(&types)
+                            .map(|(value, ty)| {
+                                typed_value(value).map(|v| if ty.optional { format!("(some {v})") } else { v })
+                            })
+                            .collect()
+                    })
                     .collect();
                 match reference {
                     Ok(rows) => {

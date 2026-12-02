@@ -46,7 +46,7 @@ Definition validate_physical_tokens (cq ra ix ph : string) : res (option string)
   rbind (tagged "relational_plan" (read_ra ra)) (fun p =>
   rbind (tagged "index_requirements" (read_ix ix)) (fun x =>
   rbind (tagged "physical" (read_physical ph)) (fun e =>
-  inl (match ra_validate q p with
+  inl (match validate_nform q p with
        | Some m => Some ("relational_plan: " ++ m)
        | None =>
            match ix_validate p x with
@@ -73,14 +73,14 @@ Proof.
   unfold validate_physical_tokens, normalized.
   destruct (tagged "cq" (read_cq cq)) as [s|] eqn:C; simpl; [|discriminate].
   apply tagged_inl in C.
-  destruct (normalize_surface s) as [q|] eqn:N; simpl; [|discriminate].
+  destruct (normalize_any s) as [q|] eqn:N; simpl; [|discriminate].
   destruct (tagged "relational_plan" (read_ra ra)) as [p|] eqn:R; simpl; [|discriminate].
   apply tagged_inl in R.
   destruct (tagged "index_requirements" (read_ix ix)) as [x|] eqn:X; simpl; [|discriminate].
   apply tagged_inl in X.
   destruct (tagged "physical" (read_physical ph)) as [e|] eqn:P; simpl; [|discriminate].
   apply tagged_inl in P.
-  destruct (ra_validate q p) as [m|] eqn:Ea; [discriminate|].
+  destruct (validate_nform q p) as [m|] eqn:Ea; [discriminate|].
   destruct (ix_validate p x) as [m|] eqn:Ex; [discriminate|].
   destruct (physical_validate (IX.ix_plan x) e) as [m|] eqn:Ee; [discriminate|].
   intros _. exists s, p, x, e.

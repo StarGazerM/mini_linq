@@ -118,6 +118,7 @@ Definition sym_op (decls : list decl) (NE : nfenv) (op : operator) : option (lis
   | RA.Bind r gen y e _ => N <- assoc NE r ;; Some (map (bind_disj gen y e) N)
   | RA.Union rs _ => flat_mapM (assoc NE) rs
   | RA.Anti cols l r => N0 <- assoc NE l ;; N1 <- assoc NE r ;; Some (map (anti_disj cols N1) N0)
+  | RA.Group _ _ _ => None
   end.
 
 Fixpoint sym_defs (decls : list decl) (NE : nfenv) (ds : list (string * operator)) : option nfenv :=
@@ -605,8 +606,8 @@ Lemma sym_op_sound decls E NE op N :
   env_rep E NE -> sym_op decls NE op = Some N -> rep (RA.den_op H db decls h E op) N.
 Proof.
   intros HE Eop.
-  destruct op as [|R m C|l s|l s|s keep|s eqs cs|s e sc|s gen y e sc|ns o|cols l s];
-    simpl in Eop.
+  destruct op as [|R m C|l s|l s|s keep|s eqs cs|s e sc|s gen y e sc|ns o|cols l s|s ks ags];
+    simpl in Eop; [| | | | | | | | | |discriminate].
   - inversion Eop; subst. exact rep_unit.
   - exact (rename_nf_rep decls R m C N Eop).
   - apply bind_some in Eop as [N0 [E0 Eop]]. apply bind_some in Eop as [N1 [E1 Eop]].

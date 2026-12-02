@@ -16,7 +16,7 @@
 
 From Stdlib Require Import List String ZArith Bool.
 Import ListNotations.
-From MiniLinq Require Import Relational RustFragment.
+From MiniLinq Require Import Relational RustFragment Group.
 From MiniLinq Require RA CQ Surface IX Physical.
 
 Local Open Scope string_scope.
@@ -73,7 +73,8 @@ Inductive rop : Type :=
 | OBind (input : string) (generator : bool) (p : rpat) (reference : bool) (e : rx)
         (scope : option (list string))
 | OUnion (operands : list string) (origin : option RA.origin)
-| OAnti (columns : list string) (l r : string).
+| OAnti (columns : list string) (l r : string)
+| OGroup (input : string) (keys : list string) (aggs : list (string * string * list rx)).
 
 Record rplan : Type := RPlan {
   rp_decls : list decl;
@@ -330,6 +331,29 @@ Fixpoint push (c : rconstraint) (acc : list (equality value) * list rconstraint)
 Definition theta (cs : list rconstraint) : list (equality value) * list rconstraint :=
   fold_left (fun acc c => push c acc) cs ([], []).
 
+(** An aggregate name: [count], [sum], [min], [max] ([AggregateKind::parse],
+    algebra.rs:75-93; [group::aggregate], cq-lang-cq/src/group.rs:128-136). *)
+Definition agg_kind_of (f : string) : option agg_kind :=
+  if String.eqb f "count" then Some ACount
+  else if String.eqb f "sum" then Some ASum
+  else if String.eqb f "min" then Some AMin
+  else if String.eqb f "max" then Some AMax
+  else None.
+
+(** An aggregate binding of RA′ [group]: [count()], or another fold of one
+    normalized variable ([Group::check], algebra.rs:153-177). *)
+Definition lower_agg (a : string * string * list rx) : res aggregate :=
+  let '(n, f, args) := a in
+  match agg_kind_of f with
+  | None => inr ("aggregate `" ++ f ++ "`")
+  | Some ACount => match args with [] => inl (n, ACount, None) | _ => inr "count() takes no argument" end
+  | Some k =>
+      match args with
+      | [XPath false [x]] => inl (n, k, Some x)
+      | _ => inr "aggregate argument is not one variable"
+      end
+  end.
+
 Definition lower_op (op : rop) : res (RA.operator value payload) :=
   match op with
   | OUnit => inl RA.Unit
@@ -351,6 +375,7 @@ Definition lower_op (op : rop) : res (RA.operator value payload) :=
   | OBind r true p _ e s => do g <- lower_iter e; inl (RA.Bind r true (binder p) g s)
   | OUnion rs o => inl (RA.Union rs o)
   | OAnti cols l r => inl (RA.Anti cols l r)
+  | OGroup r keys aggs => do a <- map_res lower_agg aggs; inl (RA.Group r keys a)
   end.
 
 (** A bare variable argument ([cq::rust::variable]: a path of one segment,
@@ -388,6 +413,7 @@ Definition lower_pop (op : rpop) : res (Physical.operator value payload) :=
       | RA.Guard r e s => inl (Physical.PGuard r e s)
       | RA.Bind r g x e s => inl (Physical.PBind r g x e s)
       | RA.Project r keep => inl (Physical.PProject r keep)
+      | RA.Group r keys aggs => inl (Physical.PGroup r keys aggs)
       | _ => inr "not a Physical operator"
       end
   | PRead how r cs =>
@@ -481,10 +507,26 @@ Fixpoint lower_item (i : ritem) : res (Surface.sitem value payload) :=
       do bs' <- map_res (fun b => map_res lower_item b) bs; inl (Surface.SBlock CQ.Fallback bs')
   end.
 
-Definition lower_head (e : rx) : res (Surface.shead_arg payload) :=
+Definition lower_plain_head (e : rx) : res (Surface.shead_arg payload) :=
   match variable e with
   | Some x => inl (Surface.SHName x)
   | None => do a <- lower_scalar e; inl (Surface.SHExpr a)
+  end.
+
+(** A head argument; an unqualified call of [count], [sum], [min] or [max]
+    is an aggregate ([group::aggregate], cq-lang-cq/src/group.rs:116-147):
+    [count] takes no argument, the others exactly one. *)
+Definition lower_head (e : rx) : res (Surface.shead_arg payload) :=
+  match e with
+  | XCall (XPath false [f]) args =>
+      match agg_kind_of f, args with
+      | None, _ => lower_plain_head e
+      | Some ACount, [] => inl (Surface.SHAgg ACount None)
+      | Some ACount, _ => inr "count takes no argument"
+      | Some k, [a] => do b <- lower_plain_head a; inl (Surface.SHAgg k (Some b))
+      | Some _, _ => inr "sum/min/max take exactly one argument"
+      end
+  | _ => lower_plain_head e
   end.
 
 (** Authored captures; a capture reference ([let p = capture c]) is out of

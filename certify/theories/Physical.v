@@ -2,7 +2,7 @@
 
     Syntax mirrors [cq_lang_physical::Program] / [Body] / [Definition] /
     [Operator] ([languages/cq-lang-physical/src/lib.rs:72-352]) on the
-    certified fragment (no [group]):
+    certified fragment:
 
     | Rocq                             | Rust                                              |
     |----------------------------------|---------------------------------------------------|
@@ -16,13 +16,16 @@
     | [PSemi c K l r]                  | [Semi] [semi [eager/lazy] [K] l, r]               |
     | [PAnti c F l r]                  | [Anti] [anti [eager/lazy] [F] l, r]               |
     | [PUnion w fused rs origin]       | [Union] [union [any/all] [fused] r1, .. [BlockOrigin]] (lib.rs:296-305) |
+    | [PGroup r keys aggs]             | [Group] (shared [cq_syntax::algebra::Group], lib.rs:289) |
     | [ph_consumer_canonical]          | [consumer canonical;] (CTX-Consumer)              |
     | [ph_return_canon], [ph_return_dedup] | [return [canon] [dedup] r as Head]            |
 
     Meaning (ir_physical.tex:335-341, "Meaning"): erasure to RA prime.
     Probe and merge are natural joins, semi is a semijoin, point and range
     are selections; modes and canon flags are dropped; union and anti keep
-    their origins (anti keeps its explicit columns [F]).  The return-boundary
+    their origins (anti keeps its explicit columns [F]); [group] is RA′
+    [Group] (the Rust erasure maps it to itself, lib.rs:431; the tex grammar
+    of ir_physical.tex:8-13 omits [group], though :25, :196, :220 use it).  The return-boundary
     [canon]/[dedup] obligation (PH-HeadDedup, ir_physical.tex:130-132) is a
     duplicate-elimination obligation, and answers are sets
     (denotation.tex:37), so it adds no meaning.  This is exactly
@@ -38,7 +41,7 @@
 
 From Stdlib Require Import List String Bool.
 Import ListNotations.
-From MiniLinq Require Import Premises Rows Relational.
+From MiniLinq Require Import Premises Rows Relational Group.
 From MiniLinq Require RA.
 
 Inductive mode : Type := Pipe | Let | Exists.
@@ -67,7 +70,8 @@ Inductive operator (V Rust : Type) : Type :=
 | PMerge (c : option choice) (key : list string) (l r : string)
 | PSemi (c : option choice) (key : list string) (l r : string)
 | PAnti (c : option choice) (columns : list string) (l r : string)
-| PUnion (w : option witness) (fused : bool) (operands : list string) (origin : option RA.origin).
+| PUnion (w : option witness) (fused : bool) (operands : list string) (origin : option RA.origin)
+| PGroup (input : string) (keys : list string) (aggs : list aggregate).
 Arguments PUnit {V Rust}.
 Arguments PRename {V Rust} relation mapping constants.
 Arguments PSelect {V Rust} how input equalities constraints.
@@ -79,6 +83,7 @@ Arguments PMerge {V Rust} c key l r.
 Arguments PSemi {V Rust} c key l r.
 Arguments PAnti {V Rust} c columns l r.
 Arguments PUnion {V Rust} w fused operands origin.
+Arguments PGroup {V Rust} input keys aggs.
 
 Record definition (V Rust : Type) : Type := Definition_ {
   d_name : string;
@@ -129,6 +134,7 @@ Definition erase_op (op : operator V Rust) : RA.operator V Rust :=
   | PSemi _ _ l r => RA.Semijoin l r
   | PAnti _ cols l r => RA.Anti cols l r
   | PUnion _ _ rs o => RA.Union rs o
+  | PGroup r keys aggs => RA.Group r keys aggs
   end.
 
 Definition erase (p : program V Rust) : RA.plan V Rust :=

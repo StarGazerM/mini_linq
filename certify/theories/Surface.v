@@ -67,7 +67,7 @@
 
 From Stdlib Require Import List String Bool.
 Import ListNotations.
-From MiniLinq Require Import Premises Rows Relational.
+From MiniLinq Require Import Premises Rows Relational Group.
 From MiniLinq Require CQ.
 
 Inductive sterm (V Rust : Type) : Type :=
@@ -101,11 +101,17 @@ Arguments SAWild {V Rust}.
 Arguments SALit {V Rust} v.
 Arguments SAExpr {V Rust} e.
 
+(** A head argument: a bare name, a computed operand, or an aggregate call
+    [count()], [sum(e)], [min(e)], [max(e)] (an unqualified call of one of
+    these names, cq-lang-cq/src/group.rs:116-147; its argument is a bare name
+    or a computed operand). *)
 Inductive shead_arg (Rust : Type) : Type :=
 | SHName (x : string)
-| SHExpr (e : Rust).
+| SHExpr (e : Rust)
+| SHAgg (k : agg_kind) (arg : option (shead_arg Rust)).
 Arguments SHName {Rust} x.
 Arguments SHExpr {Rust} e.
+Arguments SHAgg {Rust} k arg.
 
 Inductive sitem (V Rust : Type) : Type :=
 | SAtom (relation : string) (args : list (sarg V Rust))
@@ -193,6 +199,79 @@ Fixpoint sbinders {V Rust} (i : sitem V Rust) : list string :=
   | SBlock _ bs => CQ.common (map (flat_map sbinders) bs)
   | _ => []
   end.
+
+
+(** ** Grouped heads (cq-lang-cq/src/normal.rs:176-236) *)
+
+Definition is_agg {Rust} (a : shead_arg Rust) : bool := match a with SHAgg _ _ => true | _ => false end.
+
+Definition sgrouped {Rust} (hd : list (shead_arg Rust)) : bool := existsb is_agg hd.
+
+(** First occurrences, in order. *)
+Fixpoint dedup_first (seen : list string) (l : list string) : list string :=
+  match l with
+  | [] => []
+  | x :: l' => if mem x seen then dedup_first seen l' else x :: dedup_first (x :: seen) l'
+  end.
+
+(** The group keys: the head names, first occurrence first (normal.rs:191-196). *)
+Definition skeys {Rust} (hd : list (shead_arg Rust)) : list string :=
+  dedup_first [] (flat_map (fun a => match a with SHName x => [x] | _ => [] end) hd).
+
+(** The named columns of a valuation: the body binders, then the keys and
+    the aggregate argument names that are authored captures, outside them. *)
+Definition sshared {V Rust} (q : squery V Rust) : list string :=
+  let vs := dedup_first [] (flat_map sbinders (sbody q)) in
+  let caps := flat_map (fun c => match c with CapLet x _ => [x] | CapGuard _ => [] end) (scaptures q) in
+  vs ++ dedup_first vs (skeys (shead q) ++
+    flat_map (fun a => match a with SHAgg _ (Some (SHName x)) => if mem x caps then [x] else [] | _ => [] end)
+      (shead q)).
+
+Definition is_shared {Rust} (shared : list string) (a : shead_arg Rust) : bool :=
+  match a with SHName x => mem x shared | _ => false end.
+
+(** The other aggregate arguments, each a column of its own, with the head
+    position of its aggregate (the position names its fresh binder,
+    normal.rs:200-215). *)
+Fixpoint sown {Rust} (shared : list string) (j : nat) (hd : list (shead_arg Rust))
+  : list (nat * shead_arg Rust) :=
+  match hd with
+  | [] => []
+  | SHAgg _ (Some a) :: hd' => (if is_shared shared a then [] else [(j, a)]) ++ sown shared (S j) hd'
+  | _ :: hd' => sown shared (S j) hd'
+  end.
+
+(** The head as group columns; [n] is the column of the next own argument. *)
+Fixpoint sgcols {Rust} (keys shared : list string) (n : nat) (hd : list (shead_arg Rust)) : list gcol :=
+  match hd with
+  | [] => []
+  | SHName x :: hd' => match pos_of x keys with Some i => GKey i | None => GBad end :: sgcols keys shared n hd'
+  | SHAgg k None :: hd' => GAgg k None :: sgcols keys shared n hd'
+  | SHAgg k (Some a) :: hd' =>
+      if is_shared shared a then
+        match a with
+        | SHName x => match pos_of x shared with Some i => GAgg k (Some i) | None => GBad end
+        | _ => GBad
+        end :: sgcols keys shared n hd'
+      else GAgg k (Some n) :: sgcols keys shared (S n) hd'
+  | SHExpr _ :: hd' => GBad :: sgcols keys shared n hd'
+  end.
+
+(** The tuple columns (with the head position that names a fresh one), the
+    key columns and the head columns of a grouped query. *)
+Definition sgroup {V Rust} (q : squery V Rust)
+  : option (list (nat * shead_arg Rust) * list nat * list gcol) :=
+  let shared := sshared q in
+  let keys := skeys (shead q) in
+  match mapM (fun k => pos_of k shared) keys with
+  | Some kp =>
+      Some (map (fun x => (0, SHName x)) shared ++ sown shared 0 (shead q), kp,
+            sgcols keys shared (List.length shared) (shead q))
+  | None => None
+  end.
+
+Definition with_head {V Rust} (p : sprogram V Rust) (hd : list (shead_arg Rust)) : sprogram V Rust :=
+  SProgram (sdecls p) (SQuery (shead_rel (squery_of p)) hd (sbody (squery_of p)) (scaptures (squery_of p))).
 
 (** Written-order Kleisli composition (generic in the clause type). *)
 Fixpoint kl {A V : Type} (F : A -> row V -> row V -> Prop) (b : list A) (rho r : row V) : Prop :=
@@ -289,14 +368,40 @@ Definition shead_value (h rho : row) (a : shead_arg Rust) : option V :=
   match a with
   | SHName x => env h rho x
   | SHExpr e => rust_value H e (env h rho)
+  | SHAgg _ _ => None
   end.
 
-(** The meaning of a surface program: run the authored captures once on the
-    host; if every [if] capture holds, compose the body from the unit row,
-    then evaluate the head. *)
-Definition sanswers_den (p : sprogram V Rust) (params : row) (t : list V) : Prop :=
+(** The meaning of a surface program without aggregate head: run the
+    authored captures once on the host; if every [if] capture holds, compose
+    the body from the unit row, then evaluate the head. *)
+Definition sanswers_plain_den (p : sprogram V Rust) (params : row) (t : list V) : Prop :=
   exists h, captures_eval H params (scaptures (squery_of p)) = Some (h, true) /\
     exists rho, sbody_den h (sbody (squery_of p)) [] rho /\
       mapM (shead_value h rho) (shead (squery_of p)) = Some t.
+
+(** A grouped head (some head argument is an aggregate): the answers are the
+    groups of the distinct valuations of the body ([Group.ganswers]).  A
+    valuation is the tuple of the named body binders ([sgroup]'s shared
+    columns start with them, as [blocks::bound], blocks.rs:184-207);
+    a key or argument name outside them (a capture) and a computed or
+    parameter argument are further columns of the tuple.  Those are
+    functions of the binders and the host values, so the distinct tuples
+    are the distinct valuations (cq-lang-cq/src/lib.rs:17-19, normal.rs:
+    185-221).  The authored [if] captures gate the answer, as for a plain
+    head. *)
+Definition sanswers_den (p : sprogram V Rust) (params : row) (t : list V) : Prop :=
+  let q := squery_of p in
+  if sgrouped (shead q) then
+    match sgroup q with
+    | Some (cols, kp, gh) =>
+        (exists h, captures_eval H params (scaptures q) = Some (h, true)) /\
+        ganswers H (sanswers_plain_den (with_head p (map snd cols)) params) kp gh t
+    | None => False
+    end
+  else sanswers_plain_den p params t.
+
+Lemma sanswers_den_plain p params t :
+  sgrouped (shead (squery_of p)) = false -> sanswers_den p params t <-> sanswers_plain_den p params t.
+Proof. unfold sanswers_den. intros ->. reflexivity. Qed.
 
 End Surface.

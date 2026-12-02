@@ -7,7 +7,7 @@
 //! the result with `cq::normal::check` before encoding, so certify always
 //! starts from CQ_NF. [`ra_document`] encodes an RA′ program as written.
 //! Both return `Err(reason)` for programs outside certify's fragment
-//! (aggregation, extension clauses, A-Domain captures, destructuring patterns,
+//! (aggregate `agg` clauses, extension clauses, A-Domain captures, destructuring patterns,
 //! non-integer literals, Rust syntax outside `certify/theories/RustFragment.v`).
 //!
 //! The translation of Rust syntax into the fragment is syntactic and listed in
@@ -37,9 +37,6 @@ pub fn cq_document(program: &cq::Program, database: &Database, parameters: &Para
     let normal = cq::normal::normalize(program).map_err(|e| format!("normalize: {e}"))?;
     cq::normal::check(&normal).map_err(|e| format!("WF-NF: {e}"))?;
     let query = &normal.query;
-    if query.group.is_some() {
-        return Err("aggregation (group)".into());
-    }
     let mut logical = BTreeSet::new();
     binders(&query.body, &mut logical);
     let head = query
@@ -49,8 +46,17 @@ pub fn cq_document(program: &cq::Program, database: &Database, parameters: &Para
         .map(|a| cq::rust::variable(a).map(name).ok_or("non-variable head argument"))
         .collect::<Result<Vec<_>, _>>()?;
     let body = items(&query.body, &logical)?;
+    let group = match &query.group {
+        Some(group) => format!(
+            " (group (valuation {}) (keys {}) (aggs {}))",
+            group.valuation.iter().map(name).collect::<Vec<_>>().join(" "),
+            group.keys.iter().map(name).collect::<Vec<_>>().join(" "),
+            aggregates(&group.aggregates)?
+        ),
+        None => String::new(),
+    };
     let text = format!(
-        "(query (head {}) (body {}) {})",
+        "(query (head {}) (body {}) {}{group})",
         head.join(" "),
         body,
         captures(&query.captures)?
@@ -575,8 +581,37 @@ fn operator(op: &ra::Operator) -> Result<String> {
         }
         Operator::Union(u) => format!("(union {} {})", names(&u.operands), origin(&u.origin)),
         Operator::Anti(a) => format!("(anti {} {} {})", names(&a.columns), name(&a.left), name(&a.right)),
-        Operator::Group(_) => return Err("aggregation (group)".into()),
+        Operator::Group(g) => format!(
+            "(group {} ({}) ({}))",
+            name(&g.input),
+            g.keys.iter().map(name).collect::<Vec<_>>().join(" "),
+            aggregates(&g.aggregates)?
+        ),
     })
+}
+
+/// `(name kind)` / `(name kind arg)` per fold; the declared type is dropped.
+fn aggregates(bindings: &[cq_syntax::algebra::AggregateBinding]) -> Result<String> {
+    use cq_syntax::algebra::AggregateKind;
+    bindings
+        .iter()
+        .map(|a| {
+            let kind = match a.kind {
+                AggregateKind::Count => "count",
+                AggregateKind::Sum => "sum",
+                AggregateKind::Min => "min",
+                AggregateKind::Max => "max",
+            };
+            Ok(match &a.expression {
+                None => format!("({} {kind})", name(&a.name)),
+                Some(e) => {
+                    let v = cq::rust::variable(e).ok_or("aggregate argument is not a variable")?;
+                    format!("({} {kind} {})", name(&a.name), name(v))
+                }
+            })
+        })
+        .collect::<Result<Vec<_>>>()
+        .map(|v| v.join(" "))
 }
 
 // ---------------------------------------------------------------------------

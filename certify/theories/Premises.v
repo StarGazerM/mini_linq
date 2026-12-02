@@ -24,13 +24,23 @@
       [FreeVariablePreservation] ("Free-variable preservation",
       denotation.tex:108-111).  Purity is structural: a Rocq function has no
       effects.
+    - [v_count], [v_sum], [v_option]: the values of the four group folds
+      (count, sum, min, max; languages/cq-lang-cq/src/lib.rs:13-19,
+      cq-syntax/src/algebra.rs:31-73).  [count()] is the number of distinct
+      valuations of a group ([usize]); [sum(x)] folds the argument values with
+      the column type's [+] from its [Default] ([v_sum], [None] on a value
+      outside the type: a premise violation); [min]/[max] are [Option<T>]
+      ([v_option]) of the least/greatest argument in representation order.
+      [v_sum_perm]: the sum does not depend on the order of the valuations
+      (the fold order is not meaning: the realisation folds an unordered
+      set, passes/cq-physical-realization/src/operators.rs:6-7).
 
     Evaluation returns [option]: [None] is "outside the premise" (a panic, an
     ill-typed value or an unbound name).  The written denotation has no bottom
     (T X = Set_fin X, denotation.tex:37); an interpreter that meets [None]
     reports a premise violation instead of an answer. *)
 
-From Stdlib Require Import List String Bool.
+From Stdlib Require Import List String Bool Permutation.
 Import ListNotations.
 
 Record Host (V Rust : Type) : Type := {
@@ -45,6 +55,10 @@ Record Host (V Rust : Type) : Type := {
   rust_test : Rust -> (string -> option V) -> option bool;
   rust_iter : Rust -> (string -> option V) -> option (list V);
   rust_fv : Rust -> list string;
+  v_count : nat -> V;
+  v_sum : list V -> option V;
+  v_sum_perm : forall l1 l2, Permutation l1 l2 -> v_sum l1 = v_sum l2;
+  v_option : option V -> V;
 }.
 
 Arguments v_eqb {V Rust} h _ _.
@@ -58,6 +72,10 @@ Arguments rust_value {V Rust} h _ _.
 Arguments rust_test {V Rust} h _ _.
 Arguments rust_iter {V Rust} h _ _.
 Arguments rust_fv {V Rust} h _.
+Arguments v_count {V Rust} h _.
+Arguments v_sum {V Rust} h _.
+Arguments v_sum_perm {V Rust} h _ _ _.
+Arguments v_option {V Rust} h _.
 
 Section Premises.
 Context {V Rust : Type} (H : Host V Rust).

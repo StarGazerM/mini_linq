@@ -19,9 +19,9 @@
     row.  [heading_sound]: every row of a result has exactly the derived
     heading as its domain. *)
 
-From Stdlib Require Import List String Bool.
+From Stdlib Require Import List String Bool Lia.
 Import ListNotations.
-From MiniLinq Require Import Premises Rows Relational.
+From MiniLinq Require Import Premises Rows Relational Group.
 From MiniLinq Require RA Physical.
 
 Local Open Scope string_scope.
@@ -57,6 +57,7 @@ Definition heading_op (Hs : list (string * list string)) (op : RA.operator V Rus
           if forallb (same_set h0) hs then Some h0 else None
       end
   | RA.Anti _ l _ => assoc Hs l
+  | RA.Group _ keys aggs => Some (keys ++ map agg_name aggs)%list
   end.
 
 (** PH-H-Keys for one keyed read: [K] is [h(l) ∩ h(r)] as a set. *)
@@ -209,15 +210,16 @@ Lemma den_op_eq decls h E1 E2 op r :
   env_eq E1 E2 -> RA.den_op H db decls h E1 op r <-> RA.den_op H db decls h E2 op r.
 Proof.
   intros HE. pose proof (fun n r => rel_eq E1 E2 n r HE) as R.
-  destruct op as [|R0 m C|l s|l s|s keep|s eqs cs|s e sc|s [|] y e sc|ns o|cols l s];
+  destruct op as [|R0 m C|l s|l s|s keep|s eqs cs|s e sc|s [|] y e sc|ns o|cols l s|s ks ags];
     cbn [RA.den_op]; try reflexivity; try (setoid_rewrite R; reflexivity).
-  rewrite !any_P_iff. setoid_rewrite R. reflexivity.
+  - rewrite !any_P_iff. setoid_rewrite R. reflexivity.
+  - unfold group_den. setoid_rewrite R. reflexivity.
 Qed.
 
 Lemma heading_sound_op decls h Hs E op hs r :
   env_hd Hs E -> heading_op Hs op = Some hs -> RA.den_op H db decls h E op r -> has_heading hs r.
 Proof.
-  intros HE Eh. destruct op as [|R0 m C|l s|l s|s keep|s eqs cs|s e sc|s g y e sc|ns o|cols l s];
+  intros HE Eh. destruct op as [|R0 m C|l s|l s|s keep|s eqs cs|s e sc|s g y e sc|ns o|cols l s|s ks ags];
     cbn [heading_op RA.den_op] in *.
   - inversion Eh; subst. intros ->. intros k. simpl. tauto.
   - inversion Eh; subst. intros [cols [ts [prep [_ [_ [Ep [t [_ [_ Er]]]]]]]]] k.
@@ -249,6 +251,10 @@ Proof.
     apply andb_true_iff in Ef as [F1 F2]. rewrite forallb_forall in F1, F2.
     intros k. rewrite (hh_iff _ _ k Hh). split; intros Hk; apply mem_In; auto.
   - intros [Hr _]. exact (rel_hd _ _ _ _ _ HE Eh Hr).
+  - inversion Eh; subst. intros [kv [ms [Lk [_ [_ [_ [_ [avs [Ea ->]]]]]]]]] k.
+    pose proof (mapM_length _ _ _ Ea) as La.
+    unfold dom. rewrite map_app, (map_fst_combine ks kv), (map_fst_combine (map agg_name ags) avs)
+      by (rewrite ?length_map; lia). reflexivity.
 Qed.
 
 (** Keys equal to the common heading make agreement on the key natural-join
@@ -287,7 +293,7 @@ Lemma kden_op_eq decls h Hs E1 E2 op r :
   kden_op decls h E1 op r <-> RA.den_op H db decls h E2 (Physical.erase_op op) r.
 Proof.
   intros HE HH K. pose proof (fun n r => rel_eq E1 E2 n r HE) as R.
-  destruct op as [| | | | | |c K' l s|c K' l s|c K' l s| |]; cbn [kden_op Physical.erase_op key_ok] in *;
+  destruct op as [| | | | | |c K' l s|c K' l s|c K' l s| | |]; cbn [kden_op Physical.erase_op key_ok] in *;
     try (apply den_op_eq; exact HE).
   - destruct (key_is_common_spec _ _ _ _ K) as [hl [hr [El [Er [K1 K2]]]]]. cbn [RA.den_op].
     setoid_rewrite R. split; intros [x [y [Hx [Hy [A ->]]]]]; exists x, y; repeat split; auto;

@@ -65,7 +65,7 @@ Definition word_table : list (string * token) :=
    ("range", RANGE tt); ("first", FIRST tt); ("smallest", SMALLEST tt); ("eager", EAGER tt);
    ("lazy", LAZY tt); ("any", ANY tt); ("all", ALL tt); ("fused", FUSED tt);
    ("consumer", CONSUMER tt); ("canonical", CANONICAL tt); ("dedup", DEDUP tt);
-   ("declared_evidence", DECLARED_EVIDENCE tt)].
+   ("declared_evidence", DECLARED_EVIDENCE tt); ("group", GROUP tt); ("by", BY tt)].
 
 Definition word (w : string) : token :=
   match find (fun e => String.eqb (fst e) w) word_table with
@@ -267,7 +267,8 @@ Definition token_text (t : token) : string :=
                               | EAGER _, EAGER _ | LAZY _, LAZY _ | ANY _, ANY _ | ALL _, ALL _
                               | FUSED _, FUSED _ | CONSUMER _, CONSUMER _
                               | CANONICAL _, CANONICAL _ | DEDUP _, DEDUP _
-                              | DECLARED_EVIDENCE _, DECLARED_EVIDENCE _ => true
+                              | DECLARED_EVIDENCE _, DECLARED_EVIDENCE _
+                              | GROUP _, GROUP _ | BY _, BY _ => true
                               | _, _ => false
                               end) word_table with
          | Some (w, _) => w

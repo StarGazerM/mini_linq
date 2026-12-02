@@ -38,15 +38,20 @@ let is_int s =
 
 (* ---- values ---- *)
 
-let value : Sexp.t -> C.value = function
+let rec value : Sexp.t -> C.value = function
   | Atom "true" -> C.VBool true
   | Atom "false" -> C.VBool false
+  | Atom "none" -> C.VNone
+  | List [ Atom "some"; v ] -> C.VSome (value v)
   | Atom s when is_int s -> C.VInt (z_of_string s)
   | e -> fail "expected a value, got %s" (to_string e)
 
-let string_of_value : C.value -> string = function
+(* Option values (a min/max fold, Option<T>) print as `none` / `(some v)`. *)
+let rec string_of_value : C.value -> string = function
   | C.VInt z -> string_of_z z
   | C.VBool b -> if b then "true" else "false"
+  | C.VNone -> "none"
+  | C.VSome v -> "(some " ^ string_of_value v ^ ")"
 
 let name : Sexp.t -> string = function
   | Atom s -> s
@@ -204,6 +209,27 @@ let origin : Sexp.t -> C.origin option = function
         }
   | e -> fail "expected a block origin, got %s" (to_string e)
 
+let agg_kind : Sexp.t -> C.agg_kind = function
+  | Atom "count" -> C.ACount
+  | Atom "sum" -> C.ASum
+  | Atom "min" -> C.AMin
+  | Atom "max" -> C.AMax
+  | e -> fail "expected count, sum, min or max, got %s" (to_string e)
+
+(* AGG ::= (name KIND) | (name KIND arg) *)
+let aggregate : Sexp.t -> C.aggregate = function
+  | List [ n; k ] -> ((name n, agg_kind k), None)
+  | List [ n; k; a ] -> ((name n, agg_kind k), Some (name a))
+  | e -> fail "expected an aggregate binding, got %s" (to_string e)
+
+(* (group (valuation x ...) (keys k ...) (aggs AGG ...)), optional *)
+let group_record (fields : Sexp.t list) : (string list * string list * C.aggregate list) option =
+  match List.find_map (function List (Atom "group" :: rest) -> Some rest | _ -> None) fields with
+  | None -> None
+  | Some rest ->
+      Some (List.map name (field "valuation" rest), List.map name (field "keys" rest),
+            List.map aggregate (field "aggs" rest))
+
 let pair (e : Sexp.t) : Sexp.t * Sexp.t =
   match e with List [ a; b ] -> (a, b) | _ -> fail "expected a pair, got %s" (to_string e)
 
@@ -229,6 +255,7 @@ let operator (e : Sexp.t) : (C.value, C.payload) C.operator =
   | List [ Atom "bind-for"; r; x; g; s ] -> C.Bind (name r, true, name x, iter g, scope s)
   | List [ Atom "union"; rs; o ] -> C.Union0 (names rs, origin o)
   | List [ Atom "anti"; f; l; r ] -> C.Anti (names f, name l, name r)
+  | List [ Atom "group"; r; keys; aggs ] -> C.Group (name r, names keys, List.map aggregate (list aggs))
   | _ -> fail "expected an RA operator, got %s" (to_string e)
 
 let plan (decls : C.decl list) (fields : Sexp.t list) : (C.value, C.payload) C.plan =

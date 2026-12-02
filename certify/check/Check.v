@@ -85,3 +85,18 @@ Print Assumptions PhysicalKeys.heading_sound_op.
 Print Assumptions PhysicalKeys.heading_sound.
 Print Assumptions PhysicalKeys.keyed_erasure.
 Print Assumptions PhysicalValidate.physical_validate_keyed_sound.
+
+(* Grouped heads: the meaning of count/sum/min/max (Group), the grouped
+   normaliser and the grouped validator (README "Aggregation"). *)
+From MiniLinq Require Group GroupValidate.
+Print Assumptions Group.extremum_perm.
+Print Assumptions Group.fold_group_perm.
+Print Assumptions Group.group_bridge.
+Print Assumptions Group.ginterp_sound.
+Print Assumptions Group.group_interp_sound.
+Print Assumptions NormalizeSound.normalize_with_sound.
+Print Assumptions NormalizeSound.normalize_g_sound.
+Print Assumptions GroupValidate.validate_grouped_sound.
+Print Assumptions SurfaceConcrete.nform_answers_sound.
+Print Assumptions SurfaceConcrete.validate_nform_sound.
+Print Assumptions SurfaceConcrete.normalize_any_sound.

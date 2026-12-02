@@ -16,13 +16,23 @@
     - [&&] and [||] short-circuit, as in Rust.
     - A generator denotes the finite list of yielded values; order and
       duplicates are unobservable downstream (denotation.tex:74-75).
+    - Group folds: [count()] is [VInt] of the number of distinct valuations;
+      [sum] adds integers exactly from [0] ([T::default()],
+      passes/cq-physical-realization/src/operators.rs:46-49, 101); [min]/[max]
+      are [Option<T>] values, [VNone] or [VSome v].  As for [+] above, an
+      overflowing sum is not modelled: Rust's [+=] panics in debug builds
+      (outside the totality premise) and wraps in release builds; wrapping
+      addition is associative and commutative, so the release result equals
+      the exact sum whenever the exact sum fits the type.  Option values are
+      ordered [VNone] before [VSome], [VSome] by its content (Rust's
+      [Ord for Option]).
 
     Proved here: the Leibniz and Order premises for [value]
     ([concrete_host]) and free-variable preservation
     ([concrete_free_variable_preservation]).  Totality is NOT a theorem of this
     host (division by zero fails); the interpreter reports [None] instead. *)
 
-From Stdlib Require Import List String Bool ZArith Lia.
+From Stdlib Require Import List String Bool ZArith Lia Permutation.
 Import ListNotations.
 From MiniLinq Require Import Premises Rows Relational.
 
@@ -30,51 +40,89 @@ Open Scope Z_scope.
 
 Inductive value : Type :=
 | VInt (z : Z)
-| VBool (b : bool).
+| VBool (b : bool)
+| VNone
+| VSome (v : value).
 
-Definition value_eqb (a b : value) : bool :=
+Fixpoint value_eqb (a b : value) : bool :=
   match a, b with
   | VInt x, VInt y => Z.eqb x y
   | VBool x, VBool y => Bool.eqb x y
+  | VNone, VNone => true
+  | VSome x, VSome y => value_eqb x y
   | _, _ => false
   end.
 
-(** Integers before booleans; integers by [Z.leb]; [false <= true]. *)
-Definition value_leb (a b : value) : bool :=
+(** Integers, then booleans, then options; integers by [Z.leb]; [false <=
+    true]; [VNone] before [VSome], [VSome] by its content. *)
+Definition value_rank (a : value) : Z :=
+  match a with VInt _ => 0 | VBool _ => 1 | VNone => 2 | VSome _ => 3 end.
+
+Fixpoint value_leb (a b : value) : bool :=
   match a, b with
   | VInt x, VInt y => Z.leb x y
   | VBool x, VBool y => implb x y
-  | VInt _, VBool _ => true
-  | VBool _, VInt _ => false
+  | VNone, VNone => true
+  | VSome x, VSome y => value_leb x y
+  | _, _ => Z.leb (value_rank a) (value_rank b)
   end.
 
 Lemma value_eqb_spec a b : value_eqb a b = true <-> a = b.
 Proof.
-  destruct a as [x|x], b as [y|y]; simpl; try (split; [discriminate|intros E; inversion E]).
+  revert b. induction a as [x|x| |x IH]; intros [y|y| |y]; simpl;
+    try (split; [discriminate|intros E; inversion E]).
   - rewrite Z.eqb_eq. split; [intros ->; auto|intros E; inversion E; auto].
   - rewrite eqb_true_iff. split; [intros ->; auto|intros E; inversion E; auto].
+  - split; auto.
+  - rewrite IH. split; [intros ->; auto|intros E; inversion E; auto].
 Qed.
 
 Lemma value_leb_refl a : value_leb a a = true.
-Proof. destruct a as [x|[]]; simpl; auto. apply Z.leb_refl. Qed.
+Proof. induction a as [x|[]| |x IH]; simpl; auto. apply Z.leb_refl. Qed.
 
 Lemma value_leb_trans a b c : value_leb a b = true -> value_leb b c = true -> value_leb a c = true.
 Proof.
-  destruct a as [x|[]], b as [y|[]], c as [z|[]]; simpl; auto; try discriminate.
-  rewrite !Z.leb_le. lia.
+  revert b c. induction a as [x|x| |x IH]; intros [y|y| |y] [z|z| |z]; simpl; auto;
+    try discriminate; rewrite ?Z.leb_le; try lia.
+  - destruct x, y, z; auto.
+  - apply IH.
 Qed.
 
 Lemma value_leb_antisym a b : value_leb a b = true -> value_leb b a = true -> a = b.
 Proof.
-  destruct a as [x|[]], b as [y|[]]; simpl; auto; try discriminate.
-  rewrite !Z.leb_le. intros. f_equal. lia.
+  revert b. induction a as [x|x| |x IH]; intros [y|y| |y]; simpl; auto; try discriminate;
+    rewrite ?Z.leb_le; try lia.
+  - intros. f_equal. lia.
+  - destruct x, y; auto; discriminate.
+  - intros A B. f_equal. auto.
 Qed.
 
 Lemma value_leb_total a b : value_leb a b = true \/ value_leb b a = true.
 Proof.
-  destruct a as [x|[]], b as [y|[]]; simpl; auto.
-  rewrite !Z.leb_le. lia.
+  revert b. induction a as [x|x| |x IH]; intros [y|y| |y]; simpl; auto; rewrite ?Z.leb_le; try lia.
+  destruct x, y; auto.
 Qed.
+
+(** [sum]: exact integer addition from [0]; a non-integer is outside the
+    column type ([None]). *)
+Fixpoint value_sum (vs : list value) : option value :=
+  match vs with
+  | [] => Some (VInt 0)
+  | VInt a :: vs' => match value_sum vs' with Some (VInt b) => Some (VInt (a + b)) | _ => None end
+  | _ :: _ => None
+  end.
+
+Lemma value_sum_perm l1 l2 : Permutation l1 l2 -> value_sum l1 = value_sum l2.
+Proof.
+  induction 1 as [|x l1 l2 _ IH|x y l|l1 l2 l3 _ IH1 _ IH2]; simpl; auto.
+  - rewrite IH. reflexivity.
+  - destruct x as [za| | |], y as [zb| | |]; auto.
+    destruct (value_sum l) as [[zc| | |]|]; auto. f_equal. f_equal. lia.
+  - congruence.
+Qed.
+
+Definition value_option (o : option value) : value :=
+  match o with Some v => VSome v | None => VNone end.
 
 Inductive arith : Type := Add | Sub | Mul | Div | Rem.
 
@@ -144,7 +192,7 @@ Fixpoint eval_r (s : string -> option value) (e : rexpr) : option value :=
       match eval_r s e with
       | Some (VInt z) => Some (VInt (Z.lnot z))
       | Some (VBool b) => Some (VBool (negb b))
-      | None => None
+      | _ => None
       end
   | RArith op l r =>
       match eval_r s l, eval_r s r with
@@ -238,6 +286,10 @@ Definition concrete_host : Host value payload := {|
   rust_test := host_test;
   rust_iter := host_iter;
   rust_fv := host_fv;
+  v_count := fun n => VInt (Z.of_nat n);
+  v_sum := value_sum;
+  v_sum_perm := value_sum_perm;
+  v_option := value_option;
 |}.
 
 (** ** Free-variable preservation for the fragment *)

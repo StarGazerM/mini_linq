@@ -136,7 +136,9 @@ payload is evaluated against its row plus the host names.
 The following are rejected by the exporter and listed in `unsupported.tsv`;
 the Rocq syntax has no form for them:
 
-* aggregation: CQ `group` heads, `agg` clauses, RA′ `Group`;
+* aggregation `agg` body clauses (grouped heads and RA′/Physical `group` are
+  in the fragment since section "Aggregation"); a `group` that is not the
+  plan's output definition;
 * unexpanded `name!{..}` extension clauses;
 * A-Domain code-domain captures (`domain k: T in [id] (D) = f(t)`) and
   string-typed values;
@@ -799,10 +801,15 @@ Every kernel macro therefore expands as in the worker, and the facade resolves
 the observed queue with `resolve_observed` (section "Real compiles"). The
 authored pipeline reports every configuration module; a `--planner` pipeline
 reports the `default` module (the authored `default` configuration, including
-its `tpch_evidence` surface, R-TpchEvidence) with its plan replaced. Output:
+its `tpch_evidence` surface, R-TpchEvidence) with its plan replaced. The
+`index_requirements` and `physical` boundaries are observed the same way and,
+with the `cq` and `relational_plan` payloads, validated by
+`certify physical-validate-tokens` (`certify::certify_stages`, section "Below
+RA′: IX and Physical"). Output:
 `features/workloads/target/mini-linq-certify/tpch/<pipeline>/<kernel>/<module>/`
-(payloads, documents, per-queue `queues.tsv`) and `summary.tsv`
-(`kernel module pipeline queues verdict reason token_verdict token_reason`).
+(payloads, documents, per-queue `queues.tsv` and `stages.tsv`) and
+`summary.tsv` (`kernel module pipeline queues verdict reason token_verdict
+token_reason physical_verdict physical_reason`).
 
 **The production build is unchanged.** Nothing in the kernels, in
 `tpch_runtime.rs` or in the worker build reads a flag, cfg or environment
@@ -831,20 +838,31 @@ give an accept, because the validator requires equal declarations and heads.
 
 ### Results (run 2026-12-02)
 
-Each pipeline is the `default` module, one verdict per kernel; a warm run takes
-18 s (authored) and 94 s (12 planners). Token-text and encoder verdicts agree
-on every kernel configuration of every pipeline.
+Each pipeline is the `default` module, one verdict per kernel. A warm run with
+all four boundaries takes about 20 s (authored) and 4–9 min (12 planners).
+Token-text and encoder verdicts agree on every kernel configuration of every
+pipeline, and the physical verdict (RA′, IX, Physical) is the same as the
+token-text verdict on every kernel and every queue.
 
 | Pipeline | Accept | Reject | Out of fragment | Observation failure | Timeout | Malformed |
 |---|---|---|---|---|---|---|
-| default | 5 | 0 | 24 | 0 | 0 | 0 |
-| each of the 11 `order(..)` variants | 5 | 0 | 24 | 0 | 0 | 0 |
-| `passes::plan(no_reduce)` | 5 | 0 | 24 | 0 | 0 | 0 |
+| default | 6 (before aggregation: 5) | 0 | 23 (24) | 0 | 0 | 0 |
+| each of the 11 `order(..)` variants | 6 (5) | 0 | 23 (24) | 0 | 0 | 0 |
+| `passes::plan(no_reduce)` | 6 (5) | 0 | 23 (24) | 0 | 0 | 0 |
 
-Queue level, `default` module, 13 pipelines: 559 queue verdicts, 117 accepted
-(9 queues × 13 pipelines; 52 distinct (CQ, RA′) pairs), 442 out of fragment.
-The authored pipeline over every configuration module: 320 kernel-configuration
-verdicts (449 queues), 60 accept, 260 out of fragment, 0 reject, on both paths.
+Queue level, `default` module, 13 pipelines: 559 queue verdicts, 195 accepted
+(before aggregation: 117) on the token-text path, the encoder path and by
+`physical-validate-tokens` (15 queues × 13 pipelines), 364 out of fragment
+(442), the latter on the `cq` payload. The authored pipeline over every
+configuration module: 320 kernel-configuration verdicts (449 queues), 69
+accept (60), 251 out of fragment (260), 0 reject, on all three paths; 153 of
+the 449 queues are accepted (run 2026-12-02, section "Aggregation" for the
+grouped queues).
+
+A first planner sweep with four boundaries reported 17 observation failures
+(`couldn't read src/bin/…`): a second `certify --tpch` run, started
+concurrently, recreated the shared observer crate's `src/bin`. Run alone, the
+sweep has none. Concurrent runs of the same xtask command are not supported.
 
 Per kernel. The verdict of every queue is the same in all 13 pipelines. The
 features are those of the observed `cq` payload that lie outside the fragment:
@@ -857,27 +875,27 @@ expression. The reasons named are the first each path meets: encoder
 
 | Kernel | Queues | Verdict (13 pipelines) | Out-of-fragment features per queue | First reason: encoder / token text |
 |---|---|---|---|---|
-| retail_h01 | 1 | out of fragment | G M | aggregation / `Expr::Call` |
-| retail_h02 | 2 | out of fragment | 1: G D S M; 2: D S C M | aggregation, `Expr::Call` / syntax error at `in` |
+| retail_h01 | 1 | out of fragment | G M | `Expr::MethodCall` / method `scaled` |
+| retail_h02 | 2 | out of fragment | 1: G D S M; 2: D S C M | literal, `Expr::Call` / syntax error at `in` |
 | retail_h03 | 1 | out of fragment | D S | literal `"BUILDING"` / syntax error at `in` |
 | retail_h04 | 1 | **accept** | — | |
 | retail_h04_not_exists | 1 | **accept** | — | |
 | retail_h05 | 1 | out of fragment | D S | literal `"ASIA"` / syntax error at `in` |
-| retail_h06 | 1 | out of fragment | G M | aggregation / `Expr::Call` |
+| retail_h06 | 1 | out of fragment | G M | `Expr::MethodCall` / method `scaled` |
 | retail_h07 | 1 | out of fragment | D S | code-domain capture / syntax error at `in` |
 | retail_h07_block | 1 | out of fragment | D S | literal `"FRANCE"` / syntax error at `in` |
 | retail_h08 | 1 | out of fragment | D S | literal / syntax error at `in` |
 | retail_h09 | 1 | **accept** | — | |
-| retail_h10 | 1 | out of fragment | G D S M | aggregation / syntax error at `in` |
-| retail_h11 | 4 | out of fragment | 1: D S M; 2: G; 3: G; 4: C | literal, aggregation, `Expr::Call` / `in`, `Expr::Call` |
-| retail_h12 | 5 | out of fragment; queues 4, 5 accept | 1: D S; 2: G; 3: G | code-domain capture, aggregation / `in`, `Expr::Call` |
-| retail_h13 | 2 | out of fragment; queue 2 accepts | 1: G | aggregation / `Expr::Call` |
-| retail_h14 | 1 | out of fragment | G M I | aggregation / syntax error at `if` |
-| retail_h15 | 3 | out of fragment | 1: G M; 2: G; 3: C | aggregation, `Expr::Call` / `Expr::Call` |
+| retail_h10 | 1 | out of fragment | G D S M | literal / syntax error at `in` |
+| retail_h11 | 4 | out of fragment; queues 2, 3 (G) accept | 1: D S M; 4: C | literal, `Expr::Call` / `in`, `Expr::Call` |
+| retail_h12 | 5 | out of fragment; queues 2, 3 (G), 4, 5 accept | 1: D S | code-domain capture / `in` |
+| retail_h13 | 2 | **accept** (queue 1: G) | — | |
+| retail_h14 | 1 | out of fragment | G M I | `Expr::MethodCall` / syntax error at `if` |
+| retail_h15 | 3 | out of fragment; queue 2 (G, `max`) accepts | 1: G M; 3: C | `Expr::MethodCall`, `Expr::Call` / method `scaled`, `Expr::Call` |
 | retail_h16 | 2 | out of fragment; queue 1 accepts | 2: D S M | `Expr::MethodCall` / syntax error at `in` |
-| retail_h18 | 2 | out of fragment | 1: G M; 2: M | aggregation, `Expr::MethodCall` / `Expr::Call`, method `scaled` |
-| retail_h19 | 1 | out of fragment | G D S M | aggregation / syntax error at `in` |
-| retail_h20 | 2 | out of fragment | 1: G M; 2: D S C | aggregation, `Expr::Call` / `Expr::Call`, `in` |
+| retail_h18 | 2 | out of fragment | 1: G M; 2: M | `Expr::MethodCall` / method `scaled` (both queues) |
+| retail_h19 | 1 | out of fragment | G D S M | `Expr::MethodCall` / syntax error at `in` |
+| retail_h20 | 2 | out of fragment | 1: G M; 2: D S C | `Expr::MethodCall`, `Expr::Call` / method `scaled`, `in` |
 | retail_h21_positive | 1 | out of fragment | D S | literal / syntax error at `in` |
 | retail_h22 | 1 | **accept** | — | |
 | retail_d19 | 1 | out of fragment | D S | literal / syntax error at `in` |
@@ -891,15 +909,18 @@ Findings:
 * **Rejections, timeouts, observation failures: none**, in any pipeline or
   configuration module. No validator incompleteness showed on these compiles.
 * **Every out-of-fragment queue is out of the documented fragment**
-  (section "Fragment and rejections"): aggregation heads (G), code domains and
-  string values (D, S), and Rust outside `RustFragment.v` (C, M, I). The token
-  path stops at the code-domain declaration (`in [k] (..)`, FORMAT.md "Token
-  text") or the first call; the encoder at `group`, the literal or the call.
+  (section "Fragment and rejections"): code domains and string values (D, S)
+  and Rust outside `RustFragment.v` (C, M, I). The token path stops at the
+  code-domain declaration (`in [k] (..)`, FORMAT.md "Token text") or the first
+  call; the encoder at the literal or the call. Since the aggregation work
+  (section "Aggregation"), no queue is out of fragment because of G: every
+  remaining G queue also has M, D/S or I.
 * **Aggregation reaches the plan pass in these kernels**, unlike the
   catalog's aggregate cases: the staged kernels compile CQs with `sum(..)` /
-  `count()` heads, which the plan pass plans to RA′ `Group`. Their
-  non-aggregate stages (`retail_h12` queues 4–5, `retail_h13` queue 2,
-  `retail_h16` `BadSuppliers`) are certified.
+  `count()` / `max(..)` heads, which the plan pass plans to RA′ `group`. The
+  six grouped queues inside the rest of the fragment (`retail_h11` 2, 3,
+  `retail_h12` 2, 3, `retail_h13` 1, `retail_h15` 2) are certified down to
+  Physical in all 13 pipelines; `retail_h13` is now accepted as a kernel.
 * **Kernels versus their catalog cores.** The ten catalog cores are accepted
   in the catalog. As kernels, eight of them read dictionary-coded columns
   (`StringCode in (dictionaries.domain(..))`) compared with string literals
@@ -916,6 +937,118 @@ Findings:
   meaning of a schedule", and `languages/cq-syntax/src/declared_evidence.rs:1`.
   `cq_text` now reads an optional `declared_evidence` attachment and discards
   it (`parser/Grammar.vy`).
+
+## Aggregation: grouped heads, RA′ and Physical `group` (`theories/Group.v`, `GroupValidate.v`)
+
+### What the spec says is aggregated
+
+There is no tex rule. ir_cq.tex:228-229 says the CQ contract rejects
+aggregation, but the core accepts aggregate heads (`count()`, `sum(e)`,
+`min(e)`, `max(e)`, cq-lang-cq/src/lib.rs:13-19, group.rs:116-147) and rejects
+only `agg` body clauses (lib.rs:733-736); ir_ra.tex's grammar (:6-12) has no
+`group`, though :79 names "aggregate names"; RA-Group exists only in
+rules.tsv:435 and cq-lang-ra/src/lib.rs:275. The written meaning used here is
+the crate docs': "The valuation retains every named body binder, not anonymous
+witnesses. All folds consume that same DISTINCT valuation set"
+(cq-lang-cq/src/lib.rs:17-19); "aggregate arguments retain multiplicity across
+distinct valuations. An empty global group has one row" (cq-syntax
+algebra.rs:31-32); a capture key or argument "is one value shared by every
+valuation" (algebra.rs:126-129). So `count`/`sum` count/sum over the SET of
+distinct valuations of the named body binders, not over a bag of rows and not
+over head rows (a wildcard witness is not a column:
+cq-lang-cq/tests/grouped_heads.rs:4-25). The fuzz reference agrees (`SELECT
+DISTINCT valuation`, testkit fuzz/model.rs:702).
+
+### Model
+
+* `Group.ganswers T kp gh`: the groups of a set `T` of tuples (the distinct
+  valuations; keys and arguments by column position), one answer per group
+  with the head columns `gh`; with no key, exactly one group, also on empty
+  input (realisation: `once(row)` iff the written key list is empty,
+  passes/cq-physical-realization/src/operators.rs:137-144).
+* `Group.group_den`: RA′/Physical `group r by [K] {aggs}` over the rows of `r`
+  modulo `row_same` (equal `lookup`), keys/arguments read in `env h` (row,
+  then host). `group_interp` computes it (`group_interp_sound`); `ginterp`
+  computes `ganswers` (`ginterp_sound`).
+* Host fields `v_count`, `v_sum` (+ `v_sum_perm`), `v_option`; concrete:
+  count `VInt n`, sum exact in `Z` from `0`, min/max `VNone | VSome v`
+  (new value constructors, printed `none` / `(some v)`).
+* Surface (`Surface.sanswers_den`): a head with an `SHAgg` means `ganswers`
+  over the tuples (body binders, then keys/capture arguments outside them, then
+  one column per computed or parameter argument) of the body, gated by the
+  authored `if` captures. Extra columns are functions of the valuation and the
+  host, so the distinct tuples are the distinct valuations.
+* CQ_NF with a `group` record (encoder path): `SurfaceConcrete.grouped_nf`.
+
+### Validator
+
+`Normalize.normalize_g` normalises the inner query (head = tuple columns; the
+aggregate results' fresh names drawn first, as normal.rs:200-215, so computed
+and parameter arguments get Rust's names). `GroupValidate.validate_grouped_reason`
+requires the plan's output definition to be the `group`, keys/arguments/output
+to be exactly the CQ's columns by position, distinct aggregate names, the
+derived heading of the group input to be the valuation minus capture
+columns, and then validates the plan without the `group` (output = group
+input, head = tuple columns) with the existing `validate_reason`.
+IX and Physical use the existing exact path (`op_eqb` compares `group`;
+`PhysicalKeys.heading_op` derives its heading; Physical `group` erases to RA′
+`group`, as the Rust `erase`, cq-physical-lowering/src/lib.rs:431).
+
+Theorems (closed): `Group.group_bridge` (groups of rows = groups of their
+tuples when the heading lies in the columns), `NormalizeSound.normalize_g_sound`,
+`GroupValidate.validate_grouped_sound`
+(`RA.answers_den p t <-> gate q /\ ganswers (CQ.answers_den q) kp gh t`),
+`SurfaceConcrete.validate_nform_sound`, `normalize_any_sound`; the statements
+of `Tokens.validate_tokens_sound` and `PhysicalTokens.validate_physical_tokens_sound`
+are unchanged and now cover grouped surface programs.
+
+### Results (run 2026-12-02)
+
+* `cargo xtask certify --tpch`: see "TPC-H kernels": default module 6/0/23
+  kernels (5/0/24 before), 15 accepted queues per pipeline (9 before) in all 13
+  pipelines, encoder and token paths agree, physical verdicts equal. Newly
+  accepted grouped queues: `retail_h11` 2 (`sum`, computed body `let`), 3
+  (global `sum`), `retail_h12` 2, 3 (`sum(one)` over a hoisted capture),
+  `retail_h13` 1 (`count()`), `retail_h15` 2 (global `max`, `Option`).
+* `cargo xtask certify --all`, default and the 12 planner variants: 56 / 0 / 2
+  on every pipeline and all three paths, as before (the catalog's aggregate
+  cases use the `aggregate!` extension, rows CQ only); paths agree.
+* `certify/validate.sh 20`: 1275 of 1275 plans accepted (85 sources × 15
+  planners; before: 1230, the 3 aggregation sources × 15 out of fragment); no
+  rejection, timeout or malformed input; every accepted plan's `eval-ra`
+  (now executing `group`) equals `eval-cq` (grouped interpreter); every token
+  text reads as its document.
+* Mutation spot-checks on grouped RA′ payloads, all rejected: `count()` ->
+  `sum(order_key)`; key list dropped; `sum(value)` -> `sum(quantity)`; a
+  valuation column projected away; `max` -> `min`; `sum(one)` -> `count()`; an
+  extra key; output columns swapped; the `one` capture dropped. Accepted,
+  correctly: grouping the unprojected bind (same heading as the valuation).
+
+### Findings
+
+1. **No tex rule for grouped heads or RA′/Physical `group`** (above;
+   ir_physical.tex:8-13 also omits `group`, used at :25, :196, :220).
+2. **Overflow.** The core spec is silent on `sum` overflow; the extension says
+   "overflow denotes bottom" (cq-ext-aggregate lib.rs:35), the GPU fold checks
+   overflow (GPU-GroupGridFold), the CPU realisation uses `+=`
+   (operators.rs:101): a panic in debug builds, wrapping in release builds.
+   Model: exact `Z` sum (a debug panic is outside the totality premise;
+   wrapping addition is associative and commutative, so release equals the
+   exact sum whenever it fits the type). An overflowing release sum is not
+   modelled.
+3. **Capture-only keys on empty input.** The realisation emits no row (the
+   key list is not empty, operators.rs:137-160); the testkit Physical oracle
+   drops capture keys first and then inserts the empty global group, one row
+   (testkit/cq-testkit/src/physical_semantics.rs:259-277). The model follows
+   the realisation. The same oracle cannot encode an empty extremum (`None`).
+4. **IF-Capture versus a global group.** A-Capture hoists a top-level closed
+   `if` into a capture gate even for grouped heads (normal.rs hoists before the
+   grouped branch); the gate removes the whole answer (cq-print lib.rs:207-212),
+   whereas written order gives the one global row (`count() = 0`). A keyless
+   group with a hoisted `if` capture is refused by `normalize_g` (out of
+   fragment); with keys the two agree.
+5. Capture keys are not RA′ heading columns (lib.rs:277-286); the model also
+   binds them in the group's row, which no output can observe.
 
 ## Below RA′: IX and Physical (`theories/IX.v`, `Physical.v`, `PhysicalValidate.v`, `PhysicalKeys.v`, `parser/PhysicalTokens.v`)
 
@@ -977,7 +1110,7 @@ diagnostic (`exact_plan`), not part of any theorem.
   (ir_physical.tex:59-65): every probe/merge/semi key is, as a set, exactly
   the common heading of its two operands.
 
-### Theorems (closed; `check.sh`: `73 of 73 results closed`)
+### Theorems (closed; `check.sh` now: `84 of 84 results closed`, with section "Aggregation")
 
 * `PhysicalValidate.plan_equiv_sound`: for any host with free-variable
   preservation and a sound payload equality, if

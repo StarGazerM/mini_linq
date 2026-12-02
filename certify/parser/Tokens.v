@@ -2,7 +2,7 @@
 
     [validate_tokens cq ra] reads the [cq] payload text into a surface CQ
     program ([Text.read_cq]), normalises it with the verified normaliser
-    ([SurfaceConcrete.normalize_surface]), reads the [relational_plan]
+    ([SurfaceConcrete.normalize_any]: plain or grouped), reads the [relational_plan]
     payload text into an RA′ plan ([Text.read_ra]) and runs the verified
     validator ([Concrete.ra_validate]).  [inr reason]: a payload is outside
     the fragment (reading or normalisation); [inl None]: accepted;
@@ -24,17 +24,17 @@ From MiniLinqParser Require Import Raw Text.
 
 Local Open Scope string_scope.
 
-Definition normalized (s : sprogram value payload) : res (CQ.program value payload) :=
-  match normalize_surface s with
-  | NOk q => inl q
+Definition normalized (s : sprogram value payload) : res nform :=
+  match normalize_any s with
+  | NOk n => inl n
   | NErr m => inr ("normalize: " ++ m)
   end.
 
 Definition validate_tokens (cq ra : string) : res (option string) :=
   rbind (read_cq cq) (fun s =>
-  rbind (normalized s) (fun q =>
+  rbind (normalized s) (fun n =>
   rbind (read_ra ra) (fun p =>
-  inl (ra_validate q p)))).
+  inl (validate_nform n p)))).
 
 Theorem validate_tokens_sound cq ra :
   validate_tokens cq ra = inl None ->
@@ -46,7 +46,7 @@ Theorem validate_tokens_sound cq ra :
 Proof.
   unfold validate_tokens, normalized.
   destruct (read_cq cq) as [s|] eqn:C; simpl; [|discriminate].
-  destruct (normalize_surface s) as [q|] eqn:N; simpl; [|discriminate].
+  destruct (normalize_any s) as [q|] eqn:N; simpl; [|discriminate].
   destruct (read_ra ra) as [p|] eqn:R; simpl; [|discriminate].
   intros E. injection E as E. exists s, p.
   split; [apply read_cq_sound; exact C|]. split; [apply read_ra_sound; exact R|].

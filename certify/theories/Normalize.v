@@ -41,7 +41,7 @@
 
 From Stdlib Require Import List String Bool Ascii Arith Lia.
 Import ListNotations.
-From MiniLinq Require Import Premises Rows Relational Surface.
+From MiniLinq Require Import Premises Rows Relational Group Surface.
 From MiniLinq Require CQ.
 
 
@@ -160,7 +160,11 @@ Fixpoint deep_binders (i : sitem V Rust) : list string :=
   end.
 
 Definition shead_names (a : shead_arg Rust) : list string :=
-  match a with SHName x => [x] | SHExpr e => rust_fv H e end.
+  match a with
+  | SHName x | SHAgg _ (Some (SHName x)) => [x]
+  | SHExpr e | SHAgg _ (Some (SHExpr e)) => rust_fv H e
+  | SHAgg _ _ => []
+  end.
 
 Definition cap_binder (c : capture V Rust) : list string :=
   match c with CapLet x _ => [x] | CapGuard _ => [] end.
@@ -695,25 +699,28 @@ Fixpoint n_top (cx : ctx) (logical : list string) (hoisted : list nat) (Bs Bn : 
 
 (** The head (normal.rs:237-260). *)
 Definition head_expr (a : shead_arg Rust) : Rust :=
-  match a with SHName x => rvar x | SHExpr e => e end.
+  match a with SHName x => rvar x | SHExpr e => e | SHAgg _ _ => rvar "" end.
 
 Definition head_keep (Bs K captured : list string) (a : shead_arg Rust) : bool :=
   match a with
   | SHName x => (mem x Bs && negb (mem x K)) || mem x captured
-  | SHExpr _ => false
+  | _ => false
   end.
 
+(** Each head argument comes with the head position that names its fresh
+    binder ([fresh(names, body.len(), position)], normal.rs:200, 245). *)
 Fixpoint n_head (cx : ctx) (logical captured : list string) (Bs Bn : list string) (N : list string)
-    (len pos : nat) (hd : list (shead_arg Rust))
+    (len : nat) (hd : list (nat * shead_arg Rust))
     : nres (list string * list item * list (capture V Rust) * list string) :=
   match hd with
   | [] => NOk ([], [], [], N)
-  | a :: hd' =>
+  | (pos, a) :: hd' =>
       let K := c_K cx in
       match a, head_keep Bs K captured a with
+      | SHAgg _ _, _ => NErr "aggregate head argument"
       | SHName x, true =>
           _ <-- nguard (validb Bs K [x]) "head reads a capture before its binding" ;;;
-          r <-- n_head cx logical captured Bs Bn N len (S pos) hd' ;;;
+          r <-- n_head cx logical captured Bs Bn N len hd' ;;;
           let '(names, lets, caps, N') := r in
           NOk (x :: names, lets, caps, N')
       | _, _ =>
@@ -723,12 +730,12 @@ Fixpoint n_head (cx : ctx) (logical captured : list string) (Bs Bn : list string
           _ <-- nguard (negb (mem k (c_R cx)) && negb (mem k Bn)) "head name is not fresh" ;;;
           if disjointb (rust_fv H e) logical then
             _ <-- nguard (hostb Bs K (rust_fv H e)) "closed head operand scope" ;;;
-            r <-- n_head cx logical captured Bs (Bn ++ [k]) (snd kN) len (S pos) hd' ;;;
+            r <-- n_head cx logical captured Bs (Bn ++ [k]) (snd kN) len hd' ;;;
             let '(names, lets, caps, N') := r in
             NOk (k :: names, lets, CapLet k e :: caps, N')
           else
             _ <-- nguard (validb Bs K (rust_fv H e)) "head operand scope" ;;;
-            r <-- n_head cx logical captured Bs (Bn ++ [k]) (snd kN) len (S pos) hd' ;;;
+            r <-- n_head cx logical captured Bs (Bn ++ [k]) (snd kN) len hd' ;;;
             let '(names, lets, caps, N') := r in
             NOk (k :: names, CQ.Let k e :: lets, caps, N')
       end
@@ -745,7 +752,18 @@ Definition sort_caps (l : list (nat * capture V Rust)) : list (capture V Rust) :
 
 Definition decl_names (ds : list decl) : list string := flat_map (fun d => fst d :: snd d) ds.
 
-Definition normalize (sp : sprogram V Rust) : nres (CQ.program V Rust) :=
+(** The fresh names of the aggregate results, drawn before an argument's
+    own binder at the same position (normal.rs:200, 214). *)
+Fixpoint burn_names (N : list string) (len : nat) (ps : list nat) : nres (list string) :=
+  match ps with
+  | [] => NOk N
+  | p :: ps' => kN <-- fresh_key N len p ;;; burn_names (snd kN) len ps'
+  end.
+
+(** [normalize_with sp hd burn]: [sp] with the positioned head [hd], after
+    drawing the fresh names at the positions [burn]. *)
+Definition normalize_with (sp : sprogram V Rust) (hd : list (nat * shead_arg Rust)) (burn : list nat)
+  : nres (CQ.program V Rust) :=
   let q := squery_of sp in
   let body := sbody q in
   let R := squery_names H q in
@@ -761,7 +779,9 @@ Definition normalize (sp : sprogram V Rust) : nres (CQ.program V Rust) :=
   r <-- n_top cx logical positions [] [] (TS N0 0 0 []) 0 0 body ;;;
   let '(items, st, Bs, Bn) := r in
   let captured := flat_map cap_binder (scaptures q) ++ K in
-  rh <-- n_head cx logical captured Bs Bn (t_N st) (List.length body) 0 (shead q) ;;;
+  _ <-- nguard (forallb (fun x => mem x R) (flat_map (shead_names H) (map snd hd))) "head name outside the query" ;;;
+  N1 <-- burn_names (t_N st) (List.length body) burn ;;;
+  rh <-- n_head cx logical captured Bs Bn N1 (List.length body) hd ;;;
   let '(names, lets, hcaps, _) := rh in
   let rest := hc ++ sort_caps (t_caps st) ++ hcaps in
   let all := scaptures q ++ rest in
@@ -773,5 +793,37 @@ Definition normalize (sp : sprogram V Rust) : nres (CQ.program V Rust) :=
                         (sort_caps (t_caps st) ++ hcaps))
                "a generated capture is a guard" ;;;
   NOk (CQ.Program (sinputs sp) (CQ.Query names (items ++ lets) all)).
+
+Definition normalize (sp : sprogram V Rust) : nres (CQ.program V Rust) :=
+  let hd := shead (squery_of sp) in
+  if sgrouped hd then NErr "aggregate head"
+  else normalize_with sp (combine (seq 0 (List.length hd)) hd) [].
+
+(** A grouped head (normal.rs:176-236): the query whose head is the tuple
+    columns of [Surface.sgroup], with the aggregate results' fresh names
+    drawn first; and its key and head columns.  An empty key list with a
+    hoisted [if] capture is refused: IF-Capture gates the whole answer
+    there (ir_cq.tex:199, cq-print/src/lib.rs:207-212), where the written
+    order would give the one global row (certify/README.md, findings). *)
+Fixpoint agg_positions (j : nat) (hd : list (shead_arg Rust)) : list nat :=
+  match hd with
+  | [] => []
+  | a :: hd' => if is_agg a then j :: agg_positions (S j) hd' else agg_positions (S j) hd'
+  end.
+
+Definition is_caplet (c : capture V Rust) : bool := match c with CapLet _ _ => true | CapGuard _ => false end.
+
+Definition normalize_g (sp : sprogram V Rust) : nres (CQ.program V Rust * list nat * list gcol) :=
+  match sgroup (squery_of sp) with
+  | None => NErr "grouped head columns"
+  | Some (cols, kp, gh) =>
+      _ <-- nguard (sgrouped (shead (squery_of sp))) "no aggregate head argument" ;;;
+      q <-- normalize_with sp cols (agg_positions 0 (shead (squery_of sp))) ;;;
+      _ <-- nguard (match kp with
+                    | [] => forallb is_caplet (skipn (List.length (scaptures (squery_of sp))) (CQ.captures (CQ.query_of q)))
+                    | _ :: _ => true
+                    end) "a global group (no keys) with a hoisted `if` capture" ;;;
+      NOk (q, kp, gh)
+  end.
 
 End Translate.

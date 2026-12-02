@@ -55,6 +55,20 @@ let print_answers = function
       |> List.sort_uniq compare
       |> List.iter print_endline
 
+(* A CQ_NF document: plain, or with its group record (FORMAT.md). *)
+let nform_of decls fields =
+  let q = { C.decls = decls; query_of = Decode.query fields } in
+  match Decode.group_record fields with
+  | None -> C.NPlain q
+  | Some (valuation, keys, aggs) -> (
+      match C.grouped_nf q valuation keys aggs with
+      | Some n -> n
+      | None -> raise (Sexp.Error "group keys or arguments outside the valuation and captures"))
+
+let query_fields = function
+  | [ Sexp.List (Sexp.Atom "query" :: fields) ] -> fields
+  | _ -> raise (Sexp.Error "expected (program (query ...))")
+
 let run kind path =
   let case =
     try Decode.case kind (Sexp.parse (read_file path)) with
@@ -68,10 +82,8 @@ let run kind path =
   try
     match kind with
     | "cq" ->
-        let q = Decode.query (match case.program with
-            | [ Sexp.List (Sexp.Atom "query" :: fields) ] -> fields
-            | _ -> raise (Sexp.Error "expected (program (query ...))")) in
-        print_answers (C.cq_answers { C.decls = case.decls; query_of = q } case.db case.params)
+        let n = nform_of case.decls (query_fields case.program) in
+        print_answers (C.nform_answers case.db n case.params)
     | _ ->
         let p = Decode.plan case.decls (match case.program with
             | [ Sexp.List (Sexp.Atom "plan" :: fields) ] -> fields
@@ -94,13 +106,11 @@ let validate cq_path ra_path =
   let cq_case = load "cq" cq_path and ra_case = load "ra" ra_path in
   let verdict =
     try
-      let q = Decode.query (match cq_case.program with
-          | [ Sexp.List (Sexp.Atom "query" :: fields) ] -> fields
-          | _ -> raise (Sexp.Error "expected (program (query ...))")) in
+      let n = nform_of cq_case.decls (query_fields cq_case.program) in
       let p = Decode.plan ra_case.decls (match ra_case.program with
           | [ Sexp.List (Sexp.Atom "plan" :: fields) ] -> fields
           | _ -> raise (Sexp.Error "expected (program (plan ...))")) in
-      C.ra_validate { C.decls = cq_case.decls; query_of = q } p
+      C.validate_nform n p
     with Sexp.Error m ->
       Printf.eprintf "certify: malformed input: %s\n" m;
       exit 2

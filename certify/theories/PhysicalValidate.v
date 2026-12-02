@@ -23,7 +23,7 @@
 
 From Stdlib Require Import List String Bool.
 Import ListNotations.
-From MiniLinq Require Import Premises Rows Relational NF Symbolic Validate RustFragment Concrete.
+From MiniLinq Require Import Premises Rows Relational NF Symbolic Validate RustFragment Concrete Group.
 From MiniLinq Require RA Physical IX PhysicalKeys.
 
 Local Open Scope string_scope.
@@ -65,6 +65,7 @@ Definition op_eqb (a b : RA.operator V Rust) : bool :=
       String.eqb r r' && Bool.eqb g g' && String.eqb x x' && reqb e e' && opt_eqb names_eqb s s'
   | RA.Union rs o, RA.Union rs' o' => names_eqb rs rs' && opt_eqb origin_eqb o o'
   | RA.Anti cs l r, RA.Anti cs' l' r' => names_eqb cs cs' && String.eqb l l' && String.eqb r r'
+  | RA.Group r k a, RA.Group r' k' a' => String.eqb r r' && names_eqb k k' && list_eqb aggregate_eqb a a'
   | _, _ => false
   end.
 
@@ -139,6 +140,7 @@ Ltac lists :=
          | E : list_eqb (cons_eqb H reqb) _ _ = true |- _ =>
              apply (list_eqb_sound _ (cons_eqb_sound H reqb Hreqb)) in E
          | E : opt_eqb names_eqb _ _ = true |- _ => apply (opt_eqb_sound _ names_eqb_sound) in E
+         | E : list_eqb aggregate_eqb _ _ = true |- _ => apply (list_eqb_sound _ aggregate_eqb_sound) in E
          | E : opt_eqb origin_eqb _ _ = true |- _ => apply (opt_eqb_sound _ origin_eqb_sound) in E
          | E : list_eqb decl_eqb _ _ = true |- _ => apply (list_eqb_sound _ decl_eqb_sound) in E
          | E : list_eqb (capture_eqb reqb) _ _ = true |- _ =>

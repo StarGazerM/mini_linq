@@ -16,8 +16,12 @@
     | [Bind r gen x e scope]          | [Bind ... with [for] x = (e) [scope[..]]], one-identifier pattern |
     | [Union rs origin]               | [Union r1, r2, ... [block free[F] interface[I] [fallback] [over p] [domain d]]] |
     | [Anti F l r]                    | [Anti [F] l, r]                                  |
+    | [Group r keys aggs]             | [Group] [group r by [keys] { name : T = kind(arg); }] (algebra.rs:31-73); the types are dropped |
 
-    [Group] is rejected (aggregation is outside the fragment).
+    [Group] means [Group.group_den] (RA-Group, rules.tsv; lib.rs:47-49,
+    275-286): the groups of the input's distinct rows by the key values,
+    one row per group with the keys and the folds; one row for an empty
+    global input; [Group.group_interp] computes it ([group_interp_sound]).
 
     Meaning (ir_ra.tex:166-169 with the operator equations of
     denotation.tex:15-24 and RA-Union/RA-Anti, ir_ra.tex:61-67): each name
@@ -28,7 +32,7 @@
 
 From Stdlib Require Import List String Bool.
 Import ListNotations.
-From MiniLinq Require Import Premises Rows Relational.
+From MiniLinq Require Import Premises Rows Relational Group.
 
 Record origin : Type := Origin {
   o_free : list string;
@@ -49,7 +53,8 @@ Inductive operator (V Rust : Type) : Type :=
 | Guard (input : string) (e : Rust) (scope : option (list string))
 | Bind (input : string) (generator : bool) (x : string) (e : Rust) (scope : option (list string))
 | Union (operands : list string) (origin : option origin)
-| Anti (columns : list string) (l r : string).
+| Anti (columns : list string) (l r : string)
+| Group (input : string) (keys : list string) (aggs : list aggregate).
 Arguments Unit {V Rust}.
 Arguments Rename {V Rust} relation mapping constants.
 Arguments NaturalJoin {V Rust} l r.
@@ -60,6 +65,7 @@ Arguments Guard {V Rust} input e scope.
 Arguments Bind {V Rust} input generator x e scope.
 Arguments Union {V Rust} operands origin.
 Arguments Anti {V Rust} columns l r.
+Arguments Group {V Rust} input keys aggs.
 
 Record plan (V Rust : Type) : Type := Plan {
   p_decls : list decl;
@@ -200,6 +206,7 @@ Definition interp_op (decls : list decl) (h : row) (L : list (string * list row)
   | Anti cols l r =>
       a <- assoc L l ;; b <- assoc L r ;;
       Some (filter (fun x => negb (existsb (agree cols x) b)) a)
+  | Group s keys aggs => a <- assoc L s ;; group_interp H h a keys aggs
   end.
 
 Fixpoint interp_defs (decls : list decl) (h : row) (L : list (string * list row))
@@ -236,6 +243,7 @@ Definition den_op (decls : list decl) (h : row) (E : list (string * (row -> Prop
       exists x vs v, rel E s x /\ rust_iter H e (env h x) = Some vs /\ In v vs /\ r = update x y v
   | Union rs _ => any_P (fun n => rel E n r) rs
   | Anti cols l s => rel E l r /\ ~ (exists y, rel E s y /\ agree_den cols r y)
+  | Group s keys aggs => group_den H h (rel E s) keys aggs r
   end.
 
 Fixpoint den_defs (decls : list decl) (h : row) (E : list (string * (row -> Prop)))
@@ -294,7 +302,7 @@ Lemma interp_op_sound decls h L E op rs :
   env_rel L E -> interp_op decls h L op = Some rs ->
   forall r, In r rs <-> den_op decls h E op r.
 Proof.
-  intros HL Eop r. destruct op as [|R m C|l s|l s|s keep|s eqs cs|s e sc|s [|] y e sc|ns o|cols l s];
+  intros HL Eop r. destruct op as [|R m C|l s|l s|s keep|s eqs cs|s e sc|s [|] y e sc|ns o|cols l s|s ks ags];
     cbn [interp_op den_op] in *.
   - inversion Eop; subst. simpl. split; [intros [<-|[]]; auto|intros ->; auto].
   - apply bind_some in Eop as [cols [Ecols Eop]]. apply bind_some in Eop as [ts [Ets Eop]].
@@ -401,6 +409,8 @@ Proof.
       destruct (existsb (agree cols r) b) eqn:Ex; auto. exfalso. apply Hn.
       apply existsb_exists in Ex as [y [Hy Hag]]. exists y.
       split; [apply (env_rel_assoc _ _ _ _ HL Eb); exact Hy|]. apply agree_spec. exact Hag.
+  - apply bind_some in Eop as [a [Ea Eop]].
+    exact (group_interp_sound H h (rel E s) a ks ags rs (env_rel_assoc _ _ _ _ HL Ea) Eop r).
 Qed.
 
 Lemma interp_defs_sound decls h ds : forall L E L',

@@ -12,7 +12,7 @@
 
 From Stdlib Require Import List String Bool Arith Lia.
 Import ListNotations.
-From MiniLinq Require Import Premises Rows Relational Surface Normalize.
+From MiniLinq Require Import Premises Rows Relational Group Surface Normalize.
 From MiniLinq Require CQ NF.
 
 (** ** Boolean checks and rows *)
@@ -1871,8 +1871,8 @@ Qed.
 
 (** *** The head *)
 
-Lemma head_expr_value a s : shead_value H hs s a = rust_value H (head_expr rvar a) (env hs s).
-Proof. destruct a; simpl; [rewrite Hrvar|]; reflexivity. Qed.
+Lemma head_expr_value a s : is_agg a = false -> shead_value H hs s a = rust_value H (head_expr rvar a) (env hs s).
+Proof. destruct a; simpl; [rewrite Hrvar| |discriminate]; reflexivity. Qed.
 
 Definition nv (rn : row V) (x : string) : option V :=
   match lookup rn x with Some v => Some v | None => lookup hf x end.
@@ -1888,44 +1888,45 @@ Qed.
 
 Lemma n_head_ok cx logical captured : c_R cx = R -> c_K cx = K ->
   forall Bs Bnb rs rnb, Rel Bs Bnb rs rnb ->
-  forall hd Bn N len pos names lets caps N',
-  n_head H rvar cx logical captured Bs Bn N len pos hd = NOk (names, lets, caps, N') ->
-  incl (flat_map (shead_names H) hd) R ->
+  forall hd Bn N len names lets caps N',
+  n_head H rvar cx logical captured Bs Bn N len hd = NOk (names, lets, caps, N') ->
+  incl (flat_map (shead_names H) (map snd hd)) R ->
   (forall k e, In (CapLet k e) caps -> capsem H hf k e) ->
   forall rnc, (forall y, In y R -> lookup rnc y = lookup rnb y) -> (forall y, lookup rnc y <> None -> In y Bn) ->
   (forall rn', CQ.kleisli IDen lets rnc rn' -> forall y, In y R \/ In y Bn -> lookup rn' y = lookup rnc y) /\
-  (forall t, mapM (shead_value H hs rs) hd = Some t ->
+  (forall t, mapM (shead_value H hs rs) (map snd hd) = Some t ->
      exists rn', CQ.kleisli IDen lets rnc rn' /\ output hf names rn' = Some t) /\
   (forall rn' t, CQ.kleisli IDen lets rnc rn' -> output hf names rn' = Some t ->
-     mapM (shead_value H hs rs) hd = Some t).
+     mapM (shead_value H hs rs) (map snd hd) = Some t).
 Proof.
-  intros ER EK Bs Bnb rs rnb Hr. unfold output. induction hd as [|a hd IH];
-    intros Bn N len pos names lets caps N' E Hn Hc rnc Hrc Hdom; cbn [n_head] in E.
+  intros ER EK Bs Bnb rs rnb Hr. unfold output. induction hd as [|[pos a] hd IH];
+    intros Bn N len names lets caps N' E Hn Hc rnc Hrc Hdom; cbn [n_head] in E.
   - inversion E; subst. split; [intros rn' -> y _; reflexivity|]. split.
     + intros t Et. simpl in Et. inversion Et; subst. exists rnc. split; reflexivity.
     + intros rn' t -> Et. simpl in Et. inversion Et; subst. reflexivity.
-  - rewrite ?ER, ?EK in E.
-    assert (Hn' : incl (flat_map (shead_names H) hd) R) by (intros z Hz; apply Hn; simpl; apply in_or_app; auto).
+  - rewrite ?ER, ?EK in E. cbn [map snd fst] in *.
+    assert (Hna : is_agg a = false) by (destruct a; [reflexivity|reflexivity|discriminate E]).
+    assert (Hn' : incl (flat_map (shead_names H) (map snd hd)) R) by (intros z Hz; apply Hn; simpl; apply in_or_app; auto).
     assert (Hfv : incl (rust_fv H (head_expr rvar a)) R).
-    { intros z Hz. apply Hn. simpl. apply in_or_app. left. destruct a; simpl in *; [rewrite Hrvar_fv in Hz|]; auto. }
+    { intros z Hz. apply Hn. simpl. apply in_or_app. left. destruct a; simpl in *; [rewrite Hrvar_fv in Hz| |discriminate]; auto. }
     assert (Envc : forall y, In y R -> env hf rnc y = env hf rnb y) by (intros y Hy; unfold env; rewrite Hrc; auto).
     set (e := head_expr rvar a).
     assert (KeyCase : forall k N1,
       negb (mem k R) && negb (mem k Bn) = true ->
       (if disjointb (rust_fv H e) logical then
          nbind (nguard (hostb Bs K (rust_fv H e)) "closed head operand scope")
-           (fun _ => nbind (n_head H rvar cx logical captured Bs (Bn ++ [k]) N1 len (S pos) hd)
+           (fun _ => nbind (n_head H rvar cx logical captured Bs (Bn ++ [k]) N1 len hd)
               (fun r => let '(names, lets, caps, N') := r in NOk (k :: names, lets, CapLet k e :: caps, N')))
        else
          nbind (nguard (validb Bs K (rust_fv H e)) "head operand scope")
-           (fun _ => nbind (n_head H rvar cx logical captured Bs (Bn ++ [k]) N1 len (S pos) hd)
+           (fun _ => nbind (n_head H rvar cx logical captured Bs (Bn ++ [k]) N1 len hd)
               (fun r => let '(names, lets, caps, N') := r in NOk (k :: names, CQ.Let k e :: lets, caps, N'))))
         = NOk (names, lets, caps, N') ->
       (forall rn', CQ.kleisli IDen lets rnc rn' -> forall y, In y R \/ In y Bn -> lookup rn' y = lookup rnc y) /\
-      (forall t, mapM (shead_value H hs rs) (a :: hd) = Some t ->
+      (forall t, mapM (shead_value H hs rs) (a :: map snd hd) = Some t ->
          exists rn', CQ.kleisli IDen lets rnc rn' /\ output hf names rn' = Some t) /\
       (forall rn' t, CQ.kleisli IDen lets rnc rn' -> output hf names rn' = Some t ->
-         mapM (shead_value H hs rs) (a :: hd) = Some t)).
+         mapM (shead_value H hs rs) (a :: map snd hd) = Some t)).
     { intros k N1 G E2. unfold output. apply andb_true_iff in G as [Gr Gb]. apply negb_true_iff, mem_false in Gr, Gb.
       assert (Hkc : lookup rnc k = None) by (destruct (lookup rnc k) eqn:Ek; auto; exfalso; apply Gb; apply Hdom; congruence).
       destruct (disjointb (rust_fv H e) logical).
@@ -1934,9 +1935,9 @@ Proof.
         assert (Hc' : forall k' f, In (CapLet k' f) caps' -> capsem H hf k' f) by (intros k' f Hin; apply Hc; right; exact Hin).
         destruct (Hc k e (or_introl eq_refl)) as [w [Ew Ev]].
         assert (Ev' : shead_value H hs rs a = Some w).
-        { rewrite head_expr_value. fold e. rewrite <- (value_agree e _ _ (host_agree_e Bs Bnb rs rnb e Hr Hfv Gh)). exact Ev. }
+        { rewrite (head_expr_value _ _ Hna). fold e. rewrite <- (value_agree e _ _ (host_agree_e Bs Bnb rs rnb e Hr Hfv Gh)). exact Ev. }
         assert (Hdom' : forall y, lookup rnc y <> None -> In y (Bn ++ [k])) by (intros y Hy; apply in_or_app; auto).
-        destruct (IH _ _ _ _ _ _ _ _ Er Hn' Hc' rnc Hrc Hdom') as [P [F B]].
+        destruct (IH _ _ _ _ _ _ _ Er Hn' Hc' rnc Hrc Hdom') as [P [F B]].
         assert (Vk : forall rn', CQ.kleisli IDen lets rnc rn' -> nv rn' k = Some w).
         { intros rn' Hk. unfold nv. rewrite (P rn' Hk k (or_intror (in_or_app Bn [k] k (or_intror (or_introl eq_refl))))), Hkc. exact Ew. }
         split; [|split].
@@ -1951,7 +1952,7 @@ Proof.
       - nbn E2 u Gv. apply nguard_ok in Gv. nbn E2 r Er. destruct r as [[[names' lets'] caps'] N2].
         injection E2 as En El Ec EN. subst names lets caps' N'.
         assert (Hagree : rust_value H e (env hf rnc) = shead_value H hs rs a).
-        { rewrite head_expr_value. fold e. apply value_agree. intros y Hy. rewrite (Envc y (Hfv y Hy)).
+        { rewrite (head_expr_value _ _ Hna). fold e. apply value_agree. intros y Hy. rewrite (Envc y (Hfv y Hy)).
           apply (env_agree Bs Bnb); auto. rewrite validb_spec in Gv. auto. }
         split; [|split].
         + intros rn' Hk y Hy. cbn [CQ.kleisli] in Hk. destruct Hk as [r1 [[w [Ew ->]] Hk]].
@@ -1961,7 +1962,7 @@ Proof.
           { intros z Hz. rewrite NF.lookup_update in Hz. apply in_or_app. destruct (String.eqb z k) eqn:Ez.
             - apply String.eqb_eq in Ez. subst. right. left. reflexivity.
             - left. apply Hdom. exact Hz. }
-          destruct (IH _ _ _ _ _ _ _ _ Er Hn' (fun k' f Hin => Hc k' f Hin) _ Hrc1 Hdom1) as [P _].
+          destruct (IH _ _ _ _ _ _ _ Er Hn' (fun k' f Hin => Hc k' f Hin) _ Hrc1 Hdom1) as [P _].
           rewrite (P rn' Hk y) by (destruct Hy; [left; auto|right; apply in_or_app; auto]).
           rewrite NF.lookup_update. destruct (String.eqb y k) eqn:Ey; auto.
           apply String.eqb_eq in Ey. subst. destruct Hy; contradiction.
@@ -1972,7 +1973,7 @@ Proof.
           { intros z Hz. rewrite NF.lookup_update in Hz. apply in_or_app. destruct (String.eqb z k) eqn:Ez.
             - apply String.eqb_eq in Ez. subst. right. left. reflexivity.
             - left. apply Hdom. exact Hz. }
-          destruct (IH _ _ _ _ _ _ _ _ Er Hn' (fun k' f Hin => Hc k' f Hin) _ Hrc1 Hdom1) as [P [F _]].
+          destruct (IH _ _ _ _ _ _ _ Er Hn' (fun k' f Hin => Hc k' f Hin) _ Hrc1 Hdom1) as [P [F _]].
           destruct (F ts Ets) as [rn' [Hk Ho]]. exists rn'. split.
           * cbn [CQ.kleisli]. exists (update rnc k v). split; [cbn [CQ.item_den]; exists v; auto|exact Hk].
           * apply mapM_cons. exists v, ts. split; [|auto]. unfold nv.
@@ -1986,17 +1987,17 @@ Proof.
           { intros z Hz. rewrite NF.lookup_update in Hz. apply in_or_app. destruct (String.eqb z k) eqn:Ez.
             - apply String.eqb_eq in Ez. subst. right. left. reflexivity.
             - left. apply Hdom. exact Hz. }
-          destruct (IH _ _ _ _ _ _ _ _ Er Hn' (fun k' f Hin => Hc k' f Hin) _ Hrc1 Hdom1) as [P [_ B]].
+          destruct (IH _ _ _ _ _ _ _ Er Hn' (fun k' f Hin => Hc k' f Hin) _ Hrc1 Hdom1) as [P [_ B]].
           apply mapM_cons in Ho as [v [ts [Ev1 [Ets ->]]]].
           change (match lookup rn' k with Some v => Some v | None => lookup hf k end = Some v) in Ev1.
           rewrite (P rn' Hk k (or_intror (in_or_app Bn [k] k (or_intror (or_introl eq_refl))))) in Ev1.
           rewrite NF.lookup_update, String.eqb_refl in Ev1. inversion Ev1; subst.
           apply mapM_cons. exists v, ts. split; [rewrite <- Hagree; exact Ew|]. split; [apply (B rn' ts Hk Ets)|reflexivity]. }
-    destruct a as [x|f].
+    destruct a as [x|f|ka oa]; [| |discriminate Hna].
     + destruct (head_keep Bs K captured (SHName x)) eqn:Hk.
       * nbn E u G. apply nguard_ok in G. nbn E r Er. destruct r as [[[names' lets'] caps'] N2].
         injection E as En El Ec EN. subst names lets' caps' N'.
-        destruct (IH _ _ _ _ _ _ _ _ Er Hn' Hc rnc Hrc Hdom) as [P [F B]].
+        destruct (IH _ _ _ _ _ _ _ Er Hn' Hc rnc Hrc Hdom) as [P [F B]].
         assert (Hx : In x R) by (apply Hn; left; reflexivity).
         assert (Vx : forall rn', CQ.kleisli IDen lets rnc rn' -> nv rn' x = env hs rs x).
         { intros rn' Hk'. unfold nv. rewrite (P rn' Hk' x (or_introl Hx)).
@@ -2062,22 +2063,38 @@ Hypothesis Hrvar : forall x s, rust_value H (rvar x) s = s x.
 Hypothesis Hrvar_fv : forall x, rust_fv H (rvar x) = [x].
 Hypothesis Htest : forall e s, rust_test H e s = bind (rust_value H e s) to_bool.
 
-Lemma normalize_decls sp q : normalize H rvar sp = NOk q -> CQ.decls q = sinputs sp.
+Lemma normalize_with_decls sp hd burn q : normalize_with H rvar sp hd burn = NOk q -> CQ.decls q = sinputs sp.
 Proof.
-  unfold normalize. intros E. nbn E hc Ehc. nbn E u1 G1. nbn E r Etop. destruct r as [[[items st] Bs] Bn].
+  unfold normalize_with. intros E. nbn E hc Ehc. nbn E u1 G1. nbn E r Etop. destruct r as [[[items st] Bs] Bn].
+  nbn E u0 G0. nbn E N1 EN1.
   nbn E rh Ehead. destruct rh as [[[names lets] hcaps] N']. nbn E u2 G2. nbn E u3 G3. nbn E u4 G4. nbn E u5 G5.
   inversion E. reflexivity.
+Qed.
+
+(** The normal form's captures are the authored ones, then the generated ones. *)
+Lemma normalize_with_caps sp hd burn q : normalize_with H rvar sp hd burn = NOk q ->
+  exists rest, CQ.captures (CQ.query_of q) = (scaptures (squery_of sp) ++ rest)%list.
+Proof.
+  unfold normalize_with. intros E. nbn E hc Ehc. nbn E u1 G1. nbn E r Etop. destruct r as [[[items st] Bs] Bn].
+  nbn E u0 G0. nbn E N1 EN1.
+  nbn E rh Ehead. destruct rh as [[[names lets] hcaps] N']. nbn E u2 G2. nbn E u3 G3. nbn E u4 G4. nbn E u5 G5.
+  inversion E. eexists. reflexivity.
+Qed.
+
+Lemma normalize_decls sp q : normalize H rvar sp = NOk q -> CQ.decls q = sinputs sp.
+Proof.
+  unfold normalize. destruct (sgrouped (shead (squery_of sp))); [discriminate|]. apply normalize_with_decls.
 Qed.
 
 (** [normalize_sound]: when the host-once captures of the normal form
     evaluate (no Rust panic: the totality premise, denotation.tex:101-104),
     the normal form and the surface program have the same answers. *)
-Theorem normalize_sound sp q :
-  normalize H rvar sp = NOk q ->
+Theorem normalize_with_sound sp hd burn q :
+  normalize_with H rvar sp hd burn = NOk q ->
   forall db params, (exists hf g, captures_eval H params (CQ.captures (CQ.query_of q)) = Some (hf, g)) ->
-  forall t, CQ.answers_den H db q params t <-> sanswers_den H db sp params t.
+  forall t, CQ.answers_den H db q params t <-> sanswers_plain_den H db (with_head sp (map snd hd)) params t.
 Proof.
-  unfold normalize. intros E db params [hf [g Ecap]] t.
+  unfold normalize_with. intros E db params [hf [g Ecap]] t.
   set (qs := squery_of sp) in *. set (body := sbody qs) in *. set (R := squery_names H qs) in *.
   set (positions := capture_positions H body) in *.
   nbn E hc Ehc.
@@ -2090,6 +2107,7 @@ Proof.
   apply negb_true_iff, mem_false in G1a. rewrite forallb_forall in G1b.
   assert (HKR : forall x, In x K -> In x R) by (intros x Hx; apply mem_In; apply G1b; exact Hx).
   nbn E r Etop. destruct r as [[[items st] Bs] Bn].
+  nbn E u0 G0. apply nguard_ok in G0. rewrite forallb_forall in G0. nbn E N1 EN1.
   nbn E rh Ehead. destruct rh as [[[names lets] hcaps] N'].
   set (rest := hc ++ sort_caps (t_caps st) ++ hcaps) in *.
   nbn E u2 G2. apply nguard_ok, nodupb_NoDup in G2.
@@ -2127,8 +2145,8 @@ Proof.
       unfold R, squery_names. apply in_or_app. left. apply in_flat_map. exists (SLet (Some "_"%string) e).
       split; [eapply nth_error_In; exact Hj|]. simpl. left. reflexivity. }
   assert (HnB : incl (flat_map (sitem_names H) body) R) by (intros z Hz; unfold R, squery_names; apply in_or_app; auto).
-  assert (HnH : incl (flat_map (shead_names H) (shead qs)) R)
-    by (intros z Hz; unfold R, squery_names; apply in_or_app; right; apply in_or_app; auto).
+  assert (HnH : incl (flat_map (shead_names H) (map snd hd)) R)
+    by (intros z Hz; apply mem_In; apply G0; exact Hz).
   assert (Rel0 : Rel R K hf [] [] [] []).
   { constructor; try (intros x; simpl; split; [intros []|intros C; exfalso; apply C; reflexivity]).
     - intros; reflexivity.
@@ -2148,7 +2166,7 @@ Proof.
       + destruct (hoisted_caps_guard body positions hc e Ehc Hin) as [p [Hp Hj]].
         apply (Hgs p e Hj). simpl. exact Hp.
       + specialize (G5 _ Hin). discriminate. }
-  unfold CQ.answers_den, sanswers_den. cbn [CQ.captures CQ.query_of CQ.body CQ.head].
+  unfold CQ.answers_den, sanswers_plain_den, with_head. cbn [CQ.captures CQ.query_of CQ.body CQ.head squery_of shead sbody scaptures].
   fold qs. fold body.
   split.
   - intros [h [Eh [rho [Hb Ho]]]]. rewrite captures_eval_app, Es, Er in Eh. injection Eh as Eh1 Eg. subst h.
@@ -2158,17 +2176,81 @@ Proof.
     exists rs. split; [exact Hk|].
     assert (Hdom : forall y, lookup rn y <> None -> In y Bn) by (intros y Hy; apply (r_dom_n _ _ _ _ _ _ _ Hrel); exact Hy).
     destruct (n_head_ok H rvar Hfvp Hrvar Hrvar_fv db R K hs hf HH cx logical _ eq_refl eq_refl Bs Bn rs rn Hrel
-                (shead qs) Bn _ _ _ names lets hcaps N' Ehead HnH Hcaps rn (fun _ _ => eq_refl) Hdom) as [_ [_ HB]].
+                hd Bn _ _ names lets hcaps N' Ehead HnH Hcaps rn (fun _ _ => eq_refl) Hdom) as [_ [_ HB]].
     exact (HB rho t Hl Ho).
   - intros [h [Eh [rs [Hk Ho]]]]. rewrite Es in Eh. injection Eh as Eh1 Eg. subst h gs.
     destruct (TF rs Hk) as [rn [Hi [Hrel Hgs]]].
     assert (Hdom : forall y, lookup rn y <> None -> In y Bn) by (intros y Hy; apply (r_dom_n _ _ _ _ _ _ _ Hrel); exact Hy).
     destruct (n_head_ok H rvar Hfvp Hrvar Hrvar_fv db R K hs hf HH cx logical _ eq_refl eq_refl Bs Bn rs rn Hrel
-                (shead qs) Bn _ _ _ names lets hcaps N' Ehead HnH Hcaps rn (fun _ _ => eq_refl) Hdom) as [_ [HF _]].
+                hd Bn _ _ names lets hcaps N' Ehead HnH Hcaps rn (fun _ _ => eq_refl) Hdom) as [_ [HF _]].
     destruct (HF t Ho) as [rho [Hl Hout]].
     exists hf. split.
     + rewrite captures_eval_app, Es, Er. simpl. rewrite (proj2 HG Hgs). reflexivity.
     + exists rho. split; [|exact Hout]. unfold CQ.body_den. apply kleisli_app. exists rn. auto.
+Qed.
+
+Lemma map_snd_combine_seq {A} (l : list A) n : map snd (combine (seq n (List.length l)) l) = l.
+Proof. revert n. induction l as [|a l IH]; intros n; simpl; [reflexivity|]. f_equal. apply IH. Qed.
+
+(** [normalize_sound]: when the host-once captures of the normal form
+    evaluate (no Rust panic: the totality premise, denotation.tex:101-104),
+    the normal form and the surface program have the same answers. *)
+Theorem normalize_sound sp q :
+  normalize H rvar sp = NOk q ->
+  forall db params, (exists hf g, captures_eval H params (CQ.captures (CQ.query_of q)) = Some (hf, g)) ->
+  forall t, CQ.answers_den H db q params t <-> sanswers_den H db sp params t.
+Proof.
+  unfold normalize. destruct (sgrouped (shead (squery_of sp))) eqn:Eg; [discriminate|].
+  intros E db params Hc t. rewrite (sanswers_den_plain H db sp params t Eg).
+  rewrite (normalize_with_sound _ _ _ _ E db params Hc t), map_snd_combine_seq.
+  destruct sp as [ds [r hd' b cs]]. reflexivity.
+Qed.
+
+Lemma caps_lets_gate h0 cs h g :
+  forallb (is_caplet (V:=V) (Rust:=Rust)) cs = true -> captures_eval H h0 cs = Some (h, g) -> g = true.
+Proof.
+  revert h0. induction cs as [|[x e|e] cs IH]; simpl; intros h0 F E.
+  - inversion E. reflexivity.
+  - apply bind_some in E as [v [_ E]]. exact (IH _ F E).
+  - discriminate.
+Qed.
+
+Lemma normalize_g_decls sp q kp gh : normalize_g H rvar sp = NOk (q, kp, gh) -> CQ.decls q = sinputs sp.
+Proof.
+  unfold normalize_g. destruct (sgroup (squery_of sp)) as [[[cols kp'] gh']|]; [|discriminate].
+  intros E. nbn E u0 G0. nbn E q' Enw. nbn E u1 G1. inversion E; subst. exact (normalize_with_decls _ _ _ _ Enw).
+Qed.
+
+(** [normalize_g_sound]: a grouped head.  The normal form [q] has the tuple
+    columns as its head; its grouped answers are those of the surface
+    program. *)
+Theorem normalize_g_sound sp q kp gh :
+  normalize_g H rvar sp = NOk (q, kp, gh) ->
+  forall db params, (exists hf g, captures_eval H params (CQ.captures (CQ.query_of q)) = Some (hf, g)) ->
+  forall t, ((exists h, captures_eval H params (CQ.captures (CQ.query_of q)) = Some (h, true)) /\
+             ganswers H (CQ.answers_den H db q params) kp gh t)
+            <-> sanswers_den H db sp params t.
+Proof.
+  unfold normalize_g. destruct (sgroup (squery_of sp)) as [[[cols kp'] gh']|] eqn:Eg; [|discriminate].
+  intros E db params Hc t. nbn E u0 G0. apply nguard_ok in G0.
+  nbn E q' Enw. nbn E u1 G1. apply nguard_ok in G1. inversion E; subst q' kp' gh'. clear E.
+  assert (Hin : forall u, CQ.answers_den H db q params u <->
+                     sanswers_plain_den H db (with_head sp (map snd cols)) params u)
+    by (intros u; exact (normalize_with_sound _ _ _ _ Enw db params Hc u)).
+  destruct (normalize_with_caps _ _ _ _ Enw) as [rest Er].
+  unfold sanswers_den. cbv zeta. rewrite G0, Eg. rewrite (ganswers_ext _ _ _ _ _ _ Hin).
+  destruct Hc as [hf [g Ecap]]. rewrite Er, captures_eval_app in Ecap.
+  destruct (captures_eval H params (scaptures (squery_of sp))) as [[h1 g1]|] eqn:E1; [|discriminate].
+  destruct (captures_eval H h1 rest) as [[h2 g2]|] eqn:E2; [|discriminate]. injection Ecap as <- <-.
+  split; intros [Hg Ha]; split; auto.
+  - destruct Hg as [h Eh]. rewrite Er, captures_eval_app, E1, E2 in Eh. injection Eh as _ Eg1.
+    apply andb_true_iff in Eg1 as [-> _]. eauto.
+  - destruct Hg as [h Eh]. injection Eh as _ Eg1. subst g1.
+    destruct kp as [|k kp].
+    + rewrite Er in G1. rewrite skipn_app, skipn_all, Nat.sub_diag in G1. simpl in G1.
+      exists h2. rewrite Er, captures_eval_app, E1, E2. rewrite (caps_lets_gate _ _ _ _ G1 E2). reflexivity.
+    + destruct (ganswers_member _ _ _ _ _ Ha ltac:(discriminate)) as [u Hu].
+      apply Hin in Hu. destruct Hu as [hq [Ehq _]]. exists hq. exact Ehq.
 Qed.
 
 End Main.
