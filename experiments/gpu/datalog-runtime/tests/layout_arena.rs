@@ -13,7 +13,7 @@ const PARAMS: RadixRunParams = RadixRunParams {
 
 #[cfg(feature = "packed-radix")]
 #[test]
-fn packed_publications_survive_merge_permutation_and_delta_replacement() -> Result<()> {
+fn packed_publications_survive_merge_and_delta_replacement() -> Result<()> {
     type Layout = RadixLayout<(u32, u32), (), u64, u64, ()>;
     let packed = std::env::var_os("GPU_DATALOG_PACKED_RUN").as_deref() != Some(std::ffi::OsStr::new("0"));
     let pool = Pool::new(0, 0, 0)?;
@@ -33,10 +33,6 @@ fn packed_publications_survive_merge_permutation_and_delta_replacement() -> Resu
     drop(state);
     assert_eq!(successor.len(), 49_000);
     assert_eq!(retained.to_host()?, values);
-    let permuted = retained.permuted_provider::<(u32, u32)>(&pool, &[1, 0], PARAMS, 256, 64)?;
-    let mut expected: Vec<_> = values.iter().map(|v| v.rotate_right(32)).collect();
-    expected.sort_unstable();
-    assert_eq!(permuted.to_host()?, expected);
     let adopted = Layout::from_sorted(pool, Layout::derive_packing()?, PARAMS, first.clone(), 64)?;
     assert_eq!(adopted.to_host()?, values);
     assert_eq!(adopted.allocated_bytes() < values.len() * size_of::<u64>(), packed);
@@ -476,78 +472,6 @@ fn wide_layout_erased_device_decode_and_lookup() -> Result<()> {
 }
 
 #[test]
-fn permuted_provider_preserves_rows_and_searches_new_leading_key() -> Result<()> {
-    let pool = Pool::new(0, 0, 0)?;
-    type Layout = RadixLayout<(i32, u32), (), u64, u64, ()>;
-    let params = RadixRunParams { ratio: 2, ..PARAMS };
-    let packing = Layout::derive_packing()?;
-    let rows = [[-3, 7], [9, 2], [10, 7]];
-    let words = rows
-        .iter()
-        .map(|row| packing.pack::<u64>(row))
-        .collect::<Result<Vec<_>>>()?;
-    // SAFETY: each initialized batch is sorted, unique and disjoint.
-    let first = unsafe { SortedBatch::from_sorted(Buffer::from_host(pool.clone(), &words[..2])?, 2)? };
-    let second = unsafe { SortedBatch::from_sorted(Buffer::from_host(pool.clone(), &words[2..])?, 1)? };
-    let empty = unsafe { SortedBatch::from_sorted(Buffer::<u64>::from_host(pool.clone(), &[])?, 0)? };
-    let mut state = DeviceRadixRun::<u64, u64, ()>::new_set(pool.clone(), params, packing.bits())?;
-    unsafe {
-        state.append_sorted(first)?;
-        state.append_sorted(empty)?;
-        state.append_sorted(second)?;
-    }
-    let layout = Layout::publish(&state, packing)?;
-    assert_eq!(layout.view().keys.run_count, 2);
-    let before = layout.to_rows()?;
-    assert_eq!(before, vec![vec![-3, 7], vec![9, 2], vec![10, 7]]);
-    let provider = layout.permuted_provider::<(u32, i32)>(&pool, &[1, 0], params, 256, 64)?;
-    assert!(layout
-        .permuted_provider::<(u32, i32)>(&pool, &[1, 0], params, 128, 64)
-        .is_err());
-    assert!(layout
-        .permuted_provider::<(i32, u32)>(&pool, &[1, 0], params, 256, 64)
-        .is_err());
-    // DECODE P: diagnostic retained layout unpack exposes the unchanged post-permutation answer.
-    assert_eq!(
-        layout.to_rows()?,
-        before,
-        "permutation leaves source storage unchanged"
-    );
-    assert!(layout
-        .permuted_provider::<(u32, i32)>(&pool, &[0, 0], params, 256, 64)
-        .is_err());
-    assert!(layout
-        .permuted_provider::<(u32, i32)>(&Pool::new(0, 0, 0)?, &[1, 0], params, 256, 64)
-        .is_err());
-    assert_eq!(provider.view().keys.run_count, 2);
-    let output = Buffer::<i64>::zeroed(pool.clone(), 6)?;
-    let ranges = Buffer::<u64>::zeroed(pool.clone(), 6)?;
-    let view = provider.view();
-    let owner = provider.owner();
-    drop(provider);
-    drop(layout);
-    drop(state);
-    let module = unsafe { decode_kernel::load(pool.context())? };
-    // DECODE P: diagnostic permuted-layout launch reconstructs values for host equality checking.
-    module.decode_datalog_test_layout(
-        pool.stream(),
-        &module.prepare_decode_datalog_test_layout(cuda_core::LaunchConfig1D::new(1, 256, 0))?,
-        view,
-        3,
-        output.ptr(),
-        ranges.ptr(),
-    )?;
-    assert_eq!(
-        output.to_host()?,
-        vec![2, 9, 7, -3, 7, 10]
-    );
-    // Prefix intervals are local to each retained run, not one flat allocation.
-    assert_eq!(ranges.to_host()?, vec![0, 1, 1, 2, 0, 1]);
-    drop(owner);
-    Ok(())
-}
-
-#[test]
 fn typed_set_layouts_preserve_recorded_narrow_and_full_word_windows() -> Result<()> {
     type Layout = RadixLayout<(u32, u32, u32), (), [u64; 3], u64, ()>;
     let pool = Pool::new(0, 0, 0)?;
@@ -570,27 +494,6 @@ fn typed_set_layouts_preserve_recorded_narrow_and_full_word_windows() -> Result<
         let unchanged = successor.with_sorted(batch.clone(), PARAMS)?;
         assert_eq!(unchanged.snapshot_id(), successor.snapshot_id());
         assert_eq!(unchanged.snapshot().active_bits(), active_bits);
-        gpu_datalog_runtime::reset_work_counters();
-        let before = gpu_datalog_runtime::readback_count();
-        let permuted = layout.permuted_provider::<(u32, u32, u32)>(&pool, &[1, 2, 0], PARAMS, 256, active_bits)?;
-        assert_eq!(gpu_datalog_runtime::readback_count(), before);
-        #[cfg(feature = "radix-counters")]
-        {
-            let work = gpu_datalog_runtime::work_counters();
-            assert_eq!(work.layout.sorts, 1);
-            assert_eq!(work.layout.radix_bits, active_bits as u64);
-            assert_eq!(work.layout.passes, active_bits.div_ceil(8) as u64);
-            assert_eq!(work.offset_materializations, 0);
-        }
-        assert_eq!(permuted.snapshot().active_bits(), active_bits);
-        assert_eq!(permuted.to_rows()?, vec![
-            vec![0, 0, 2], vec![0, 1, u32::MAX as i128], vec![u32::MAX as i128, u32::MAX as i128, 1],
-        ]);
-        // A materialization's recorded choice is independent of its source.
-        let alternate_bits = if active_bits == 96 { 192 } else { 96 };
-        let alternate = layout.permuted_provider::<(u32, u32, u32)>(&pool, &[1, 2, 0], PARAMS, 256, alternate_bits)?;
-        assert_eq!(alternate.snapshot().active_bits(), alternate_bits);
-        assert_eq!(alternate.to_host()?, permuted.to_host()?);
         assert_eq!(layout.to_host()?, words);
         assert_eq!(successor.to_rows()?, rows.map(Vec::from));
     }

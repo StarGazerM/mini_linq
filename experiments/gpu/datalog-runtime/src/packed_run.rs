@@ -8,7 +8,6 @@ mod merge;
 mod leaf;
 mod geometry;
 mod set;
-mod permute;
 mod small;
 pub use small::MAX_SMALL_CANDIDATES;
 mod sort;
@@ -178,9 +177,6 @@ impl<W: Word> PackedRun<W> {
         Self::seal_with_modules(input, rows, packing, block_rows, Modules::load(input.pool())?)
     }
     unsafe fn seal_with_modules(input: &Buffer<W>, rows: usize, packing: &Packing, block_rows: u32, modules: Arc<Modules>) -> Result<Self> {
-        Self::seal_in_frame(input, rows, packing, block_rows, modules, false)
-    }
-    unsafe fn seal_in_frame(input: &Buffer<W>, rows: usize, packing: &Packing, block_rows: u32, modules: Arc<Modules>, framed: bool) -> Result<Self> {
         crate::phases::admission_scope!(c"admit/seal", rows);
         if rows > input.len() || packing.bits() > W::BITS || block_rows == 0 {
             return Err("invalid packed run dimensions".into());
@@ -199,7 +195,7 @@ impl<W: Word> PackedRun<W> {
             let analyze_cfg = cuda_core::simt::LaunchConfig { grid_dim: (blocks.min(65535) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 4096 };
             module.analyze::<W>(pool.stream(), analyze_cfg, input.ptr(), rows as u64,
                 block_rows, fields.ptr(), packing.len() as u32, headers.ptr(), frames.ptr().cast(), fences.ptr(),
-                std::env::var_os("PACKED_LEAF_ALIGNED").is_some(), framed)?;
+                std::env::var_os("PACKED_LEAF_ALIGNED").is_some())?;
         }
         module.offsets::<W>(pool.stream(), &module.prepare_offsets::<W>(LaunchConfig1D::new(1, 256, 64))?, headers.ptr(), blocks as u64, total.ptr())?;
         let words = {
@@ -840,77 +836,9 @@ mod kernels {
     use crate::{PackedField, Word};
     use cuda_device::{kernel, launch_bounds, launch_contract, thread, DynamicSharedArray};
     #[kernel]
-    #[launch_bounds(32)]
-    #[launch_contract(domain = 1, block = (32, 1, 1))]
-    pub fn common_origins<W: Word>(view: PackedView<W>, origins: *mut u64) {
-        let col = thread::blockIdx_x();
-        let lane = thread::threadIdx_x();
-        let mut block = lane as u64;
-        let mut origin = u64::MAX;
-        while block < view.blocks {
-            let header = unsafe { *view.headers.add(block as usize) };
-            if header.encoding == 0 { origin = 0; break; }
-            let frame = unsafe { *view.frames.add((block * view.columns as u64 + col as u64) as usize) };
-            origin = origin.min(frame.base);
-            block += 32;
-        }
-        let mut step = 16;
-        while step != 0 {
-            origin = origin.min(cuda_device::warp::shuffle_down_u64(origin, step));
-            step /= 2;
-        }
-        if lane == 0 { unsafe { *origins.add(col as usize) = origin; } }
-    }
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(domain = 1, block = (256, 1, 1))]
-    pub fn permute_codes<W: Word>(view: PackedView<W>, origins: *const u64, destinations: *const u32,
-        fields: *const PackedField, words: *mut W) {
-        let mut row = thread::index_1d().get() as u64;
-        while row < view.rows {
-            unsafe {
-                let mut codes = device::codes(view, row);
-                let mut word = W::zero();
-                let mut src = 0;
-                while let Some((code, frame, _)) = codes.next() {
-                    let field = *fields.add(*destinations.add(src) as usize);
-                    word.insert(field.shift, field.bits, code + (frame.base - *origins.add(src)));
-                    src += 1;
-                }
-                *words.add(row as usize) = word;
-            }
-            row += thread::gridDim_x() as u64 * 256;
-        }
-    }
-    #[kernel]
-    #[launch_bounds(256)]
-    #[launch_contract(domain = 1, block = (256, 1, 1))]
-    pub fn shift_frames<W: Word>(view: PackedView<W>, origins: *const u64, destinations: *const u32,
-        frames: *mut Frame, fences: *mut W) {
-        let mut block = thread::index_1d().get() as u64;
-        while block < view.blocks {
-            unsafe {
-                let relative = *fences.add(block as usize);
-                let mut fence = W::zero();
-                let mut src = 0;
-                while src < view.columns as usize {
-                    let destination = *destinations.add(src) as usize;
-                    let origin = *origins.add(src);
-                    let field = *view.fields.add(destination);
-                    (*frames.add(block as usize * view.columns as usize + destination)).base += origin;
-                    // Fences are metadata in the run-wide comparison frame.
-                    fence.insert(field.shift, field.bits, relative.extract(field.shift, field.bits) + origin);
-                    src += 1;
-                }
-                *fences.add(block as usize) = fence;
-            }
-            block += thread::gridDim_x() as u64 * 256;
-        }
-    }
-    #[kernel]
     #[launch_bounds(256)]
     pub fn analyze<W: Word>(input: *const W, rows: u64, block_rows: u32, fields: *const PackedField,
-        columns: u32, headers: *mut Header, frames: *mut Frame, fences: *mut W, aligned: bool, framed: bool) {
+        columns: u32, headers: *mut Header, frames: *mut Frame, fences: *mut W, aligned: bool) {
         let scratch = DynamicSharedArray::<u64>::get();
         let tid = thread::threadIdx_x() as u64;
         let mut block = thread::blockIdx_x() as u64;
@@ -957,7 +885,7 @@ mod kernels {
                     let packed = (count * total_bits as u64).div_ceil(64);
                     let plain = count * (W::BITS / 64) as u64;
                     *headers.add(block as usize) = Header { offset: 0, first: start, rows: count as u32,
-                        bits: if framed || packed < plain { total_bits } else { W::BITS }, encoding: (framed || packed < plain) as u32, reserved: 0 };
+                        bits: if packed < plain { total_bits } else { W::BITS }, encoding: (packed < plain) as u32, reserved: 0 };
                 }
             }
             block += thread::gridDim_x() as u64;

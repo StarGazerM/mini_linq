@@ -873,55 +873,14 @@ impl Rows {
                     if recorded.source != payload || recorded.host != origin_host {
                         return Err(error("GPU-NativeAbi: stale native lookup"));
                     }
-                    let (provider_view, provider_payload) = if let Some(materialization) =
-                        &recorded.materialization
-                    {
-                        let order = &materialization.permutation;
-                        let cq_lang_sequence::gpu::bindings::RadixWordCapture::InputView { host: capture_host } = &recorded.radix.word_capture;
-                        let word = format_ident!("__CqRadixWord_{capture_host}");
-                        let offset = &recorded.radix.offset;
-                        let provider = &materialization.provider.ty;
-                        // The permuted provider's physical fields: the fixed
-                        // prefix, then the permuted logical columns.
-                        let schema = materialization.provider.input.as_ref()
-                            .expect("checked permutation schema");
-                        let types = schema.fixed.iter().map(|field| &field.column.storage)
-                            .chain(schema.columns.iter().map(|column| &column.storage));
-                        let cq_lang_sequence::gpu::bindings::RadixParams {
-                            ratio, radix_bits, merge_tile_rows, block_threads,
-                        } = materialization.params;
-                        let threads = materialization.permutation_threads;
-                        let active_bits = &materialization.active_bits;
-                        let owner = format_ident!("__cq_native_provider_{provider_name}");
-                        let provider_view = format_ident!("__cq_native_view_{provider_name}");
-                        parameter_witnesses.insert(provider_view.to_string(), word.clone());
-                        build.extend(quote! {
-                                let #owner: #provider = #host.permuted_provider::<(#(#types,)*)>(
-                                    &__cq_pool,
-                                    &[#(#order),*],
-                                    ::gpu_datalog_runtime::radix_run::RadixRunParams {
-                                        ratio: #ratio, radix_bits: #radix_bits, merge_tile_rows: #merge_tile_rows, block_threads: #block_threads,
-                                    },
-                                    #threads,
-                                    #active_bits,
-                                )?;
-                                __cq_run_owners.push(#owner.owner());
-                            });
-                        parameters.push((
-                            provider_view.clone(),
-                            syn::parse_quote!(::gpu_datalog_runtime::radix_run::RadixLayoutView<#word, #offset>),
-                            quote!(#owner.view_on(&__cq_pool)?),
-                        ));
-                        (provider_view, recorded.payload.clone())
-                    } else {
-                        (view.clone(), recorded.payload.clone())
-                    };
+                    // GPU-LeadingLookup: the lookup borrows the host's view
+                    // in its maintained order, which leads with its keys.
                     providers.insert(
                         provider_name.clone(),
                         Provider {
-                            view: provider_view,
-                            keys: provider_payload[..recorded.keys.len()].to_vec(),
-                            payload: provider_payload,
+                            view: view.clone(),
+                            keys: recorded.source[..recorded.keys.len()].to_vec(),
+                            payload: recorded.source.clone(),
                             radix: None,
                             publication: false,
                             fixed: fixed.clone(),
@@ -2751,128 +2710,91 @@ mod tests {
         );
     }
 
-    #[test]
-    fn built_native_provider_realizes_nonleading_keys_without_changing_scan_order() {
-        let Stack { physical, structures, program } = syn::parse_quote! {
+    /// A native lookup on `key` of `R(a,b)`, maintained in order `[a, b]`.
+    fn native_lookup_stack(key: &str) -> Stack {
+        let key = syn::Ident::new(key, proc_macro2::Span::call_site());
+        syn::parse2(quote! {
             physical {
-                relation Driver(b:i32) = (&data.driver);
+                relation Driver(#key:i32) = (&data.driver);
                 relation R(a:i32,b:i32) = (&data.r);
-                d = pipe rename Driver {b -> b};
+                d = pipe rename Driver {#key -> #key};
                 r = let rename R {a -> a,b -> b};
-                joined = pipe probe first [b] d,r;
+                joined = pipe probe first [#key] d,r;
                 result = let canon project joined keep {a,b};
                 return result as answer(a,b);
             }
             structures { providers { radix_relation = ::gpu_datalog_runtime::RadixLayout<_, (), _, u64, ()> { reads [exact, range, membership, resident, distinct], build typed, abi radix_relation }; radix_set = ::gpu_datalog_runtime::RadixLayout<::gpu_datalog_runtime::radix_run::EncodedRow, (), ::gpu_datalog_runtime::radix_run::PackedRow, u64, ()> { reads [distinct, resident], build inferred }; }
                 d host scan = @radix_relation input { keys 1; columns [i32 => i32] } radix { word u64; offset u64; ratio 4; radix_bits 0; merge_tile 32 } as ::gpu_datalog_runtime::RadixLayout<(i32,),(),u64,u64,()> [];
                 r host scan = @radix_relation input { keys 2; columns [i32 => i32, i32 => i32] } radix { word u128; offset u64; ratio 4; radix_bits 0; merge_tile 32 } as ::gpu_datalog_runtime::RadixLayout<(i32,i32),(),u128,u64,()> [];
-                r = @radix_relation input { keys 2; columns [i32 => i32, i32 => i32] } radix { word u128; offset u64; ratio 4; radix_bits 0; merge_tile 32 } as ::gpu_datalog_runtime::RadixLayout<(i32,i32),(),u128,u64,()> [b];
+                r = @radix_relation input { keys 2; columns [i32 => i32, i32 => i32] } radix { word u128; offset u64; ratio 4; radix_bits 0; merge_tile 32 } as ::gpu_datalog_runtime::RadixLayout<(i32,i32),(),u128,u64,()> [#key];
                 result rows = @radix_set as ::gpu_datalog_runtime::RadixLayout<::gpu_datalog_runtime::radix_run::EncodedRow, (), ::gpu_datalog_runtime::radix_run::PackedRow, u64, ()>;
                 result canon = rows;
             }
             sequence {
                 input = store rows d;
                 index = store rows r;
-                result_rows = store canon map result flatten lookup r [b] flatten tile 256 input;
+                result_rows = store canon map result flatten lookup r [#key] flatten tile 256 input;
                 output count;
             }
             graded gpu { input at host; index at host; result_rows at host.device; }
-        };
+        })
+        .unwrap()
+    }
+
+    /// A nonleading native lookup that a realization reads is rejected
+    /// (GPU-LeadingLookup); recording the candidate lookup is not.
+    #[test]
+    fn built_native_provider_rejects_nonleading_keys() {
+        let Stack { physical, structures, program } = native_lookup_stack("b");
+        let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
+        let error = crate::runs::record_representation(&physical, &structures, &program)
+            .and_then(|program| {
+                let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine())?;
+                Rows::new(&physical, &structures, &program, &structure_analysis, &analysis).map(|_| ())
+            })
+            .err().expect("a realized nonleading native lookup is rejected").to_string();
+        assert!(error.contains("GPU-LeadingLookup"), "{error}");
+    }
+
+    #[test]
+    fn built_native_provider_borrows_leading_keys_without_changing_scan_order() {
+        let Stack { physical, structures, program } = native_lookup_stack("a");
         let program = crate::runs::record_representation(&physical, &structures, &program).unwrap();
         let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
         let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
         let rows = Rows::new(&physical, &structures, &program, &structure_analysis, &analysis).unwrap();
         let provider = &rows.providers["r"];
-        assert_eq!(provider.keys, ["b"]);
-        assert_eq!(provider.payload, ["b", "a"]);
+        assert_eq!(provider.keys, ["a"]);
+        assert_eq!(provider.payload, ["a", "b"]);
         assert_eq!(rows.run_sources["r"].reads[0].0, rows.columns["a"]);
         let recorded = &analysis.gpu_bindings.native["r"];
-        let materialization = recorded.materialization.as_ref().unwrap();
-        assert_eq!(materialization.permutation, vec![1, 0]);
         assert_eq!(recorded.source, ["a", "b"]);
-        assert_eq!(recorded.radix.fields, [1, 0]);
+        assert_eq!(recorded.radix.fields, [0, 1]);
         assert_eq!(recorded.radix.key_types, vec![syn::parse_quote!(i32), syn::parse_quote!(i32)]);
+        assert!(!rows.build.to_string().contains("permuted_provider"));
+        let check = |bindings: &cq_lang_sequence::gpu::bindings::Bindings| {
+            crate::bindings::check(&physical, &structures, &program, &structure_analysis, &analysis, bindings)
+        };
         let mut stale = analysis.gpu_bindings.clone();
         stale.native.get_mut("r").unwrap().radix.fields.swap(0, 1);
-        assert!(crate::bindings::check(&physical, &structures, &program, &structure_analysis, &analysis, &stale).is_err());
+        assert!(check(&stale).is_err());
+        let mut nonleading = analysis.gpu_bindings.clone();
+        nonleading.native.get_mut("r").unwrap().keys = vec!["b".into()];
+        assert!(check(&nonleading).is_err());
         let mut missing = analysis.gpu_bindings.clone();
         missing.native.remove("r");
-        assert!(crate::bindings::check(&physical, &structures, &program, &structure_analysis, &analysis, &missing).is_err());
+        assert!(check(&missing).is_err());
         let mut wrong_offset = analysis.gpu_bindings.clone();
         wrong_offset.relation_inputs.values_mut().next().unwrap().offset = syn::parse_quote!(u32);
-        assert!(crate::bindings::check(&physical, &structures, &program, &structure_analysis, &analysis, &wrong_offset).is_err());
+        assert!(check(&wrong_offset).is_err());
         let mut wrong_capture = analysis.gpu_bindings.clone();
         wrong_capture.relation_inputs.values_mut().next().unwrap().word_capture =
             cq_lang_sequence::gpu::bindings::RadixWordCapture::InputView { host: "absent".into() };
-        assert!(crate::bindings::check(&physical, &structures, &program, &structure_analysis, &analysis, &wrong_capture).is_err());
-        let mut wrong_permutation_capture = analysis.gpu_bindings.clone();
-        wrong_permutation_capture.native.get_mut("r").unwrap().radix.word_capture =
+        assert!(check(&wrong_capture).is_err());
+        let mut wrong_lookup_capture = analysis.gpu_bindings.clone();
+        wrong_lookup_capture.native.get_mut("r").unwrap().radix.word_capture =
             cq_lang_sequence::gpu::bindings::RadixWordCapture::InputView { host: "absent".into() };
-        assert!(crate::bindings::check(&physical, &structures, &program, &structure_analysis, &analysis, &wrong_permutation_capture).is_err());
-        struct Permutations(Vec<Vec<usize>>, Vec<syn::Expr>);
-        impl VisitMut for Permutations {
-            fn visit_expr_method_call_mut(&mut self, call: &mut syn::ExprMethodCall) {
-                if call.method == "permuted_provider" {
-                    self.1.push(call.args.iter().nth(4).expect("recorded active window").clone());
-                    let Some(syn::Expr::Reference(reference)) = call.args.iter().nth(1) else {
-                        panic!("permutation argument must borrow its recorded array")
-                    };
-                    let syn::Expr::Array(array) = reference.expr.as_ref() else {
-                        panic!("permutation must be explicit")
-                    };
-                    self.0.push(
-                        array
-                            .elems
-                            .iter()
-                            .map(|element| {
-                                let syn::Expr::Lit(syn::ExprLit {
-                                    lit: syn::Lit::Int(value),
-                                    ..
-                                }) = element
-                                else {
-                                    panic!("permutation index must be literal")
-                                };
-                                value.base10_parse().unwrap()
-                            })
-                            .collect(),
-                    );
-                }
-                syn::visit_mut::visit_expr_method_call_mut(self, call);
-            }
-        }
-        let build = &rows.build;
-        let mut block: syn::Block = syn::parse2(quote!({ #build })).unwrap();
-        let mut printed = Permutations(Vec::new(), Vec::new());
-        printed.visit_block_mut(&mut block);
-        assert_eq!(printed.0, vec![materialization.permutation.clone()]);
-        assert_eq!(printed.1, vec![materialization.active_bits.clone()]);
-        let mut full_width = analysis.clone();
-        let full_bits: syn::Expr = syn::parse_quote!(<u128 as ::gpu_datalog_runtime::Word>::BITS);
-        full_width.gpu_bindings.native.get_mut("r").unwrap()
-            .materialization.as_mut().unwrap().active_bits = full_bits.clone();
-        crate::bindings::check(&physical, &structures, &program, &structure_analysis, &full_width, &full_width.gpu_bindings).unwrap();
-        let full_rows = Rows::new(&physical, &structures, &program, &structure_analysis, &full_width).unwrap();
-        let build = &full_rows.build;
-        let mut block: syn::Block = syn::parse2(quote!({ #build })).unwrap();
-        let mut printed_full = Permutations(Vec::new(), Vec::new());
-        printed_full.visit_block_mut(&mut block);
-        assert_eq!(printed_full.0, printed.0);
-        assert_eq!(printed_full.1, vec![full_bits]);
-        let mut narrow = analysis.clone();
-        narrow.gpu_bindings.native.get_mut("r").unwrap()
-            .materialization.as_mut().unwrap().active_bits = syn::parse_quote!(32u32);
-        assert!(Rows::new(&physical, &structures, &program, &structure_analysis, &narrow).is_err());
-        let mut invalid = analysis.clone();
-        invalid
-            .gpu_bindings
-            .native
-            .get_mut("r")
-            .unwrap()
-            .materialization
-            .as_mut()
-            .unwrap()
-            .permutation = vec![0, 0];
-        assert!(Rows::new(&physical, &structures, &program, &structure_analysis, &invalid).is_err());
+        assert!(check(&wrong_lookup_capture).is_err());
         let mut missing = analysis.clone();
         missing.gpu_bindings.native.remove("r");
         assert!(Rows::new(&physical, &structures, &program, &structure_analysis, &missing).is_err());
@@ -2880,28 +2802,6 @@ mod tests {
         wrong_provider.gpu_bindings.providers.get_mut("r").unwrap()[0].provider =
             crate::providers::declaration("range_provider").instance();
         assert!(Rows::new(&physical, &structures, &program, &structure_analysis, &wrong_provider).is_err());
-        let mut wrong_materialization = analysis.clone();
-        wrong_materialization
-            .gpu_bindings
-            .native
-            .get_mut("r")
-            .unwrap()
-            .materialization
-            .as_mut()
-            .unwrap()
-            .provider = crate::providers::declaration("radix_relation").instance();
-        assert!(Rows::new(&physical, &structures, &program, &structure_analysis, &wrong_materialization).is_err());
-        let mut wide_permutation = analysis.clone();
-        wide_permutation
-            .gpu_bindings
-            .native
-            .get_mut("r")
-            .unwrap()
-            .materialization
-            .as_mut()
-            .unwrap()
-            .permutation_threads = 512;
-        assert!(Rows::new(&physical, &structures, &program, &structure_analysis, &wide_permutation).is_err());
         let mut missing_download = analysis.clone();
         missing_download.gpu_bindings.downloads.clear();
         assert!(Rows::new(&physical, &structures, &program, &structure_analysis, &missing_download).is_err());

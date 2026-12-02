@@ -743,6 +743,7 @@ fn later_direct_delta_remains_a_whole_delta_input() {
         }
     }
     assert!(changed);
+    storage.rebind_demands();
     storage::contract::check(&storage).unwrap();
     let target = compile(&storage).unwrap();
     check(&storage, &target).unwrap();

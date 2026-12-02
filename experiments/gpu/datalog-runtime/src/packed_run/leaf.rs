@@ -101,7 +101,7 @@ impl<W: Word> PackedRun<W> {
             let cfg = cuda_core::simt::LaunchConfig { grid_dim: (blocks as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 4096 };
             owner.modules.codec.analyze::<W>(pool.stream(), cfg, plain.buffer().ptr(), owner.rows as u64,
                 owner.block_rows, source.fields, columns as u32, headers, old_frames, fences,
-                std::env::var_os("PACKED_LEAF_ALIGNED").is_some(), false)?;
+                std::env::var_os("PACKED_LEAF_ALIGNED").is_some())?;
         }
         let module = &owner.modules.leaf;
         let plan_cfg = cuda_core::simt::LaunchConfig { grid_dim: (blocks.div_ceil(128).clamp(1, 65535) as u32, 1, 1),

@@ -74,7 +74,7 @@ fn delta_binds_only_at_its_written_positive_position() {
 }
 
 #[test]
-fn constants_are_keys_but_wildcards_repeats_and_lets_do_not_prebind_variables() {
+fn constants_and_lets_are_keys_but_wildcards_and_repeats_do_not_prebind_variables() {
     let (_, target) = scheduled(syn::parse_quote! {
         struct Bindings;
         relation E(x:i32,y:i32,z:i32) = (e);
@@ -87,7 +87,7 @@ fn constants_are_keys_but_wildcards_repeats_and_lets_do_not_prebind_variables() 
         vec![
             ("E".into(), vec![0, 1, 2], 0),
             ("E".into(), vec![0, 1, 2], 3),
-            ("E".into(), vec![1, 0, 2], 1),
+            ("E".into(), vec![1, 2, 0], 2),
             ("E".into(), vec![2, 0, 1], 1),
             ("A".into(), vec![0], 1),
         ]

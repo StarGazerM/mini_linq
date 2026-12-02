@@ -47,6 +47,7 @@ pub use storage::incremental;
 use storage::{record, text::Text};
 use syn::{Expr, Ident};
 mod correspondence;
+pub mod demands;
 pub mod evidence;
 mod planning;
 pub use correspondence::check_storage;

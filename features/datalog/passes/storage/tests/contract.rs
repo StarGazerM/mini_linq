@@ -66,11 +66,9 @@ fn layout_syntax_round_trips_and_rejects_malformed_records() {
 #[test]
 fn variant_order_does_not_redefine_layout_order_but_rewrites_preserve_both() {
     let source: Program = authored(INCREMENTAL);
-    let mut target = source.clone();
-    target.incremental.variants.reverse();
-    let analysis = incremental::contract::check(&target.incremental).unwrap();
-    (target.reads, target.negations) =
-        cq_lang_datalog_storage::read_plan(&target, &analysis).unwrap();
+    let mut reversed = source.incremental.clone();
+    reversed.variants.reverse();
+    let target = cq_datalog_storage::compile(&reversed).unwrap();
     contract::check(&target).unwrap();
     assert_eq!(source.layouts, target.layouts);
     assert_eq!(source.delta_layouts, target.delta_layouts);
@@ -85,11 +83,9 @@ fn variant_order_does_not_redefine_layout_order_but_rewrites_preserve_both() {
 fn source_order_not_later_delta_bindings_determines_var_points_to_keys() {
     let source: Program = authored(include_str!("fixtures/written_order.datalog"));
     contract::check(&source).unwrap();
-    let mut reordered = source.clone();
-    reordered.incremental.variants.reverse();
-    let analysis = incremental::contract::check(&reordered.incremental).unwrap();
-    (reordered.reads, reordered.negations) =
-        cq_lang_datalog_storage::read_plan(&reordered, &analysis).unwrap();
+    let mut reversed = source.incremental.clone();
+    reversed.variants.reverse();
+    let reordered = cq_datalog_storage::compile(&reversed).unwrap();
     contract::check(&reordered).unwrap();
     assert!(check_rewrite(&source, &reordered).is_err());
 
@@ -211,6 +207,7 @@ fn alternate_layouts_and_recorded_reads_are_admissible() {
         provider.canonical = provider.canonical.map(|canonical| count - 1 - canonical);
     }
     alternate.reads.reverse();
+    alternate.rebind_demands();
     check_rewrite(&original, &alternate).unwrap();
 
     // Every declared extra structure has its own checked maintenance record.
@@ -346,9 +343,11 @@ fn rust_bindings_are_available_only_after_their_written_clause() {
     });
     alternate.reads[1].index = index;
     alternate.reads[1].columns = vec![1, 0];
+    alternate.rebind_demands();
     check_rewrite(&original, &alternate).unwrap();
     alternate.reads[0].index = index;
     alternate.reads[0].columns = vec![1, 0];
+    alternate.rebind_demands();
     assert!(contract::check(&alternate).is_err());
 }
 
@@ -364,6 +363,7 @@ fn direct_delta_scans_may_replace_later_indexed_probes() {
     read.kind = syn::parse_quote!(direct);
     read.index = 2;
     read.columns = vec![0, 1];
+    alternate.rebind_demands();
     check_rewrite(&original, &alternate).unwrap();
 }
 
@@ -676,5 +676,50 @@ fn subtree_view_layouts_require_their_base_ordered_by_the_fixed_prefix() {
         let mut changed = program.clone();
         mutate(&mut changed);
         assert!(contract::check(&changed).is_err(), "mutation {index}");
+    }
+}
+
+/// DL-LookupDemand / CK-DL-LookupDemand: every planned lookup is recorded,
+/// bound like its read, in the read's lifetime, and leads its layout.
+#[test]
+fn lookup_demands_are_recorded_leading_reads_of_their_layouts() {
+    let original = authored(INCREMENTAL);
+    assert!(!original.demands.is_empty());
+    let round = cq_datalog_fork::compile(&original).unwrap();
+    // A missing demand: the final holes still look the read up.
+    let mut missing = original.clone();
+    missing.demands.remove(0);
+    contract::check(&missing).unwrap();
+    assert!(check_rewrite(&original, &missing).is_err());
+    let mut unrecorded = round.clone();
+    unrecorded.storage = missing.clone();
+    assert!(cq_datalog_fork::check(&missing, &unrecorded).is_err());
+    let mutations: &[fn(&mut Program)] = &[
+        // A demand bound to a layout it does not lead.
+        |p| {
+            let demand = &p.demands[0];
+            let read = p.reads.iter().find(|r| r.variant == demand.variant && r.position == demand.position).unwrap();
+            let trailing = *read.columns.last().unwrap();
+            assert!(!demand.columns.contains(&trailing) || demand.columns.len() == read.columns.len());
+            p.demands[0].columns = vec![trailing];
+        },
+        // The wrong lifetime: a full read recorded as a delta lookup and back.
+        |p| {
+            p.demands[0].kind = if p.demands[0].kind == "full" {
+                syn::parse_quote!(delta)
+            } else {
+                syn::parse_quote!(full)
+            }
+        },
+        |p| p.demands[0].index = usize::MAX,
+        |p| p.demands[0].relation = syn::parse_quote!(Unknown),
+        |p| p.demands[0].columns.clear(),
+        |p| p.demands.push(p.demands[0].clone()),
+        |p| p.demands[0].position = usize::MAX,
+    ];
+    for (index, mutate) in mutations.iter().enumerate() {
+        let mut changed = original.clone();
+        mutate(&mut changed);
+        assert!(contract::check(&changed).is_err(), "demand mutation {index}");
     }
 }

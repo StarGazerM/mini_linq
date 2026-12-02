@@ -1,7 +1,7 @@
 //! Catalog-backed GPU provider realization; printers only consume these facts.
 use cq_lang_sequence::gpu::bindings::{
-    Bindings, DirectoryPolicy, Materialization, NativeLookup, ProviderAbi, ProviderLayout,
-    RadixParams, RadixRead, RadixRealization, RadixRelationRead, RadixWordCapture,
+    Bindings, DirectoryPolicy, NativeLookup, ProviderAbi, ProviderLayout, RadixParams, RadixRead,
+    RadixRealization, RadixRelationRead, RadixWordCapture,
 };
 use cq_lang_sequence::{Analysis, Program};
 use cq_lang_structures::provider::NativeAbi;
@@ -473,46 +473,9 @@ pub(crate) fn select(
             if keys.len() > source.len() || keys.iter().any(|key| !source.contains(key)) {
                 return Err(error("GPU-RadixRelation: native key absent from source"));
             }
-            let leading = source[..keys.len()].iter().all(|key| keys.contains(key));
-            let payload = if leading {
-                source.clone()
-            } else {
-                keys.iter()
-                    .cloned()
-                    .chain(
-                        source
-                            .iter()
-                            .filter(|column| !keys.contains(column))
-                            .cloned(),
-                    )
-                    .collect()
-            };
             // GPU-FixedPrefix: physical fields `0..fixed` are the fixed
             // prefix; logical column `i` is physical field `fixed + i`.
             let fixed = fixed_width(&result.relation_inputs[&origin.host].provider);
-            let fields: Vec<usize> = payload.iter()
-                .map(|column| fixed + source.iter().position(|c| c == column).unwrap()).collect();
-            let materialization = (!leading).then(|| {
-                let input = &result.relation_inputs[&origin.host];
-                // The fixed prefix stays leading: the permuted subtree is the same.
-                let permutation: Vec<_> = (0..fixed).chain(fields.iter().copied()).collect();
-                let mut provider = input.provider.clone();
-                let schema = provider.input.as_mut().expect("recorded relation schema");
-                schema.columns = fields.iter().map(|&index| schema.columns[index - fixed].clone()).collect();
-                let key_types = &input.key_types;
-                let active_bits = syn::parse_quote!(
-                    0u32 #(+ <#key_types as ::gpu_datalog_runtime::Scalar>::COLUMN.bits())*
-                );
-                let types = permutation.iter().map(|&index| &input.key_types[index]);
-                let word = &input.word;
-                let offset = &input.offset;
-                provider.ty = syn::parse_quote!(::gpu_datalog_runtime::RadixLayout<(#(#types,)*), (), #word, #offset, ()>);
-                Materialization {
-                    permutation, provider, params: input.params.clone(),
-                    active_bits,
-                    permutation_threads: crate::BLOCK_THREADS,
-                }
-            });
             result.native.insert(
                 id,
                 NativeLookup {
@@ -521,11 +484,9 @@ pub(crate) fn select(
                     keys,
                     radix: {
                         let mut fact = result.relation_inputs[&origin.host].clone();
-                        fact.fields = fields;
+                        fact.fields = (fixed..fixed + source.len()).collect();
                         fact
                     },
-                    payload,
-                    materialization,
                 },
             );
             Ok(())
@@ -750,79 +711,10 @@ pub(crate) fn check(
             || lookup.radix.word != source.word || lookup.radix.offset != source.offset
             || lookup.radix.word_capture != source.word_capture
             || lookup.radix.params != source.params
-            || lookup.radix.fields.len() != lookup.payload.len()
+            || lookup.radix.fields != (fixed..fixed + lookup.source.len()).collect::<Vec<_>>()
             || lookup.source.len() + fixed != source.key_types.len()
-            || lookup.radix.fields.iter().zip(&lookup.payload)
-                .any(|(field, column)| field.checked_sub(fixed).and_then(|field| lookup.source.get(field)) != Some(column))
         {
             return Err(error("GPU-RadixRelation: stale key-field read mapping"));
-        }
-        if lookup.source.len() != lookup.payload.len()
-            || lookup.keys.len() > lookup.payload.len()
-            || lookup.payload[..lookup.keys.len()]
-                .iter()
-                .any(|key| !lookup.keys.contains(key))
-        {
-            return Err(error("GPU-NativeAbi: invalid lookup schema"));
-        }
-        if let Some(materialization) = &lookup.materialization {
-            let key_types = &source.key_types;
-            let word = &source.word;
-            if materialization.active_bits != syn::parse_quote!(
-                0u32 #(+ <#key_types as ::gpu_datalog_runtime::Scalar>::COLUMN.bits())*
-            ) && materialization.active_bits != syn::parse_quote!(
-                <#word as ::gpu_datalog_runtime::Word>::BITS
-            ) {
-                return Err(error("GPU-NativeAbi: active radix window must cover the complete codec widths"));
-            }
-            let order = &materialization.permutation;
-            let RadixParams {
-                ratio, radix_bits, merge_tile_rows, block_threads,
-            } = materialization.params;
-            if !materialization
-                .provider
-                .same_token(&crate::providers::declaration("radix_relation").instance())
-                || ratio < 2
-                || radix_bits > 32
-                || merge_tile_rows == 0
-                || block_threads != crate::BLOCK_THREADS
-                || materialization.permutation_threads != crate::BLOCK_THREADS
-                || materialization.provider.radix != source.provider.radix
-                || materialization.params != source.params
-                || materialization.permutation != (0..fixed).chain(lookup.radix.fields.iter().copied()).collect::<Vec<_>>()
-            {
-                return Err(error(
-                    "GPU-NativeAbi: materialization names an undeclared provider or unsupported run parameters",
-                ));
-            }
-            let unique: BTreeSet<_> = order.iter().copied().collect();
-            if unique != (0..fixed + lookup.source.len()).collect()
-                || order.len() != fixed + lookup.source.len()
-                || order
-                    .iter()
-                    .skip(fixed)
-                    .zip(&lookup.payload)
-                    .any(|(index, column)| lookup.source.get(index.wrapping_sub(fixed)) != Some(column))
-            {
-                return Err(error("GPU-NativeAbi: incomplete provider permutation"));
-            }
-            let input = source.provider.input.as_ref().expect("checked source schema");
-            let mut schema = input.clone();
-            schema.columns = order[fixed..].iter().map(|&index| input.columns[index - fixed].clone()).collect();
-            let types = order.iter().map(|&index| &source.key_types[index]);
-            let word = &source.word;
-            let offset = &source.offset;
-            let expected: syn::Type = syn::parse_quote!(
-                ::gpu_datalog_runtime::RadixLayout<(#(#types,)*), (), #word, #offset, ()>);
-            if materialization.provider.input.as_ref() != Some(&schema)
-                || materialization.provider.ty != expected
-            {
-                return Err(error("GPU-RadixRelation: permutation schema differs from its full-key provider"));
-            }
-        } else if lookup.source != lookup.payload {
-            return Err(error(
-                "GPU-NativeAbi: borrowed lookup changed provider or order",
-            ));
         }
     }
     // GPU-NativeAbi downloads: a recorded download is the declared host scan
@@ -922,4 +814,25 @@ pub(crate) fn host_structures(
         .collect();
     host.structures.declare(&declarations)?;
     Ok(host)
+}
+
+/// Formal rule GPU-LeadingLookup: a realized native lookup (a provider of a
+/// `RadixRelation` source) borrows its host's view in the host's maintained
+/// order, whose leading columns are its keys (Storage binds that layout,
+/// DL-LookupDemand). A nonleading one is rejected, never re-sorted per call.
+/// Recorded candidate lookups that no realization reads are not reads.
+pub(crate) fn leading_lookup(lookup: &NativeLookup) -> syn::Result<()> {
+    if lookup.keys.len() > lookup.source.len()
+        || lookup.source[..lookup.keys.len()]
+            .iter()
+            .any(|key| !lookup.keys.contains(key))
+    {
+        return Err(error(&format!(
+            "GPU-LeadingLookup: the native lookup of host `{}` on [{}] is not a leading prefix of its maintained order [{}]; Storage must bind a layout leading with these keys (DL-LookupDemand)",
+            lookup.host,
+            lookup.keys.join(", "),
+            lookup.source.join(", "),
+        )));
+    }
+    Ok(())
 }

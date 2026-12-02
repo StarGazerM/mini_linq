@@ -20,10 +20,10 @@
 //! `_` with no payload. Round copies these facts; it never chooses them.
 //! Uncertified hosts remain valid storage but cannot discharge CQ host facts.
 //! See doc/formal/datalog.tex for the storage refinement obligations.
-use cq_datalog_support::{columns, ensure, equalities, filters, key_columns};
+use cq_datalog_support::{ensure, key_columns};
 pub use cq_lang_datalog_incremental as incremental;
 use cq_lang_structures::{Declaration, provider::InputSchema};
-use cq_syntax::symbol_name;
+use cq_syntax::{rust, symbol_name};
 pub use incremental::strata::source::{BodyItem, Query};
 use std::collections::BTreeSet;
 use syn::{Expr, Ident, Type};
@@ -41,6 +41,9 @@ pub struct Program {
     pub layouts: Vec<Layout>,
     pub delta_layouts: Vec<Layout>,
     pub reads: Vec<Read>,
+    /// Native lookups of the planned rule holes, each bound to its read's
+    /// layout (DL-LookupDemand).
+    pub demands: Vec<Demand>,
     pub negations: Vec<Negative>,
     pub policy: Policy,
     /// Explicit device realization records, never recovered from provider types.
@@ -308,6 +311,27 @@ impl Program {
         layouts.peek().is_none()
             || layouts.any(|layout| matches!(layout.view, Some(ViewLayout { base: None })))
     }
+    /// The lookup key sets recorded for the read at (`variant`, `position`).
+    pub fn lookups(&self, variant: usize, position: usize) -> impl Iterator<Item = &[usize]> {
+        self.demands
+            .iter()
+            .filter(move |demand| demand.variant == variant && demand.position == position)
+            .map(|demand| demand.columns.as_slice())
+    }
+    /// Copy each demand's binding from its read again, after a rewrite
+    /// rebinds reads (DL-LookupDemand); the contract checks the result.
+    pub fn rebind_demands(&mut self) {
+        for demand in &mut self.demands {
+            if let Some(read) = self
+                .reads
+                .iter()
+                .find(|read| read.variant == demand.variant && read.position == demand.position)
+            {
+                demand.kind = read.kind.clone();
+                demand.index = read.index;
+            }
+        }
+    }
 }
 /// DL-ViewGuard: the read kinds of a zero-column view occurrence.
 /// It has no layout; its read records the view relation as `index`, no
@@ -337,6 +361,19 @@ pub struct Read {
     pub position: usize,
     pub kind: Ident,
     pub index: usize,
+    pub columns: Vec<usize>,
+}
+/// Formal rule DL-LookupDemand (record): one lookup key set of a planned rule
+/// hole's positive occurrence, in source column ordinals (sorted, distinct).
+/// `variant`/`position` name the read; `kind`/`index` copy its binding and
+/// `relation` is the relation it reads (the base relation of a delta).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Demand {
+    pub variant: usize,
+    pub position: usize,
+    pub kind: Ident,
+    pub index: usize,
+    pub relation: Ident,
     pub columns: Vec<usize>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -386,7 +423,7 @@ pub struct Policy {
     pub insertion: Ident,
     pub negation_keys: Ident,
 }
-record!(Program { incremental: incremental::Program, tokens: Vec<provider::Token>, providers: Vec<Providers>, layouts: Vec<Layout>, delta_layouts: Vec<Layout>, reads: Vec<Read>, negations: Vec<Negative>, policy: Policy, device: Option<DeviceStorage> });
+record!(Program { incremental: incremental::Program, tokens: Vec<provider::Token>, providers: Vec<Providers>, layouts: Vec<Layout>, delta_layouts: Vec<Layout>, reads: Vec<Read>, demands: Vec<Demand>, negations: Vec<Negative>, policy: Policy, device: Option<DeviceStorage> });
 record!(Providers {
     canonical: Option<usize>,
     delta: Provider,
@@ -418,6 +455,7 @@ pub fn row_type(declaration: &cq_syntax::RelationDecl) -> Type {
     syn::parse_quote!((#(#types,)*))
 }
 record!(Read { variant: usize, position: usize, kind: Ident, index: usize, columns: Vec<usize> });
+record!(Demand { variant: usize, position: usize, kind: Ident, index: usize, relation: Ident, columns: Vec<usize> });
 record!(Negative { component: usize, relation: usize, columns: Vec<usize>, filters: Vec<(usize, Expr)>, equalities: Vec<(usize, usize)>, provider: Provider, hasher: Hasher });
 record!(Policy {
     insertion: Ident,
@@ -446,102 +484,46 @@ pub fn read_columns(
     let (columns, key) = key_columns(atom, bound);
     (columns, key, false)
 }
-/// Choose the default written-order occurrence bindings and default `hash_set`
-/// Fx negation key sets; contracts do not call this.
-pub fn read_plan(
-    program: &Program,
-    analysis: &Analysis,
-) -> syn::Result<(Vec<Read>, Vec<Negative>)> {
-    let mut reads = Vec::new();
-    let mut negations = Vec::new();
-    for (variant_index, variant) in program.incremental.variants.iter().enumerate() {
-        let mut bound = BTreeSet::new();
-        let head = analysis.positions[&symbol_name(&variant.query.head.relation)];
-        let component = analysis.component[head].expect("checked IDB component");
-        let order = incremental::variant_order(
-            &program.incremental.strata.source.rules[variant.rule],
-            variant,
-        )?;
-        for (position, item) in variant.query.body.iter().enumerate() {
-            match item {
-                BodyItem::Positive { atom } => {
-                    let source_position = variant.source_occurrence(order[position]);
-                    let is_delta = variant.reads_delta(order[position]);
-                    let relation = if is_delta {
-                        let BodyItem::Positive { atom } = &program.incremental.strata.source.rules
-                            [variant.rule]
-                            .body[source_position]
-                        else {
-                            unreachable!("checked changing occurrence")
-                        };
-                        &atom.relation
-                    } else {
-                        &atom.relation
-                    };
-                    let (columns, key, factored) = read_columns(variant, position, atom, &bound);
-                    let (kind, index) = if program.incremental.strata.source.guard(relation) {
-                        (guard_kind(is_delta), analysis.positions[&symbol_name(relation)])
-                    } else if is_delta && position == 0 && key == 0 && !factored {
-                        (
-                            syn::parse_quote!(direct),
-                            analysis.positions[&symbol_name(relation)],
-                        )
-                    } else {
-                        let choices = if is_delta {
-                            &program.delta_layouts
-                        } else {
-                            &program.layouts
-                        };
-                        let index = choices
-                            .iter()
-                            .position(|l| {
-                                l.relation == *relation && l.columns == columns && l.key == key
-                            })
-                            .ok_or_else(|| {
-                                syn::Error::new_spanned(atom, "storage omitted a read layout")
-                            })?;
-                        (
-                            if is_delta {
-                                syn::parse_quote!(delta)
-                            } else {
-                                syn::parse_quote!(full)
-                            },
-                            index,
-                        )
-                    };
-                    reads.push(Read {
-                        variant: variant_index,
-                        position,
-                        kind,
-                        index,
-                        columns,
-                    });
-                    bound.extend(atom.variables().map(symbol_name));
-                }
-                BodyItem::Negation(negative) => {
-                    let atom = &negative.atom;
-                    let (provider, hasher) = default_key_set();
-                    let entry = Negative {
-                        component,
-                        relation: analysis.positions[&symbol_name(&atom.relation)],
-                        columns: columns(atom),
-                        filters: filters(atom),
-                        equalities: equalities(atom),
-                        provider,
-                        hasher,
-                    };
-                    if !negations
-                        .iter()
-                        .any(|n: &Negative| n.same_projection(&entry))
-                    {
-                        negations.push(entry);
-                    }
-                }
-                _ => {}
+/// Formal rule DL-Available: the names bound before each emitted position of
+/// a variant, in its checked occurrence order. A positive atom binds its
+/// variables and a `let` or `for` binds its pattern; nothing else binds.
+/// `visit` receives the emitted position, its order entry, the source item
+/// read there (DL-FanBack's re-read is the changing occurrence again) and the
+/// names bound before it. The Storage producer and checker share this walk.
+pub fn walk<'a>(
+    query: &'a Query,
+    variant: &incremental::Variant,
+    mut visit: impl FnMut(usize, usize, &'a BodyItem, &BTreeSet<String>) -> syn::Result<()>,
+) -> syn::Result<()> {
+    let mut bound = BTreeSet::new();
+    for (position, &entry) in incremental::variant_order(query, variant)?
+        .iter()
+        .enumerate()
+    {
+        let item = &query.body[variant.source_occurrence(entry)];
+        visit(position, entry, item, &bound)?;
+        match item {
+            BodyItem::Positive { atom } => bound.extend(atom.variables().map(symbol_name)),
+            BodyItem::Let(binding) => {
+                bound.extend(rust::bindings(&binding.pattern).iter().map(symbol_name));
             }
+            BodyItem::For(binding) => {
+                bound.extend(rust::bindings(&binding.pattern).iter().map(symbol_name));
+            }
+            _ => {}
         }
     }
-    Ok((reads, negations))
+    Ok(())
+}
+/// Whether the leading columns of `columns` are each key set of `demands`
+/// (each sorted).
+pub fn leads(columns: &[usize], demands: &[&[usize]]) -> bool {
+    demands.iter().all(|demand| {
+        demand.len() <= columns.len()
+            && columns[..demand.len()]
+                .iter()
+                .all(|column| demand.binary_search(column).is_ok())
+    })
 }
 pub mod contract {
     use super::*;
@@ -786,6 +768,19 @@ fn check_rewrite_admitted(source: &Program, target: &Program) -> syn::Result<()>
         source.incremental == target.incremental && source.policy == target.policy,
         target,
         "storage rewrite changed its incremental base program",
+    )?;
+    // DL-LookupDemand: the planned lookups are facts of the holes, not of the
+    // representation; a rewrite may rebind them (checked by the contract) but
+    // neither adds nor drops one.
+    ensure(
+        source.demands.len() == target.demands.len()
+            && source.demands.iter().zip(&target.demands).all(|(before, after)| {
+                before.variant == after.variant
+                    && before.position == after.position
+                    && before.columns == after.columns
+            }),
+        target,
+        "storage rewrite changed the recorded lookup demands",
     )
 }
 /// The rewrite callback assumes `cq_stage::run` checked both contracts.
