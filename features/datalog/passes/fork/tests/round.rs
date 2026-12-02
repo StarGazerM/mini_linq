@@ -1291,7 +1291,7 @@ fn storage_checker_rejects_guard_reads_that_differ_from_their_occurrence() {
 }
 
 /// The recursive rule hoists `y != 3` into `R(x, y) where y != 3` (an IDB
-/// base) and `E(x, y) where x != 3`; the seed hoists `E(x, y) where x > 0`.
+/// base) and `E(x, y) where x != 3`; the seed-only rule keeps `x > 0`.
 fn predicate_views() -> (storage::Program, round::Program) {
     let source = syn::parse_quote! {
         struct Q;
@@ -1321,14 +1321,14 @@ fn filtered_views_get_view_holes_over_their_base_delta_and_loads_over_its_canoni
     };
     let (e, r) = (position("E"), position("R"));
     let views: Vec<usize> = context.views.iter().map(|view| position(&view.name.to_string())).collect();
-    assert_eq!(views.len(), 3);
+    assert_eq!(views.len(), 2);
     let base = |view: usize| context.view(view).unwrap().1;
-    assert_eq!(views.iter().map(|&view| base(view)).collect::<Vec<_>>(), [e, r, e]);
-    // Only the IDB base R is a member: its one view has a stratum view hole
-    // over R's delta; the EDB views have none.
+    assert_eq!(views.iter().map(|&view| base(view)).collect::<Vec<_>>(), [r, e]);
+    // Only the IDB base R is a member: its view has a stratum view hole
+    // over R's delta; the EDB view has none.
     let holes: Vec<_> = context.strata.iter().flat_map(|stratum| &stratum.view_holes).collect();
     assert_eq!(holes.len(), 1);
-    assert_eq!(holes[0].view, views[1]);
+    assert_eq!(holes[0].view, views[0]);
     assert_eq!(holes[0].scan.source, round::InputSource::Delta(r));
     let stratum = context.strata.iter().find(|stratum| !stratum.view_holes.is_empty()).unwrap();
     assert!(stratum.members.contains(&r));
@@ -1375,7 +1375,7 @@ fn filtered_views_get_view_holes_over_their_base_delta_and_loads_over_its_canoni
         }),
         Box::new(move |p| p.context.view_loads[1].scan.source = round::InputSource::Delta(r)),
         // Loads out of view order.
-        Box::new(|p| p.context.view_loads.swap(0, 2)),
+        Box::new(|p| p.context.view_loads.swap(0, 1)),
         // A hole that drops the view's predicate.
         Box::new(move |p| {
             p.holes[hole].cq.query.body.pop();

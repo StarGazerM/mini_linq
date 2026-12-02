@@ -5,9 +5,10 @@
 //! column positions (wildcards stay columns), when its pattern filters: a
 //! closed constant, an atom-local repeated variable, or a hoisted predicate.
 //!
-//! Predicates are hoisted only in rules whose head's component is recursive
-//! (some rule of the component reads a member of it, so the component has
-//! step variants). In such a rule, DL-Reflexive first drops `x <= x`,
+//! Predicates are hoisted only in rules with step variants (the rule reads a
+//! member of its head's component), the only rules evaluated per round; a
+//! rule with seed variants only runs once and keeps its predicates. In such a
+//! rule, DL-Reflexive first drops `x <= x`,
 //! `x >= x` and `x == x`; then every written H-Local predicate
 //! ([`cq_lang_cq::hypergraph::local_predicates`], the single source of truth
 //! with CQ planning) with nonempty targets and closed parameters joins the
@@ -84,24 +85,10 @@ impl Derivation {
     }
 }
 
-/// Components whose rules have step variants: some rule with its head in the
-/// component reads a member of the component.
-fn recursive_components(source: &Program, analysis: &Analysis) -> BTreeSet<usize> {
-    source
-        .source
-        .rules
-        .iter()
-        .zip(&analysis.changing_positions)
-        .filter(|(_, changing)| !changing.is_empty())
-        .filter_map(|(rule, _)| {
-            analysis.component[analysis.positions[&symbol_name(&rule.head.relation)]]
-        })
-        .collect()
-}
-
-fn recursive(rule: &Query, analysis: &Analysis, components: &BTreeSet<usize>) -> bool {
-    analysis.component[analysis.positions[&symbol_name(&rule.head.relation)]]
-        .is_some_and(|component| components.contains(&component))
+/// Whether rule `index` has step variants: some body occurrence reads a member
+/// of its head's component (`changing_positions` is aligned with the rules).
+fn recursive(analysis: &Analysis, index: usize) -> bool {
+    !analysis.changing_positions[index].is_empty()
 }
 
 /// Rename each predicate variable to the view argument at its first
@@ -126,13 +113,12 @@ pub fn compile(source: &Program) -> syn::Result<Program> {
         source,
         "DL-Specialize runs once, on unspecialized strata",
     )?;
-    let components = recursive_components(source, &analysis);
     let mut target = source.clone();
     let mut fresh = Fresh::new(source);
     let mut counters = BTreeMap::new();
     let mut created: Vec<(View, &RelationDecl)> = Vec::new();
     for (index, rule) in target.source.rules.iter_mut().enumerate() {
-        let derivation = Derivation::of(rule, recursive(rule, &analysis, &components));
+        let derivation = Derivation::of(rule, recursive(&analysis, index));
         let mut body = cq_syntax::CommaList::new();
         for (clause, item) in derivation.body.iter().enumerate() {
             if derivation.removed(clause) {
@@ -274,7 +260,7 @@ fn view_arguments(
 
 /// Independent DL-Specialize and DL-Reflexive check: erasing the
 /// specialization restores the source exactly, and every source rule is
-/// re-derived. In a rule of a recursive component the reflexive clauses are
+/// re-derived. In a rule with step variants the reflexive clauses are
 /// gone and every hoisted H-Local predicate has left the body; the remaining
 /// clauses keep their order, non-atoms unchanged. A positive atom whose slots
 /// filter or which is a hoisted predicate's target reads a view of its base
@@ -319,11 +305,10 @@ pub fn check(source: &Program, target: &Program) -> syn::Result<()> {
             "a view takes its base's component",
         )?;
     }
-    let components = recursive_components(source, &analysis);
     let mut used = BTreeSet::new();
     let mut specializations = target.source.specializations.iter().peekable();
     for (index, (before, after)) in source.source.rules.iter().zip(&target.source.rules).enumerate() {
-        let derivation = Derivation::of(before, recursive(before, &analysis, &components));
+        let derivation = Derivation::of(before, recursive(&analysis, index));
         let recorded = specializations.next_if(|entry| entry.rule == index);
         ensure(
             match recorded {
