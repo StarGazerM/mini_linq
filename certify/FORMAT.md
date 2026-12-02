@@ -81,14 +81,16 @@ GEN  ::= (range EXPR EXPR) | (range= EXPR EXPR)   ; lo..hi, lo..=hi
        | (map x GEN EXPR) | (map _ GEN EXPR)      ; g.map(|x| e)
 ```
 
-### How the exporter maps Rust syntax to the fragment
+### How the encoder maps Rust syntax to the fragment
 
-`testkit/cq-testkit/examples/export_sexp.rs` translates `syn::Expr`
-syntactically. These identity readings are the exporter's, not the verified
-code's:
+`testkit/cq-testkit/src/certify.rs` (`cq_testkit::certify`, shared by both
+exporters and `cargo xtask certify`) translates `syn::Expr` syntactically.
+These identity readings are the encoder's, not the verified code's:
 
-* `x.to_owned()`, `x.clone()`, `Some(x).unwrap()`, `std::convert::identity(x)`,
-  `*x` and parentheses denote `x`;
+* `x.to_owned()`, `x.clone()`, `Clone::clone(x)` (also fully qualified as
+  `::core::clone::Clone::clone(x)`, as the recursion surface emits it),
+  `Some(x).unwrap()`, `std::convert::identity(x)`, `*x` and parentheses
+  denote `x`;
 * `i32::MAX`, `i32::MIN`, `i64::MAX`, `i64::MIN`, `u32::MAX`, `u64::MAX`,
   `usize::MAX` and the unsigned `MIN`s become integer literals;
 * integer literal suffixes are dropped (`5i64` is `5`);

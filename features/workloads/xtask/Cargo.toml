@@ -18,6 +18,7 @@ cq-testkit.workspace = true
 cq-load.workspace = true
 cq-lang-cq.workspace = true
 cq-lang-ra.workspace = true
+proc-macro2.workspace = true
 quote.workspace = true
 syn.workspace = true
 serde_json = "1"

@@ -11,10 +11,8 @@ has the answers of the CQ_NF program (section "Phase 2" below).
 certify/check.sh            # dune build + no Admitted/Axiom + every Print Assumptions closed
 certify/diff.sh [SEEDS]     # export corpus + SEEDS fuzz cases (default 1000), run certify, compare
 certify/validate.sh [SEEDS] # export every planner's RA′ (default 20 seeds), run ra-validate, report
+cargo xtask certify --all [--planner PATH(ARGS)]...  # real compiles of the workload catalog
 ```
-
-Every CPU-heavy command runs under `flock -s /tmp/mini_linq-cpu.lock` (the
-scripts take the lock per step and per certify call).
 
 Toolchain: opam switch `mini-linq` (Rocq 9.0.0, dune 3.20, OCaml 5.3, zarith).
 The scripts call `opam exec --switch=mini-linq`.
@@ -38,10 +36,12 @@ The scripts call `opam exec --switch=mini-linq`.
 | `extracted/Extract.v` | OCaml extraction of `cq_answers`, `ra_answers`, `ra_validate` and the diagnostic `debug_nfs` |
 | `bin/` | `certify eval-cq FILE`, `certify eval-ra FILE`, `certify ra-validate CQ_FILE RA_FILE`, `certify nf CQ_FILE RA_FILE` (diagnostic: prints the two normal forms the validator compares); S-expression reader (untrusted) |
 | `check/Check.v` | `Print Assumptions` for every main definition and theorem |
-| `FORMAT.md` | the input format and the exporter's Rust-to-fragment mapping |
+| `FORMAT.md` | the input format and the encoder's Rust-to-fragment mapping |
+| `../testkit/cq-testkit/src/certify.rs` | `cq_testkit::certify`: the one CQ_NF / RA′ → S-expression encoder, used by both exporters and `cargo xtask certify` |
 | `../testkit/cq-testkit/examples/export_sexp.rs` | corpus exporter with oracle answers |
 | `../features/planners/examples/certify_export.rs` | exporter of every planner's RA′ with the Rust `check` verdict (validate.sh) |
 | `validate.sh` | runs the validator over the planner exports and reports |
+| `../features/workloads/xtask/src/certify.rs` | `cargo xtask certify`: verdicts for the real compiles of the workload catalog (section "Real compiles") |
 
 ## What is modelled
 
@@ -272,7 +272,7 @@ The recorded findings 1–4 below are kept as they are:
 
 ### Results (`validate.sh`, run 2026-12-02)
 
-Each `ra-validate` call runs under the lock and `timeout 60`; a timeout would
+Each `ra-validate` call runs under `timeout 60`; a timeout would
 count as incomplete, never as an accept.
 
 | Export | Plans | Accepted | Rejected | Timeout | Out of fragment |
@@ -345,6 +345,143 @@ Mutation spot-checks (re-run on the final binary):
 * accepted, correctly: a join turned into a semijoin whose right columns are
   all already bound (barbell). It is equivalent.
 
+## Real compiles: `cargo xtask certify`
+
+```
+cargo xtask certify --all                                        # each case's authored pipeline
+cargo xtask certify --all --planner '::cq_planners::order(le)'   # with `plan = ..;` replaced
+cargo xtask certify triangle union_two --planner P1 --planner P2
+```
+
+It builds `certify` with dune (opam switch `mini-linq`) unless `CERTIFY` names the
+binary. Output: `features/workloads/target/mini-linq-certify/summary.tsv`
+(`case suite pipeline queues verdict reason`) for the run, and
+`<pipeline>/summary.tsv` plus `<pipeline>/<case>/` (payloads `*.tokens`,
+documents `cq.sexp` / `ra.sexp`, observer diagnostics) per pipeline.
+
+**What is certified.** For each case of the workload catalog (`cargo xtask
+list`: 10 classic, 10 retail, 33 extended, 5 typed = 58 cases) and each
+pipeline: the CQ → RA′ planning step of that case's real compile. An `accept`
+means `Concrete.ra_validate_sound` applies to the RA′ plan that the facade's
+plan pass hands to index demands, against the CQ_NF of the CQ that the plan
+pass received: for every database satisfying the declarations, every
+parameter valuation and every tuple, the plan's answers are the query's.
+Nothing before the plan pass (surface expansion) and nothing after it (index
+demands, physical lowering, structures, Sequence, the Rust printer, and Rust
+that a surface extension emits around the compiled rows) is certified.
+
+**How the plan is obtained.** Each case's source holds one literal
+`mini_linq::compile!` invocation. The xtask generates one consumer binary per
+case, pipeline and boundary with the same invocation plus `observe { boundary =
+cq | relational_plan; stage = certify_payload; }` (the facade's diagnostic
+observation, `doc/formal/composition.tex` "Diagnostic stage observation", as
+`cargo xtask explain` does; DR-Explain). The receiver reports `stringify!` of
+the payload as a compile-time error, read from `cargo check`'s JSON output:
+surface extensions wrap the compiled rows in Rust (aggregation, recursion),
+where a `&str` payload would not type-check. Authored pipeline entries are
+kept (`surface = [..]`, `select = ..`); entries with `$` are parameters of the
+executable corpus's macro (classic and retail sources) and are dropped, which
+observes the default queue, as `explain` does. `--planner PATH(ARGS)` replaces
+or adds `plan = PATH(ARGS);`. A compile that runs several queues (a recursion
+surface: base rule and delta step) yields several payload pairs; they are
+paired in expansion order and each is validated. A mispairing cannot give an
+accept: the validator requires equal declarations and heads.
+
+**Observing does not change the compile.** `Configuration::resolve_observed`
+and `resolve` share `resolve_prefix` (`facade/cq-stage/src/lib.rs`): the
+observed queue is the same vector of passes, truncated after the boundary.
+Every pass up to the boundary is the same macro with the same arguments and
+the same input tokens. The receiver gets `program_tokens()` of the checked
+target that `start_with_context` would hand to the next pass. The observation
+is a separate expansion, so this relies on the passes being deterministic
+functions of their input. Two runs of the default pipeline gave byte-identical
+payloads, documents and verdicts.
+
+**Trusted for these verdicts:**
+* the observation: `resolve_prefix` and the observer emission in the facade,
+  the `certify_payload!` receiver and the reading of cargo's JSON, the xtask's
+  extraction of the case's `compile!` invocation and of its pipeline entries,
+  and the determinism of the passes up to the plan pass;
+* the `syn` parsers of CQ and RA′ that read the payloads back;
+* the Rust encoder `cq_testkit::certify` and its syntax mapping (`FORMAT.md`);
+* `cq::normal::normalize` and `cq::normal::check`: the xtask normalises the
+  observed CQ, and the validator starts from that CQ_NF;
+* the Phase 1 base: Rocq, extraction, OCaml, certify's S-expression reader
+  and decoder, and the Rocq specification of CQ_NF, RA′ and the Rust fragment.
+
+**Leave the trusted base** for every accepted case: the plan pass (Plan-Prefix
+and its `no_reduce` variant, the 11 `cq_planners::order` variants), cq-order,
+cq-reduce, cq-relational-lowering, cq-ra-rewrites, and the Rust checkers.
+
+### Results (run 2026-12-01)
+
+13 pipelines: the authored ones (`default`), the 11 `cq_planners::order`
+variants and `mini_linq::passes::plan(no_reduce)`, the planners the workloads
+configure (per-query `advised` plan advice in the TPC-H kernels is not among
+them). A warm run takes 2–10 s per pipeline.
+
+| Pipeline | Accept | Reject | Out of fragment | Observation failure | Timeout | Malformed |
+|---|---|---|---|---|---|---|
+| default | 56 | 0 | 2 | 0 | 0 | 0 |
+| `order(written, coarse)` | 56 | 0 | 2 | 0 | 0 | 0 |
+| `order(written, fine)` | 56 | 0 | 2 | 0 | 0 | 0 |
+| `order(hypergraph)` | 56 | 0 | 2 | 0 | 0 | 0 |
+| `order(transfer)` | 56 | 0 | 2 | 0 | 0 | 0 |
+| `order(le)` | 56 | 0 | 2 | 0 | 0 | 0 |
+| `order(prefix connected, coarse)` | 56 | 0 | 2 | 0 | 0 | 0 |
+| `order(prefix connected, fine)` | 55 | 0 | 2 | 1 | 0 | 0 |
+| `order(prefix greedy, coarse)` | 56 | 0 | 2 | 0 | 0 | 0 |
+| `order(prefix greedy, fine)` | 55 | 0 | 2 | 1 | 0 | 0 |
+| `order(elimination, coarse)` | 56 | 0 | 2 | 0 | 0 | 0 |
+| `order(elimination, fine)` | 55 | 0 | 2 | 1 | 0 | 0 |
+| `passes::plan(no_reduce)` | 56 | 0 | 2 | 0 | 0 | 0 |
+
+Totals: 754 case verdicts, 725 accepted (764 validated CQ_NF/RA′ pairs: the
+3 recursion cases have two queues), 0 rejected, 26 out of fragment, 3
+observation failures. The accepted plans are 275 distinct (case, RA′) pairs.
+
+* **Out of fragment (every pipeline):** `correlated_exists` (an `if` guard
+  whose Rust block holds the nested subquery compile: `Expr::Macro`) and
+  `correlated_scalar` (a `let` block with method calls: `Expr::MethodCall`).
+  Their subqueries are separate compiles inside opaque Rust and are not
+  observed.
+* **Aggregation** does not reach the plan pass in this catalog. The aggregate
+  surface (`aggregate_stats`, `aggregate_two_keys`, `aggregate_join`) sends
+  the rows CQ through the queue and groups in Rust it emits around the compiled
+  rows; the observed CQ has no `group` head, so these plans are certified and
+  the grouping is not. A CQ `group` head or an RA′ `Group` stays out of the
+  fragment.
+* **Recursion** (`recursion_closure`, `recursion_reach`, `recursion_reverse`):
+  both queues are certified; the fixpoint loop is surface Rust, not certified.
+  Their head arguments `::core::clone::Clone::clone(x)` use the encoder's
+  identity reading (`FORMAT.md`).
+* **Observation failures:** `union_project` under `order(prefix connected,
+  fine)`, `order(prefix greedy, fine)` and `order(elimination, fine)`. The real
+  compile fails in the plan pass: `result r16: union block #2 branch 0:
+  projection correlations differ from source`, raised by
+  `cq_planners_plan::check` (`cq-lang-ra/src/structural.rs:1267`, the
+  split-view comparison of the written-order reference check). The lowering
+  check accepts the same plans. Classification: incompleteness of the Rust
+  checker, not a planner bug. The plans of `compile_valuation` +
+  `cq_relational_lowering::compile` for these three planners are accepted by
+  `certify ra-validate` against the CQ_NF; on A = {(1,1),(2,0),(3,5)},
+  B = {(3,1),(4,-1),(5,2)} `eval-ra` and `eval-cq` both give {1, 3, 5}.
+  Reproduction: `union_project` (`answer(*x) :- A(x, y), where y > 0;
+  answer(*x) :- B(x, y), where y > 0;`) with `pipeline { plan =
+  ::cq_planners::order(elimination, fine); }`. The rejected shape is a fine
+  split inside a union branch: `project r9 keep {x}`, `bind`, then
+  `natural_join` with `r9` again.
+* **Rejections:** none, so no validator incompleteness on real compiles.
+
+**Not covered:** the TPC-H-derived kernels (`cq_workloads::tpch::CASES`, built
+by `cargo xtask compile-tpch`). Their queues are assembled by kernel-local
+`macro_rules!` (`runner!`, `configuration!`, `evidence_query!`), with several
+configurations and compiles per file. The xtask reads only a single literal
+`compile!` per source. Observing them faithfully needs an observe hook in
+those macros. The positive cores of ten of them (`retail_h03`, `retail_h05`,
+`retail_h07`, `retail_h08`, `retail_h09`, `retail_h21_positive`, `retail_d19`,
+`retail_d27`, `retail_d72_inner`, `retail_d85`) are catalog cases.
+
 ## Trusted base (Phase 1)
 
 * The Rocq kernel and Rocq's OCaml extraction. The realisations from
@@ -357,8 +494,9 @@ Mutation spot-checks (re-run on the final binary):
   use zarith only to read and print decimals.
 * The specification itself: `CQ.v`, `RA.v`, `Relational.v` and the Rust
   fragment of `RustFragment.v`. The diff below validates it against the oracles.
-* The exporter is **not** in the trusted base for any future certificate. It
-  is test plumbing for this differential run.
+* The exporters are **not** in the trusted base for any future certificate.
+  They are test plumbing for this differential run. For the verdicts on real
+  compiles, the shared encoder is trusted (section "Real compiles").
 
 ## Coverage and differential results
 

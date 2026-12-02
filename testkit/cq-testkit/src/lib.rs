@@ -38,6 +38,11 @@
 //! * `databases` supplies deterministic binary-domain tables by seed. Its empty
 //!   and full seeds are 0 and 1. Domain enumeration is exponential in input arity
 //!   and is intended for small conformance inputs.
+//! * `certify` encodes CQ_NF (after `cq::normal::normalize`) and RA′ programs
+//!   in the S-expression format of the `certify` tool (`certify/FORMAT.md`).
+//!   It is the one encoder shared by the corpus and planner exporters and by
+//!   `cargo xtask certify`; programs outside certify's fragment are refused
+//!   with a reason.
 //! * `rewrites` supplies authored merge, canonical projection, smallest-branch,
 //!   and ordered deduplication candidates. Callers still check correspondence
 //!   and execution; the helpers use language contracts, never compiler passes.
@@ -121,6 +126,7 @@
 
 pub mod blocks;
 pub mod cases;
+pub mod certify;
 pub mod conformance;
 pub mod corpus;
 pub mod cq_semantics;

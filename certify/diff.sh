@@ -15,16 +15,13 @@ repo="$(dirname "$here")"
 seeds="${1:-1000}"
 out="${CERTIFY_EXPORT:-$repo/target/certify-export}"
 export PATH="$HOME/.opam/default/bin:$PATH"
-# Builds hold the shared lock /tmp/mini_linq-cpu.lock, as in validate.sh.
-lock=/tmp/mini_linq-cpu.lock
-
-(cd "$here" && flock -s "$lock" opam exec --switch=mini-linq -- dune build -j 4 ./bin/certify.exe 2>&1 \
+(cd "$here" && opam exec --switch=mini-linq -- dune build -j 4 ./bin/certify.exe 2>&1 \
     | grep -v -e 'Closed under the global context' -e 'extraction' -e 'Extraction' \
               -e 'to set a different' -e '^"/' -e '^Use$' -e 'Warning: Setting' >&2 || true)
 certify="$here/_build/default/bin/certify.exe"
 [ -x "$certify" ] || { echo "certify was not built" >&2; exit 1; }
 
-(cd "$repo" && flock -s "$lock" cargo run -q -p cq-testkit --example export_sexp -- "$out" "$seeds")
+(cd "$repo" && cargo run -q -p cq-testkit --example export_sexp -- "$out" "$seeds")
 
 pass=0
 fail=0

@@ -13,35 +13,33 @@
 #    certify accepts and the Rust checker rejects;
 # 4. for every accepted plan, compares `certify eval-ra` with `certify eval-cq`
 #    on the exported data (a consistency check of the export and decoder).
-# Every CPU-heavy step holds the shared lock /tmp/mini_linq-cpu.lock, one
-# lock per certify call; each call is bounded by CERTIFY_TIMEOUT (default 60 s).
+# Each certify call is bounded by CERTIFY_TIMEOUT (default 60 s).
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(dirname "$here")"
 seeds="${1:-20}"
 out="${CERTIFY_VALIDATE:-$repo/target/certify-validate}"
-lock=/tmp/mini_linq-cpu.lock
 limit="${CERTIFY_TIMEOUT:-60}"
 export PATH="$HOME/.opam/default/bin:$PATH"
 export CARGO_BUILD_JOBS=4
 
-(cd "$here" && flock -s "$lock" opam exec --switch=mini-linq -- dune build -j 4 ./bin/certify.exe 2>&1 \
+(cd "$here" && opam exec --switch=mini-linq -- dune build -j 4 ./bin/certify.exe 2>&1 \
     | grep -v -e 'Closed under the global context' -e 'xtraction' -e 'to set a different' \
               -e '^"/' -e '^Use$' -e 'Warning: Setting' -e 'large numbers' -e 'Init.Nat.of_num_uint' \
               -e 'Validate.v", line' >&2 || true)
 certify="$here/_build/default/bin/certify.exe"
 [ -x "$certify" ] || { echo "certify was not built" >&2; exit 1; }
 
-(cd "$repo" && flock -s "$lock" cargo run -q -p cq-planners --example certify_export -- "$out" "$seeds")
+(cd "$repo" && cargo run -q -p cq-planners --example certify_export -- "$out" "$seeds")
 
 results="$out/results.tsv"
 : >"$results"
 while IFS=$'\t' read -r name planner cq ra rust detail; do
-    # One lock per case, each run bounded: a timeout is incomplete, never an accept.
-    if reason=$(flock -s "$lock" timeout "$limit" "$certify" ra-validate "$out/$cq" "$out/$ra" 2>&1 >/dev/null); then
+    # Each run is bounded: a timeout is incomplete, never an accept.
+    if reason=$(timeout "$limit" "$certify" ra-validate "$out/$cq" "$out/$ra" 2>&1 >/dev/null); then
         verdict=accept; reason=""
-        a=$(flock -s "$lock" timeout "$limit" "$certify" eval-ra "$out/$ra" 2>&1 | sort -u || true)
-        b=$(flock -s "$lock" timeout "$limit" "$certify" eval-cq "$out/$cq" 2>&1 | sort -u || true)
+        a=$(timeout "$limit" "$certify" eval-ra "$out/$ra" 2>&1 | sort -u || true)
+        b=$(timeout "$limit" "$certify" eval-cq "$out/$cq" 2>&1 | sort -u || true)
         [ "$a" = "$b" ] && answers=same || answers=DIFFER
     else
         status=$?
