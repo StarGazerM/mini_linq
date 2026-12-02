@@ -1,74 +1,205 @@
-//! Formal rule DL-Specialize: a positive body atom `R(a₁…aₙ)` with a closed
-//! constant or an atom-local repeated variable reads the derived view `R_P`,
-//! defined by the explicit `view R_P = R(a₁…aₙ);`, at the atom's column
-//! positions (wildcards stay columns). Identical (base, pattern) pairs share
-//! one view, named `__cq_view_<R>_<n>` fresh in the source. Negated atoms,
-//! heads and atoms of distinct variables and `_` are unchanged. A view is no
+//! Formal rules DL-Specialize and DL-Reflexive.
+//!
+//! A positive top-level body atom `R(a₁…aₙ)` reads the derived view `R_P`,
+//! defined by the explicit `view R_P = R(a₁…aₙ) where p…;`, at the atom's
+//! column positions (wildcards stay columns), when its pattern filters: a
+//! closed constant, an atom-local repeated variable, or a hoisted predicate.
+//!
+//! Predicates are hoisted only in rules whose head's component is recursive
+//! (some rule of the component reads a member of it, so the component has
+//! step variants). In such a rule, DL-Reflexive first drops `x <= x`,
+//! `x >= x` and `x == x`; then every written H-Local predicate
+//! ([`cq_lang_cq::hypergraph::local_predicates`], the single source of truth
+//! with CQ planning) with nonempty targets and closed parameters joins the
+//! pattern of each of its target atoms, renamed to the view's argument names,
+//! and its `where` clause leaves the rule. A rule changed by either step
+//! records its unspecialized rule as a specialization. Constant and repeat
+//! specialization applies to every rule.
+//!
+//! Identical (base, slots, predicates) patterns share one view, named
+//! `__cq_view_<R>_<n>` fresh in the source. Negated atoms, heads and atoms of
+//! distinct variables and `_` without predicates are unchanged. A view is no
 //! component member and has no rules: `component[R_P] = component[R]`, so an
 //! `R_P` occurrence is changing exactly when the replaced R occurrence was.
 //! The pass runs after `stratify` (and after invariant hoisting, if any); its
-//! checker re-derives every occurrence from the unspecialized strata.
+//! checker re-derives every rule from the unspecialized strata.
 use cq_datalog_support::{Fresh, ensure};
-use cq_lang_datalog_strata::{Program, contract, source};
-use cq_syntax::{RelationDecl, symbol_name};
+use cq_lang_datalog_strata::{Analysis, Program, contract, source};
+use cq_syntax::{Constraint, RelationDecl, symbol_name};
 use proc_macro2::Span;
-use source::BodyItem;
-use source::views::{self, Slot, View};
+use source::views::{self, Slot, Specialization, View};
+use source::{BodyItem, Query};
 use std::collections::{BTreeMap, BTreeSet};
 use syn::{Expr, Ident};
 
+/// The specialization facts of one source rule (both directions share them).
+struct Derivation {
+    /// The body after DL-Reflexive.
+    body: cq_syntax::CommaList<BodyItem>,
+    /// Hoisted predicates: (clause in `body`, predicate, target clauses).
+    hoisted: Vec<(usize, Constraint, BTreeSet<usize>)>,
+    rule_variables: BTreeSet<String>,
+}
+
+impl Derivation {
+    fn of(rule: &Query, recursive: bool) -> Self {
+        let rule_variables = views::rule_variables(rule);
+        let body: cq_syntax::CommaList<BodyItem> = if recursive {
+            rule.body
+                .iter()
+                .filter(|item| !views::reflexive(item))
+                .cloned()
+                .collect()
+        } else {
+            rule.body.clone()
+        };
+        let hoisted = if recursive {
+            views::hoisted(&body, &rule_variables)
+                .into_iter()
+                .map(|local| (local.clause, local.predicate, local.targets))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            body,
+            hoisted,
+            rule_variables,
+        }
+    }
+    /// Whether the rule changes beyond its view reads.
+    fn changed(&self, rule: &Query) -> bool {
+        self.body.len() != rule.body.len() || !self.hoisted.is_empty()
+    }
+    /// The hoisted predicates targeting clause `clause`, in body order.
+    fn predicates(&self, clause: usize) -> Vec<&Constraint> {
+        self.hoisted
+            .iter()
+            .filter(|(_, _, targets)| targets.contains(&clause))
+            .map(|(_, predicate, _)| predicate)
+            .collect()
+    }
+    fn removed(&self, clause: usize) -> bool {
+        self.hoisted.iter().any(|(hoisted, _, _)| *hoisted == clause)
+    }
+}
+
+/// Components whose rules have step variants: some rule with its head in the
+/// component reads a member of the component.
+fn recursive_components(source: &Program, analysis: &Analysis) -> BTreeSet<usize> {
+    source
+        .source
+        .rules
+        .iter()
+        .zip(&analysis.changing_positions)
+        .filter(|(_, changing)| !changing.is_empty())
+        .filter_map(|(rule, _)| {
+            analysis.component[analysis.positions[&symbol_name(&rule.head.relation)]]
+        })
+        .collect()
+}
+
+fn recursive(rule: &Query, analysis: &Analysis, components: &BTreeSet<usize>) -> bool {
+    analysis.component[analysis.positions[&symbol_name(&rule.head.relation)]]
+        .is_some_and(|component| components.contains(&component))
+}
+
+/// Rename each predicate variable to the view argument at its first
+/// occurrence in `atom`; `None` if a view argument there is no variable.
+fn rename_to(atom: &cq_syntax::Atom, view_args: &cq_syntax::CommaList<Expr>, predicate: &Constraint) -> Option<Constraint> {
+    let mut names = BTreeMap::new();
+    for (argument, view_argument) in atom.args.iter().zip(view_args) {
+        if let (Some(variable), Some(name)) = (
+            cq_syntax::rust::variable(argument),
+            cq_syntax::rust::variable(view_argument),
+        ) {
+            names.entry(symbol_name(variable)).or_insert_with(|| name.clone());
+        }
+    }
+    views::rename(predicate, &names)
+}
+
 pub fn compile(source: &Program) -> syn::Result<Program> {
-    contract::check(source)?;
+    let analysis = contract::check(source)?;
     ensure(
-        source.source.views.is_empty(),
+        !source.source.specialized(),
         source,
         "DL-Specialize runs once, on unspecialized strata",
     )?;
+    let components = recursive_components(source, &analysis);
     let mut target = source.clone();
     let mut fresh = Fresh::new(source);
     let mut counters = BTreeMap::new();
-    let mut created: Vec<(View, Vec<Slot>, &RelationDecl)> = Vec::new();
-    for rule in &mut target.source.rules {
-        let rule_variables = views::rule_variables(rule);
-        for item in rule.body.iter_mut() {
+    let mut created: Vec<(View, &RelationDecl)> = Vec::new();
+    for (index, rule) in target.source.rules.iter_mut().enumerate() {
+        let derivation = Derivation::of(rule, recursive(rule, &analysis, &components));
+        let mut body = cq_syntax::CommaList::new();
+        for (clause, item) in derivation.body.iter().enumerate() {
+            if derivation.removed(clause) {
+                continue;
+            }
             let BodyItem::Positive { atom } = item else {
+                body.push(item.clone());
                 continue;
             };
-            let slots = views::pattern(atom, &rule_variables);
-            if !views::filters(&slots) {
+            let slots = views::pattern(atom, &derivation.rule_variables);
+            let predicates = derivation.predicates(clause);
+            if !views::filters(&slots) && predicates.is_empty() {
+                body.push(item.clone());
                 continue;
             }
             let base = symbol_name(&atom.relation);
-            let shared = created
+            let declaration = source
+                .source
+                .declarations
                 .iter()
-                .find(|(view, pattern, _)| symbol_name(&view.base) == base && *pattern == slots);
+                .find(|declaration| symbol_name(&declaration.name) == base)
+                .expect("checked atom relation");
+            let args = view_arguments(declaration, &slots, &predicates);
+            let predicates: Vec<_> = predicates
+                .into_iter()
+                .map(|predicate| {
+                    rename_to(atom, &args, predicate)
+                        .expect("hoisted predicate variables are atom columns named by the view")
+                })
+                .collect();
+            let shared = created.iter().find(|(view, _)| {
+                symbol_name(&view.base) == base && view.args == args && view.predicates == predicates
+            });
             let name = match shared {
-                Some((view, _, _)) => view.name.clone(),
+                Some((view, _)) => view.name.clone(),
                 None => {
-                    let declaration = source
-                        .source
-                        .declarations
-                        .iter()
-                        .find(|declaration| symbol_name(&declaration.name) == base)
-                        .expect("checked atom relation");
                     let name = fresh_view(&mut fresh, &mut counters, &base);
-                    let view = View {
-                        name: name.clone(),
-                        base: declaration.name.clone(),
-                        args: view_arguments(declaration, &slots),
-                    };
-                    created.push((view, slots.clone(), declaration));
+                    created.push((
+                        View {
+                            name: name.clone(),
+                            base: declaration.name.clone(),
+                            args,
+                            predicates,
+                        },
+                        declaration,
+                    ));
                     name
                 }
             };
-            atom.args = views::project(&slots, &atom.args);
-            atom.relation = name;
+            let mut read = atom.clone();
+            read.args = views::project(&slots, &atom.args);
+            read.relation = name;
+            body.push(BodyItem::Positive { atom: read });
         }
+        if derivation.changed(rule) {
+            target.source.specializations.push(Specialization {
+                rule: index,
+                source: rule.clone(),
+            });
+        }
+        rule.body = body;
     }
-    for (view, slots, base) in &created {
+    for (view, base) in &created {
         let mut declaration = (*base).clone();
         declaration.name = view.name.clone();
-        declaration.columns = views::columns(slots)
+        declaration.columns = view
+            .columns()
             .into_iter()
             .map(|position| base.columns[position].clone())
             .collect();
@@ -80,7 +211,7 @@ pub fn compile(source: &Program) -> syn::Result<Program> {
             .models
             .insert(symbol_name(&view.name), syn::parse_quote!(set));
     }
-    target.source.views = created.into_iter().map(|(view, _, _)| view).collect();
+    target.source.views = created.into_iter().map(|(view, _)| view).collect();
     check(source, &target)?;
     Ok(target)
 }
@@ -98,10 +229,14 @@ fn fresh_view(fresh: &mut Fresh, counters: &mut BTreeMap<String, usize>, base: &
 }
 
 /// The view's own arguments: each column is the base column's name (renamed
-/// away from the constants' free names), a repeat repeats its first column,
-/// and a constant keeps the atom's expression.
-fn view_arguments(base: &RelationDecl, slots: &[Slot]) -> cq_syntax::CommaList<Expr> {
-    let reserved: BTreeSet<String> = slots
+/// away from the free names of the constants and predicate parameters), a
+/// repeat repeats its first column, and a constant keeps the atom's expression.
+fn view_arguments(
+    base: &RelationDecl,
+    slots: &[Slot],
+    predicates: &[&Constraint],
+) -> cq_syntax::CommaList<Expr> {
+    let mut reserved: BTreeSet<String> = slots
         .iter()
         .filter_map(|slot| match slot {
             Slot::Constant(constant) => Some(cq_syntax::rust::free_variables(constant).names),
@@ -109,6 +244,11 @@ fn view_arguments(base: &RelationDecl, slots: &[Slot]) -> cq_syntax::CommaList<E
         })
         .flatten()
         .collect();
+    for predicate in predicates {
+        for parameter in predicate.parameters() {
+            reserved.extend(cq_syntax::rust::free_variables(parameter).names);
+        }
+    }
     let variable = |position: usize| -> Expr {
         let column = &base.columns[position].name;
         let mut name = symbol_name(column);
@@ -132,23 +272,29 @@ fn view_arguments(base: &RelationDecl, slots: &[Slot]) -> cq_syntax::CommaList<E
         .collect()
 }
 
-/// Independent DL-Specialize check: erasing the views restores the source
-/// exactly, and every positive source atom is re-derived: a filtering atom
-/// reads a view of its base with its pattern and exactly its column
-/// arguments; any other atom is unchanged. Views are fresh, shared per
-/// (base, pattern), all used, and take their base's component.
+/// Independent DL-Specialize and DL-Reflexive check: erasing the
+/// specialization restores the source exactly, and every source rule is
+/// re-derived. In a rule of a recursive component the reflexive clauses are
+/// gone and every hoisted H-Local predicate has left the body; the remaining
+/// clauses keep their order, non-atoms unchanged. A positive atom whose slots
+/// filter or which is a hoisted predicate's target reads a view of its base
+/// with its slots and exactly those predicates (in body order, renamed to the
+/// view's arguments) through exactly its column arguments; any other atom is
+/// unchanged. A specialization is recorded exactly for each changed rule.
+/// Views are fresh, shared per (base, pattern), all used, and take their
+/// base's component.
 pub fn check(source: &Program, target: &Program) -> syn::Result<()> {
-    contract::check(source)?;
-    let analysis = contract::check(target)?;
+    let analysis = contract::check(source)?;
+    let target_analysis = contract::check(target)?;
     ensure(
-        source.source.views.is_empty(),
+        !source.source.specialized(),
         source,
         "DL-Specialize starts from unspecialized strata",
     )?;
     ensure(
         cq_lang_datalog_strata::views::erase(target)? == *source,
         target,
-        "DL-Specialize changed the program beyond its views and their reads",
+        "DL-Specialize changed the program beyond its views, their reads and specialized rules",
     )?;
     let mut fresh = Fresh::new(source);
     let mut patterns = Vec::new();
@@ -158,44 +304,80 @@ pub fn check(source: &Program, target: &Program) -> syn::Result<()> {
             &view.name,
             "view name is not fresh in the source",
         )?;
-        let pattern = (symbol_name(&view.base), view.slots());
+        let pattern = (symbol_name(&view.base), view.slots(), &view.predicates);
         ensure(
             !patterns.contains(&pattern),
             &view.name,
             "identical view patterns must share one view",
         )?;
         patterns.push(pattern);
-        let component = |id: &Ident| analysis.component[analysis.positions[&symbol_name(id)]];
+        let component =
+            |id: &Ident| target_analysis.component[target_analysis.positions[&symbol_name(id)]];
         ensure(
             component(&view.name) == component(&view.base),
             &view.name,
             "a view takes its base's component",
         )?;
     }
+    let components = recursive_components(source, &analysis);
     let mut used = BTreeSet::new();
-    for (before, after) in source.source.rules.iter().zip(&target.source.rules) {
-        let rule_variables = views::rule_variables(before);
-        for (original, item) in before.body.iter().zip(after.body.iter()) {
+    let mut specializations = target.source.specializations.iter().peekable();
+    for (index, (before, after)) in source.source.rules.iter().zip(&target.source.rules).enumerate() {
+        let derivation = Derivation::of(before, recursive(before, &analysis, &components));
+        let recorded = specializations.next_if(|entry| entry.rule == index);
+        ensure(
+            match recorded {
+                Some(entry) => derivation.changed(before) && entry.source == *before,
+                None => !derivation.changed(before),
+            },
+            after,
+            "a specialization records exactly each rule changed beyond its view reads, with its source",
+        )?;
+        let kept: Vec<_> = derivation
+            .body
+            .iter()
+            .enumerate()
+            .filter(|(clause, _)| !derivation.removed(*clause))
+            .collect();
+        ensure(
+            kept.len() == after.body.len(),
+            after,
+            "DL-Specialize must remove exactly the reflexive and hoisted clauses",
+        )?;
+        for ((clause, original), item) in kept.into_iter().zip(after.body.iter()) {
             let BodyItem::Positive { atom } = original else {
+                ensure(
+                    item == original,
+                    item,
+                    "DL-Specialize changed a clause other than a positive atom",
+                )?;
                 continue;
             };
             let BodyItem::Positive { atom: read } = item else {
                 return Err(syn::Error::new_spanned(item, "DL-Specialize changed a positive atom's kind"));
             };
-            let slots = views::pattern(atom, &rule_variables);
+            let slots = views::pattern(atom, &derivation.rule_variables);
+            let predicates = derivation.predicates(clause);
+            let filtering = views::filters(&slots) || !predicates.is_empty();
             match target.source.view(&read.relation) {
                 None => ensure(
-                    !views::filters(&slots),
+                    !filtering && read == atom,
                     read,
                     "DL-Specialize left a filtering atom unspecialized",
                 )?,
                 Some(view) => {
                     ensure(
-                        views::filters(&slots)
+                        filtering
                             && symbol_name(&view.base) == symbol_name(&atom.relation)
-                            && view.slots() == slots,
+                            && view.slots() == slots
+                            && view.predicates.len() == predicates.len()
+                            && view
+                                .predicates
+                                .iter()
+                                .zip(&predicates)
+                                .all(|(recorded, predicate)| Some(recorded) == rename_to(atom, &view.args, predicate).as_ref()),
                         read,
-                        "view read does not match its atom's base and pattern",
+                        "view read does not match its atom's base, slots and hoisted predicates",
                     )?;
                     ensure(
                         read.args == views::project(&slots, &atom.args),
@@ -207,6 +389,11 @@ pub fn check(source: &Program, target: &Program) -> syn::Result<()> {
             }
         }
     }
+    ensure(
+        specializations.next().is_none(),
+        target,
+        "a specialization names no rule",
+    )?;
     ensure(
         used.len() == target.source.views.len(),
         target,

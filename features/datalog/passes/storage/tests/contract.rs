@@ -623,6 +623,7 @@ fn subtree_view_layouts_require_their_base_ordered_by_the_fixed_prefix() {
         .iter()
         .position(|layout| layout.relation == view.name)
         .unwrap();
+    assert!(program.filtered_view(&view.name));
     // A P-first base layout: the fixed positions, then the view layout's
     // columns mapped back to base positions, keyed by the fixed prefix.
     let columns = view.columns();
@@ -641,6 +642,15 @@ fn subtree_view_layouts_require_their_base_ordered_by_the_fixed_prefix() {
         base: Some(subtree),
     });
     contract::check(&program).unwrap();
+    // DL-FilterView: the view stays filtered exactly while it keeps a filtered layout.
+    let filtered_layouts = program
+        .layouts
+        .iter()
+        .chain(&program.delta_layouts)
+        .filter(|layout| layout.relation == view.name && layout.view == Some(ViewLayout { base: None }))
+        .count();
+    assert_eq!(program.filtered_view(&view.name), filtered_layouts > 0);
+    let view_index = source.views.iter().position(|candidate| candidate.name == view.name).unwrap();
     let reparsed: Program = syn::parse2(program.to_token_stream()).unwrap();
     assert_eq!(reparsed, program);
     let mutations: Vec<Box<dyn Fn(&mut Program)>> = vec![
@@ -657,6 +667,10 @@ fn subtree_view_layouts_require_their_base_ordered_by_the_fixed_prefix() {
         // The base is a layout of another relation, or absent.
         Box::new(move |p| p.layouts[view_layout].view = Some(ViewLayout { base: Some(view_layout) })),
         Box::new(move |p| p.layouts[view_layout].view = Some(ViewLayout { base: Some(usize::MAX) })),
+        // DL-SubtreeView: a view carrying a predicate is never a subtree.
+        Box::new(move |p| {
+            p.incremental.strata.source.views[view_index].predicates = vec![syn::parse_quote!(x > 0)];
+        }),
     ];
     for (index, mutate) in mutations.iter().enumerate() {
         let mut changed = program.clone();

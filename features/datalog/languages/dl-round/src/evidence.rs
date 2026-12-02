@@ -15,8 +15,7 @@ pub fn for_hole(
     let Some(evidence) = &source.incremental.strata.source.declared_evidence else {
         return Ok(None);
     };
-    let scan = context.strata.iter().flat_map(|s| s.seeds.iter().chain(&s.steps))
-        .find(|rule| rule.hole == hole).and_then(|rule| rule.scan.as_ref());
+    let scan = context.scan(hole);
     let mut bindings = Vec::new();
     for declaration in declarations {
         let mut origin = None;

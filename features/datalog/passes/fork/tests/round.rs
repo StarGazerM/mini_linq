@@ -1289,3 +1289,106 @@ fn storage_checker_rejects_guard_reads_that_differ_from_their_occurrence() {
         assert!(storage::contract::check(&changed).is_err(), "mutation {number}");
     }
 }
+
+/// The recursive rule hoists `y != 3` into `R(x, y) where y != 3` (an IDB
+/// base) and `E(x, y) where x != 3`; the seed hoists `E(x, y) where x > 0`.
+fn predicate_views() -> (storage::Program, round::Program) {
+    let source = syn::parse_quote! {
+        struct Q;
+        relation E(x:i32,y:i32) = (e);
+        relation R(x:i32,y:i32);
+        output R;
+        R(*x,*y) :- E(x,y), where x > 0;
+        R(*x,*z) :- R(x,y), E(y,z), where y != 3;
+    };
+    let strata = cq_datalog_stratify::compile(&source).unwrap();
+    let strata = cq_datalog_specialize::compile(&strata).unwrap();
+    let incremental = cq_datalog_incremental::compile(&strata).unwrap();
+    let storage = cq_datalog_storage::compile(&incremental).unwrap();
+    let round = compile(&storage).unwrap();
+    (storage, round)
+}
+
+#[test]
+fn filtered_views_get_view_holes_over_their_base_delta_and_loads_over_its_canonical_layout() {
+    let (storage, original) = predicate_views();
+    check(&storage, &original).unwrap();
+    let reparsed: round::Program = syn::parse2(original.to_token_stream()).unwrap();
+    assert_eq!(reparsed, original);
+    let context = &original.context;
+    let position = |name: &str| {
+        context.relations.iter().position(|relation| relation.declaration.name == name).unwrap()
+    };
+    let (e, r) = (position("E"), position("R"));
+    let views: Vec<usize> = context.views.iter().map(|view| position(&view.name.to_string())).collect();
+    assert_eq!(views.len(), 3);
+    let base = |view: usize| context.view(view).unwrap().1;
+    assert_eq!(views.iter().map(|&view| base(view)).collect::<Vec<_>>(), [e, r, e]);
+    // Only the IDB base R is a member: its one view has a stratum view hole
+    // over R's delta; the EDB views have none.
+    let holes: Vec<_> = context.strata.iter().flat_map(|stratum| &stratum.view_holes).collect();
+    assert_eq!(holes.len(), 1);
+    assert_eq!(holes[0].view, views[1]);
+    assert_eq!(holes[0].scan.source, round::InputSource::Delta(r));
+    let stratum = context.strata.iter().find(|stratum| !stratum.view_holes.is_empty()).unwrap();
+    assert!(stratum.members.contains(&r));
+    // Every filtered view has a load over its base's canonical layout.
+    assert_eq!(context.view_loads.iter().map(|load| load.view).collect::<Vec<_>>(), views);
+    for load in &context.view_loads {
+        let canonical = context.relations[base(load.view)].providers.canonical.unwrap();
+        assert_eq!(load.scan.source, round::InputSource::Layout(canonical));
+    }
+    // A view hole scans its binding, filters by the view's predicate and
+    // projects the view's columns; it is no rule or key hole and owns no admission.
+    for entry in holes.iter().copied().chain(&context.view_loads) {
+        let cq = &original.holes[entry.hole].cq;
+        let cq_lang_datalog_round::cq::BodyItem::Positive { atom } = &cq.query.body[0] else {
+            panic!("view hole scans first")
+        };
+        assert_eq!(atom.relation, entry.scan.binding);
+        assert_eq!(cq.query.body.len(), 2);
+        assert_eq!(cq.query.head.args.len(), 2);
+        assert_eq!(cq.declarations.len(), 2);
+        assert!(original.holes[entry.hole].planning.is_none());
+        assert!(context.relations.iter().all(|relation| !relation.admit.contains(&entry.hole)));
+        assert!(context.strata.iter().all(|stratum| {
+            stratum.keys.iter().all(|key| key.hole != entry.hole)
+                && stratum.seeds.iter().chain(&stratum.steps).all(|rule| rule.hole != entry.hole)
+        }));
+    }
+    let hole = holes[0].hole;
+    let load = context.view_loads[0].hole;
+    let mutations: Vec<Box<dyn Fn(&mut round::Program)>> = vec![
+        // A missing view hole or view load.
+        Box::new(|p| p.context.strata.iter_mut().for_each(|stratum| stratum.view_holes.clear())),
+        Box::new(|p| {
+            p.context.view_loads.pop();
+        }),
+        // A stratum view hole scanning its base's full state, or a load its delta.
+        Box::new(move |p| {
+            let canonical = p.context.relations[r].providers.canonical.unwrap();
+            for stratum in &mut p.context.strata {
+                for entry in &mut stratum.view_holes {
+                    entry.scan.source = round::InputSource::Layout(canonical);
+                }
+            }
+        }),
+        Box::new(move |p| p.context.view_loads[1].scan.source = round::InputSource::Delta(r)),
+        // Loads out of view order.
+        Box::new(|p| p.context.view_loads.swap(0, 2)),
+        // A hole that drops the view's predicate.
+        Box::new(move |p| {
+            p.holes[hole].cq.query.body.pop();
+        }),
+        Box::new(move |p| {
+            p.holes[load].cq.query.body.pop();
+        }),
+        // A view hole also claimed by its base's admission.
+        Box::new(move |p| p.context.relations[r].admit.push(hole)),
+    ];
+    for (index, mutate) in mutations.iter().enumerate() {
+        let mut changed = original.clone();
+        mutate(&mut changed);
+        assert!(round::contract::check(&changed).is_err(), "mutation {index}");
+    }
+}

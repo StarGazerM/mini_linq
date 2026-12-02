@@ -218,6 +218,7 @@ pub fn render_with(
 /// Realize checked holes with alternative publication realizations.
 /// The evaluator's rules follow the recorded waves, preserving each wave's
 /// hole order. Context and splice indices retain their original identities.
+/// `publish` receives the spliced holes: a transaction invokes its view holes.
 pub fn render_with_publication(
     program: &Program,
     holes: &[TokenStream],
@@ -227,7 +228,7 @@ pub fn render_with_publication(
         &[TokenStream],
         &[Execution],
     ) -> syn::Result<(TokenStream, TokenStream)>,
-    publish: impl FnMut(&RoundContext, &Stratum) -> Vec<TokenStream>,
+    publish: impl FnMut(&Program, &[TokenStream], &Stratum) -> Vec<TokenStream>,
 ) -> syn::Result<syn::Expr> {
     render_with_step_loop(program, holes, evaluator, publish, |_, _, body| Ok(body))
 }
@@ -241,7 +242,7 @@ pub fn render_with_step_loop(
         &[TokenStream],
         &[Execution],
     ) -> syn::Result<(TokenStream, TokenStream)>,
-    publish: impl FnMut(&RoundContext, &Stratum) -> Vec<TokenStream>,
+    publish: impl FnMut(&Program, &[TokenStream], &Stratum) -> Vec<TokenStream>,
     step_loop: impl FnMut(usize, &Stratum, TokenStream) -> syn::Result<TokenStream>,
 ) -> syn::Result<syn::Expr> {
     round::contract::check(program)?;
@@ -257,7 +258,7 @@ fn render_admitted(
         &[TokenStream],
         &[Execution],
     ) -> syn::Result<(TokenStream, TokenStream)>,
-    mut publish: impl FnMut(&RoundContext, &Stratum) -> Vec<TokenStream>,
+    mut publish: impl FnMut(&Program, &[TokenStream], &Stratum) -> Vec<TokenStream>,
     mut step_loop: impl FnMut(usize, &Stratum, TokenStream) -> syn::Result<TokenStream>,
 ) -> syn::Result<syn::Expr> {
     check_host_interfaces(program)?;
@@ -267,7 +268,7 @@ fn render_admitted(
         "hole splice coverage changed",
     )?;
     let context = &program.context;
-    let bindings = bindings(context);
+    let bindings = bindings(program, holes);
     let observer = &context.observer_name;
     let round = &context.round_name;
     let bind_observer = context.observer.as_ref().map(|expression| {
@@ -319,15 +320,21 @@ fn render_admitted(
                 let next_canonical = &relation.next_canonical;
                 let canonical =
                     &context.layouts[relation.providers.canonical_layout()].provider.ty;
-                // DL-FilterView: each view of the member collects its filtered
-                // projection of the member's admitted rows during publication.
-                let views = context.views_of(i).into_iter().map(|view| {
-                    let view = &context.relations[view];
-                    let next = &view.next;
-                    let provider = &view.providers.next.ty;
-                    let init = &view.providers.next_init;
-                    quote!(#[allow(unused_mut)] let mut #next: #provider = #init;)
-                });
+                // DL-ViewGuard: each zero-column view of the member collects
+                // one `()` per matching admitted row during publication. A
+                // filtered view's `next` is its view hole's answer, bound in
+                // the member's publication transaction (DL-FilterView).
+                let views = context
+                    .views_of(i)
+                    .into_iter()
+                    .filter(|&view| is_guard(context, view))
+                    .map(|view| {
+                        let view = &context.relations[view];
+                        let next = &view.next;
+                        let provider = &view.providers.next.ty;
+                        let init = &view.providers.next_init;
+                        quote!(#[allow(unused_mut)] let mut #next: #provider = #init;)
+                    });
                 quote!(
                     let mut #next: #provider = #init;
                     // Sorted-run admission builds NEW as a sorted vector instead.
@@ -345,7 +352,7 @@ fn render_admitted(
                 .map(|next| quote!(#next.len()));
             quote!(0usize #(+ #lengths)*)
         };
-        let publish = publish(context, stratum);
+        let publish = publish(program, holes, stratum);
         let lengths = stratum.termination.iter().map(|&i| {
             let delta = context.relations[i]
                 .delta_host
@@ -575,15 +582,18 @@ pub fn publication_tick() -> TokenStream {
     let clock = clock();
     quote!(#clock.fetch_add(1, ::core::sync::atomic::Ordering::Relaxed);)
 }
-pub fn bindings(context: &RoundContext) -> Vec<TokenStream> {
-    let mut bindings = view_constants(context);
-    // DL-ViewGuard: each zero-column view's full state is one host flag.
-    bindings.extend(context.relations.iter().enumerate().filter_map(|(view, _)| {
-        is_guard(context, view).then(|| {
-            let full = guard_full(view);
-            quote!(#[allow(unused_mut)] let mut #full: bool = false;)
-        })
-    }));
+/// Bind every relation's host state and load the EDBs and the filtered views
+/// over them (`program.context.view_loads`, through the spliced `holes`).
+pub fn bindings(program: &Program, holes: &[TokenStream]) -> Vec<TokenStream> {
+    let context = &program.context;
+    // DL-ViewGuard: each zero-column view's full state is one host flag,
+    // tested by its pattern's constants bound once.
+    let mut bindings = Vec::new();
+    for view in (0..context.relations.len()).filter(|&view| is_guard(context, view)) {
+        bindings.extend(guard_constants(context, view));
+        let full = guard_full(view);
+        bindings.push(quote!(#[allow(unused_mut)] let mut #full: bool = false;));
+    }
     for relation in &context.relations {
         if let Some(delta) = &relation.delta_host {
             let provider = &relation.providers.delta.ty;
@@ -610,8 +620,8 @@ pub fn bindings(context: &RoundContext) -> Vec<TokenStream> {
     // EDB loading inserts each input row into every full layout. An all-column
     // canonical layout is built by insert-if-absent, gating the other layouts;
     // otherwise the input set is inserted as given, with no membership layout.
-    // Each matching admitted row also feeds its views' layouts (DL-FilterView).
-    // Delta layouts name IDBs, which start empty.
+    // Each matching admitted row also sets its zero-column views' flags
+    // (DL-ViewGuard). Delta layouts name IDBs, which start empty.
     for (index, relation) in context.relations.iter().enumerate() {
         let Some(value) = &relation.declaration.value else {
             continue;
@@ -628,20 +638,16 @@ pub fn bindings(context: &RoundContext) -> Vec<TokenStream> {
                 layout.relation == index && !(complete_key && position == canonical_index)
             })
             .map(|(_, layout)| insert_layout(layout, true));
-        let views = context.views_of(index).into_iter().map(|view| {
-            let (test, projection) = view_filter(context, view, round::AnswerColumn::Borrowed);
-            // DL-ViewGuard: an EDB view's guard is computed once, at load.
-            if is_guard(context, view) {
+        // DL-ViewGuard: an EDB view's guard is computed once, at load.
+        let views = context
+            .views_of(index)
+            .into_iter()
+            .filter(|&view| is_guard(context, view))
+            .map(|view| {
+                let test = guard_filter(context, view, round::AnswerColumn::Borrowed);
                 let full = guard_full(view);
-                return quote!(if !#full && #test { #full = true; });
-            }
-            let inserts = context
-                .layouts
-                .iter()
-                .filter(|layout| layout.relation == view)
-                .map(|layout| insert_layout(layout, false));
-            quote!(if #test { let row = #projection; #(#inserts)* })
-        });
+                quote!(if !#full && #test { #full = true; })
+            });
         // `Rows::rows` yields every input column borrowed.
         let borrowed = vec![round::AnswerColumn::Borrowed; relation.declaration.arity()];
         let canonical_host = &canonical.host;
@@ -660,6 +666,7 @@ pub fn bindings(context: &RoundContext) -> Vec<TokenStream> {
             }
         }));
     }
+    bindings.extend(view_loads(program, holes));
     bindings
 }
 /// Formal rule DL-InsertNew: a row is new iff its all-column key is absent from
@@ -735,17 +742,26 @@ pub fn admit_canonical(
         }
     }
 }
-/// Realize each member transaction in its recorded order. DL-FilterView: the
-/// member's first `full_layouts` loop over its admitted rows also feeds each
-/// of its views' `next` with the projection of the matching rows, so the view
-/// operations that follow read only those filtered rows.
-pub fn publication(context: &RoundContext, stratum: &Stratum) -> Vec<TokenStream> {
+/// Realize each member transaction in its recorded order. DL-FilterView: once
+/// the member's full layouts are maintained (before its first other
+/// operation), each filtered view's `next` is bound to its view hole's answer
+/// ([`view_answers`]); each zero-column view's `next` is fed by the first
+/// full-layout loop ([`guard_feed`]). The view operations that follow read
+/// only those fresh view rows.
+pub fn publication(program: &Program, holes: &[TokenStream], stratum: &Stratum) -> Vec<TokenStream> {
+    let context = &program.context;
     stratum
         .publication
         .iter()
         .map(|publication| {
             let relation = &context.relations[publication.relation];
-            let mut feed = Some(view_feed(context, publication.relation));
+            let mut feed = Some(guard_feed(context, publication.relation));
+            let mut answers = Some(view_answers(program, holes, stratum, publication.relation).map(
+                |(view, rows)| {
+                    let (next, provider) = (&view.next, &view.providers.next.ty);
+                    quote!(let #next: #provider = #rows;)
+                },
+            ));
             let mut operations = Vec::new();
             for operation in &publication.operations {
                 let maintained = &context.relations[operation.view.unwrap_or(publication.relation)];
@@ -753,6 +769,11 @@ pub fn publication(context: &RoundContext, stratum: &Stratum) -> Vec<TokenStream
                     .delta_host
                     .as_ref()
                     .expect("checked IDB delta host");
+                if operation.kind != "full_layouts"
+                    && let Some(answers) = answers.take()
+                {
+                    operations.extend(answers);
+                }
                 operations.push(match operation.kind.to_string().as_str() {
                     "full_layouts" => full_insert_feeding(
                         operation
@@ -784,6 +805,80 @@ pub fn publication(context: &RoundContext, stratum: &Stratum) -> Vec<TokenStream
         })
         .collect()
 }
+/// Formal rule DL-FilterView (CPU realization): the view hole is the only
+/// source of a filtered view's rows; no printer tests its pattern or
+/// predicates (A-Domain: the hole's CQ lowering translates closed operands of
+/// code-domain columns). Each view hole of `stratum` whose base is `base`,
+/// with the hole's answer over the base's admitted rows `next` (the delta this
+/// transaction publishes) collected as the view's `next`: owned view rows,
+/// fresh and duplicate-free, so they need no admission.
+pub fn view_answers<'a>(
+    program: &'a Program,
+    holes: &'a [TokenStream],
+    stratum: &'a Stratum,
+    base: usize,
+) -> impl Iterator<Item = (&'a round::Relation, TokenStream)> + 'a {
+    let context = &program.context;
+    stratum
+        .view_holes
+        .iter()
+        .filter(move |entry| context.owner(entry.view) == base)
+        .map(move |entry| {
+            let InputSource::Delta(scanned) = entry.scan.source else {
+                unreachable!("checked view hole scans its base delta")
+            };
+            let next = &context.relations[scanned].next;
+            (&context.relations[entry.view], view_hole_rows(program, holes, entry, quote!(#next)))
+        })
+}
+/// Formal rule DL-FilterView (CPU realization): load every filtered view's full
+/// layouts from its view load, the view hole over its base's canonical layout,
+/// once the EDBs are loaded (a view of a derived base loads nothing).
+fn view_loads(program: &Program, holes: &[TokenStream]) -> Vec<TokenStream> {
+    let context = &program.context;
+    let rows = Ident::new("__cq_view_rows", Span::mixed_site());
+    context
+        .view_loads
+        .iter()
+        .map(|entry| {
+            let InputSource::Layout(canonical) = entry.scan.source else {
+                unreachable!("checked view load scans its base's canonical layout")
+            };
+            let host = &context.layouts[canonical].host;
+            let provider = &context.relations[entry.view].providers.next.ty;
+            let answer = view_hole_rows(program, holes, entry, quote!(#host));
+            let layouts = context.layouts.iter().filter(|layout| layout.relation == entry.view);
+            let insert = full_insert(layouts, &rows);
+            quote!({
+                let #rows: #provider = #answer;
+                #insert
+            })
+        })
+        .collect()
+}
+/// The answer of view hole `entry` with its scan binding bound to `scan`,
+/// collected into the view's `next` provider as owned view rows.
+fn view_hole_rows(
+    program: &Program,
+    holes: &[TokenStream],
+    entry: &round::ViewHole,
+    scan: TokenStream,
+) -> TokenStream {
+    let view = &program.context.relations[entry.view];
+    let hole = &program.holes[entry.hole];
+    let provider = &view.providers.next.ty;
+    let binding = &entry.scan.binding;
+    let rows = collect_hole(
+        hole.interface,
+        &holes[entry.hole],
+        quote!(#provider),
+        owned_answer(&view.declaration, &hole.answer),
+    );
+    quote!({
+        let #binding = &#scan;
+        #rows
+    })
+}
 /// Whether a publication operation rebuilds delta layouts (of its relation or a view).
 pub fn is_delta_rebuild(operation: &round::PublicationOp) -> bool {
     operation.kind == "delta_rebuild" || operation.kind == "view_rebuild"
@@ -794,7 +889,7 @@ pub fn full_insert<'a>(layouts: impl IntoIterator<Item = &'a Layout>, next: &Ide
     full_insert_feeding(layouts, next, TokenStream::new())
 }
 /// [`full_insert`], also running `feed` once per admitted row in the shared
-/// loop (DL-FilterView: [`view_feed`]); with a feed the loop always runs.
+/// loop (DL-ViewGuard: [`guard_feed`]); with a feed the loop always runs.
 pub fn full_insert_feeding<'a>(
     layouts: impl IntoIterator<Item = &'a Layout>,
     next: &Ident,
@@ -816,30 +911,23 @@ pub fn full_insert_feeding<'a>(
     };
     quote!({ #rows #(#bulk)* })
 }
-/// The identifier of one view constant, bound once per program evaluation.
-fn view_constant(view: usize, position: usize) -> Ident {
+/// The identifier of one zero-column view constant, bound once per program evaluation.
+fn guard_constant(view: usize, position: usize) -> Ident {
     format_ident!("__cq_view_constant_{}_{}", view, position, span = Span::mixed_site())
 }
-/// Formal rule DL-FilterView (CPU realization): bind every view constant once
-/// per program evaluation, in its base column's stored representation. A
-/// constant of a code-domain column is translated through the column's
+/// Formal rule DL-ViewGuard: bind the constants of zero-column view `view`
+/// once per program evaluation, in its base column's stored representation.
+/// A constant of a code-domain column is translated through the column's
 /// authored domain (A-Domain), exactly as CQ translates a closed operand.
-pub fn view_constants(context: &RoundContext) -> Vec<TokenStream> {
-    (0..context.relations.len())
-        .flat_map(|relation| view_constants_of(context, relation))
-        .collect()
-}
-/// The constant bindings of view relation `relation` ([`view_constants`]);
-/// empty for a relation that is not a view.
-pub fn view_constants_of(context: &RoundContext, relation: usize) -> Vec<TokenStream> {
-    let Some((view, base)) = context.view(relation) else {
-        return Vec::new();
-    };
+pub fn guard_constants(context: &RoundContext, view: usize) -> Vec<TokenStream> {
+    assert!(is_guard(context, view), "a zero-column view");
+    let (definition, base) = context.view(view).expect("a view relation");
     let columns = &context.relations[base].declaration.columns;
-    view.constants()
+    definition
+        .constants()
         .into_iter()
         .map(|(position, constant)| {
-            let name = view_constant(relation, position);
+            let name = guard_constant(view, position);
             let value = match &columns[position].domain {
                 Some(domain) => {
                     let domain = &domain.expression;
@@ -851,14 +939,12 @@ pub fn view_constants_of(context: &RoundContext, relation: usize) -> Vec<TokenSt
         })
         .collect()
 }
-/// The pattern test and owned projection of the base row `row` for view
-/// relation `view`: each constant equals its bound value and each repeat its
-/// first occurrence. `column` is how `row` represents every base column.
-pub fn view_filter(
-    context: &RoundContext,
-    view: usize,
-    column: round::AnswerColumn,
-) -> (TokenStream, TokenStream) {
+/// Formal rule DL-ViewGuard: whether the base row `row` matches zero-column
+/// view `view` (which carries no predicates): each constant equals its bound
+/// value ([`guard_constants`]) and each repeat its first occurrence. `column`
+/// is how `row` represents every base column.
+pub fn guard_filter(context: &RoundContext, view: usize, column: round::AnswerColumn) -> TokenStream {
+    assert!(is_guard(context, view), "a zero-column view");
     let (definition, _) = context.view(view).expect("a view relation");
     let value = |position: usize| {
         let index = syn::Index::from(position);
@@ -868,7 +954,7 @@ pub fn view_filter(
         }
     };
     let constants = definition.constants().into_iter().map(|(position, _)| {
-        let (value, constant) = (value(position), view_constant(view, position));
+        let (value, constant) = (value(position), guard_constant(view, position));
         quote!(#value == *#constant)
     });
     let repeats = definition.repeats().into_iter().map(|(second, first)| {
@@ -876,27 +962,22 @@ pub fn view_filter(
         quote!(#second == #first)
     });
     let tests: Vec<_> = constants.chain(repeats).collect();
-    let projection = definition.columns().into_iter().map(|position| {
-        let value = value(position);
-        quote!(::core::clone::Clone::clone(&#value))
-    });
-    (quote!(#((#tests))&&*), quote!((#(#projection,)*)))
+    quote!(#((#tests))&&*)
 }
-/// Per admitted row `row` (owned columns) of `base`: push the projection of a
-/// matching row into each view's `next` (DL-FilterView). Empty without views.
-/// A zero-column view's `next` collects one `()` per matching admitted row, so
+/// Formal rule DL-ViewGuard: per admitted row `row` (owned columns) of `base`,
+/// each zero-column view's `next` collects one `()` when the row matches, so
 /// its delta is nonempty exactly when some new base row matched, and a match
-/// also sets its full flag (DL-ViewGuard).
-pub fn view_feed(context: &RoundContext, base: usize) -> TokenStream {
-    let feeds = context.views_of(base).into_iter().map(|view| {
-        let (test, projection) = view_filter(context, view, round::AnswerColumn::Owned);
-        let next = &context.relations[view].next;
-        let full = is_guard(context, view).then(|| {
-            let full = guard_full(view);
-            quote!(#full = true;)
+/// also sets its full flag. Empty without zero-column views.
+pub fn guard_feed(context: &RoundContext, base: usize) -> TokenStream {
+    let feeds = context
+        .views_of(base)
+        .into_iter()
+        .filter(|&view| is_guard(context, view))
+        .map(|view| {
+            let test = guard_filter(context, view, round::AnswerColumn::Owned);
+            let (next, full) = (&context.relations[view].next, guard_full(view));
+            quote!(if #test { #next.push(()); #full = true; })
         });
-        quote!(if #test { #next.push(#projection); #full })
-    });
     quote!(#(#feeds)*)
 }
 /// Whether relation `relation` is a zero-column view (DL-ViewGuard).

@@ -203,7 +203,9 @@ pub(super) fn step_loop(
     }
     // Reuse provider-aware publication under each exclusive member guard:
     // sharded layouts bulk-fill without introducing a separate commit path.
-    let publications = cq_datalog_print::publication(context, stratum);
+    // DL-FilterView: it binds each filtered view's `next` to its view hole's
+    // answer over the member's admitted rows, inside this exclusive commit.
+    let publications = cq_datalog_print::publication(&program.round, holes, stratum);
     // A commit is one publication (PS-After).
     let tick = cq_datalog_print::publication_tick();
     let commit_arms = stratum.members.iter().enumerate().map(|(m, &member)| {
@@ -240,12 +242,17 @@ pub(super) fn step_loop(
         }
         let p = stratum.publication.iter().position(|p| p.relation == member).expect("checked publication");
         let publication = rename(publications[p].clone(), &names);
-        // Each view collects its filtered rows during this commit's publication.
-        let views = context.views_of(member).into_iter().map(|view| {
-            let view = &context.relations[view];
-            let (next, provider, init) = (&view.next, &view.providers.next.ty, &view.providers.next_init);
-            quote!(#[allow(unused_mut)] let mut #next: #provider = #init;)
-        });
+        // DL-ViewGuard: each zero-column view collects its matches during
+        // this commit's publication.
+        let views = context
+            .views_of(member)
+            .into_iter()
+            .filter(|&view| cq_datalog_print::is_guard(context, view))
+            .map(|view| {
+                let view = &context.relations[view];
+                let (next, provider, init) = (&view.next, &view.providers.next.ty, &view.providers.next_init);
+                quote!(#[allow(unused_mut)] let mut #next: #provider = #init;)
+            });
         quote!(#m => {
             // Commits exclude every reader, so the write guard is uncontended.
             let mut __cq_rel_write_guard = #lock.try_write().expect("P-DL-Relational: scheduler isolation");

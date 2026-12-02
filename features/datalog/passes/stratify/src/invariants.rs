@@ -24,7 +24,7 @@ pub fn compile(source: &Program) -> syn::Result<Program> {
         "invariant materialization requires fresh strata before seminaive",
     )?;
     ensure(
-        source.source.views.is_empty(),
+        !source.source.specialized(),
         source,
         "invariant materialization precedes DL-Specialize",
     )?;

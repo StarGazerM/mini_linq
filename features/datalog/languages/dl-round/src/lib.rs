@@ -26,9 +26,13 @@
 //! establish the exact envelope subsequently carried by the core pass protocol.
 //! A DL-Specialize view (`RoundContext::views`, copied from Storage) has no
 //! admission, publication or termination test of its own: its base member's
-//! transaction feeds it the projection of the matching admitted rows and
-//! maintains its layouts and delta (DL-FilterView). Holes read its layouts and
-//! delta like any relation's. A zero-column view is a proposition
+//! transaction maintains its layouts and delta (DL-FilterView). The rows of a
+//! filtered view (one Storage does not realize as subtrees of its base) are
+//! computed only by compiled view holes ([`ViewHole`]): `Stratum::view_holes`
+//! over the base member's delta, invoked in its publication transaction, and
+//! `RoundContext::view_loads` over the base's canonical layout, invoked where
+//! the base's full state is loaded outside a transaction. Holes read a view's
+//! layouts and delta like any relation's. A zero-column view is a proposition
 //! (DL-ViewGuard): its occurrences are no CQ reads but `RuleHole::guards`,
 //! tested on the host before the hole runs.
 use cq_datalog_support::{collect_names, ensure};
@@ -129,6 +133,26 @@ pub struct RuleHole {
 pub struct HoleGuard {
     pub relation: usize,
     pub delta: bool,
+}
+
+/// Formal rule DL-FilterView (compiled): the hole computing a filtered view's
+/// rows from its base. `view` is the view relation; `hole`'s CQ is
+/// `H(view columns) :- scan(v̄), where <constant>…, where <repeat>…, where <predicate>…;`
+/// over the base rows bound by `scan`, one fresh variable per base column
+/// (in the scan's column order), with each constant `where v == (c)`, each
+/// repeat `where v_first == v_second` and each view predicate renamed to the
+/// variables. A stratum's view hole scans its base member's delta
+/// (`InputSource::Delta(base)`): its answer is the view's fresh rows of that
+/// publication. A view load scans the base's canonical full layout
+/// (`InputSource::Layout(canonical)`): its answer is the view's full rows.
+/// Answers are duplicate-free (one scan of a set, a projection injective on
+/// the matching rows), so they need no admission; view holes lie outside
+/// every schedule wave.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewHole {
+    pub view: usize,
+    pub hole: usize,
+    pub scan: ScanBinding,
 }
 
 /// `filter`: the read introduces no variable (a membership test) or binds a
@@ -279,6 +303,9 @@ pub struct Stratum {
     pub observer: Ident,
     pub key_scope: Ident,
     pub loop_form: Ident,
+    /// DL-FilterView: one hole per filtered view of each member, in member
+    /// order then view declaration order, scanning the member's delta.
+    pub view_holes: Vec<ViewHole>,
 }
 
 /// An ordered member transaction; maintenance must finish before evaluation.
@@ -321,6 +348,9 @@ pub struct RoundContext {
     pub round_name: Ident,
     /// The Storage source's DL-Specialize views, copied exactly.
     pub views: Vec<incremental::strata::source::View>,
+    /// DL-FilterView: one hole per filtered view, in view declaration order,
+    /// scanning its base's canonical full layout.
+    pub view_loads: Vec<ViewHole>,
 }
 impl RoundContext {
     fn position(&self, name: &Ident) -> Option<usize> {
@@ -347,6 +377,19 @@ impl RoundContext {
     /// layouts and delta: a view's base, otherwise the relation itself.
     pub fn owner(&self, relation: usize) -> usize {
         self.view(relation).map_or(relation, |(_, base)| base)
+    }
+    /// The scan binding of hole `hole`: a rule hole's, a view hole's or a view load's.
+    pub fn scan(&self, hole: usize) -> Option<&ScanBinding> {
+        let mut rules = self.strata.iter().flat_map(|stratum| stratum.seeds.iter().chain(&stratum.steps));
+        if let Some(rule) = rules.find(|rule| rule.hole == hole) {
+            return rule.scan.as_ref();
+        }
+        self.strata
+            .iter()
+            .flat_map(|stratum| &stratum.view_holes)
+            .chain(&self.view_loads)
+            .find(|view| view.hole == hole)
+            .map(|view| &view.scan)
     }
 }
 
@@ -744,14 +787,15 @@ record!(ScanBinding {
 });
 record!(RuleHole { variant: usize, head: usize, hole: usize, scan: Option<ScanBinding>, known: Admission, fanout: Vec<Fanout>, guards: Vec<HoleGuard> });
 record!(HoleGuard { relation: usize, delta: bool });
-record!(Stratum { members: Vec<usize>, keys: Vec<KeySet>, seeds: Vec<RuleHole>, steps: Vec<RuleHole>, phases: Vec<Ident>, publication: Vec<Publication>, termination: Vec<usize>, termination_test: Ident, observer: Ident, key_scope: Ident, loop_form: Ident });
+record!(ViewHole { view: usize, hole: usize, scan: ScanBinding });
+record!(Stratum { members: Vec<usize>, keys: Vec<KeySet>, seeds: Vec<RuleHole>, steps: Vec<RuleHole>, phases: Vec<Ident>, publication: Vec<Publication>, termination: Vec<usize>, termination_test: Ident, observer: Ident, key_scope: Ident, loop_form: Ident, view_holes: Vec<ViewHole> });
 record!(Publication { relation: usize, operations: Vec<PublicationOp> });
 record!(PublicationOp { kind: Ident, layouts: Vec<usize>, view: Option<usize> });
 record!(Output {
     relation: usize,
     conversion: Ident
 });
-record!(RoundContext { relations: Vec<Relation>, layouts: Vec<Layout>, delta_layouts: Vec<Layout>, strata: Vec<Stratum>, outputs: Vec<Output>, observer: Option<Expr>, observer_name: Ident, round_name: Ident, views: Vec<incremental::strata::source::View> });
+record!(RoundContext { relations: Vec<Relation>, layouts: Vec<Layout>, delta_layouts: Vec<Layout>, strata: Vec<Stratum>, outputs: Vec<Output>, observer: Option<Expr>, observer_name: Ident, round_name: Ident, views: Vec<incremental::strata::source::View>, view_loads: Vec<ViewHole> });
 impl Text for InputSource {
     fn parse_text(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
         let kind: Ident = input.parse()?;
@@ -1256,7 +1300,9 @@ fn check_admit_once(program: &Program) -> syn::Result<()> {
     }
     Ok(())
 }
-/// Formal rule DL-Admit-Owner: every candidate has exactly one matching set consumer.
+/// Formal rule DL-Admit-Owner: every candidate has exactly one matching set
+/// consumer: its head's admission, its key set, or (DL-FilterView) its view,
+/// whose duplicate-free rows need no admission.
 fn check_facts(program: &Program) -> syn::Result<()> {
     let context = &program.context;
     let mut owners = vec![0usize; program.holes.len()];
@@ -1287,11 +1333,22 @@ fn check_facts(program: &Program) -> syn::Result<()> {
             .ok_or_else(|| syn::Error::new_spanned(key, "key owner references missing hole"))?;
         *owner += 1;
     }
+    for view in context
+        .strata
+        .iter()
+        .flat_map(|s| &s.view_holes)
+        .chain(&context.view_loads)
+    {
+        let owner = owners
+            .get_mut(view.hole)
+            .ok_or_else(|| syn::Error::new_spanned(view, "view owner references missing hole"))?;
+        *owner += 1;
+    }
     for (index, hole) in program.holes.iter().enumerate() {
         ensure(
             owners[index] == 1 && hole.facts.consumer_canonical,
             hole,
-            "consumer canonical requires exactly one matching admission or key-set owner",
+            "consumer canonical requires exactly one matching admission, key-set or view owner",
         )?;
     }
     Ok(())

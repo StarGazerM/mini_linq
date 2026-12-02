@@ -405,6 +405,61 @@ fn host_decls(
         .into_iter()
         .collect())
 }
+/// Formal rule DL-FilterView (compiled): the hole computing filtered view
+/// `view`'s rows from its base rows scanned from `input` (the base's delta,
+/// or its canonical layout for a view load). One fresh variable per base
+/// column; each constant is `where v == (c)`, each repeat
+/// `where v_first == v_second`, each predicate renamed to the variables. The
+/// head projects the view's columns; the output is the view's declaration.
+fn view_hole(
+    context: &RoundContext,
+    fresh: &mut Fresh,
+    view: usize,
+    input: InputSource,
+    hole: usize,
+) -> syn::Result<(ViewHole, round::cq::Program)> {
+    let (definition, base) = context.view(view).expect("a view relation");
+    let arity = context.relations[base].declaration.arity();
+    let variables: Vec<Ident> = (0..arity).map(|_| fresh.id("column")).collect();
+    let scan = ScanBinding {
+        source: input,
+        binding: fresh.id("scan"),
+    };
+    let name = fresh.id("view_hole");
+    let order: Vec<usize> = match scan.source {
+        InputSource::Layout(index) => context.layouts[index].columns.clone(),
+        _ => (0..arity).collect(),
+    };
+    let args = order.iter().map(|&column| &variables[column]);
+    let head = definition.columns().into_iter().map(|column| &variables[column]);
+    let constants = definition.constants().into_iter().map(|(column, constant)| {
+        let variable = &variables[column];
+        quote!(where #variable == (#constant))
+    });
+    let repeats = definition.repeats().into_iter().map(|(second, first)| {
+        let (first, second) = (&variables[first], &variables[second]);
+        quote!(where #first == #second)
+    });
+    let names = definition
+        .positions()
+        .into_iter()
+        .map(|(name, position)| (name, variables[position].clone()))
+        .collect();
+    let predicates = definition.predicates.iter().map(|predicate| {
+        storage::incremental::strata::source::views::rename(predicate, &names)
+            .expect("checked view predicates name view columns")
+            .cq_tokens()
+    });
+    let binding = &scan.binding;
+    let mut query: round::cq::Query = syn::parse2(quote!(
+        #name(#(#head),*) :- #binding(#(#args),*) #(, #constants)* #(, #repeats)* #(, where #predicates)*;
+    ))?;
+    let scan_declaration = scan_input(&mut query, context, &scan);
+    let mut output = context.relations[view].declaration.clone();
+    output.name = name.clone();
+    let program = syn::parse2(quote!(struct #name; #scan_declaration #output #query))?;
+    Ok((ViewHole { view, hole, scan }, program))
+}
 /// A member's publication transaction (WF-DL-Round, DL-FilterView): its full
 /// layouts, then each view's full layouts; its delta replacement, then each
 /// view's; its delta layouts, then each view's. A view has no transaction of
@@ -457,7 +512,7 @@ fn publication(context: &RoundContext, relation: usize) -> Publication {
         operations,
     }
 }
-/// Lower variants and key projections, retaining the recorded schedule.
+/// Lower variants, key projections and view holes, retaining the recorded schedule.
 fn construct(
     source: &storage::Program,
     pipeline: cq_stage::Pipeline,
@@ -571,6 +626,7 @@ fn construct(
         observer_name: fresh.id("observer"),
         round_name: fresh.id("round"),
         views: source.incremental.strata.source.views.clone(),
+        view_loads: Vec::new(),
     };
     let mut holes: Vec<round::cq::Program> = Vec::new();
     let mut unit_type_id = None;
@@ -595,6 +651,7 @@ fn construct(
             observer: syn::parse_quote!(before_step),
             key_scope: syn::parse_quote!(component),
             loop_form: syn::parse_quote!(while_nonempty),
+            view_holes: Vec::new(),
         };
         for (variant_index, variant) in variants.iter().enumerate() {
             let head = analysis.positions[&symbol_name(&variant.query.head.relation)];
@@ -844,7 +901,35 @@ fn construct(
                 stratum.seeds.push(rule);
             }
         }
+        // DL-FilterView: each filtered view of a member is maintained by a
+        // hole over the member's delta, outside every wave.
+        for &member in members {
+            for view in context.views_of(member) {
+                if !source.filtered_view(&context.relations[view].declaration.name) {
+                    continue;
+                }
+                let (entry, program) =
+                    view_hole(&context, &mut fresh, view, InputSource::Delta(member), holes.len())?;
+                holes.push(program);
+                planning.push(None);
+                stratum.view_holes.push(entry);
+            }
+        }
         context.strata.push(stratum);
+    }
+    // DL-FilterView: each filtered view's full rows load from its base's
+    // canonical layout wherever that state is loaded outside a transaction.
+    for definition in &source.incremental.strata.source.views {
+        if !source.filtered_view(&definition.name) {
+            continue;
+        }
+        let view = analysis.positions[&symbol_name(&definition.name)];
+        let base = context.owner(view);
+        let canonical = InputSource::Layout(source.providers[base].canonical_layout());
+        let (entry, program) = view_hole(&context, &mut fresh, view, canonical, holes.len())?;
+        holes.push(program);
+        planning.push(None);
+        context.view_loads.push(entry);
     }
     /// Formal rule DL-PlanningOwner: authored order targets only its recorded planning invocation.
     fn check_planning_owner(

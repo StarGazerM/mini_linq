@@ -239,12 +239,13 @@ pub(crate) fn check(program: &Program, analysis: &Analysis) -> syn::Result<()> {
 
 /// Formal rule DL-SubtreeView: a layout records `view` exactly when its
 /// relation is a DL-Specialize view. A view layout realized as a subtree of
-/// its base's layout `b` (`base: Some`) requires `b` to be a layout of the
+/// its base's layout `b` (`base: Some`) requires a view whose pattern has
+/// constants only (no repeat, no predicate) and `b` to be a layout of the
 /// view's base relation (of the same lifetime) ordered P-first: its columns
-/// are the view's fixed positions (constants, then repeat seconds) followed by
-/// the view layout's columns mapped back to base positions, and its key
-/// covers at least the fixed prefix. A filtered layout (`base: None`) has no
-/// precondition: the view's base feeds it from its own admitted rows.
+/// are the view's constant positions followed by the view layout's columns
+/// mapped back to base positions, and its key covers at least that prefix.
+/// A filtered layout (`base: None`) has no precondition: the view's holes
+/// feed it from its base's rows (DL-FilterView).
 fn check_view(program: &Program, layout: &crate::Layout, delta: bool) -> syn::Result<()> {
     let view = program.incremental.strata.source.view(&layout.relation);
     ensure(
@@ -263,6 +264,11 @@ fn check_view(program: &Program, layout: &crate::Layout, delta: bool) -> syn::Re
     let base = layouts.get(*base).ok_or_else(|| {
         syn::Error::new_spanned(&layout.relation, "view layout names an absent base layout")
     })?;
+    ensure(
+        view.repeats().is_empty() && view.predicates.is_empty(),
+        &layout.relation,
+        "only a view of constants (no repeat, no predicate) can be a subtree of its base",
+    )?;
     let fixed = view.fixed();
     let columns = view.columns();
     let expected: Vec<usize> = fixed

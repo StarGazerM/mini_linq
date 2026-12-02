@@ -291,61 +291,46 @@ fn view_operation(
     })
 }
 
-/// GPU-FilterView constants of each filtered view, by view relation:
-/// `(base position, packed field ordinal)`, read after rule-input staging.
-pub(crate) struct ViewFilters(BTreeMap<usize, Vec<(usize, TokenStream)>>);
-impl ViewFilters {
-    pub(crate) fn new(program: &Program, inputs: &mut crate::rule_inputs::Inputs) -> Self {
-        let context = &program.context;
-        Self((0..context.relations.len())
-            .filter(|&relation| crate::storage::filtered_view(&program.storage, relation))
-            .map(|relation| {
-                let (view, _) = context.view(relation).expect("a filtered view is a view");
-                (relation, inputs.filter_constants(&cq_syntax::symbol_name(&view.name)))
-            })
-            .collect())
-    }
-}
-
-/// Formal rule GPU-FilterView (GPU print): a filtered view (DL-FilterView) is
-/// maintained in its base's transaction from the base's fresh rows `fresh`
-/// (canonical order): `filter_project` builds the view's fresh batch once,
-/// in relation order, and the same admitted-order and publication machinery
-/// as a relation's maintains its full layouts (`view_layouts`), replaces its
-/// delta (`view_swap`) and rebuilds its delta layouts (`view_rebuild`).
+/// Formal rule GPU-ViewHole (GPU print): a filtered view (DL-FilterView) is
+/// maintained from its base's fresh rows `fresh` by its compiled view hole
+/// `entry` (`Stratum::view_holes` over the base delta in the base's
+/// transaction, `RoundContext::view_loads` over the base's canonical layout
+/// at a load). The hole's answer is the view's fresh rows, duplicate-free and
+/// disjoint from the old view, so it is only concatenated in the view packing
+/// and sorted known-unique into relation order. An empty base batch yields
+/// an empty view batch without launching the hole (GPU-EmptyInputSkip). The
+/// same admitted-order and publication machinery as a relation's maintains
+/// its full layouts (`view_layouts`), replaces its delta (`view_swap`) and
+/// rebuilds its delta layouts (`view_rebuild`).
 fn filtered_view(
     program: &Program,
     full_states: &FullStates,
-    filters: &ViewFilters,
-    base: usize,
-    view: usize,
+    holes: &[TokenStream],
+    entry: &round::ViewHole,
     fresh: &Ident,
     operations: &[&round::PublicationOp],
 ) -> syn::Result<TokenStream> {
     let context = &program.context;
+    let view = entry.view;
     let (definition, _) = context.view(view).ok_or_else(|| {
         syn::Error::new_spanned(program, "filtered view operation names a non-view relation")
     })?;
-    let canonical = context.relations[base].providers.canonical.ok_or_else(|| {
-        syn::Error::new_spanned(&definition.base, "a filtered view's base has no canonical layout")
-    })?;
-    // The base's fresh rows are in its canonical order.
-    let order = &context.layouts[canonical].columns;
-    let field = |position: usize| order.iter().position(|&column| column == position).expect("complete canonical heading");
-    let constants = filters.0.get(&view).into_iter().flatten().map(|(position, ordinal)| {
-        let field = field(*position);
-        quote!((#field, #ordinal))
-    });
-    let repeats = definition.repeats().into_iter().map(|(second, first)| {
-        let (second, first) = (field(second), field(first));
-        quote!((#second, #first))
-    });
-    let projection = definition.columns().into_iter().map(field);
-    let source = local("layout_packing", canonical);
+    let host = match entry.scan.source {
+        InputSource::Delta(base) => context.relations[base].delta_host.as_ref().ok_or_else(|| {
+            syn::Error::new_spanned(&definition.base, "a view hole scans a base without a delta")
+        })?,
+        InputSource::Layout(layout) => &context.layouts[layout].host,
+        InputSource::DeltaLayout(_) => {
+            return Err(syn::Error::new_spanned(&entry.scan.binding, "a view hole scans its base's delta or canonical layout"));
+        }
+    };
+    let binding = &entry.scan.binding;
+    let invocation = &holes[entry.hole];
     let sorter = local("view_sorter", view);
     let packing = local("packing", view);
     let view_fresh = local("fresh", view);
     let record = &device(program).relations[view];
+    let (word, arena_ty, arena_init) = (&record.word, &record.arena, &record.arena_init);
     let threads = crate::storage::relation_state(&program.storage, view)?.permutation_threads;
     let orders = record.admitted_orders.iter().enumerate().map(|(k, order)| {
         let name = admitted_name(view, k);
@@ -380,24 +365,42 @@ fn filtered_view(
         });
     }
     Ok(quote!({
-        // SAFETY: the base's fresh rows are distinct keys in its canonical
-        // packing; DL-Specialize projections of matching rows are injective.
-        let #view_fresh = unsafe {
-            ::gpu_datalog_runtime::ViewFilter::new(
-                &#source, &[#(#constants),*], &[#(#repeats),*], &[#(#projection),*],
-            )?.filter_project(&#sorter, &#fresh)?
+        let #view_fresh = if #fresh.is_empty() {
+            // SAFETY: an empty prefix is trivially sorted and unique.
+            unsafe {
+                ::gpu_datalog_runtime::SortedBatch::from_sorted(
+                    ::gpu_datalog_runtime::Buffer::uninitialized(__cq_gpu_pool.clone(), 0)?, 0,
+                )?
+            }
+        } else {
+            let mut arena: #arena_ty = #arena_init;
+            let __cq_gpu_arena = &mut arena;
+            let #binding = &#host;
+            let batch = #invocation;
+            let buffer = ::gpu_datalog_runtime::concatenate_batches::<#word>(__cq_gpu_pool.clone(), &#packing, &[batch])?;
+            // SAFETY: the view hole's answer is duplicate-free (DL-FilterView:
+            // distinct base rows, injective projection), packed in the view's
+            // packing by the concatenation above.
+            unsafe { #sorter.sort_known_unique(&buffer, buffer.len())? }
         };
         #(#orders)*
         #(#maintained)*
     }))
 }
 
+/// The view hole of filtered view `view` among `entries`.
+fn view_hole(entries: &[round::ViewHole], view: usize) -> &round::ViewHole {
+    entries.iter().find(|entry| entry.view == view).expect("checked Round: every filtered view has its view holes")
+}
+
 /// Maintain the full layouts of `relation`'s views after its full layouts
-/// publish `fresh` outside a recorded transaction (EDB loading, a sweep).
+/// publish `fresh` outside a recorded transaction (EDB loading, a sweep);
+/// a filtered view runs its hole among `entries`.
 fn view_refresh(
     program: &Program,
     full_states: &FullStates,
-    filters: &ViewFilters,
+    holes: &[TokenStream],
+    entries: &[round::ViewHole],
     relation: usize,
     fresh: &Ident,
 ) -> syn::Result<TokenStream> {
@@ -414,7 +417,7 @@ fn view_refresh(
             view: Some(view),
         };
         if crate::storage::filtered_view(&program.storage, view) {
-            filtered_view(program, full_states, filters, relation, view, fresh, &[&operation])
+            filtered_view(program, full_states, holes, view_hole(entries, view), fresh, &[&operation])
         } else {
             view_operation(program, full_states, &operation)
         }
@@ -433,7 +436,7 @@ struct AdmissionCode {
 fn publication_code(
     program: &Program,
     full_states: &FullStates,
-    filters: &ViewFilters,
+    holes: &[TokenStream],
     index_in_stratum: usize,
     transaction: &round::Publication,
     phase: &str,
@@ -502,7 +505,9 @@ fn publication_code(
     }
     operations.extend(views);
     for (view, view_operations) in &filtered {
-        operations.push(filtered_view(program, full_states, filters, i, *view, &fresh, view_operations)?);
+        let entry = context.strata.iter().flat_map(|s| &s.view_holes).find(|e| e.view == *view)
+            .expect("checked Round: a filtered view of a member has its stratum view hole");
+        operations.push(filtered_view(program, full_states, holes, entry, &fresh, view_operations)?);
     }
     let size = local("admit_input_len", i);
     let start = quote! {
@@ -916,6 +921,24 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             }
         }
     }
+    // GPU-ViewHole: a view hole fills its view's candidate arena from the
+    // scan of its base's delta (transaction) or canonical layout (load). It
+    // is no rule: never in epochs, waves, admission or hooks.
+    let view_holes: Vec<(&round::ViewHole, &str)> = context.strata.iter()
+        .flat_map(|stratum| stratum.view_holes.iter().map(|entry| (entry, "delta")))
+        .chain(context.view_loads.iter().map(|entry| (entry, "load")))
+        .collect();
+    let mut view_labels = BTreeMap::new();
+    for &(entry, phase) in &view_holes {
+        owners[entry.hole] = entry.view;
+        let ty = match entry.scan.source {
+            InputSource::Delta(relation) => &context.relations[relation].providers.delta.ty,
+            InputSource::Layout(layout) => &context.layouts[layout].provider.ty,
+            InputSource::DeltaLayout(layout) => &context.delta_layouts[layout].provider.ty,
+        };
+        scans.insert(entry.hole, (&entry.scan.binding, ty));
+        view_labels.insert(entry.hole, (format!("view:{}", relation_name(entry.view)), phase));
+    }
     if let Some(unknown) = hooks.manual.keys().chain(hooks.frontier.keys()).find(|key| {
         !context.strata.iter().flat_map(|stratum| stratum.seeds.iter().chain(&stratum.steps))
             .any(|rule| &version_label(program, rule.variant, rule.head) == *key)
@@ -1032,15 +1055,25 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             let name = &program.holes[rule.hole].cq.name;
             rows.push(format!("{name}\t{label}\t{phase}"));
         }
+        for (&hole, (label, phase)) in &view_labels {
+            let name = &program.holes[hole].cq.name;
+            rows.push(format!("{name}\t{label}\t{phase}"));
+        }
         let path = std::path::PathBuf::from(directory).join(format!("{}.round-holes.tsv", context.round_name));
         std::fs::write(&path, rows.join("\n") + "\n").map_err(|err| {
             syn::Error::new_spanned(program, format!("cannot dump Round holes to {}: {err}", path.display()))
         })?;
     }
+    let unloaded: BTreeSet<usize> = context.view_loads.iter()
+        .filter(|entry| context.view(entry.view).is_some_and(|(_, base)| context.relations[base].declaration.value.is_none()))
+        .map(|entry| entry.hole).collect();
     let holes = cq_datalog_print::splice_with(program, |hole| {
         let index = hole_index;
         hole_index += 1;
         if let Some(sink) = shared_sinks.remove(&index) { return Ok(sink); }
+        // A view load runs only where its base loads: an input's EDB load
+        // (a swept base republishes through its delta view hole).
+        if unloaded.contains(&index) { return Ok(TokenStream::new()); }
         let mut cq = hole.cq.clone();
         let encoded = rule_inputs.lower(&mut cq)?;
         // Staged view constants are read by the generated input reads.
@@ -1080,9 +1113,12 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                 let arena = &terminal.arguments;
                 terminal.arguments = quote!(factor; #arena);
             }
-            let origin = origins[index].ok_or_else(|| syn::Error::new_spanned(
-                &hole.cq.query, "GPU Datalog hole has no originating rule"))?;
-            let label = crate::bindings::source_label(program, origin);
+            let label = match (origins[index], view_labels.get(&index)) {
+                (Some(origin), _) => crate::bindings::source_label(program, origin),
+                (None, Some((label, phase))) => syn::LitStr::new(&format!("{label}@{phase}"), hole.cq.name.span()),
+                (None, None) => return Err(syn::Error::new_spanned(
+                    &hole.cq.query, "GPU Datalog hole has no originating rule or view")),
+            };
             let arena = &terminal.arguments;
             terminal.arguments = quote!(datalog_rule(#label, encoded #encoded); #arena);
             let ordinary = pipeline.start(cq.to_token_stream())?;
@@ -1161,16 +1197,11 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
         };
         Ok(invocation)
     })?;
-    // GPU-FilterView constants are staged rule inputs. A filtered view of an
-    // input is maintained while the input loads, so its staged constants are
-    // then defined before the loads rather than before the strata.
-    let filters = ViewFilters::new(program, &mut rule_inputs);
-    let early_inputs = (0..context.relations.len()).any(|relation| {
-        crate::storage::filtered_view(&program.storage, relation)
-            && context.view(relation).is_some_and(|(view, base)| {
-                context.relations[base].declaration.value.is_some()
-                    && rule_inputs.stages(&cq_syntax::symbol_name(&view.name))
-            })
+    // GPU-ViewHole: a filtered view of an input is loaded while the input
+    // loads, by a hole that may read staged rule inputs, so the staged inputs
+    // are then defined before the loads rather than before the strata.
+    let early_inputs = context.view_loads.iter().any(|entry| {
+        context.view(entry.view).is_some_and(|(_, base)| context.relations[base].declaration.value.is_some())
     });
     // Setup and output run through the same partitioned runners as strata, so
     // the program body keeps only the owning locals rather than every
@@ -1279,7 +1310,7 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                 Ok(#packing_init)
             })?;
         ));
-        // GPU-FilterView sorts a filtered view's projected rows with an empty
+        // GPU-ViewHole sorts a filtered view's hole answer with an empty
         // full-key set state of its relation-order record.
         if crate::storage::filtered_view(&program.storage, index) {
             let state = crate::storage::relation_state(&program.storage, index)?;
@@ -1335,7 +1366,7 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             .map(|(j, _)| j)
             .collect::<Vec<_>>();
         let publish = full_layouts(program, &full_states, context, index, &layouts)?;
-        let views = view_refresh(program, &full_states, &filters, index, &fresh)?;
+        let views = view_refresh(program, &full_states, &holes, &context.view_loads, index, &fresh)?;
         let runner = program_runner();
         // DL-ViewGuard: each zero-column view of this input is a host flag,
         // computed once here from the input's host value by the view's pattern.
@@ -1364,10 +1395,10 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
             ));
             continue;
         }
-        let constants = guards.iter().flat_map(|&view| cq_datalog_print::view_constants_of(context, view));
+        let constants = guards.iter().flat_map(|&view| cq_datalog_print::guard_constants(context, view));
         let flags: Vec<_> = guards.iter().map(|&view| cq_datalog_print::guard_full(view)).collect();
         let tests = guards.iter().map(|&view| {
-            let (test, _) = cq_datalog_print::view_filter(context, view, round::AnswerColumn::Borrowed);
+            let test = cq_datalog_print::guard_filter(context, view, round::AnswerColumn::Borrowed);
             quote!(::cq_storage::rows::Rows::rows(host).any(|row| #test))
         });
         let flag_types = flags.iter().map(|_| quote!(bool));
@@ -1438,9 +1469,9 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                 lanes.insert(i, lanes.len() % 4);
             }
         }
-        let (seed_groups, seed) = phase(program, &full_states, &filters, index, round::schedule::SEED, &holes, &shared_epochs, &private, &gates, &lanes)?;
+        let (seed_groups, seed) = phase(program, &full_states, index, round::schedule::SEED, &holes, &shared_epochs, &private, &gates, &lanes)?;
         let seed = quote!(#seed_runner(#[inline] || -> ::gpu_datalog_runtime::Result<()> { #seed Ok(()) })?;);
-        let (step_groups, step) = phase(program, &full_states, &filters, index, round::schedule::STEP, &holes, &shared_epochs, &private, &gates, &lanes)?;
+        let (step_groups, step) = phase(program, &full_states, index, round::schedule::STEP, &holes, &shared_epochs, &private, &gates, &lanes)?;
         let step = quote!(#step_runner(#[inline] || -> ::gpu_datalog_runtime::Result<()> { #step Ok(()) })?;);
         let lengths = stratum
             .termination
@@ -1472,7 +1503,16 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                 let layouts = context.layouts.iter().enumerate()
                     .filter(|(_, layout)| layout.relation == relation).map(|(j, _)| j).collect::<Vec<_>>();
                 let mut publish = full_layouts(program, &full_states, context, relation, &layouts)?;
-                publish.extend(view_refresh(program, &full_states, &filters, relation, &fresh)?);
+                // GPU-ViewHole: the sweep publishes as one transaction; its
+                // fresh rows become the base delta its view holes scan.
+                if let Some(delta) = context.relations[relation].delta_host.as_ref()
+                    && stratum.view_holes.iter().any(|entry| entry.scan.source == InputSource::Delta(relation))
+                {
+                    let run = admitted_name(relation, device.relations[relation].relation_order);
+                    let canonical = local("layout", context.relations[relation].providers.canonical.expect("WF-DL-Storage: a non-view relation has a canonical layout"));
+                    publish.extend(quote!(#delta = #delta.with_sorted(#run.clone(), #canonical.params())?;));
+                }
+                publish.extend(view_refresh(program, &full_states, &holes, &stratum.view_holes, relation, &fresh)?);
                 quote!(
                     {
                         // Link-time registration (`sweep::linked`): only
@@ -1801,7 +1841,6 @@ fn head_attempts(
 fn phase(
     program: &Program,
     full_states: &FullStates,
-    filters: &ViewFilters,
     index: usize,
     phase: &str,
     holes: &[TokenStream],
@@ -2117,10 +2156,10 @@ fn phase(
         let distinct = txns.iter().map(canon).collect::<BTreeSet<_>>().len() == txns.len();
         if txns.len() == 1 || !distinct {
             for txn in txns {
-                steps.push(publication_code(program, full_states, filters, index, txn, phase, cut_relation.is_some())?.serial);
+                steps.push(publication_code(program, full_states, holes, index, txn, phase, cut_relation.is_some())?.serial);
             }
         } else {
-            let code = txns.iter().map(|p| publication_code(program, full_states, filters, index, p, phase, false))
+            let code = txns.iter().map(|p| publication_code(program, full_states, holes, index, p, phase, false))
                 .collect::<syn::Result<Vec<_>>>()?;
             let width = code.len();
             let prepare = code.iter().map(|p| &p.prepare);
@@ -2193,9 +2232,11 @@ pub(crate) fn publication_code_for_tests(
     full_states: &FullStates,
     transaction: &round::Publication,
 ) -> TokenStream {
-    let mut inputs = crate::rule_inputs::Inputs::stage(program).expect("checked rule inputs");
-    let filters = ViewFilters::new(program, &mut inputs);
-    publication_code(program, full_states, &filters, 0, transaction, round::schedule::STEP, false)
+    let holes: Vec<TokenStream> = (0..program.holes.len()).map(|i| {
+        let function = format_ident!("__cq_gpu_hole_{}", i);
+        quote!(#function(&mut *__cq_gpu_arena))
+    }).collect();
+    publication_code(program, full_states, &holes, 0, transaction, round::schedule::STEP, false)
         .expect("checked publication")
         .publish
 }

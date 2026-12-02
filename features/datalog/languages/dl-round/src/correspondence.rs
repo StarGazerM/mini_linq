@@ -714,11 +714,149 @@ pub(crate) fn check_storage_with_analysis(
             source,
             "fork contains an unused key set",
         )?;
+        let filtered = |view: &usize| {
+            source.filtered_view(&context.relations[*view].declaration.name)
+        };
+        let expected: Vec<usize> = members
+            .iter()
+            .flat_map(|&member| context.views_of(member))
+            .filter(filtered)
+            .collect();
+        ensure(
+            stratum.view_holes.iter().map(|entry| entry.view).eq(expected),
+            source,
+            "DL-FilterView: a stratum has exactly one view hole per filtered view of each member, in member then view order",
+        )?;
+        for entry in &stratum.view_holes {
+            let base = context.owner(entry.view);
+            view_hole(source, target, entry, InputSource::Delta(base), &mut used_holes, &mut add_name)?;
+        }
+    }
+    let expected: Vec<usize> = context
+        .views
+        .iter()
+        .filter_map(|view| analysis.positions.get(&symbol_name(&view.name)).copied())
+        .filter(|&view| source.filtered_view(&context.relations[view].declaration.name))
+        .collect();
+    ensure(
+        context.view_loads.iter().map(|entry| entry.view).eq(expected),
+        source,
+        "DL-FilterView: the round has exactly one view load per filtered view, in view order",
+    )?;
+    for entry in &context.view_loads {
+        let base = context.owner(entry.view);
+        let canonical = InputSource::Layout(source.providers[base].canonical_layout());
+        view_hole(source, target, entry, canonical, &mut used_holes, &mut add_name)?;
     }
     ensure(
         used_holes.len() == target.holes.len() && used_variants.len() == variants.len(),
         source,
         "fork omitted a variant or contains an unused hole",
+    )
+}
+
+/// Formal rule DL-FilterView (compiled correspondence): a view hole of view
+/// `V = R(args) where p…` scans `scan`, which must be `expected` (its base's
+/// delta in a stratum, its base's canonical layout for a load), through one
+/// distinct variable per base column in the scan's column order, and is
+/// exactly `H(V columns) :- scan(v̄), where v == (c)…, where v_first == v_second…,
+/// where p[v̄]…;` with the scan declaration and V's declaration as its output.
+/// It records no planning facts. Derived from the view, independently of fork.
+fn view_hole(
+    source: &storage::Program,
+    target: &Program,
+    entry: &ViewHole,
+    expected: InputSource,
+    used: &mut BTreeSet<usize>,
+    add_name: &mut dyn FnMut(&Ident) -> syn::Result<()>,
+) -> syn::Result<()> {
+    let context = &target.context;
+    ensure(
+        entry.scan.source == expected,
+        source,
+        "a view hole scans its base's delta, a view load its base's canonical layout",
+    )?;
+    let (view, base) = context
+        .view(entry.view)
+        .ok_or_else(|| syn::Error::new_spanned(source, "view hole names no view"))?;
+    let hole = checked_hole(source, target, entry.hole, used)?;
+    ensure(
+        target.holes[entry.hole].planning.is_none(),
+        hole,
+        "view holes have no Incremental planning advice",
+    )?;
+    add_name(&hole.name)?;
+    add_name(&entry.scan.binding)?;
+    let declaration = &context.relations[base].declaration;
+    let arity = declaration.arity();
+    let order: Vec<usize> = match expected {
+        InputSource::Layout(index) => context.layouts[index].columns.clone(),
+        _ => (0..arity).collect(),
+    };
+    let Some(BodyItem::Positive { atom }) = hole.query.body.first() else {
+        return Err(syn::Error::new_spanned(hole, "view hole must scan its base"));
+    };
+    ensure(
+        atom.relation == entry.scan.binding && atom.args.len() == arity,
+        hole,
+        "view hole must read its scan binding",
+    )?;
+    let mut variables: Vec<Option<&Ident>> = vec![None; arity];
+    for (argument, &column) in atom.args.iter().zip(&order) {
+        variables[column] = rust::variable(argument);
+    }
+    let variables: Vec<&Ident> = variables.into_iter().flatten().collect();
+    ensure(
+        variables.len() == arity
+            && variables.iter().map(|id| symbol_name(id)).collect::<BTreeSet<_>>().len() == arity,
+        hole,
+        "view hole requires one distinct variable per base column",
+    )?;
+    let binding = &entry.scan.binding;
+    let mut scan = declaration.clone();
+    scan.columns = order.iter().map(|&column| declaration.columns[column].clone()).collect();
+    scan.name = binding.clone();
+    scan.value = Some(syn::parse_quote!(= (#binding)));
+    scan.hosts = Vec::new();
+    let mut output = context.relations[entry.view].declaration.clone();
+    output.name = hole.name.clone();
+    let declarations = vec![scan, output];
+    let head = view.columns().into_iter().map(|column| variables[column]);
+    let constants = view.constants().into_iter().map(|(column, constant)| {
+        let variable = variables[column];
+        quote!(where #variable == (#constant))
+    });
+    let repeats = view.repeats().into_iter().map(|(second, first)| {
+        let (first, second) = (variables[first], variables[second]);
+        quote!(where #first == #second)
+    });
+    let names = view
+        .positions()
+        .into_iter()
+        .map(|(name, position)| (name, variables[position].clone()))
+        .collect();
+    let predicates = view
+        .predicates
+        .iter()
+        .map(|predicate| {
+            storage::incremental::strata::source::views::rename(predicate, &names)
+                .map(|predicate| predicate.cq_tokens())
+                .ok_or_else(|| syn::Error::new_spanned(&view.name, "view predicate names no view column"))
+        })
+        .collect::<syn::Result<Vec<_>>>()?;
+    let name = &hole.name;
+    let args = &atom.args;
+    let declared_evidence = crate::evidence::for_hole(source, context, entry.hole, &declarations)?;
+    let expected: CqProgram = syn::parse2(quote! {
+        struct #name;
+        #declared_evidence
+        #(#declarations)*
+        #name(#(#head),*) :- #binding(#args) #(, #constants)* #(, #repeats)* #(, where #predicates)*;
+    })?;
+    ensure(
+        hole == &expected,
+        hole,
+        "view hole changed its scan, projection or filters",
     )
 }
 

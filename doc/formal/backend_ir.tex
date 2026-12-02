@@ -1654,7 +1654,8 @@ typed, codec-encoded capture values passed by value as kernel arguments like
 other captures. Its physical order is the fixed fields, then the logical
 columns; it is the subtree of its base selected by the fixed prefix
 (\textsc{DL-SubtreeView}; \code{subtree\_contiguous}, \code{subtree\_suffix\_order}
-in \code{/data/design-notes/filter-view-proof/FilterView.v}).
+in \code{/data/design-notes/filter-view-proof/FilterView.v}). Only a view whose
+pattern has constants, no repeat and no predicate is such an alias.
 \begin{mathpar}
 \Rule{GPU-FixedPrefix}{\text{input over runs }\rho_1\ldots\rho_m\text{ with }\mathsf{fixed}=\bar v\quad
  \textsc{GPU-Runs}\quad I_j=\mathrm{range}_p(\bar v)\text{ in }\rho_j}
@@ -1670,35 +1671,38 @@ the bounds by binary search over \code{run\_count} in the kernel, with no host
 synchronization and no extra kernel, and tiles cover the concatenated interval
 lengths.
 
-\paragraph{Filtered views.} A view whose pattern $P$ has a repeat
-$c_j=c_i$, possibly mixed with constants, is not a subtree of any base order;
-the GPU realizes it as a filtered view layout, \code{ViewLayout \{ base: None \}}.
-Constant-only views are excluded: they are \textsc{DL-SubtreeView} aliases
-(\textsc{GPU-FixedPrefix}). Inside the base's publication transaction, after
-the base's own operations, one fused kernel over the base's fresh admitted
-batch $\delta R_t$ flags each row whose constant fields equal their encoded
-values and whose repeat fields equal their first occurrence, and projects each
-kept row to the view's relation order. The existing flagged selection compacts
-the kept rows; its count is the only readback, and an empty batch launches
-nothing.
+\paragraph{Filtered views.} A view whose pattern has a repeat or a
+predicate is not a subtree of any base order; the GPU realizes it as a
+filtered view layout, \code{ViewLayout \{ base: None \}}, whose rows come
+only from its compiled view hole and view load (\textsc{DL-ViewHole}). Inside
+the base's publication transaction, after the base's own operations, the
+printer invokes the view hole over the base's fresh admitted batch
+$\delta R_t$ like any other hole of the stratum (outside waves); the hole's
+arena batch, packed in the view's relation order and packing, is
+concatenated and sorted by the known-unique sort, with no admission. An empty
+delta invokes nothing. No hand-written kernel tests constants, repeats or
+predicates; closed operands of code-domain columns are translated by the
+hole's own CQ lowering (A-Domain).
 \begin{mathpar}
-\Rule{GPU-FilterView}{P\text{ has a repeat}\quad
- \ell.\mathrm{view}=\mathrm{some}(\mathrm{none})\quad
+\Rule{GPU-ViewHole}{\ell.\mathrm{view}=\mathrm{some}(\mathrm{none})\quad
+ (v,h,\Delta R)\in\mathrm{Stratum}.\mathrm{view\_holes}\\
  \delta R_t\text{ admitted and published by }R\text{'s operations}\quad
  \delta R_t\neq\emptyset}
- {F=\mathrm{compact}(\mathrm{proj}_{\bar c}(\sigma_P(\delta R_t)))
-   =\Delta R_P\text{ in one kernel and one count readback}\\
-  F\text{ feeds }R_P\text{'s full layouts, direct delta and delta layouts by order, append, republish and rebuild}}
+ {F=\mathrm{sort}_{\mathrm{unique}}(\mathrm{concat}(\mathsf{run}_{\rm gpu}(h)(\delta R_t)))
+   =\Delta R_P\\
+  F\text{ feeds }R_P\text{'s full layouts, direct delta and delta layouts}\\
+  \text{by order, append, republish and rebuild}}
 \end{mathpar}
 The fresh batch $F$ is then treated exactly as a relation's admitted batch:
 each full layout of $R_P$ orders and appends it and republishes, the direct
 delta takes it, and every delta layout is rebuilt from it. No admission of
-$F$ is needed: by \code{sel\_minus} and \code{proj\_injective\_repeat} it is
-disjoint from the old view and duplicate-free, and by \code{view\_invariant}
-and \code{view\_delta} the view equals $\mathrm{proj}_{\bar c}(\sigma_P(R_t))$
-after the transaction (\code{/data/design-notes/filter-view-proof/FilterView.v};
-\textsc{DL-FilterView}). An EDB base does the same once at load, over its
-loaded rows.
+$F$ is needed: by \textsc{DL-FilterView} it is disjoint from the old view and
+by \code{hole\_rows\_nodup} duplicate-free, so the known-unique sort is exact,
+and by \code{view\_invariant\_pred} the view equals
+$\mathrm{proj}_{\bar c}(\sigma_P(R_t))$ after the transaction
+(\code{/data/design-notes/maintained-proof/Maintained.v}). The view load
+does the same once where the base's state is first published (EDB binding,
+initial rows), over the base's canonical full layout.
 An arena terminal writes the hole's head rows, packed by the arena encoding
 its publication storage records (\textsc{GPU-PublicationStorage}), into a
 caller-owned device buffer. The validated prefix is returned at the dispatch

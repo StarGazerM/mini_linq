@@ -173,20 +173,40 @@ representation and forms the owned new row only for admitted candidates.)
 
 \paragraph{Views are maintained invariants (DL-FilterView).}
 A view $R_P$ (\textsc{DL-Specialize}) has no rule variants: no seed or step
-derives it. Its rows are fixed by its base in every state, so its delta is the
-filter of the base's admitted delta, maintained in $R$'s own publication
-transaction (\code{view\_invariant}, \code{view\_delta}, \code{sel\_minus} in
+derives it. Its rows are fixed by its base in every state, for any pattern
+$P=(\mathit{slots},\mathit{preds})$ with arbitrary predicates, so its delta is
+the filter of the base's admitted delta. A filtered view is maintained by its
+compiled view hole $h_v$ (\textsc{DL-ViewHole}): invoked over the base's
+admitted delta $\delta R_t$ inside $R$'s own publication transaction, and as
+the view load over the base's canonical full state where that state is first
+published. Maintenance has no lag: no rule variant and no later round is
+involved (\code{view\_invariant\_pred}, \code{view\_delta\_pred},
+\code{view\_fresh\_disjoint} in
+\code{/data/design-notes/maintained-proof/Maintained.v}; \code{view\_invariant},
+\code{view\_delta}, \code{sel\_minus} in
 \code{/data/design-notes/filter-view-proof/FilterView.v}).
 \begin{mathpar}
-\Rule{DL-FilterView}{R_P=\mathrm{proj}_{\bar c}(\sigma_P(R_{t-1}))\quad
- \textsc{DL-InsertNew}\text{ for }R\text{ at }t}
- {\Delta R_P=\mathrm{proj}_{\bar c}(\sigma_P(\delta R_t))\quad
-  R_{P,t}=\mathrm{proj}_{\bar c}(\sigma_P(R_t))\quad
+\Rule{DL-FilterView}{R_{P,t-1}=\mathrm{proj}_{\bar c}(\sigma_P(R_{t-1}))\quad
+ \textsc{DL-InsertNew}\text{ for }R\text{ at }t\\
+ R_{P,0}=[\![h_v]\!](R_0)\text{ (view load)}}
+ {\Delta R_P=[\![h_v]\!](\delta R_t)=\mathrm{proj}_{\bar c}(\sigma_P(\delta R_t))\\
+  R_{P,t}=R_{P,t-1}\mathbin{\dot\cup}\Delta R_P=\mathrm{proj}_{\bar c}(\sigma_P(R_t))\quad
   \text{both published with }\delta R_t}
 \end{mathpar}
-Since $\sigma_P(A\setminus B)=\sigma_P(A)\setminus\sigma_P(B)$ and the
-projection is injective on matching rows, $\Delta R_P$ is disjoint from the old
-view and needs no admission of its own.
+Since $\sigma_P(A\setminus B)=\sigma_P(A)\setminus\sigma_P(B)$ for every row
+predicate and the projection is injective on matching rows, $\Delta R_P$ is
+disjoint from the old view and duplicate-free (\code{hole\_rows\_nodup}): the
+hole's result needs no admission of its own, only an order into the view's
+layouts. The hole must scan the admitted delta: candidates $\mathrm{supp}(N_t)$
+would re-emit rows already in the view (\code{candidates\_not\_fresh}).
+\paragraph{Cost of maintenance.} In a row-count model (one unit per row
+read), the view hole reads $|\delta R_t|$ rows at step $t$, while recomputing
+the view inside each call of a consuming rule version reads
+$|R_t|\ge|\delta R_t|$ rows per call (\code{cost\_step}). Over a run with
+disjoint deltas, maintenance reads $\sum_t|\delta R_t|=|R_T|$ rows in total
+(\code{maint\_total}), while per-call recomputation reads at least that and,
+with one new row per step, $T(T+1)/2$ (\code{recompute\_total\_ge},
+\code{recompute\_quadratic}; all in \code{Maintained.v}).
 
 \paragraph{Admission is an anti-join against an ordinary index (P3d).}
 Let $O$ be an output relation (a CQ result or a Datalog IDB) and let its

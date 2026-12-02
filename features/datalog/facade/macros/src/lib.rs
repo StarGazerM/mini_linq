@@ -213,7 +213,7 @@ pub fn specialize(input: TokenStream) -> TokenStream {
 fn hoist_invariants(
     source: &cq_lang_datalog_strata::Program,
 ) -> syn::Result<cq_lang_datalog_strata::Program> {
-    if source.source.views.is_empty() {
+    if !source.source.specialized() {
         return cq_datalog_stratify::invariants::compile(source);
     }
     let unspecialized = cq_lang_datalog_strata::views::erase(source)?;

@@ -271,3 +271,132 @@ fn checker_rejects_a_view_head_or_negated_view() {
     forged.source.views[0].args = syn::parse_quote!((x + 1), x, y);
     assert!(contract::check(&forged).is_err());
 }
+
+/// R is recursive; S is not. Rule 1's `y > 3u32` targets both its atoms and
+/// its `z <= z` is reflexive; rule 2's irreflexive `x < x` stays a predicate;
+/// rule 3 only drops a reflexive clause; rule 4 (non-recursive S) is untouched.
+fn hoisting() -> Source {
+    syn::parse_quote! {
+        struct Hoist;
+        relation E(x:u32, y:u32) = (edges);
+        relation F(x:u32, y:u32) = (more);
+        relation R(x:u32, y:u32);
+        relation S(x:u32);
+        output R, S;
+        R(*x, *y) :- E(x, y), where x > 3u32;
+        R(*x, *z) :- R(x, y), E(y, z), where y > 3u32, where z <= z;
+        R(*x, *y) :- R(x, y), F(x, y), where x < x;
+        R(*x, *y) :- R(y, x), where x >= x;
+        S(*x) :- E(x, y), where y != 0u32;
+    }
+}
+
+fn view(text: proc_macro2::TokenStream) -> cq_lang_datalog_strata::source::View {
+    syn::parse2(text).unwrap()
+}
+
+#[test]
+fn recursive_rules_hoist_their_local_predicates_into_shared_views() {
+    let before = stratify::compile(&hoisting()).unwrap();
+    let after = specialize::compile(&before).unwrap();
+    let views = &after.source.views;
+    // Rule 0 and rule 1's E(y, z) share one view: the same base, slots and
+    // predicate once renamed to E's column names.
+    assert_eq!(views[0], view(quote::quote!(view __cq_view_E_0 = E(x, y) where x > 3u32;)));
+    assert_eq!(views[1], view(quote::quote!(view __cq_view_R_0 = R(x, y) where y > 3u32;)));
+    // The irreflexive predicate is kept, hoisted into each target's view.
+    assert_eq!(views[2], view(quote::quote!(view __cq_view_R_1 = R(x, y) where x < x;)));
+    assert_eq!(views[3], view(quote::quote!(view __cq_view_F_0 = F(x, y) where x < x;)));
+    assert_eq!(views.len(), 4);
+    assert!(views.iter().all(|view| view.filters() && view.slots().iter().all(|slot| *slot == Slot::Column)));
+    let rules = &after.source.rules;
+    let relations = |rule: usize| -> Vec<String> {
+        rules[rule]
+            .body
+            .iter()
+            .map(|item| match item {
+                BodyItem::Positive { atom } => atom.relation.to_string(),
+                other => other.to_token_stream().to_string(),
+            })
+            .collect()
+    };
+    // Every hoisted `where` and every reflexive clause left its rule.
+    assert_eq!(relations(0), ["__cq_view_E_0"]);
+    assert_eq!(relations(1), ["__cq_view_R_0", "__cq_view_E_0"]);
+    assert_eq!(atom(&after, 1, 1).args, syn::parse_quote!(y, z));
+    assert_eq!(relations(2), ["__cq_view_R_1", "__cq_view_F_0"]);
+    assert_eq!(relations(3), ["R"]);
+    // The non-recursive rule keeps its predicate and its base atom.
+    assert_eq!(rules[4], before.source.rules[4]);
+    // Each changed rule records its source, in rule order.
+    let recorded: Vec<_> = after.source.specializations.iter().map(|entry| entry.rule).collect();
+    assert_eq!(recorded, [0, 1, 2, 3]);
+    for entry in &after.source.specializations {
+        assert_eq!(entry.source, before.source.rules[entry.rule]);
+    }
+    // Text, erasure and the downstream passes accept the result.
+    let parsed: Program = syn::parse2(after.to_token_stream()).unwrap();
+    assert_eq!(parsed, after);
+    assert_eq!(cq_lang_datalog_strata::views::erase(&parsed).unwrap(), before);
+    specialize::check(&before, &parsed).unwrap();
+    cq_lang_datalog_strata::check_rewrite(&before, &parsed).unwrap();
+    cq_datalog_incremental::compile(&parsed).unwrap();
+}
+
+#[test]
+fn non_recursive_programs_keep_their_predicates() {
+    let source: Source = syn::parse_quote! {
+        struct Flat;
+        relation E(x:u32, y:u32) = (edges);
+        relation S(x:u32);
+        output S;
+        S(*x) :- E(x, y), where y != 0u32, where x <= x;
+    };
+    let before = stratify::compile(&source).unwrap();
+    let after = specialize::compile(&before).unwrap();
+    assert_eq!(after, before);
+}
+
+#[test]
+fn checker_rejects_inexact_hoisting_and_specialization_records() {
+    let before = stratify::compile(&hoisting()).unwrap();
+    let after = specialize::compile(&before).unwrap();
+    let mutations: Vec<Box<dyn Fn(&mut Program)>> = vec![
+        // A hoisted predicate left in the rule (erasure still restores the source).
+        Box::new(|p| p.source.rules[0].body.push(syn::parse_quote!(where x > 3u32))),
+        // A reflexive clause kept.
+        Box::new(|p| p.source.rules[3].body.push(syn::parse_quote!(where x >= x))),
+        // A view missing, or carrying another, predicate.
+        Box::new(|p| p.source.views[1].predicates.clear()),
+        Box::new(|p| {
+            let other = p.source.views[2].predicates[0].clone();
+            p.source.views[1].predicates = vec![other];
+        }),
+        // A changed rule without its specialization, or a spurious one.
+        Box::new(|p| {
+            p.source.specializations.remove(3);
+        }),
+        Box::new(|p| {
+            let source = p.source.rules[4].clone();
+            p.source.specializations.push(cq_lang_datalog_strata::source::Specialization { rule: 4, source });
+        }),
+    ];
+    for (index, mutate) in mutations.iter().enumerate() {
+        let mut forged = after.clone();
+        mutate(&mut forged);
+        assert!(specialize::check(&before, &forged).is_err(), "mutation {index}");
+    }
+}
+
+#[test]
+fn erasure_restores_specialized_rules_exactly() {
+    let before = stratify::compile(&hoisting()).unwrap();
+    let after = specialize::compile(&before).unwrap();
+    let erased = cq_lang_datalog_strata::views::erase(&after).unwrap();
+    assert_eq!(erased, before);
+    assert!(erased.source.views.is_empty() && erased.source.specializations.is_empty());
+    // A specialization whose source differs from the original rule breaks exactness.
+    let mut forged = after;
+    forged.source.specializations[0].source = before.source.rules[4].clone();
+    assert!(specialize::check(&before, &forged).is_err());
+}

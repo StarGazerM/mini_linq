@@ -17,9 +17,11 @@
 //! A separate `declared_evidence "<JSON>" { R = "dataset_R" full [c = "column"]; }`
 //! after key evidence records dataset-scoped statistics and explicit mappings.
 //! Importing it selects no order and never upgrades a key to a semantic premise.
-//! Optional `view R_P = R(a₁…aₙ);` entries after the invariants define derived
-//! filter views (DL-Specialize, see [`views`]); the invariants are certified
-//! on the program with its views erased.
+//! Optional `view R_P = R(a₁…aₙ) where p, …;` entries after the invariants
+//! define derived filter views (DL-Specialize, see [`views`]); an optional
+//! `specializations { rule N { original_rule; } }` between them records each
+//! rule specialization changed beyond its view reads. The invariants are
+//! certified on the program with its views erased.
 use cq_datalog_support::{Fresh, ensure};
 pub use cq_lang_cq::{BodyItem, Query};
 use cq_stage::Language;
@@ -33,7 +35,7 @@ use syn::{
 };
 pub mod invariants;
 pub mod views;
-pub use views::View;
+pub use views::{Specialization, View};
 pub mod kw {
     syn::custom_keyword!(output);
     syn::custom_keyword!(observe);
@@ -45,6 +47,8 @@ pub mod kw {
     syn::custom_keyword!(from);
     syn::custom_keyword!(key);
     syn::custom_keyword!(view);
+    syn::custom_keyword!(specializations);
+    syn::custom_keyword!(rule);
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Program {
@@ -62,6 +66,9 @@ pub struct Program {
     pub declared_evidence: Option<cq_syntax::declared_evidence::DeclaredEvidence>,
     /// DL-Specialize filter views; each names a declared relation with no rules.
     pub views: Vec<View>,
+    /// DL-Specialize: the unspecialized source of each rule changed beyond
+    /// its view reads, in ascending rule order.
+    pub specializations: Vec<Specialization>,
 }
 /// A checked frozen-filter factorization retaining the original rule for erasure.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -233,6 +240,23 @@ impl Parse for Program {
                 });
             }
         }
+        let mut specializations = Vec::new();
+        if input.peek(kw::specializations) {
+            input.parse::<kw::specializations>()?;
+            let body;
+            syn::braced!(body in input);
+            while !body.is_empty() {
+                body.parse::<kw::rule>()?;
+                let rule = body.parse::<syn::LitInt>()?.base10_parse()?;
+                let original;
+                syn::braced!(original in body);
+                let source = original.parse()?;
+                if !original.is_empty() {
+                    return Err(original.error("unexpected specialization source text"));
+                }
+                specializations.push(Specialization { rule, source });
+            }
+        }
         let mut views = Vec::new();
         while input.peek(kw::view) {
             views.push(input.parse()?);
@@ -249,6 +273,7 @@ impl Parse for Program {
             evidence,
             declared_evidence,
             views,
+            specializations,
         })
     }
 }
@@ -266,6 +291,7 @@ impl ToTokens for Program {
             evidence,
             declared_evidence,
             views,
+            specializations,
         } = self;
         if let Some(e) = observer {
             tokens.extend(quote!(observe = #e;));
@@ -291,6 +317,9 @@ impl ToTokens for Program {
                 quote!(hoist #rule using #helper { #source })
             });
             tokens.extend(quote!(invariants { #(#entries)* }));
+        }
+        if !specializations.is_empty() {
+            tokens.extend(quote!(specializations { #(#specializations)* }));
         }
         tokens.extend(quote!(#(#views)*));
     }
@@ -461,7 +490,7 @@ pub mod contract {
     /// program with its views erased (specialization follows hoisting).
     pub fn check(program: &Program) -> syn::Result<Analysis> {
         views::check(program)?;
-        if program.views.is_empty() {
+        if !program.specialized() {
             invariants::check(program)?;
         } else if !program.invariants.is_empty() {
             invariants::check(&views::erase(program)?)?;
@@ -582,9 +611,11 @@ pub fn check_rewrite(source: &Program, target: &Program) -> syn::Result<()> {
 fn check_rewrite_admitted(source: &Program, target: &Program) -> syn::Result<()> {
     // DL-Specialize: views are definitional, so a rewrite that adds them is
     // admitted exactly when erasing them restores the source.
-    if !source.views.is_empty() || !target.views.is_empty() {
+    if source.specialized() || target.specialized() {
         ensure(
-            source.views.is_empty() || source.views == target.views,
+            !source.specialized()
+                || (source.views == target.views
+                    && source.specializations == target.specializations),
             target,
             "Datalog rewrite changed existing view decisions",
         )?;
