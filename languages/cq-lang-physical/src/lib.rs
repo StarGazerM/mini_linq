@@ -7,18 +7,23 @@
 //! premises. IX demands and relational erasure belong to the lowering pass.
 //!
 //! ```text
-//! Program ::= "physical" "{" RelationDecl* Fact* Definition* "return" ["canon"] ["dedup"] Ident "as" Atom ";" "}"
+//! Program ::= "physical" "{" RelationDecl* Captures Fact* Definition* "return" ["canon"] ["dedup"] Ident "as" Atom ";" "}"
 //! Fact ::= "consumer" "canonical" ";"
 //! Definition ::= Ident "=" Mode ["canon"] Operator ";"
-//! Mode ::= "pipe" | "let"
+//! Mode ::= "pipe" | "let" | "exists"
 //! Operator ::= Unit | Rename | Select | Point | Range | Bind | Guard | Project | Group
-//!            | "probe" "[" Ident,* "]" Ident "," Ident
-//!            | "merge" "[" Ident,* "]" Ident "," Ident
-//!            | "semi" "[" Ident,* "]" Ident "," Ident
+//!            | ("probe" | "merge" | "semi" | "anti") [Choice] "[" Ident,* "]" Ident "," Ident
+//!            | "union" ["any" | "all"] ["fused"] Ident,+ [BlockOrigin]
+//! Choice ::= "first" | "smallest" | "eager" | "lazy"
 //! ```
 //!
 //! Point/Range ::= ("point" | "range") Select
-//! Unit, Rename, Select, Bind, Guard and Project are shared syntax.
+//! Captures (`cq_syntax::Captures`, A-Capture) are carried unchanged from RA.
+//! Unit, Rename, Select, Bind, Guard, Project and Group are shared syntax.
+//! The parser accepts any Choice on any keyed operator; `contract::check`
+//! requires `probe` first/smallest, `semi`/`anti` eager/lazy, and `merge` no
+//! choice with a nonempty key. Erasure drops probe/merge/semi keys; the keyed
+//! execution equals erasure only under PH-H-Keys (key set = common heading).
 //! Rust expressions are opaque, pure and total by premise. Their unchanged
 //! payloads depend only on their free variables; representation choices add no
 //! written-order chain or relational predecessor obligations.

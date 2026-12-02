@@ -3,17 +3,30 @@
 
 \paragraph{Grammar.} A standalone named DAG; declarations and output are part of it.
 \begin{lstlisting}
-RA ::= relational { Decl* (r = Op;)* output r as Head; }
+RA ::= relational { Decl* Captures (r = Op;)* output r as Head; }
+Captures ::= [capture { (Let; | if RustExpr; | DomainCapture;)* }]
 Op ::= unit | rename R {source -> variable, ...} [constants {source = Const, ...}]
      | natural_join l with r | semijoin l with r
      | project r keep {columns} | select r if (Theta)
      | guard r if (Expr) [Environment]
      | bind r with [for] Pat [: Type] = (Expr) [Environment]
      | union r1, r2, ... [BlockOrigin] | anti [F] l, r
+     | group r by [k, ...] { (a: Type = Agg([Expr]);)* }
+Agg ::= count | sum | min | max
 Environment ::= scope[names]
 BlockOrigin ::= block free[F] interface[I]
                 [fallback] [over prefix] [domain input]
 \end{lstlisting}
+This is the parser grammar of \code{cq_lang_ra::Program} and \code{Plan}
+(languages/cq-lang-ra/src/lib.rs:78-104); \code{group} is
+\code{cq_syntax::algebra::Group} (languages/cq-syntax/src/algebra.rs:34-49;
+aggregate bindings :53-65; an empty argument parses as none, :115-123).
+\code{Captures} is the A-Capture list of the CQ section, carried unchanged:
+host-once values, never heading columns; the output head and group
+keys/arguments may name them (WF-Capture). Group aggregates fold over the
+distinct complete input valuations of each key, so arguments retain
+multiplicity across distinct valuations; an empty key list (global group)
+has one row.
 A \code{rename} names a declared relation; its identity is its result name.
 Its mapping and constant bindings partition the declared columns. A binding's
 \code{Const} is a literal or the closed reference \code{@(k)} of the

@@ -72,7 +72,7 @@ pub mod kw {
 /// A complete named relational program.
 ///
 /// ```text
-/// Program ::= "relational" "{" RelationDecl* Definition* Output "}"
+/// Program ::= "relational" "{" Plan "}"
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, syn_derive::Parse, syn_derive::ToTokens)]
 pub struct Program {
@@ -120,7 +120,10 @@ pub struct Definition {
 /// One logical set operator.
 ///
 /// ```text
-/// Operator ::= Unit | Rename | NaturalJoin | Project | Semijoin | Select | Bind | Guard | Group
+/// Operator ::= Unit | Rename | NaturalJoin | Project | Semijoin | Select | Bind | Guard
+///            | Union | Anti | Group
+/// Group    ::= "group" RelationId "by" "[" Ident,* "]" "{" (Ident ":" Type "=" Agg "(" [Expr] ")" ";")* "}"
+/// Agg      ::= "count" | "sum" | "min" | "max"
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, syn_derive::Parse, syn_derive::ToTokens)]
 pub enum Operator {
