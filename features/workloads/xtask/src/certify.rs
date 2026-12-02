@@ -45,18 +45,28 @@
 //!   encoded by `cq_testkit::certify` and validated by `certify ra-validate
 //!   CQ RA`.
 //!
+//! Below RA′, each queue is also validated down to Physical: the
+//! `index_requirements` and `physical` boundaries are observed too, and
+//! `certify physical-validate-tokens CQ RA IX PHYSICAL` validates RA′ against
+//! the CQ, IX against RA′ and Physical (by erasure, with its probe/merge/semi
+//! keys checked) against IX's RA′ program (certify/README.md, "Below RA′: IX
+//! and Physical").
+//!
 //! Output: `target/mini-linq-certify/summary.tsv` (this run) and
 //! `target/mini-linq-certify/<pipeline>/summary.tsv` with one line per case:
-//! `case suite pipeline queues verdict reason token_verdict token_reason`
-//! (`verdict` is the encoder path's), each verdict one of `accept`,
-//! `reject`, `out-of-fragment`, `observation-failure`, `timeout`, `malformed`.
-//! The run lists every case whose two verdicts differ.
+//! `case suite pipeline queues verdict reason token_verdict token_reason
+//! physical_verdict physical_reason` (`verdict` is the encoder path's), each
+//! verdict one of `accept`, `reject`, `out-of-fragment`,
+//! `observation-failure`, `timeout`, `malformed`.
+//! The run lists every case whose encoder and token-text verdicts differ.
 //! `queues` counts the queues the case's compile runs (a recursion surface
 //! runs one per rule); they are paired in expansion order, and the case verdict
 //! is the most severe of theirs. A mispairing cannot produce an accept: the
 //! validator requires equal declarations and heads.
 //! `<pipeline>/<case>/` keeps the payloads (`*.tokens`), the encoded
-//! documents (`cq.sexp`, `ra.sexp`) and any observer diagnostic.
+//! documents (`cq.sexp`, `ra.sexp`), any observer diagnostic, and
+//! `stages.tsv` (per queue: the physical verdict and whether IX and Physical
+//! were accepted as exact or by normal forms).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -73,8 +83,12 @@ use quote::quote;
 type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
 
 const VALIDATE_TIMEOUT: Duration = Duration::from_secs(60);
-const BOUNDARIES: [&str; 2] = ["cq", "relational_plan"];
-const VERDICTS: [&str; 6] = [
+pub(crate) const BOUNDARIES: [&str; 2] = ["cq", "relational_plan"];
+/// The boundaries below RA′ that `certify physical-validate-tokens` reads
+/// together with [`BOUNDARIES`]: IX (the index pass's output) and Physical
+/// (the lowering's output after the authored `physical = [..]` rewrites).
+pub(crate) const STAGE_BOUNDARIES: [&str; 2] = ["index_requirements", "physical"];
+pub(crate) const VERDICTS: [&str; 6] = [
     "accept",
     "reject",
     "out-of-fragment",
@@ -142,14 +156,14 @@ fn inventory(root: &Path) -> Vec<Source> {
 }
 
 /// A pipeline under certification: the authored one, or with `plan` replaced.
-struct Pipeline {
-    label: String,
-    directory: String,
-    plan: Option<TokenStream>,
+pub(crate) struct Pipeline {
+    pub(crate) label: String,
+    pub(crate) directory: String,
+    pub(crate) plan: Option<TokenStream>,
 }
 
 impl Pipeline {
-    fn parse(planner: Option<&str>) -> Result<Self> {
+    pub(crate) fn parse(planner: Option<&str>) -> Result<Self> {
         let Some(planner) = planner else {
             return Ok(Self { label: "default".into(), directory: "default".into(), plan: None });
         };
@@ -299,7 +313,8 @@ fn crate_roots(tokens: TokenStream, roots: &mut BTreeSet<String>) {
     }
 }
 
-enum Verdict {
+#[derive(Clone)]
+pub(crate) enum Verdict {
     Accept,
     Reject(String),
     OutOfFragment(String),
@@ -309,7 +324,7 @@ enum Verdict {
 }
 
 impl Verdict {
-    fn name(&self) -> &'static str {
+    pub(crate) fn name(&self) -> &'static str {
         match self {
             Self::Accept => "accept",
             Self::Reject(_) => "reject",
@@ -320,7 +335,7 @@ impl Verdict {
         }
     }
 
-    fn reason(&self) -> String {
+    pub(crate) fn reason(&self) -> String {
         match self {
             Self::Accept => String::new(),
             Self::Timeout => format!("timeout after {}s", VALIDATE_TIMEOUT.as_secs()),
@@ -349,6 +364,12 @@ fn one_line(text: &str) -> String {
 }
 
 pub fn run(arguments: Vec<String>, repository_root: &Path) -> Result<()> {
+    if arguments.first().is_some_and(|argument| argument == "--tpch") {
+        #[cfg(feature = "oracle")]
+        return crate::tpch::certify::run(arguments[1..].to_vec(), repository_root);
+        #[cfg(not(feature = "oracle"))]
+        return crate::rerun_with_oracle("certify", &arguments);
+    }
     let options = Options::parse(arguments)?;
     let inventory = inventory(repository_root);
     let sources: Vec<&Source> = if options.cases.is_empty() {
@@ -393,7 +414,7 @@ pub fn run(arguments: Vec<String>, repository_root: &Path) -> Result<()> {
             let Ok(query) = query else { continue };
             let block = pipeline.block(query);
             crate_roots(block.clone(), &mut roots);
-            for boundary in BOUNDARIES {
+            for boundary in BOUNDARIES.iter().chain(&STAGE_BOUNDARIES) {
                 let main = observer_source(boundary, &block, &query.program);
                 bins.insert(bin_name(source.name, p, boundary), main);
             }
@@ -402,9 +423,10 @@ pub fn run(arguments: Vec<String>, repository_root: &Path) -> Result<()> {
     let observed = observe(&out, &roots, &bins)?;
 
     let mut summary =
-        String::from("case\tsuite\tpipeline\tqueues\tverdict\treason\ttoken_verdict\ttoken_reason\n");
+        String::from("case\tsuite\tpipeline\tqueues\tverdict\treason\ttoken_verdict\ttoken_reason\tphysical_verdict\tphysical_reason\n");
     let mut counts: Vec<BTreeMap<&'static str, usize>> = vec![BTreeMap::new(); pipelines.len()];
     let mut token_counts: Vec<BTreeMap<&'static str, usize>> = vec![BTreeMap::new(); pipelines.len()];
+    let mut physical_counts: Vec<BTreeMap<&'static str, usize>> = vec![BTreeMap::new(); pipelines.len()];
     let mut disagreements = Vec::new();
     for (p, pipeline) in pipelines.iter().enumerate() {
         let directory = out.join(&pipeline.directory);
@@ -415,17 +437,22 @@ pub fn run(arguments: Vec<String>, repository_root: &Path) -> Result<()> {
         for (source, query) in sources.iter().zip(&queries) {
             let case_directory = directory.join(source.name);
             fs::create_dir_all(&case_directory)?;
-            let (queues, verdict, token_verdict) = match query {
+            let observed = |boundary: &str| &observed[&bin_name(source.name, p, boundary)];
+            let (queues, verdict, token_verdict, physical_verdict) = match query {
                 Err(error) => {
-                    let failure = format!("catalog source: {error}");
-                    (0, Verdict::Observation(failure.clone()), Verdict::Observation(failure))
+                    let failure = Verdict::Observation(format!("catalog source: {error}"));
+                    (0, failure.clone(), failure.clone(), failure)
                 }
-                Ok(_) => certify_case(&certify, &case_directory, |boundary| {
-                    &observed[&bin_name(source.name, p, boundary)]
-                })?,
+                Ok(_) => {
+                    let (queues, verdict, token_verdict) =
+                        certify_case(&certify, &case_directory, observed)?;
+                    let physical_verdict = certify_stages(&certify, &case_directory, observed)?;
+                    (queues, verdict, token_verdict, physical_verdict)
+                }
             };
             *counts[p].entry(verdict.name()).or_default() += 1;
             *token_counts[p].entry(token_verdict.name()).or_default() += 1;
+            *physical_counts[p].entry(physical_verdict.name()).or_default() += 1;
             if verdict.name() != token_verdict.name() {
                 disagreements.push(format!(
                     "{}\t{}\tencoder {}\ttoken text {}\t{}",
@@ -437,14 +464,16 @@ pub fn run(arguments: Vec<String>, repository_root: &Path) -> Result<()> {
                 ));
             }
             let line = format!(
-                "{}\t{}\t{}\t{queues}\t{}\t{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{queues}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 source.name,
                 source.suite,
                 pipeline.label,
                 verdict.name(),
                 verdict.reason(),
                 token_verdict.name(),
-                token_verdict.reason()
+                token_verdict.reason(),
+                physical_verdict.name(),
+                physical_verdict.reason()
             );
             lines.push_str(&line);
             print!("{line}");
@@ -454,7 +483,11 @@ pub fn run(arguments: Vec<String>, repository_root: &Path) -> Result<()> {
     }
     fs::write(out.join("summary.tsv"), &summary)?;
 
-    for (title, counts) in [("token text", &token_counts), ("encoder (comparison)", &counts)] {
+    for (title, counts) in [
+        ("token text", &token_counts),
+        ("encoder (comparison)", &counts),
+        ("physical (RA′, IX, Physical)", &physical_counts),
+    ] {
         println!();
         print!("{:<48}", format!("pipeline: {title}"));
         for verdict in VERDICTS {
@@ -485,7 +518,7 @@ pub fn run(arguments: Vec<String>, repository_root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn bin_name(case: &str, pipeline: usize, boundary: &str) -> String {
+pub(crate) fn bin_name(case: &str, pipeline: usize, boundary: &str) -> String {
     format!("{case}--p{pipeline}--{boundary}")
 }
 
@@ -495,7 +528,7 @@ fn bin_name(case: &str, pipeline: usize, boundary: &str) -> String {
 /// (recursion) may compile several queues; they are paired in expansion
 /// order. Returns the number of queues and the case verdicts of the encoder
 /// and the token-text path: per path, the most severe verdict of its queues.
-fn certify_case<'a>(
+pub(crate) fn certify_case<'a>(
     certify: &Path,
     directory: &Path,
     observed: impl Fn(&str) -> &'a Result<Vec<String>, String>,
@@ -524,18 +557,76 @@ fn certify_case<'a>(
     }
     let count = sources.len();
     let (mut verdict, mut token_verdict) = (Verdict::Accept, Verdict::Accept);
+    // Every queue's two verdicts; the case verdict keeps only the most severe.
+    let mut queues = String::from("queue\tverdict\treason\ttoken_verdict\ttoken_reason\n");
     for (i, (source, plan)) in sources.iter().zip(plans).enumerate() {
         let next = certify_query(certify, directory, i, count, source, plan)?;
-        verdict = most_severe(verdict, next, i, count);
-        let next = validate(
+        let token_next = validate(
             certify,
             "ra-validate-tokens",
             &directory.join(file_name("cq", i, count, "tokens")),
             &directory.join(file_name("relational_plan", i, count, "tokens")),
         )?;
-        token_verdict = most_severe(token_verdict, next, i, count);
+        queues.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\n",
+            i + 1,
+            next.name(),
+            next.reason(),
+            token_next.name(),
+            token_next.reason()
+        ));
+        verdict = most_severe(verdict, next, i, count);
+        token_verdict = most_severe(token_verdict, token_next, i, count);
     }
+    fs::write(directory.join("queues.tsv"), queues)?;
     Ok((count, verdict, token_verdict))
+}
+
+/// Validate each queue down to Physical: `certify physical-validate-tokens
+/// CQ RA IX PHYSICAL` on the four payload texts of the queue
+/// (certify/README.md, "Below RA′: IX and Physical"): RA′ against the
+/// surface CQ, IX against RA′, Physical (by erasure) against IX's RA′
+/// program. Queues are paired in expansion order, as in [`certify_case`].
+/// Writes the payloads and `stages.tsv` (per queue: verdict, reason, and
+/// for an accept which path each stage took: `exact` or `normal forms`);
+/// returns the case verdict, the most severe of its queues'.
+pub(crate) fn certify_stages<'a>(
+    certify: &Path,
+    directory: &Path,
+    observed: impl Fn(&str) -> &'a Result<Vec<String>, String>,
+) -> Result<Verdict> {
+    let boundaries = [BOUNDARIES[0], BOUNDARIES[1], STAGE_BOUNDARIES[0], STAGE_BOUNDARIES[1]];
+    let mut counts = Vec::new();
+    for boundary in boundaries {
+        match observed(boundary) {
+            Ok(payloads) => {
+                for (i, payload) in payloads.iter().enumerate() {
+                    fs::write(directory.join(file_name(boundary, i, payloads.len(), "tokens")), payload)?;
+                }
+                counts.push(payloads.len());
+            }
+            Err(diagnostic) => {
+                fs::write(directory.join(format!("{boundary}.error.txt")), diagnostic)?;
+                let first = diagnostic.lines().next().unwrap_or_default();
+                return Ok(Verdict::Observation(format!("{boundary}: {first}")));
+            }
+        }
+    }
+    if counts.iter().any(|&n| n != counts[0]) {
+        return Ok(Verdict::Observation(format!("payloads per boundary differ: {counts:?}")));
+    }
+    let count = counts[0];
+    let mut verdict = Verdict::Accept;
+    let mut queues = String::from("queue\tverdict\treason\tpath\n");
+    for i in 0..count {
+        let files = boundaries.map(|boundary| directory.join(file_name(boundary, i, count, "tokens")));
+        let (next, stdout) = run_certify(certify, "physical-validate-tokens", &files)?;
+        let path = stdout.trim().strip_prefix("accepted: ").unwrap_or_default().to_owned();
+        queues.push_str(&format!("{}\t{}\t{}\t{path}\n", i + 1, next.name(), next.reason()));
+        verdict = most_severe(verdict, next, i, count);
+    }
+    fs::write(directory.join("stages.tsv"), queues)?;
+    Ok(verdict)
 }
 
 /// The case verdict so far and queue `index`'s verdict: the more severe,
@@ -597,20 +688,31 @@ fn certify_query(
 }
 
 /// `certify ra-validate CQ RA` or `certify ra-validate-tokens CQ RA`,
-/// bounded: a timeout is never an accept. Exit 3 of the token-text command
+/// bounded: a timeout is never an accept. Exit 3 of a token-text command
 /// is an out-of-fragment payload.
 fn validate(certify: &Path, command: &str, cq_file: &Path, ra_file: &Path) -> Result<Verdict> {
+    Ok(run_certify(certify, command, &[cq_file, ra_file])?.0)
+}
+
+/// `certify COMMAND FILES..`, bounded by [`VALIDATE_TIMEOUT`]: its verdict
+/// and its standard output.
+fn run_certify(certify: &Path, command: &str, files: &[impl AsRef<Path>]) -> Result<(Verdict, String)> {
     let mut child = Command::new(certify)
         .arg(command)
-        .arg(cq_file)
-        .arg(ra_file)
-        .stdout(Stdio::null())
+        .args(files.iter().map(AsRef::as_ref))
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     let mut stderr = child.stderr.take().expect("piped stderr");
     let reader = std::thread::spawn(move || {
         let mut text = String::new();
         let _ = stderr.read_to_string(&mut text);
+        text
+    });
+    let mut stdout = child.stdout.take().expect("piped stdout");
+    let out_reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stdout.read_to_string(&mut text);
         text
     });
     let start = Instant::now();
@@ -626,20 +728,22 @@ fn validate(certify: &Path, command: &str, cq_file: &Path, ra_file: &Path) -> Re
         std::thread::sleep(Duration::from_millis(5));
     };
     let diagnostic = reader.join().unwrap_or_default();
+    let output = out_reader.join().unwrap_or_default();
     let reason = diagnostic.trim();
     let reason = reason.strip_prefix("certify: ").unwrap_or(reason);
     let reason = reason.strip_prefix("rejected: ").unwrap_or(reason).to_owned();
-    Ok(match status.map(|status| status.code()) {
+    let verdict = match status.map(|status| status.code()) {
         None => Verdict::Timeout,
         Some(Some(0)) => Verdict::Accept,
         Some(Some(1)) => Verdict::Reject(reason),
-        Some(Some(3)) if command == "ra-validate-tokens" => Verdict::OutOfFragment(reason),
+        Some(Some(3)) if command.ends_with("-tokens") => Verdict::OutOfFragment(reason),
         Some(code) => Verdict::Malformed(format!("exit {code:?}: {reason}")),
-    })
+    };
+    Ok((verdict, output))
 }
 
 /// `CERTIFY`, or the dune build of `certify/` (opam switch `mini-linq`).
-fn certify_binary(git_root: &Path) -> Result<PathBuf> {
+pub(crate) fn certify_binary(git_root: &Path) -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("CERTIFY") {
         return Ok(path.into());
     }

@@ -571,6 +571,7 @@ MiniLinq workload tasks
   cargo xtask fuzz|differential [--quick|--full] [--cases N] [--seed S] [--duckdb]
   cargo xtask explain CASE [--through STAGE]
   cargo xtask certify CASE...|--all [--planner PATH(ARGS)]...
+  cargo xtask certify --tpch [KERNEL...] [--planner PATH(ARGS)]...
   cargo xtask bench [--scale N] [--seed N]
   cargo xtask bench --tpch --sf 0.1|1|10 [--runs N] [--cap-seconds N] [--query NAME] [--config NAME[,NAME...] | --reduction-comparison | --index-comparison]
   cargo xtask compile-tpch
@@ -612,7 +613,11 @@ RA′ plan. Verdicts per case: accept, reject, out-of-fragment,
 observation-failure, timeout, malformed; written to
 target/mini-linq-certify/summary.tsv. It builds certify/ with dune (opam switch
 mini-linq) unless CERTIFY names the binary. See certify/README.md
-\"Real compiles\" for what this certifies and what stays trusted."
+\"Real compiles\" for what this certifies and what stays trusted.
+`certify --tpch` does the same for every configuration module of the TPC-H
+kernels (each `--planner` replaces the `default` module's plan), observing the
+worker crate through a copy of tpch_runtime.rs whose compile sites carry the
+observer; output in target/mini-linq-certify/tpch/ (README \"TPC-H kernels\")."
     );
 }
 

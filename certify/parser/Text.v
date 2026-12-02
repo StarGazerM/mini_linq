@@ -18,7 +18,7 @@ From Stdlib Require Import List String ZArith Arith Lia Bool.
 Import ListNotations.
 From MenhirLib Require Main.
 From MiniLinq Require Import Premises Rows Relational RustFragment Concrete.
-From MiniLinq Require CQ RA Surface.
+From MiniLinq Require CQ RA Surface IX Physical.
 From MiniLinqParser Require Import Raw Grammar Lexer.
 
 Import MenhirLibParser.Inter.
@@ -43,7 +43,7 @@ Definition syntax_error (t : token) : string :=
 (** ** The parsed word is the whole token list
 
     The end-of-input token occurs in the grammar only as the last symbol of
-    the two start rules ([prod_ok], checked over every production), and the
+    the start rules ([prod_ok], checked over every production), and the
     lexer's token list contains none ([eof_free], checked when reading).  So
     the word a successful parse consumes is the token list followed by one
     end-of-input token ([whole_word]). *)
@@ -53,7 +53,10 @@ Definition is_eof (t : Gram.terminal) : bool := match t with Gram.EOF't => true 
 Definition eof_free (w : list token) : bool := forallb (fun t => negb (is_eof (Gram.token_term t))) w.
 
 Definition is_start (n : Gram.nonterminal) : bool :=
-  match n with Gram.ra_text'nt | Gram.cq_text'nt => true | _ => false end.
+  match n with
+  | Gram.ra_text'nt | Gram.cq_text'nt | Gram.ix_text'nt | Gram.physical_text'nt => true
+  | _ => false
+  end.
 
 Definition inner (s : Gram.symbol) : bool :=
   match s with Gram.T t => negb (is_eof t) | Gram.NT n => negb (is_start n) end.
@@ -246,4 +249,94 @@ Proof.
   intros E. injection E as E. exists p. split.
   - apply read_ra_sound; exact R.
   - apply ra_validate_sound; exact E.
+Qed.
+
+(** ** IX and Physical ([index_requirements] and [physical] boundaries) *)
+
+Definition parse_ix (l : list token) : res rix :=
+  match ix_text log_fuel (stream l) with
+  | Parsed_pr x _ => inl x
+  | Fail_pr_full _ t => inr (syntax_error t)
+  | Timeout_pr => inr "parser fuel exhausted"
+  end.
+
+Definition read_ix (s : string) : res (IX.program value payload) :=
+  match lex s with
+  | None => inr "lexical error"
+  | Some l => if eof_free l then rbind (parse_ix l) lower_ix else inr "end-of-input token"
+  end.
+
+(** [x] is a meaning of the IX token text [s] (as [ra_meaning]). *)
+Definition ix_meaning (s : string) (x : IX.program value payload) : Prop :=
+  exists l (tree : Gram.parse_tree (Gram.NT Gram.ix_text'nt) (l ++ [EOF tt])%list),
+    lex s = Some l /\ lower_ix (Gram.pt_sem tree) = inl x.
+
+Theorem read_ix_sound s x : read_ix s = inl x -> ix_meaning s x.
+Proof.
+  unfold read_ix, parse_ix. destruct (lex s) as [l|] eqn:L; [|discriminate].
+  destruct (eof_free l) eqn:F; [|discriminate].
+  pose proof (ix_text_correct log_fuel (stream l)) as C.
+  destruct (ix_text log_fuel (stream l)) as [st t| |sem rest]; simpl; try discriminate.
+  intros E. destruct C as [word [tree [B S]]].
+  pose proof (whole_word _ l word rest tree eq_refl F B) as W. subst word sem.
+  exists l, tree. auto.
+Qed.
+
+Theorem ix_meaning_unique s x1 x2 : ix_meaning s x1 -> ix_meaning s x2 -> x1 = x2.
+Proof.
+  intros [l1 [t1 [L1 E1]]] [l2 [t2 [L2 E2]]].
+  rewrite L1 in L2. injection L2 as <-.
+  set (n := (Gram.pt_size t1 + Gram.pt_size t2)%nat).
+  pose proof (ix_text_complete n _ end_of_input t1) as C1.
+  pose proof (ix_text_complete n _ end_of_input t2) as C2.
+  assert (B1 : (Gram.pt_size t1 <= Nat.pow 2 n)%nat) by (eapply Nat.le_trans; [|apply size_le_pow]; lia).
+  assert (B2 : (Gram.pt_size t2 <= Nat.pow 2 n)%nat) by (eapply Nat.le_trans; [|apply size_le_pow]; lia).
+  destruct (ix_text n (app_buf (l1 ++ [EOF tt])%list end_of_input)).
+  - contradiction.
+  - lia.
+  - destruct C1 as [H1 _], C2 as [H2 _]. rewrite <- H1 in E1. rewrite <- H2 in E2. congruence.
+Qed.
+
+Definition parse_physical (l : list token) : res rphys :=
+  match physical_text log_fuel (stream l) with
+  | Parsed_pr x _ => inl x
+  | Fail_pr_full _ t => inr (syntax_error t)
+  | Timeout_pr => inr "parser fuel exhausted"
+  end.
+
+Definition read_physical (s : string) : res (Physical.program value payload) :=
+  match lex s with
+  | None => inr "lexical error"
+  | Some l => if eof_free l then rbind (parse_physical l) lower_physical else inr "end-of-input token"
+  end.
+
+(** [e] is a meaning of the Physical token text [s] (as [ra_meaning]). *)
+Definition physical_meaning (s : string) (e : Physical.program value payload) : Prop :=
+  exists l (tree : Gram.parse_tree (Gram.NT Gram.physical_text'nt) (l ++ [EOF tt])%list),
+    lex s = Some l /\ lower_physical (Gram.pt_sem tree) = inl e.
+
+Theorem read_physical_sound s e : read_physical s = inl e -> physical_meaning s e.
+Proof.
+  unfold read_physical, parse_physical. destruct (lex s) as [l|] eqn:L; [|discriminate].
+  destruct (eof_free l) eqn:F; [|discriminate].
+  pose proof (physical_text_correct log_fuel (stream l)) as C.
+  destruct (physical_text log_fuel (stream l)) as [st t| |sem rest]; simpl; try discriminate.
+  intros E. destruct C as [word [tree [B S]]].
+  pose proof (whole_word _ l word rest tree eq_refl F B) as W. subst word sem.
+  exists l, tree. auto.
+Qed.
+
+Theorem physical_meaning_unique s e1 e2 : physical_meaning s e1 -> physical_meaning s e2 -> e1 = e2.
+Proof.
+  intros [l1 [t1 [L1 E1]]] [l2 [t2 [L2 E2]]].
+  rewrite L1 in L2. injection L2 as <-.
+  set (n := (Gram.pt_size t1 + Gram.pt_size t2)%nat).
+  pose proof (physical_text_complete n _ end_of_input t1) as C1.
+  pose proof (physical_text_complete n _ end_of_input t2) as C2.
+  assert (B1 : (Gram.pt_size t1 <= Nat.pow 2 n)%nat) by (eapply Nat.le_trans; [|apply size_le_pow]; lia).
+  assert (B2 : (Gram.pt_size t2 <= Nat.pow 2 n)%nat) by (eapply Nat.le_trans; [|apply size_le_pow]; lia).
+  destruct (physical_text n (app_buf (l1 ++ [EOF tt])%list end_of_input)).
+  - contradiction.
+  - lia.
+  - destruct C1 as [H1 _], C2 as [H2 _]. rewrite <- H1 in E1. rewrite <- H2 in E2. congruence.
 Qed.

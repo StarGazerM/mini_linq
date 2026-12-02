@@ -17,7 +17,7 @@
 From Stdlib Require Import List String ZArith Bool.
 Import ListNotations.
 From MiniLinq Require Import Relational RustFragment.
-From MiniLinq Require RA CQ Surface.
+From MiniLinq Require RA CQ Surface IX Physical.
 
 Local Open Scope string_scope.
 
@@ -105,6 +105,40 @@ Record rquery : Type := RQuery {
   rq_head : list rx;
   rq_body : list ritem;
   rq_captures : list rcapture;
+}.
+
+(** ** Raw IX syntax ([cq-lang-ix] [Program]): the RA′ program and its
+    demands, which the grammar builds as [IX.demand] directly. *)
+Record rix : Type := RIx {
+  ri_plan : rplan;
+  ri_demands : list IX.demand;
+}.
+
+(** ** Raw Physical syntax ([cq-lang-physical] [Program], [Operator]) *)
+
+Inductive keyed_kind : Type := KProbe | KMerge | KSemi | KAnti.
+
+(** [Keyed]: [[choice] [K] l, r]. *)
+Inductive rkeyed : Type :=
+| RKeyed (c : option Physical.choice) (columns : list string) (l r : string).
+
+Inductive rpop : Type :=
+| PShared (op : rop)                     (** unit, rename, select, guard, bind, project *)
+| PRead (how : Physical.read) (input : string) (theta : list rconstraint)  (** [point]/[range] select *)
+| PKeyed (kind : keyed_kind) (k : rkeyed)
+| PUnion (w : option Physical.witness) (fused : bool) (operands : list string)
+         (origin : option RA.origin).
+
+Record rphys : Type := RPhys {
+  rh_decls : list decl;
+  rh_captures : list rcapture;
+  rh_consumer_canonical : bool;
+  rh_defs : list (string * (Physical.mode * bool * rpop));
+  rh_return_canon : bool;
+  rh_return_dedup : bool;
+  rh_output : string;
+  rh_head_relation : string;
+  rh_head : list rx;
 }.
 
 (** ** Reading the raw syntax *)
@@ -335,6 +369,50 @@ Definition lower_plan (p : rplan) : res (RA.plan value payload) :=
   do caps <- map_res lower_capture (rp_captures p);
   inl (RA.Plan (filter (fun d => negb (String.eqb (fst d) (rp_head_relation p))) (rp_decls p))
                caps defs (rp_output p) head).
+
+(** ** Reading IX and Physical *)
+
+(** The IX program: its RA′ program read as [lower_plan] reads one, and its
+    demands as written. *)
+Definition lower_ix (x : rix) : res (IX.program value payload) :=
+  do p <- lower_plan (ri_plan x); inl (IX.Program p (ri_demands x)).
+
+Definition lower_pop (op : rpop) : res (Physical.operator value payload) :=
+  match op with
+  | PShared o =>
+      do a <- lower_op o;
+      match a with
+      | RA.Unit => inl Physical.PUnit
+      | RA.Rename R m C => inl (Physical.PRename R m C)
+      | RA.Select r eqs cs => inl (Physical.PSelect Physical.Scan r eqs cs)
+      | RA.Guard r e s => inl (Physical.PGuard r e s)
+      | RA.Bind r g x e s => inl (Physical.PBind r g x e s)
+      | RA.Project r keep => inl (Physical.PProject r keep)
+      | _ => inr "not a Physical operator"
+      end
+  | PRead how r cs =>
+      let '(eqs, rest) := theta cs in
+      do rest' <- map_res lower_constraint rest; inl (Physical.PSelect how r eqs rest')
+  | PKeyed KProbe (RKeyed c k l r) => inl (Physical.PProbe c k l r)
+  | PKeyed KMerge (RKeyed c k l r) => inl (Physical.PMerge c k l r)
+  | PKeyed KSemi (RKeyed c k l r) => inl (Physical.PSemi c k l r)
+  | PKeyed KAnti (RKeyed c k l r) => inl (Physical.PAnti c k l r)
+  | PUnion w f rs o => inl (Physical.PUnion w f rs o)
+  end.
+
+(** The Physical program.  As for RA′, its declarations are all but the
+    output head's, and its head arguments are variables. *)
+Definition lower_physical (p : rphys) : res (Physical.program value payload) :=
+  do defs <- map_res (fun '(n, (m, c, op)) => do o <- lower_pop op; inl (Physical.Definition_ n m c o))
+               (rh_defs p);
+  do head <- map_res (fun a => match variable a with
+                              | Some x => inl x
+                              | None => inr "non-variable output argument"
+                              end) (rh_head p);
+  do caps <- map_res lower_capture (rh_captures p);
+  inl (Physical.Program (filter (fun d => negb (String.eqb (fst d) (rh_head_relation p))) (rh_decls p))
+                        caps (rh_consumer_canonical p) defs (rh_return_canon p) (rh_return_dedup p)
+                        (rh_output p) head).
 
 (** ** Reading the CQ surface ([Surface.v]) *)
 

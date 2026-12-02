@@ -25,8 +25,16 @@
    CQ_NF document ([Text.ra_validate_text_sound]).  Exit status: 0 accepted;
    1 rejected; 2 usage or unreadable input; 3 the token text is out of the
    fragment, with the reason on stderr.
-   read-text (cq | ra) TOKENS (diagnostic) exits 0 when the token text
-   reads in the fragment and 3 when it does not.
+   read-text (cq | ra | ix | physical) TOKENS (diagnostic) exits 0 when the
+   token text reads in the fragment and 3 when it does not.
+   physical-validate-tokens CQ_TOKENS RA_TOKENS IX_TOKENS PHYSICAL_TOKENS
+   validates one queue of a real compile down to Physical from its four
+   payload texts (the cq, relational_plan, index_requirements and physical
+   boundaries; [PhysicalTokens.validate_physical_tokens_sound]).  Exit
+   status as ra-validate-tokens; on acceptance stdout says, per stage below
+   RA′, whether the stage's RA′ program is syntactically its input's
+   ("exact") or only has equivalent normal forms ("normal forms";
+   diagnostic, [PhysicalValidate.exact_plan]).
    ra-text-check RA_TOKENS RA_FILE (diagnostic) exits 0 when the token text
    reads as the same plan as the S-expression document, 1 when it does not,
    3 when the token text is out of the fragment. *)
@@ -164,11 +172,29 @@ let validate_tokens cq_tokens ra_tokens =
   | C.Inr reason -> Printf.eprintf "certify: out of fragment: %s\n" reason; exit 3
   | C.Inl verdict -> print_verdict verdict
 
+let validate_physical_tokens cq_tokens ra_tokens ix_tokens ph_tokens =
+  let cq = load_text cq_tokens and ra = load_text ra_tokens
+  and ix = load_text ix_tokens and ph = load_text ph_tokens in
+  match C.validate_physical_tokens cq ra ix ph with
+  | C.Inr reason -> Printf.eprintf "certify: out of fragment: %s\n" reason; exit 3
+  | C.Inl (Some reason) -> Printf.eprintf "certify: rejected: %s\n" reason; exit 1
+  | C.Inl None ->
+      (* Diagnostic only: which acceptance path each stage took. *)
+      let path a b = if C.exact_plan a b then "exact" else "normal forms" in
+      (match C.read_ra ra, C.read_ix ix, C.read_physical ph with
+       | C.Inl p, C.Inl x, C.Inl e ->
+           Printf.printf "accepted: index_requirements %s; physical %s\n"
+             (path p x.C.ix_plan) (path x.C.ix_plan (C.erase e))
+       | _ -> print_endline "accepted")
+
 let read_text kind path =
   let text = load_text path in
+  let ok = function C.Inl _ -> None | C.Inr m -> Some m in
   let reason = match kind with
-    | "cq" -> (match C.read_cq text with C.Inl _ -> None | C.Inr m -> Some m)
-    | _ -> (match C.read_ra text with C.Inl _ -> None | C.Inr m -> Some m) in
+    | "cq" -> ok (C.read_cq text)
+    | "ix" -> ok (C.read_ix text)
+    | "physical" -> ok (C.read_physical text)
+    | _ -> ok (C.read_ra text) in
   match reason with
   | None -> print_endline "read"
   | Some m -> out_of_fragment path m
@@ -266,10 +292,12 @@ let () =
   | [| _; "ra-validate-text"; cq; ra |] -> validate_text cq ra
   | [| _; "ra-validate-tokens"; cq; ra |] -> validate_tokens cq ra
   | [| _; "ra-text-check"; ra_tokens; ra |] -> ra_text_check ra_tokens ra
-  | [| _; "read-text"; ("cq" | "ra" as kind); path |] -> read_text kind path
+  | [| _; "physical-validate-tokens"; cq; ra; ix; ph |] -> validate_physical_tokens cq ra ix ph
+  | [| _; "read-text"; ("cq" | "ra" | "ix" | "physical" as kind); path |] -> read_text kind path
   | _ ->
       prerr_endline
         "usage: certify (eval-cq | eval-ra) FILE | certify ra-validate CQ_FILE RA_FILE\n\
         \       certify ra-validate-tokens CQ_TOKENS RA_TOKENS | certify ra-validate-text CQ_FILE RA_TOKENS\n\
-        \       certify ra-text-check RA_TOKENS RA_FILE | certify read-text (cq | ra) TOKENS";
+        \       certify physical-validate-tokens CQ_TOKENS RA_TOKENS IX_TOKENS PHYSICAL_TOKENS\n\
+        \       certify ra-text-check RA_TOKENS RA_FILE | certify read-text (cq | ra | ix | physical) TOKENS";
       exit 2

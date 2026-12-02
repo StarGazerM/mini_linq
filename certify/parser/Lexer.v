@@ -11,7 +11,7 @@
 
     Identifiers: [r#x] is the identifier [x] (cq_syntax [symbol_name]) and
     never a keyword; syn's Rust keywords are [KEYWORD] unless the grammar uses
-    them; the languages' contextual keywords have their own tokens (the
+    them ([return], [const]: Physical and IX); the languages' contextual keywords have their own tokens (the
     grammar accepts most of them as names again).  Integer literals: decimal,
     [0x], [0o], [0b], with [_] separators and an optional integer-type suffix,
     read as their value (syn [base10_digits]).  Floats, strings, characters
@@ -58,7 +58,14 @@ Definition word_table : list (string * token) :=
    ("bind", BIND tt); ("scope", SCOPE tt); ("union", UNION tt); ("block", BLOCK tt);
    ("free", FREE tt); ("interface", INTERFACE tt); ("fallback", FALLBACK tt);
    ("over", OVER tt); ("domain", DOMAIN tt); ("anti", ANTI tt); ("output", OUTPUT tt);
-   ("between", BETWEEN tt); ("and", AND tt); ("or", OR tt)].
+   ("between", BETWEEN tt); ("and", AND tt); ("or", OR tt);
+   ("physical", PHYSICAL tt); ("indexes", INDEXES tt); ("return", RETURN tt); ("const", CONST tt);
+   ("stream", STREAM tt); ("pipe", PIPE_KW tt); ("canon", CANON tt); ("exists", EXISTS tt);
+   ("probe", PROBE tt); ("merge", MERGE tt); ("semi", SEMI_KW tt); ("point", POINT tt);
+   ("range", RANGE tt); ("first", FIRST tt); ("smallest", SMALLEST tt); ("eager", EAGER tt);
+   ("lazy", LAZY tt); ("any", ANY tt); ("all", ALL tt); ("fused", FUSED tt);
+   ("consumer", CONSUMER tt); ("canonical", CANONICAL tt); ("dedup", DEDUP tt);
+   ("declared_evidence", DECLARED_EVIDENCE tt)].
 
 Definition word (w : string) : token :=
   match find (fun e => String.eqb (fst e) w) word_table with
@@ -251,7 +258,16 @@ Definition token_text (t : token) : string :=
                               | FREE _, FREE _ | INTERFACE _, INTERFACE _
                               | FALLBACK _, FALLBACK _ | OVER _, OVER _ | DOMAIN _, DOMAIN _
                               | ANTI _, ANTI _ | OUTPUT _, OUTPUT _ | BETWEEN _, BETWEEN _
-                              | AND _, AND _ | OR _, OR _ => true
+                              | AND _, AND _ | OR _, OR _
+                              | PHYSICAL _, PHYSICAL _ | INDEXES _, INDEXES _ | RETURN _, RETURN _
+                              | CONST _, CONST _ | STREAM _, STREAM _ | PIPE_KW _, PIPE_KW _
+                              | CANON _, CANON _ | EXISTS _, EXISTS _ | PROBE _, PROBE _
+                              | MERGE _, MERGE _ | SEMI_KW _, SEMI_KW _ | POINT _, POINT _
+                              | RANGE _, RANGE _ | FIRST _, FIRST _ | SMALLEST _, SMALLEST _
+                              | EAGER _, EAGER _ | LAZY _, LAZY _ | ANY _, ANY _ | ALL _, ALL _
+                              | FUSED _, FUSED _ | CONSUMER _, CONSUMER _
+                              | CANONICAL _, CANONICAL _ | DEDUP _, DEDUP _
+                              | DECLARED_EVIDENCE _, DECLARED_EVIDENCE _ => true
                               | _, _ => false
                               end) word_table with
          | Some (w, _) => w

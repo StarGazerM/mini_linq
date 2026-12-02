@@ -34,58 +34,14 @@ pub(super) fn build_in(
     let directory = cache.join("crates").join(name);
     std::fs::create_dir_all(directory.join("src"))?;
     let package = format!("tpch-derived-{name}");
-    // The generated crate is its own workspace, so repository profiles do not
-    // apply. Query macros run the whole compiler per invocation: optimize it.
-    let mut manifest = format!(
-        "[package]\nname = {package:?}\nversion = \"0.0.0\"\nedition = \"2024\"\nrust-version = \"1.85.1\"\n[workspace]\n[profile.release.build-override]\nopt-level = 3\n"
-    );
-    manifest.push_str("[features]\ncounters = [\"cq-storage/counters\"]\nprofile = [\"cq-storage/operator-timing\"]\n[dependencies]\n");
-    manifest.push_str(&crate::cargo::dependencies(&[
-        "bench-check",
-        "mini-linq",
-        "cq-load",
-        "cq-storage",
-        "cq-planners",
-        "cq-workload-passes",
-        "cq-rewrites",
-        "cq-join-filters",
-        "cq-ext-aggregate",
-        "cq-ext-correlated",
-        "cq-sequence-tasks",
-        "cq-sequence-tasks-macros",
-    ])?);
-    manifest.push_str("cq-load = { version = \"0.1.0\" }\n");
-    // Add Parquet to the resolved public cq-load dependency, retaining its source.
-    manifest = manifest
-        .lines()
-        .filter(|line| *line != "cq-load = { version = \"0.1.0\" }")
-        .map(|line| {
-            if line.starts_with("cq-load = ") {
-                line.trim_end_matches('}').to_owned() + ", features = [\"parquet\"] }"
-            } else {
-                line.to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n";
-    manifest.push_str("serde_json = \"1\"\nrayon = \"1\"\n[target.'cfg(unix)'.dependencies]\nlibc = \"0.2\"\n");
-    write_if_changed(&directory.join("Cargo.toml"), &manifest)?;
+    write_if_changed(&directory.join("Cargo.toml"), &manifest(&package)?)?;
     // Preserve the repository's dependency versions. Cargo may only adapt the
     // root-package entries here; the actual measured build always uses --locked.
     write_if_changed(
         &directory.join("Cargo.lock"),
         &std::fs::read_to_string(crate::cargo::lockfile()?)?,
     )?;
-    // Match the workload/corpus crate allowance: instrumented iterator chains
-    // add wrapper types and can exceed rustc's default layout-query depth.
-    // The text is stable, so an unchanged query is a Cargo no-op rebuild.
-    let source_text = format!(
-        "#![recursion_limit = \"512\"]\n#[allow(unused_imports, unused_macros, dead_code)] #[path = {:?}] mod tpch_runtime;\n#[path = {source:?}] mod query;\n#[path = {:?}] mod comparison;\ninclude!({:?});\n",
-        root.join("src/tpch_runtime.rs"),
-        root.join("xtask/src/tpch/comparison.rs"),
-        root.join("xtask/src/tpch/worker.rs"),
-    );
+    let source_text = main_source(root, &root.join("src/tpch_runtime.rs"), source);
     write_if_changed(&directory.join("src/main.rs"), &source_text)?;
     let target = std::env::var_os("CARGO_TARGET_DIR")
         .map(|path| PathBuf::from(path).join("tpch-workers"))
@@ -159,6 +115,62 @@ pub(super) fn build_in(
         unit_ms,
         timing_report,
     })
+}
+
+/// The worker crate's manifest. `cargo xtask certify --tpch` generates its
+/// observer crates with the same manifest, so they resolve the same packages.
+pub(super) fn manifest(package: &str) -> Result<String> {
+    // The generated crate is its own workspace, so repository profiles do not
+    // apply. Query macros run the whole compiler per invocation: optimize it.
+    let mut manifest = format!(
+        "[package]\nname = {package:?}\nversion = \"0.0.0\"\nedition = \"2024\"\nrust-version = \"1.85.1\"\n[workspace]\n[profile.release.build-override]\nopt-level = 3\n"
+    );
+    manifest.push_str("[features]\ncounters = [\"cq-storage/counters\"]\nprofile = [\"cq-storage/operator-timing\"]\n[dependencies]\n");
+    manifest.push_str(&crate::cargo::dependencies(&[
+        "bench-check",
+        "mini-linq",
+        "cq-load",
+        "cq-storage",
+        "cq-planners",
+        "cq-workload-passes",
+        "cq-rewrites",
+        "cq-join-filters",
+        "cq-ext-aggregate",
+        "cq-ext-correlated",
+        "cq-sequence-tasks",
+        "cq-sequence-tasks-macros",
+    ])?);
+    manifest.push_str("cq-load = { version = \"0.1.0\" }\n");
+    // Add Parquet to the resolved public cq-load dependency, retaining its source.
+    manifest = manifest
+        .lines()
+        .filter(|line| *line != "cq-load = { version = \"0.1.0\" }")
+        .map(|line| {
+            if line.starts_with("cq-load = ") {
+                line.trim_end_matches('}').to_owned() + ", features = [\"parquet\"] }"
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    manifest.push_str("serde_json = \"1\"\nrayon = \"1\"\n[target.'cfg(unix)'.dependencies]\nlibc = \"0.2\"\n");
+    Ok(manifest)
+}
+
+/// The worker crate's root over the kernel `source`. `runtime` is
+/// `src/tpch_runtime.rs` for the measured worker; the certify observers pass
+/// their rewritten copy of it (`tpch/certify.rs`).
+pub(super) fn main_source(root: &Path, runtime: &Path, source: &Path) -> String {
+    // Match the workload/corpus crate allowance: instrumented iterator chains
+    // add wrapper types and can exceed rustc's default layout-query depth.
+    // The text is stable, so an unchanged query is a Cargo no-op rebuild.
+    format!(
+        "#![recursion_limit = \"512\"]\n#[allow(unused_imports, unused_macros, dead_code)] #[path = {runtime:?}] mod tpch_runtime;\n#[path = {source:?}] mod query;\n#[path = {:?}] mod comparison;\ninclude!({:?});\n",
+        root.join("xtask/src/tpch/comparison.rs"),
+        root.join("xtask/src/tpch/worker.rs"),
+    )
 }
 
 fn write_if_changed(path: &Path, contents: &str) -> Result<()> {

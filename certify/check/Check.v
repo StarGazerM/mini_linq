@@ -61,3 +61,27 @@ Print Assumptions SurfaceConcrete.normalize_surface.
 Print Assumptions SurfaceConcrete.ra_validate_surface.
 Print Assumptions SurfaceConcrete.normalize_surface_sound.
 Print Assumptions SurfaceConcrete.ra_validate_surface_sound.
+
+(* IX and Physical: meaning by erasure, the stage validators and the
+   four-payload token-text validator (README "Below RA′: IX and Physical"). *)
+From MiniLinq Require IX Physical PhysicalValidate.
+From MiniLinqParser Require PhysicalTokens.
+Print Assumptions Physical.answers_sound.
+Print Assumptions PhysicalValidate.plan_eqb_sound.
+Print Assumptions PhysicalValidate.plan_equiv_sound.
+Print Assumptions PhysicalValidate.ix_validate_sound.
+Print Assumptions PhysicalValidate.physical_validate_sound.
+Print Assumptions Grammar.ix_text_correct.
+Print Assumptions Grammar.ix_text_complete.
+Print Assumptions Grammar.physical_text_correct.
+Print Assumptions Grammar.physical_text_complete.
+Print Assumptions Text.read_ix_sound.
+Print Assumptions Text.ix_meaning_unique.
+Print Assumptions Text.read_physical_sound.
+Print Assumptions Text.physical_meaning_unique.
+Print Assumptions PhysicalTokens.validate_physical_tokens_sound.
+From MiniLinq Require PhysicalKeys.
+Print Assumptions PhysicalKeys.heading_sound_op.
+Print Assumptions PhysicalKeys.heading_sound.
+Print Assumptions PhysicalKeys.keyed_erasure.
+Print Assumptions PhysicalValidate.physical_validate_keyed_sound.

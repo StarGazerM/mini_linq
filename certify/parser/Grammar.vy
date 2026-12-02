@@ -1,14 +1,17 @@
-(* Grammar of the observer token text at the `relational_plan` (ra_text) and
-   `cq` (cq_text) boundaries: the stringify! of an RA′ / CQ program, lexed by
-   Lexer.v.  It follows the syn Parse impls of languages/cq-lang-ra
-   (Program, Plan, Definition, Operator, Output), languages/cq-syntax
-   (RelationDecl, Captures, algebra.rs, constraint.rs Term/Constraint/Theta)
-   and languages/cq-lang-cq (Program, Query, BodyItem, Block; a `where`
-   predicate is a Rust expression whose comparisons may also be
-   memberships, as constraint.rs parse_where reads it), restricted to the
-   certified fragment.  Rust expressions follow syn's precedence for the
-   operators of the fragment.  Anything else is a syntax error, reported as
-   out of fragment.
+(* Grammar of the observer token text at the `relational_plan` (ra_text),
+   `cq` (cq_text), `index_requirements` (ix_text) and `physical`
+   (physical_text) boundaries: the stringify! of an RA′ / CQ / IX / Physical
+   program, lexed by Lexer.v.  It follows the syn Parse impls of
+   languages/cq-lang-ra (Program, Plan, Definition, Operator, Output),
+   languages/cq-syntax (RelationDecl, Captures, algebra.rs, constraint.rs
+   Term/Constraint/Theta), languages/cq-lang-cq (Program, Query, BodyItem,
+   Block; a `where` predicate is a Rust expression whose comparisons may also
+   be memberships, as constraint.rs parse_where reads it),
+   languages/cq-lang-ix (Program, IndexDefinition, IndexRequirement, Supply)
+   and languages/cq-lang-physical (Program, Body, Definition, Mode, Operator,
+   Union, Keyed, Choice), restricted to the certified fragment.  Rust
+   expressions follow syn's precedence for the operators of the fragment.
+   Anything else is a syntax error, reported as out of fragment.
 
    Built with `menhir --coq`: the generated parser is checked by MenhirLib's
    validators (LR(1), no conflicts; soundness, completeness, unambiguity).
@@ -18,7 +21,7 @@
 From Stdlib Require Import List String ZArith.
 Import ListNotations.
 From MiniLinq Require Import Relational RustFragment.
-From MiniLinq Require RA.
+From MiniLinq Require RA IX Physical.
 From MiniLinqParser Require Import Raw.
 %}
 
@@ -32,14 +35,18 @@ From MiniLinqParser Require Import Raw.
 %token RELATIONAL RELATION CAPTURE RENAME CONSTANTS UNIT NATURAL_JOIN SEMIJOIN WITH PROJECT KEEP
 %token SELECT GUARD BIND SCOPE UNION BLOCK FREE INTERFACE FALLBACK OVER DOMAIN ANTI OUTPUT
 %token BETWEEN AND OR
+%token PHYSICAL INDEXES RETURN CONST STREAM PIPE_KW CANON EXISTS PROBE MERGE SEMI_KW POINT RANGE
+%token FIRST SMALLEST EAGER LAZY ANY ALL FUSED CONSUMER CANONICAL DEDUP DECLARED_EVIDENCE
 
 %start<rplan> ra_text
 %start<rquery> cq_text
+%start<rix> ix_text
+%start<rphys> physical_text
 
 %type<string> name
 %type<list string> names names1
 %type<unit> tok_plain ty_tok tt tts group ty_item ty_items angle_item angle_items rest_item decl_rest
-%type<unit> ty_annot vis
+%type<unit> ty_annot vis evidence
 %type<list decl> decls
 %type<decl> decl
 %type<list string> columns
@@ -79,6 +86,22 @@ From MiniLinqParser Require Import Raw.
 %type<list (list ritem)> union_branches fallback_branches
 %type<list ritem> branch
 %type<string * list rx> head
+%type<rplan> ra_body
+%type<rop> shared_op
+%type<list IX.demand> ixdefs
+%type<IX.demand> ixdef
+%type<list Z> ints
+%type<IX.supply> supply
+%type<bool> facts canon_flag dedup_flag
+%type<list (string * (Physical.mode * bool * rpop))> pdefs pdefs_tail
+%type<Physical.mode * bool * rpop> pdef
+%type<Physical.mode> mode
+%type<rpop> pop
+%type<rkeyed> keyed
+%type<option Physical.choice> choice
+%type<Physical.witness> witness
+%type<list string> union_tail
+%type<string> name_base name_nc name_ret name_u0 name_u1
 
 %%
 
@@ -86,26 +109,136 @@ From MiniLinqParser Require Import Raw.
 (* RA′: Program ::= "relational" "{" RelationDecl* Captures Definition* Output "}" *)
 
 ra_text:
-| RELATIONAL LBRACE decls captures defs OUTPUT name AS name LPAREN exprs RPAREN SEMI RBRACE EOF
+| ra_body EOF { $1 }
+
+ra_body:
+| RELATIONAL LBRACE decls captures defs OUTPUT name AS name LPAREN exprs RPAREN SEMI RBRACE
     { RPlan $3 $4 $5 $7 $9 $11 }
 
 defs:
 |               { [] }
 | name EQ op SEMI defs { ($1, $3) :: $5 }
 
-op:
+(* Unit, Rename, Select, Guard, Bind and Project: syntax shared by RA′ and
+   Physical (cq_syntax::algebra). *)
+shared_op:
 | UNIT                                         { OUnit }
 | RENAME name LBRACE mappings RBRACE constants { ORename $2 $4 $6 }
-| NATURAL_JOIN name WITH name                  { ONaturalJoin $2 $4 }
-| SEMIJOIN name WITH name                      { OSemijoin $2 $4 }
 | PROJECT name KEEP LBRACE names RBRACE        { OProject $2 $5 }
 | SELECT name IF LPAREN theta RPAREN           { OSelect $2 $5 }
 | GUARD name IF cap_flag LPAREN expr RPAREN scope
     { OGuard $2 $4 $6 $8 }
 | BIND name WITH for_flag pat ty_annot EQ cap_flag LPAREN expr RPAREN scope
     { OBind $2 $4 $5 $8 $10 $12 }
+
+op:
+| shared_op                                    { $1 }
+| NATURAL_JOIN name WITH name                  { ONaturalJoin $2 $4 }
+| SEMIJOIN name WITH name                      { OSemijoin $2 $4 }
 | UNION names1 origin                          { OUnion $2 $3 }
 | ANTI LBRACK names RBRACK name COMMA name     { OAnti $3 $5 $7 }
+
+(* ------------------------------------------------------------------ *)
+(* IX: Program ::= ra::Program "indexes" "{" [IndexDefinition (";" IndexDefinition)* [";"]] "}"
+       IndexDefinition ::= Ident "=" "@" Ident "[" Column,* "]" ("stream" | "const" | "range") *)
+
+ix_text:
+| ra_body INDEXES LBRACE ixdefs RBRACE EOF { RIx $1 $4 }
+
+ixdefs:
+|                   { [] }
+| ixdef             { [$1] }
+| ixdef SEMI ixdefs { $1 :: $3 }
+
+ixdef:
+| name EQ AT name LBRACK ints RBRACK supply { IX.Demand $1 $4 $6 $8 }
+
+ints:
+|                { [] }
+| INT            { [$1] }
+| INT COMMA ints { $1 :: $3 }
+
+supply:
+| STREAM { IX.Stream }
+| CONST  { IX.Const }
+| RANGE  { IX.Range }
+
+(* ------------------------------------------------------------------ *)
+(* Physical: Program ::= "physical" "{" RelationDecl* Captures Fact* Definition*
+                         "return" ["canon"] ["dedup"] Ident "as" Atom ";" "}"
+   syn peeks the contextual keywords first (Body::parse, Option<kw::_>,
+   parse_witness, parse_choice), so a name where the keyword is peeked is
+   never that keyword: the first definition is not named `consumer`, the
+   returned result not `canon`/`dedup`, a union's first operand not
+   `any`/`all`/`fused`, and after a witness not `fused`. *)
+
+physical_text:
+| PHYSICAL LBRACE decls captures facts pdefs RETURN canon_flag dedup_flag name_ret
+    AS name LPAREN exprs RPAREN SEMI RBRACE EOF
+    { RPhys $3 $4 $5 $6 $8 $9 $10 $12 $14 }
+
+(* Fact ::= "consumer" "canonical" ";" (a second one is a syn error). *)
+facts:
+|                          { false }
+| CONSUMER CANONICAL SEMI  { true }
+
+pdefs:
+|                          { [] }
+| name_nc pdef pdefs_tail  { ($1, $2) :: $3 }
+
+pdefs_tail:
+|                          { [] }
+| name pdef pdefs_tail     { ($1, $2) :: $3 }
+
+(* Definition ::= Ident "=" Mode ["canon"] Operator ";" *)
+pdef:
+| EQ mode canon_flag pop SEMI { ($2, $3, $4) }
+
+mode:
+| PIPE_KW { Physical.Pipe }
+| LET     { Physical.Let }
+| EXISTS  { Physical.Exists }
+
+canon_flag:
+|       { false }
+| CANON { true }
+
+dedup_flag:
+|       { false }
+| DEDUP { true }
+
+pop:
+| shared_op                                  { PShared $1 }
+| POINT SELECT name IF LPAREN theta RPAREN   { PRead Physical.Point $3 $6 }
+| RANGE SELECT name IF LPAREN theta RPAREN   { PRead Physical.Range $3 $6 }
+| PROBE keyed                                { PKeyed KProbe $2 }
+| MERGE keyed                                { PKeyed KMerge $2 }
+| SEMI_KW keyed                              { PKeyed KSemi $2 }
+| ANTI keyed                                 { PKeyed KAnti $2 }
+| UNION name_u0 union_tail origin            { PUnion None false ($2 :: $3) $4 }
+| UNION witness name_u1 union_tail origin    { PUnion (Some $2) false ($3 :: $4) $5 }
+| UNION FUSED name union_tail origin         { PUnion None true ($3 :: $4) $5 }
+| UNION witness FUSED name union_tail origin { PUnion (Some $2) true ($4 :: $5) $6 }
+
+witness:
+| ANY { Physical.Any }
+| ALL { Physical.All }
+
+(* CommaList::parse_separated_nonempty: no trailing comma. *)
+union_tail:
+|                        { [] }
+| COMMA name union_tail  { $2 :: $3 }
+
+(* Keyed ::= [Choice] "[" Ident,* "]" Ident "," Ident *)
+keyed:
+| choice LBRACK names RBRACK name COMMA name { RKeyed $1 $3 $5 $7 }
+
+choice:
+|          { None }
+| FIRST    { Some Physical.First }
+| SMALLEST { Some Physical.Smallest }
+| EAGER    { Some Physical.Eager }
+| LAZY     { Some Physical.Lazy }
 
 cap_flag:
 |         { false }
@@ -212,8 +345,15 @@ rel_cmp:
        Query   ::= Atom ":-" BodyItem ("," BodyItem)* Captures ";"      *)
 
 cq_text:
-| vis STRUCT name SEMI decls head COLON MINUS items1 captures SEMI EOF
-    { RQuery $5 (fst $6) (snd $6) $9 $10 }
+| vis STRUCT name SEMI evidence decls head COLON MINUS items1 captures SEMI EOF
+    { RQuery $6 (fst $7) (snd $7) $10 $11 }
+
+(* `declared_evidence "<JSON>" { .. }` (cq_syntax::declared_evidence,
+   parse_optional): recorded dataset evidence, which has no meaning
+   (ir_vo.tex:250-253); it is not read. *)
+evidence:
+|                                               { tt }
+| DECLARED_EVIDENCE OTHERLIT LBRACE tts RBRACE  { tt }
 
 vis:
 |                         { tt }
@@ -355,10 +495,18 @@ ty_tok:
 | KEEP { tt } | SELECT { tt } | GUARD { tt } | BIND { tt } | SCOPE { tt } | UNION { tt }
 | BLOCK { tt } | FREE { tt } | INTERFACE { tt } | FALLBACK { tt } | OVER { tt }
 | DOMAIN { tt } | ANTI { tt } | OUTPUT { tt } | BETWEEN { tt } | AND { tt } | OR { tt }
+| PHYSICAL { tt } | INDEXES { tt } | RETURN { tt } | CONST { tt } | STREAM { tt }
+| PIPE_KW { tt } | CANON { tt } | EXISTS { tt } | PROBE { tt } | MERGE { tt } | SEMI_KW { tt }
+| POINT { tt } | RANGE { tt } | FIRST { tt } | SMALLEST { tt } | EAGER { tt } | LAZY { tt }
+| ANY { tt } | ALL { tt } | FUSED { tt } | CONSUMER { tt } | CANONICAL { tt } | DEDUP { tt }
+| DECLARED_EVIDENCE { tt }
 
-(* Identifiers: syn's Ident accepts the language's contextual keywords;
-   `relation`, `capture` and `output` delimit lists and are not names here. *)
-name:
+(* Identifiers: syn's Ident accepts the languages' contextual keywords;
+   `relation`, `capture` and `output` delimit lists and are not names here.
+   [name_base] is every name but the Physical keywords that syn peeks before
+   a name (see physical_text).  `declared_evidence` is peeked after the
+   CQ's `struct` declaration and is not a name. *)
+name_base:
 | IDENT { $1 }
 | RELATIONAL { "relational"%string } | RENAME { "rename"%string }
 | CONSTANTS { "constants"%string } | UNIT { "unit"%string }
@@ -369,6 +517,38 @@ name:
 | FREE { "free"%string } | INTERFACE { "interface"%string } | FALLBACK { "fallback"%string }
 | OVER { "over"%string } | DOMAIN { "domain"%string } | ANTI { "anti"%string }
 | BETWEEN { "between"%string } | AND { "and"%string } | OR { "or"%string }
+| PHYSICAL { "physical"%string } | INDEXES { "indexes"%string } | STREAM { "stream"%string }
+| PIPE_KW { "pipe"%string } | EXISTS { "exists"%string } | PROBE { "probe"%string }
+| MERGE { "merge"%string } | SEMI_KW { "semi"%string } | POINT { "point"%string }
+| RANGE { "range"%string } | FIRST { "first"%string } | SMALLEST { "smallest"%string }
+| EAGER { "eager"%string } | LAZY { "lazy"%string } | CANONICAL { "canonical"%string }
+
+name:
+| name_base { $1 }
+| ANY { "any"%string } | ALL { "all"%string } | FUSED { "fused"%string }
+| CANON { "canon"%string } | DEDUP { "dedup"%string } | CONSUMER { "consumer"%string }
+
+(* The first Physical definition. *)
+name_nc:
+| name_base { $1 }
+| ANY { "any"%string } | ALL { "all"%string } | FUSED { "fused"%string }
+| CANON { "canon"%string } | DEDUP { "dedup"%string }
+
+(* The returned Physical result. *)
+name_ret:
+| name_base { $1 }
+| ANY { "any"%string } | ALL { "all"%string } | FUSED { "fused"%string }
+| CONSUMER { "consumer"%string }
+
+(* A union's first operand without a witness or `fused`. *)
+name_u0:
+| name_base { $1 }
+| CANON { "canon"%string } | DEDUP { "dedup"%string } | CONSUMER { "consumer"%string }
+
+(* A union's first operand after a witness, without `fused`. *)
+name_u1:
+| name_u0 { $1 }
+| ANY { "any"%string } | ALL { "all"%string }
 
 names:
 |                   { [] }
