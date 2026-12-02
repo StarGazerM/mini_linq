@@ -366,6 +366,9 @@ pub struct Realization {
     pub sources: BTreeMap<String, SourceRealization>,
     /// Lookup operands read as complete relations rather than keyed layouts.
     pub whole_lookups: BTreeSet<String>,
+    /// Necessary inequalities pushed into a zero-key expansion, by the
+    /// Physical selection witnessing them (never inferred from Rust guards).
+    pub range_probes: BTreeMap<String, Vec<RangeCut>>,
     pub steps: Vec<(String, Step)>,
     pub output: Option<HostOutput>,
     pub captures: Captures,
@@ -375,6 +378,15 @@ pub struct Realization {
     pub auxiliary: Option<Auxiliary>,
     /// One launch preparation per checked dispatch, in dispatch order.
     pub launches: Vec<Launch>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RangeCut {
+    pub provider: String,
+    pub field: String,
+    pub parent: String,
+    pub side: Side,
+    pub inclusive: bool,
 }
 
 /// One PH-Smallest side: a radix provider (rows-provider name) read under

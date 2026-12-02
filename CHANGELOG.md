@@ -13,6 +13,10 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
 
 ## Unreleased
 
+- GPU Datalog now probes sorted runs for correlated interval comparisons
+  instead of enumerating every pair. Strict or inclusive bounds on either
+  side are supported; comparisons with no compatible order remain filters.
+
 - GPU admission takes small and counted publications from the writer's device
   cursor. One pass over the sorted bag marks the first occurrence of each key
   not already committed and counts distinct keys on the device; the host reads

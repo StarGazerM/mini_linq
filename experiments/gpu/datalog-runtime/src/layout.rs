@@ -26,6 +26,9 @@ pub trait Scalar: sealed::Scalar + 'static {
     // DECODE ?: Scalar inverse lacks a caller-level opaque-read/publication requirement.
     fn decode(value: i128) -> Self::Logical;
     const COLUMN: Column;
+    /// Numeric order of the packed field agrees with `Ord` on logical
+    /// values. Equality-only symbol assignments do not satisfy this law.
+    const ORDERED: bool = false;
     const MIN: i128 = if Self::COLUMN.is_signed() {
         -(1i128 << (Self::COLUMN.bits() - 1))
     } else {
@@ -43,6 +46,7 @@ macro_rules! scalars {
         impl sealed::Scalar for $ty {}
         impl Scalar for $ty {
             type Logical = Self;
+            const ORDERED: bool = true;
             const COLUMN: Column = Column::$column;
             fn encode(value: &Self) -> i64 { *value as i64 }
             // DECODE ?: numeric Scalar inverse has no local logical-consumer evidence.
@@ -59,6 +63,7 @@ scalars!(usize => U64, isize => I64);
 impl sealed::Scalar for bool {}
 impl Scalar for bool {
     type Logical = bool;
+    const ORDERED: bool = true;
     fn encode(value: &bool) -> i64 {
         *value as i64
     }
@@ -87,6 +92,7 @@ impl<T: 'static, C: crate::SymbolCodec<T> + 'static> Scalar for crate::Symbol<T,
 impl<const SCALE: u32> sealed::Scalar for cq_load::Decimal<SCALE> {}
 impl<const SCALE: u32> Scalar for cq_load::Decimal<SCALE> {
     type Logical = Self;
+    const ORDERED: bool = true;
     const COLUMN: Column = {
         assert!(SCALE <= 18, "Decimal scale must be at most 18");
         Column::I64
@@ -107,6 +113,7 @@ impl<const SCALE: u32> Scalar for cq_load::Decimal<SCALE> {
 impl sealed::Scalar for cq_load::Date {}
 impl Scalar for cq_load::Date {
     type Logical = Self;
+    const ORDERED: bool = true;
     const COLUMN: Column = Column::I32;
     fn encode(value: &Self) -> i64 {
         value.days_since_epoch() as i64
