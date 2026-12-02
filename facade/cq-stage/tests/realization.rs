@@ -243,3 +243,63 @@ fn observation_identifies_only_the_selected_program() {
     assert_eq!(pair.program_tokens().to_string(), "; hash = input");
 }
 
+/// A refinement record whose own rewrite relation accepts any change.
+#[derive(Clone)]
+struct Launch(syn::Ident);
+impl Annotation<&Triple> for Launch {
+    fn parse(input: ParseStream<'_>, _: &Triple) -> syn::Result<Self> {
+        input.parse::<Token![;]>()?;
+        Ok(Self(input.parse()?))
+    }
+    fn check(&self, base: &Triple) -> syn::Result<()> {
+        if self.0 == base.sequence.name {
+            Ok(())
+        } else {
+            Err(syn::Error::new_spanned(&self.0, "unknown refined dispatch"))
+        }
+    }
+    fn check_rewrite(_: &Triple, _: &Self, _: &Triple, _: &Self) -> syn::Result<()> { Ok(()) }
+}
+impl ToTokens for Launch {
+    fn to_tokens(&self, out: &mut TokenStream) {
+        let name = &self.0;
+        out.extend(quote!(; #name));
+    }
+}
+type Refined = cq_stage::Refinement<Triple, Launch>;
+
+#[test]
+fn refinement_rewrites_are_checked_at_both_levels() {
+    let source = quote!(pipeline { next }; input; hash = input; rows = input, hash; rows);
+    let output = Refined::rewrite(source.clone(), |base, refined, _| {
+        Ok((Triple::new(base.physical.clone(), base.structures.clone(), base.sequence.clone()), refined.clone()))
+    });
+    assert_eq!(output.to_string(), quote!(next! { pipeline {};
+        refinement {
+            base { realization { physical { input } structures { ; hash = input } sequence { ; rows = input, hash } } }
+            refined { ; rows }
+        }
+    }).to_string());
+    let terminal = Refined::pass::<syn::Expr>(packet(output), |base, refined, _| {
+        assert_eq!(base.sequence.name, refined.0);
+        Ok(syn::parse_quote!(42))
+    });
+    assert_eq!(terminal.to_string(), "42");
+    // The refinement accepts any rewrite of itself; the base relation still
+    // rejects a changed Sequence program carried under it.
+    let output = Refined::rewrite(source, |base, _, _| {
+        let mut sequence = base.sequence.clone();
+        sequence.name = syn::parse_quote!(other);
+        Ok((Triple::new(base.physical.clone(), base.structures.clone(), sequence), Launch(syn::parse_quote!(other))))
+    });
+    assert!(output.to_string().contains("rewrite changed the program"));
+    assert!(syn::parse2::<Refined>(quote!(refinement {
+        base { input; hash = input; rows = input, hash } refined { ; other }
+    })).is_ok_and(|stack| stack.check().is_err()));
+    assert!(syn::parse2::<Refined>(quote!(refinement {
+        base { input; hash = input; rows = input, hash } refined { ; rows } extra
+    })).is_err());
+    let stack: Refined = syn::parse_quote!(input; hash = input; rows = input, hash; rows);
+    assert_eq!(stack.program_tokens().to_string(), "; rows = input , hash ; rows");
+}
+

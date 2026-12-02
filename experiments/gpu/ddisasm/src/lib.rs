@@ -16,7 +16,7 @@ datalog_ddisasm::ddisasm_engine!(evaluate, u32, [, dictionary: &crate::ids::Dict
         physical = [::cq_gpu_sequence::capture_constants];
         structures = [::cq_gpu_datalog::bind_inputs, ::cq_gpu_sequence::bind_runs, ::cq_gpu_sequence::select_catalog];
         sequence = ::mini_linq::passes::sequence;
-        decompose = [::cq_gpu_sequence::decompose, ::cq_sequence_rewrites::output(reserve_previous), ::cq_sequence_rewrites::roots(spread)];
+        decompose = [::cq_gpu_sequence::decompose, ::cq_gpu_sequence::output(reserve_previous), ::cq_gpu_sequence::roots(spread)];
         stage = ::cq_gpu_sequence::stage;
         grade = ::cq_gpu_sequence::machine_grade;
         print = ::cq_gpu_sequence::translate_arena;

@@ -14,6 +14,9 @@ mod kw {
     syn::custom_keyword!(ordering);
     syn::custom_keyword!(cq);
     syn::custom_keyword!(vo);
+    syn::custom_keyword!(refinement);
+    syn::custom_keyword!(base);
+    syn::custom_keyword!(refined);
 }
 
 /// An annotation parsed and checked against separately supplied upper programs.
@@ -318,6 +321,99 @@ where
     fn context(&self) -> Context { self.physical.context() }
     fn output_consumer(&self) -> Option<&OutputConsumer> { self.sequence.output_consumer() }
     fn program_tokens(&self) -> TokenStream { self.sequence.to_token_stream() }
+}
+
+/// A complete checked stack and a lower refinement of it (ST-Refine).
+///
+/// The refinement adds records the base language does not have; it never
+/// replaces the base. Authored entry consumes the base followed by the
+/// refinement annotation; continuations print
+/// `refinement { base { B } refined { A } }`. A rewrite must be a rewrite of
+/// both levels (ST-RefineRewrite): the base relation is checked on the bases,
+/// then the refinement relation on both pairs.
+pub struct Refinement<B, A> {
+    pub base: B,
+    pub refined: A,
+}
+
+impl<B, A> Refinement<B, A> {
+    pub fn new(base: B, refined: A) -> Self {
+        Self { base, refined }
+    }
+}
+
+impl<B: Language, A: for<'a> Annotation<&'a B>> Refinement<B, A> {
+    pub fn pass<Out: Language>(
+        input: TokenStream,
+        f: impl FnOnce(&B, &A, TokenStream) -> syn::Result<Out>,
+    ) -> TokenStream {
+        crate::pass::<Self, Out>(input, |source, args| f(&source.base, &source.refined, args))
+    }
+
+    pub fn rewrite(
+        input: TokenStream,
+        f: impl FnOnce(&B, &A, TokenStream) -> syn::Result<(B, A)>,
+    ) -> TokenStream {
+        crate::rewrite::<Self>(input, |source, args| {
+            let (base, refined) = f(&source.base, &source.refined, args)?;
+            Ok(Self::new(base, refined))
+        })
+    }
+}
+
+impl<B: Parse, A: for<'a> Annotation<&'a B>> Parse for Refinement<B, A> {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        if !input.peek(kw::refinement) {
+            let base = input.parse()?;
+            let refined = A::parse(input, &base)?;
+            return Ok(Self::new(base, refined));
+        }
+        input.parse::<kw::refinement>()?;
+        let body;
+        braced!(body in input);
+        body.parse::<kw::base>()?;
+        let base = program(&body)?;
+        body.parse::<kw::refined>()?;
+        let annotation;
+        braced!(annotation in body);
+        let refined = A::parse(&annotation, &base)?;
+        if !annotation.is_empty() {
+            return Err(annotation.error("unexpected tokens after refinement annotation"));
+        }
+        if !body.is_empty() {
+            return Err(body.error("expected a base + refined stack"));
+        }
+        Ok(Self::new(base, refined))
+    }
+}
+
+impl<B: ToTokens, A: ToTokens> ToTokens for Refinement<B, A> {
+    fn to_tokens(&self, output: &mut TokenStream) {
+        let Self { base, refined } = self;
+        output.extend(quote!(refinement { base { #base } refined { #refined } }));
+    }
+}
+
+impl<B: Language, A: for<'a> Annotation<&'a B>> Language for Refinement<B, A> {
+    fn check(&self) -> syn::Result<()> {
+        self.base.check()?;
+        self.refined.check(&self.base)
+    }
+    /// Formal rule ST-RefineRewrite: both levels are checked rewrites.
+    fn check_rewrite(source: &Self, target: &Self) -> syn::Result<()> {
+        B::check_rewrite(&source.base, &target.base)?;
+        A::check_rewrite(&source.base, &source.refined, &target.base, &target.refined)
+    }
+    fn context(&self) -> Context { self.base.context() }
+    fn output_consumer(&self) -> Option<&OutputConsumer> {
+        self.refined.output_consumer().or_else(|| self.base.output_consumer())
+    }
+    /// The selected base program followed by its refinement, in authored order.
+    fn program_tokens(&self) -> TokenStream {
+        let base = self.base.program_tokens();
+        let refined = &self.refined;
+        quote!(#base #refined)
+    }
 }
 
 fn program<L: Parse>(input: ParseStream<'_>) -> syn::Result<L> {

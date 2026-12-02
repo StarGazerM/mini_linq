@@ -3,16 +3,17 @@
 //! records; `check` validates supplied records without calling `select`.
 use std::collections::{BTreeMap, BTreeSet};
 
-use cq_lang_sequence::gpu::bindings::ProviderAbi;
-use cq_lang_sequence::gpu::realization::{
+use cq_lang_gpu::bindings::ProviderAbi;
+use cq_lang_gpu::realization::{
     Auxiliary, BaseBounds, BlockGeometry, BoundSource, CandidateCount, Captures, ChoiceCarrier,
     DescriptorBounds, Granularity, GroupCompletion, GroupInput, HostEvaluation, HostOutput,
     HostUnion, Interval, Phase, ProviderBuild, Realization, Side, SmallestRealization,
     SmallestSide, SourceAccess, SourceOrigin, SourceRealization, Step, TerminalGroup, Ties,
     Transfer, TransferSource, UnionArm, Launch, TileRead, TileScan, TileTest,
 };
-use cq_lang_sequence::gpu::{Grid, Publication};
-use cq_lang_sequence::{Analysis, Program, Term};
+use cq_lang_gpu::{Grid, Publication};
+use cq_lang_gpu::Analysis;
+use cq_lang_sequence::{Program, Term};
 use cq_lang_structures::Capability;
 use cq_lang_structures::physical::{Definition, Operator, symbol_name};
 use cq_lang_structures::syntax as cq_syntax;
@@ -107,8 +108,8 @@ pub(crate) fn select(
         let reusable = analysis.gpu_publications.values().any(|record| record.arena.is_some());
         let launches = analysis.dispatches.iter().map(|dispatch| {
             if reusable {
-                match dispatch.gpu.as_ref().expect("graded GPU dispatch").partition {
-                    cq_lang_sequence::gpu::Partition::One { .. } => Launch::ProgramOne,
+                match analysis.launch(dispatch).expect("graded GPU dispatch").partition {
+                    cq_lang_gpu::Partition::One { .. } => Launch::ProgramOne,
                     _ => Launch::ProgramOccupancy,
                 }
             } else {
@@ -171,7 +172,7 @@ fn candidate_layout<'a>(
     side: &str,
     prefix: &[String],
     column: &str,
-) -> Option<&'a cq_lang_sequence::gpu::bindings::ProviderLayout> {
+) -> Option<&'a cq_lang_gpu::bindings::ProviderLayout> {
     let layouts = analysis.gpu_bindings.providers.get(side)?;
     let built = structure_analysis.built.get(side)?;
     layouts
@@ -190,7 +191,7 @@ fn candidate_layout<'a>(
                 && layout.radix.as_ref().is_some_and(|radix| {
                     radix.reads.contains(&(
                         prefix.to_vec(),
-                        cq_lang_sequence::gpu::bindings::RadixRead::Candidates {
+                        cq_lang_gpu::bindings::RadixRead::Candidates {
                             column: column.to_owned(),
                         },
                     ))
@@ -1635,10 +1636,7 @@ impl<'f, 'a> Steps<'f, 'a> {
                         .clone(),
                 };
                 let range = matches!(
-                    dispatch
-                        .gpu
-                        .as_ref()
-                        .map(|execution| &execution.publication),
+                    analysis.launch(dispatch).map(|execution| &execution.publication),
                     Some(Publication::DeferredRange { .. })
                 );
                 output |= terminal;
@@ -1805,7 +1803,7 @@ pub(crate) fn check(
     }
     for (launch, dispatch) in records.launches.iter().zip(&analysis.dispatches) {
         if *launch == Launch::ProgramOne
-            && !matches!(dispatch.gpu.as_ref().expect("checked GPU dispatch").partition, cq_lang_sequence::gpu::Partition::One { .. })
+            && !matches!(analysis.launch(dispatch).expect("checked GPU dispatch").partition, cq_lang_gpu::Partition::One { .. })
         {
             return Err(error("GPU-ProgramLaunch: one-block preparation requires the one-part partition"));
         }
@@ -2072,10 +2070,7 @@ pub(crate) fn check(
                 }
                 state.provider(&facts, records, name, result, provider.as_ref(), terminal)?;
                 let range = matches!(
-                    dispatch
-                        .gpu
-                        .as_ref()
-                        .map(|execution| &execution.publication),
+                    analysis.launch(dispatch).map(|execution| &execution.publication),
                     Some(Publication::DeferredRange { .. })
                 );
                 state.publish(name, result, range);
@@ -2124,9 +2119,9 @@ pub(crate) fn check(
                     let staging = analysis.gpu_publications[name].union_staging.as_ref()
                         .ok_or_else(|| error("union lacks its recorded staging layout"))?;
                     match &analysis.gpu_publications[publication].storage {
-                        cq_lang_sequence::gpu::publication::PublicationStorage::FlatRows(source)
+                        cq_lang_gpu::publication::PublicationStorage::FlatRows(source)
                             if source == staging => {}
-                        cq_lang_sequence::gpu::publication::PublicationStorage::PackedKeys(source)
+                        cq_lang_gpu::publication::PublicationStorage::PackedKeys(source)
                             if source.codec.fields().iter().all(|field| staging.columns.contains(&field.column))
                                 && staging.columns.iter().all(|column| source.codec.fields().iter().any(|field| &field.column == column)) => {}
                         _ => return Err(error("union consumer layout differs from its published fields or stride")),
@@ -2337,7 +2332,7 @@ impl CheckState {
                         "a provider is looked up before its publication builds it",
                     ));
                 }
-                if let cq_lang_sequence::gpu::publication::PublicationStorage::FlatRows(layout) =
+                if let cq_lang_gpu::publication::PublicationStorage::FlatRows(layout) =
                     &facts.analysis.gpu_publications[publication].storage
                 {
                     if provider.columns.keys().any(|column| !layout.columns.contains(column)) {
@@ -2734,7 +2729,7 @@ fn publishes(facts: &Facts, source: &BoundSource, column: &str) -> bool {
 mod tests {
     include!("../../tests/support/stack.rs");
     use super::*;
-    use cq_lang_sequence::gpu::realization::{Capture, IntervalBound};
+    use cq_lang_gpu::realization::{Capture, IntervalBound};
 
     fn resident_fold(residual: bool, keyed: bool) -> (Stack, Analysis) {
         let condition = if residual {
@@ -2945,7 +2940,7 @@ mod tests {
         program.sequence.definitions[0].term = syn::parse_quote!(rows zdate);
         // A relational selection is a map, not a new retained host source.
         // Tile realization does not relax this existing Sequence admission.
-        assert!(cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).is_err());
+        assert!(crate::check_grading(&physical, &structures, &program, &Default::default()).is_err());
     }
 
     #[test]
@@ -2997,7 +2992,7 @@ mod tests {
             graded gpu { r at host.device; input at host; output_rows at device; }
         };
         let program = crate::runs::record_representation(&physical, &structures, &program).unwrap();
-        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         (Stack { physical, structures, program }, analysis)
     }
 
@@ -3046,7 +3041,7 @@ mod tests {
 
     fn graded(Stack { physical, structures, program }: Stack) -> (Stack, Analysis) {
         let program = crate::runs::record_representation(&physical, &structures, &program).unwrap();
-        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         (Stack { physical, structures, program }, analysis)
     }
 
@@ -3223,7 +3218,7 @@ mod tests {
         let realization = select(&physical, &structures, &program, &structure_analysis, &analysis).unwrap();
         for missing in [false, true] {
             let mut changed = analysis.clone();
-            let cq_lang_sequence::gpu::publication::PublicationStorage::FlatRows(layout) =
+            let cq_lang_gpu::publication::PublicationStorage::FlatRows(layout) =
                 &mut changed.gpu_publications.get_mut("left").unwrap().storage else {
                 panic!("flat union input");
             };
@@ -3251,7 +3246,7 @@ mod tests {
                 &|realization| {
                     evaluation(realization).transfers.push(Transfer {
                         source: TransferSource::Resident("Driver".into()),
-                        granularity: cq_lang_sequence::gpu::realization::Granularity::CompleteRows,
+                        granularity: cq_lang_gpu::realization::Granularity::CompleteRows,
                     });
                 },
                 &|realization| evaluation(realization).bound.push("input".into()),

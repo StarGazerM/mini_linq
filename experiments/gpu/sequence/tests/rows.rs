@@ -1,4 +1,3 @@
-use cq_lang_sequence::check_grading;
 include!("support/stack.rs");
 use quote::{ToTokens, quote};
 
@@ -49,7 +48,7 @@ fn filtered_probe(condition: proc_macro2::TokenStream) -> Stack {
 fn translate(stack: &Stack) -> String {
     let Stack { physical, structures, program } = stack;
     let program = cq_gpu_sequence_core::runs::record_representation(physical, structures, program).unwrap();
-    let analysis = check_grading(physical, structures, &program, &cq_gpu_sequence::machine()).unwrap();
+    let analysis = cq_gpu_sequence::check_grading(physical, structures, &program, &Default::default()).unwrap();
     cq_gpu_sequence::translate(physical, structures, &program, &analysis)
         .unwrap()
         .to_token_stream()
@@ -78,12 +77,12 @@ fn primitive_host_provider_uploads_columns_without_tuple_reencoding() {
     // cannot be reached by a GPU Datalog seed, even on an empty relation.
     let Stack { physical, structures, program } = program;
     let program = cq_gpu_sequence_core::runs::record_representation(&physical, &structures, &program).unwrap();
-    let analysis = check_grading(&physical, &structures, &program, &cq_gpu_sequence::machine()).unwrap();
+    let analysis = cq_gpu_sequence::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
     let rule: cq_gpu_sequence_core::DatalogRule = syn::parse_quote!(
         "rule `Seed@seed`: `Out(x) :- R(x), where x != cutoff`", encoded []
     );
     let err = cq_gpu_sequence_core::translate_arena_mode(&physical, &structures, &program, analysis,
-        &syn::parse_quote!(arena), cq_gpu_sequence_core::ArenaMode::Batch, Some(&rule)).unwrap_err();
+        &syn::parse_quote!(arena), cq_gpu_sequence_core::ArenaMode::Batch, Some(&rule), false).unwrap_err();
     let message = rule.diagnostic(err).to_string();
     for part in ["Seed@seed", "where x != cutoff", "requires a host row adapter", "provider"] {
         assert!(message.contains(part), "{message}");
@@ -234,8 +233,8 @@ fn planned_retained_provider_filter_evaluates_row_columns_before_build() {
     let machine = cq_gpu_sequence::machine();
     let source = cq_gpu_sequence_core::runs::record_representation(&physical, &structures, &source).unwrap();
     let planned =
-        cq_sequence_plan::decompose(&physical, &structures, &source, &machine, &cq_gpu_sequence::catalog()).unwrap();
-    let analysis = check_grading(&planned.physical, &planned.structures, &planned.program, &machine).unwrap();
+        cq_gpu_sequence::plan::decompose(&physical, &structures, &source, &machine, &cq_gpu_sequence::catalog()).unwrap();
+    let analysis = cq_gpu_sequence::check_grading(&planned.physical, &planned.structures, &planned.program, &Default::default()).unwrap();
     assert_eq!(analysis.levels["index"], ["host", "device"]);
     let generated = translate(&Stack { physical: planned.physical, structures: planned.structures, program: planned.program });
     assert!(generated.contains("let value = &"));

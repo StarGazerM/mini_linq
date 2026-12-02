@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use cq_lang_sequence::gpu::bindings::{
+use cq_lang_gpu::bindings::{
     DirectoryPolicy, ProviderAbi, ProviderLayout, UploadAdapter, UploadBounds, UploadCodec,
 };
-use cq_lang_sequence::gpu::realization::{
+use cq_lang_gpu::realization::{
     BaseBounds, BoundSource, DescriptorBounds, HostEvaluation, Interval, IntervalBound, Phase,
     ProviderBuild, Side, SourceAccess, SourceOrigin, TransferSource,
 };
-use cq_lang_sequence::{Analysis, Program};
+use cq_lang_gpu::Analysis;
+use cq_lang_sequence::Program;
 use cq_lang_structures::physical::{Definition, Operator, Row, symbol_name};
 use cq_lang_structures::syntax as cq_syntax;
 use cq_lang_structures::syntax::{
@@ -604,7 +605,7 @@ impl Rows {
             if let Some(read) = run_binding {
                 let types = read.key_types.clone();
                 let keys = types.len();
-                let cq_lang_sequence::gpu::bindings::RadixWordCapture::InputView { host } = &read.word_capture;
+                let cq_lang_gpu::bindings::RadixWordCapture::InputView { host } = &read.word_capture;
                 let word = format_ident!("__CqRadixWord_{host}");
                 let witness = format_ident!("__cq_radix_word_{host}");
                 type_witnesses.push((word.clone(), quote!(::gpu_datalog_runtime::Word), witness.clone()));
@@ -852,13 +853,13 @@ impl Rows {
                         &recorded.materialization
                     {
                         let order = &materialization.permutation;
-                        let cq_lang_sequence::gpu::bindings::RadixWordCapture::InputView { host: capture_host } = &recorded.radix.word_capture;
+                        let cq_lang_gpu::bindings::RadixWordCapture::InputView { host: capture_host } = &recorded.radix.word_capture;
                         let word = format_ident!("__CqRadixWord_{capture_host}");
                         let offset = &recorded.radix.offset;
                         let provider = &materialization.provider.ty;
                         let types = materialization.provider.input.as_ref()
                             .expect("checked permutation schema").columns.iter().map(|column| &column.storage);
-                        let cq_lang_sequence::gpu::bindings::RadixParams {
+                        let cq_lang_gpu::bindings::RadixParams {
                             ratio, radix_bits, merge_tile_rows, block_threads,
                         } = materialization.params;
                         let threads = materialization.permutation_threads;
@@ -997,7 +998,7 @@ impl Rows {
                         .values()
                         .filter(|record| record.sides.iter().any(|side| side.provider == *name))
                         .map(|record| {
-                            let cq_lang_sequence::gpu::realization::ChoiceCarrier::PositionTag {
+                            let cq_lang_gpu::realization::ChoiceCarrier::PositionTag {
                                 choice_bits,
                             } = record.carrier;
                             31 - choice_bits
@@ -1579,7 +1580,7 @@ impl Rows {
                             #canonical.keys().clone(), #length, #canonical.lanes(), #fields[#field], #bounds)? }
                     }
                 } else {
-                    let cq_lang_sequence::gpu::publication::PublicationStorage::FlatRows(layout) =
+                    let cq_lang_gpu::publication::PublicationStorage::FlatRows(layout) =
                         &analysis.gpu_publications[publication].storage else {
                         unreachable!("checked flat provider publication");
                     };
@@ -1955,7 +1956,7 @@ fn host_rows(
         let TransferSource::Resident(host) = &transfer.source else {
             continue;
         };
-        let cq_lang_sequence::gpu::realization::Granularity::CompleteRows = transfer.granularity;
+        let cq_lang_gpu::realization::Granularity::CompleteRows = transfer.granularity;
         let value = &context.hosts[host].value;
         let download = if let Some(types) = run_host_types.get(host) {
             // DECODE V: P6 host fallback reconstructs the complete run layout, not only opaque-Rust rust_reads columns.
@@ -2584,7 +2585,7 @@ mod tests {
         };
         let program = crate::runs::record_representation(&physical, &structures, &program).unwrap();
         let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
-        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         let rows = Rows::new(&physical, &structures, &program, &structure_analysis, &analysis).unwrap();
         assert!(!analysis.gpu_bindings.realization.sources.contains_key("h"));
         assert!(!rows.build.to_string().contains("__cq_sequence_uploaded_h"));
@@ -2614,7 +2615,7 @@ mod tests {
         };
         let program = crate::runs::record_representation(&physical, &structures, &program).unwrap();
         let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
-        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         let rows = Rows::new(&physical, &structures, &program, &structure_analysis, &analysis).unwrap();
         assert!(rows.run_sources.contains_key("r"));
         assert!(!rows.run_providers.contains("r"));
@@ -2658,7 +2659,7 @@ mod tests {
         };
         let program = crate::runs::record_representation(&physical, &structures, &program).unwrap();
         let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
-        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         let rows = Rows::new(&physical, &structures, &program, &structure_analysis, &analysis).unwrap();
         let provider = &rows.providers["r"];
         assert_eq!(provider.keys, ["b"]);
@@ -2681,11 +2682,11 @@ mod tests {
         assert!(crate::bindings::check(&physical, &structures, &program, &structure_analysis, &analysis, &wrong_offset).is_err());
         let mut wrong_capture = analysis.gpu_bindings.clone();
         wrong_capture.relation_inputs.values_mut().next().unwrap().word_capture =
-            cq_lang_sequence::gpu::bindings::RadixWordCapture::InputView { host: "absent".into() };
+            cq_lang_gpu::bindings::RadixWordCapture::InputView { host: "absent".into() };
         assert!(crate::bindings::check(&physical, &structures, &program, &structure_analysis, &analysis, &wrong_capture).is_err());
         let mut wrong_permutation_capture = analysis.gpu_bindings.clone();
         wrong_permutation_capture.native.get_mut("r").unwrap().radix.word_capture =
-            cq_lang_sequence::gpu::bindings::RadixWordCapture::InputView { host: "absent".into() };
+            cq_lang_gpu::bindings::RadixWordCapture::InputView { host: "absent".into() };
         assert!(crate::bindings::check(&physical, &structures, &program, &structure_analysis, &analysis, &wrong_permutation_capture).is_err());
         struct Permutations(Vec<Vec<usize>>, Vec<syn::Expr>);
         impl VisitMut for Permutations {
@@ -2806,7 +2807,7 @@ mod tests {
         let mut wrong_bounds = analysis.clone();
         wrong_bounds.gpu_bindings.bounds.insert(
             "a".into(),
-            cq_lang_sequence::gpu::bindings::ColumnBounds::Scalar {
+            cq_lang_gpu::bindings::ColumnBounds::Scalar {
                 ty: syn::parse_quote!(u8),
             },
         );
@@ -2840,7 +2841,7 @@ mod tests {
             }
         };
         assert!(crate::runs::Codecs::check(&physical, &structures, &BTreeMap::new()).is_err());
-        assert!(cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).is_err());
+        assert!(crate::check_grading(&physical, &structures, &program, &Default::default()).is_err());
     }
 
     #[test]
@@ -2899,7 +2900,7 @@ mod tests {
             }
         };
         let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
-        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         let definitions = physical
             .program
             .definitions

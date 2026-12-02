@@ -46,24 +46,6 @@ fn assert_answers(
 }
 
 #[test]
-fn reserve_previous_rejects_non_arena_pull_terminals() {
-    let (physical, structures) = pipeline(quote! {
-        struct Query;
-        relation R(a:i32);
-        answer(a) :- R(a);
-    });
-    let mut program = cq_sequence_lowering::compile(&physical, &structures).unwrap();
-    program.sequence.output = Some(cq_lang_sequence::OutputProtocol::ReservePrevious);
-    let analysis = contract::check(&physical, &structures, &program).unwrap();
-    for result in [
-        cq_sequence_pull::translate(&physical, &structures, &program, &analysis),
-        cq_sequence_pull::translate_profile(&physical, &structures, &program, &analysis),
-    ] {
-        assert!(result.is_err());
-    }
-}
-
-#[test]
 fn cq_pipeline_answers_equal_independent_expected_sets() {
     let data = quote! {
         let L = vec![(1i32, 2i32), (2, 3), (3, 4)];

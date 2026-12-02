@@ -8,10 +8,10 @@ use cq_lang_sequence::{Len, OutputProtocol, Term, Tiling};
 use quote::ToTokens;
 use syn::visit::{self, Visit};
 
-fn checked() -> (Stack, cq_lang_sequence::Analysis) {
+fn checked() -> (Stack, cq_lang_gpu::Analysis) {
     let mut stack = h05_program::program();
     stack.program = cq_gpu_sequence_core::runs::record_representation(&stack.physical, &stack.structures, &stack.program).unwrap();
-    let analysis = cq_lang_sequence::check_grading(&stack.physical, &stack.structures, &stack.program, &cq_gpu_sequence::machine())
+    let analysis = cq_gpu_sequence::check_grading(&stack.physical, &stack.structures, &stack.program, &Default::default())
         .expect("the written H05 program must be graded without planner decisions");
     (stack, analysis)
 }
@@ -48,7 +48,7 @@ fn repeated_translations_have_distinct_cuda_exports() {
 fn later_dispatch_omits_unreferenced_earlier_store_parameters() {
     let mut program = h05_program::program();
     program.program.graded.as_mut().unwrap().grades[0] = syn::parse_quote!(RegionASIA at device;);
-    let analysis = cq_lang_sequence::check_grading(&program.physical, &program.structures, &program.program, &cq_gpu_sequence::machine()).unwrap();
+    let analysis = cq_gpu_sequence::check_grading(&program.physical, &program.structures, &program.program, &Default::default()).unwrap();
     let expression = cq_gpu_sequence::translate(&program.physical, &program.structures, &program.program, &analysis).unwrap();
     let mut functions = Functions::default();
     functions.visit_expr(&expression);
@@ -208,9 +208,9 @@ fn grading_records_two_queries_ranges_membership_and_bounded_publication() {
         analysis.dispatches[1].concatenation,
         OutputProtocol::Bounded
     );
-    use cq_lang_sequence::gpu::{InitialCapacity::DispatchCount, ReservationSeed};
+    use cq_lang_gpu::{InitialCapacity::DispatchCount, ReservationSeed};
     assert_eq!(
-        analysis.dispatches[1].gpu.as_ref().unwrap().capacity,
+        analysis.launches[1].capacity,
         DispatchCount(ReservationSeed::Declared)
     );
     assert_eq!(
@@ -296,7 +296,7 @@ impl<'ast> Visit<'ast> for NoQueryConstants {
 fn check_generated(stack: &Stack) {
     let Stack { physical, structures, program } = stack;
     let program = cq_gpu_sequence_core::runs::record_representation(physical, structures, program).unwrap();
-    let analysis = cq_lang_sequence::check_grading(physical, structures, &program, &cq_gpu_sequence::machine()).unwrap();
+    let analysis = cq_gpu_sequence::check_grading(physical, structures, &program, &Default::default()).unwrap();
     let expression = cq_gpu_sequence::translate(physical, structures, &program, &analysis).unwrap();
     let mut functions = Functions::default();
     functions.visit_expr(&expression);
@@ -480,7 +480,7 @@ fn semijoin_device_store_builds_provider_after_publication() {
     assert_eq!(contract.results["R2"], "r2");
     assert!(contract.stores.contains_key("R2"));
     program.program = cq_gpu_sequence_core::runs::record_representation(&program.physical, &program.structures, &program.program).unwrap();
-    let analysis = cq_lang_sequence::check_grading(&program.physical, &program.structures, &program.program, &cq_gpu_sequence::machine())
+    let analysis = cq_gpu_sequence::check_grading(&program.physical, &program.structures, &program.program, &Default::default())
         .expect("the semijoin store and its provider capability are explicitly recorded");
     assert_eq!(analysis.results["R2"], "r2");
     assert!(analysis.stores.contains_key("R2"));

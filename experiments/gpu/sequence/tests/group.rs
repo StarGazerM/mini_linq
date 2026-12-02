@@ -1,6 +1,5 @@
 use cq_gpu_runtime::{Codec, DeviceColumns, Dictionary, Pool};
 use cq_gpu_sequence_runtime::Result;
-use cq_lang_sequence::check_grading;
 include!("support/stack.rs");
 use quote::ToTokens;
 
@@ -55,7 +54,7 @@ fn translates_grouped_canonical_publication() {
     // Authored Sequence skips the `stage` pass: bind target Structures explicitly.
     let structures = cq_gpu_sequence::bind_structures(&physical, &structures).unwrap();
     let program = cq_gpu_sequence_core::runs::record_representation(&physical, &structures, &program).unwrap();
-    let analysis = check_grading(&physical, &structures, &program, &cq_gpu_sequence::machine()).unwrap();
+    let analysis = cq_gpu_sequence::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
     let expression = cq_gpu_sequence::translate(&physical, &structures, &program, &analysis).unwrap();
     let code = expression.to_token_stream().to_string();
     let segmented: syn::Type = syn::parse_quote!(::cq_gpu_sequence_runtime::group::SegmentedGroup);
@@ -72,7 +71,7 @@ fn translates_grouped_canonical_publication() {
         .captures
         .items
         .push(syn::parse_quote!(if (limit != 3)));
-    let error = check_grading(&gated, &structures, &program, &cq_gpu_sequence::machine()).unwrap_err();
+    let error = cq_gpu_sequence::check_grading(&gated, &structures, &program, &Default::default()).unwrap_err();
     assert!(
         error
             .to_string()

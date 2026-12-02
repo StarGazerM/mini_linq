@@ -88,7 +88,7 @@
 pub mod planning;
 
 mod realization;
-pub use realization::{Annotation, Sequence, Structures, Valuation};
+pub use realization::{Annotation, Refinement, Sequence, Structures, Valuation};
 
 use std::collections::BTreeSet;
 

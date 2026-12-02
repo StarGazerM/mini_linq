@@ -18,7 +18,8 @@ fn machine() -> Machine {
         }
     }
     Machine {
-        gpu: None,
+        refine: None,
+        root_partition: None,
         name: syn::parse_quote!(target),
         items: 3,
         key_partition_threshold: 65536,
@@ -30,7 +31,7 @@ fn machine() -> Machine {
                 vec![node("team", vec![node("item", vec![])])],
             )],
         ),
-        // Deliberately not a GPU layout: the callback sees only structural facts.
+        // Deliberately not a target layout: the callback sees only structural facts.
         layout: Some(|shape| Ok(shape.chains.iter().map(Vec::len).sum())),
     }
 }

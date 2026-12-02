@@ -1,5 +1,5 @@
 //! Upload adapters and immutable bounds provenance, recorded before emission.
-use cq_lang_sequence::gpu::bindings::{
+use cq_lang_gpu::bindings::{
     Bindings, ColumnBounds, UploadAdapter, UploadBounds, UploadCodec, UploadColumn,
 };
 use cq_lang_structures::{
@@ -393,7 +393,7 @@ mod tests {
         };
         let program = crate::runs::record_representation(&physical, &structures, &program).unwrap();
         let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
-        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         assert!(matches!(
             structure_analysis.physical.rows["computed"].types["b"],
             syn::Type::Infer(_)
@@ -451,7 +451,7 @@ mod tests {
         };
         let program = crate::runs::record_representation(&physical, &structures, &program).unwrap();
         let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
-        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         let records = &analysis.gpu_bindings;
         assert_eq!(
             records.bounds["a"],

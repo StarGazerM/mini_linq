@@ -1,5 +1,3 @@
-use cq_gpu_sequence::machine;
-use cq_lang_sequence::check_grading;
 include!("support/stack.rs");
 
 #[test]
@@ -22,7 +20,7 @@ fn fold_at_noncollaborative_device_is_rejected() {
         }
         graded gpu { input at host; count at device; answer at host; }
     };
-    let error = check_grading(&physical, &structures, &program, &machine()).unwrap_err().to_string();
+    let error = cq_gpu_sequence::check_grading(&physical, &structures, &program, &Default::default()).unwrap_err().to_string();
     assert!(error.contains("BE-Collective"), "{error}");
 }
 
@@ -43,21 +41,21 @@ fn rust_below_host_requires_identity_representation() {
         sequence { result = store map bound rows r; }
         graded gpu { result at device; }
     };
-    let error = check_grading(&physical, &structures, &program, &machine()).unwrap_err().to_string();
+    let error = cq_gpu_sequence::check_grading(&physical, &structures, &program, &Default::default()).unwrap_err().to_string();
     assert!(error.contains("BE-RustRepresentation"), "{error}");
     program.representation.encoded.insert("a".into());
-    let error = check_grading(&physical, &structures, &program, &machine()).unwrap_err().to_string();
+    let error = cq_gpu_sequence::check_grading(&physical, &structures, &program, &Default::default()).unwrap_err().to_string();
     assert!(error.contains("BE-RustRepresentation"), "{error}");
     program.representation.encoded.clear();
     program.representation.identity.insert("a".into());
     assert!(
-        check_grading(&physical, &structures, &program, &machine()).is_ok(),
+        cq_gpu_sequence::check_grading(&physical, &structures, &program, &Default::default()).is_ok(),
         "arbitrary total Rust is legal on identity device columns"
     );
     program.representation.identity.clear();
     program.graded = Some(syn::parse_quote!(graded gpu { result at host; }));
     assert!(
-        check_grading(&physical, &structures, &program, &machine()).is_ok(),
+        cq_gpu_sequence::check_grading(&physical, &structures, &program, &Default::default()).is_ok(),
         "opaque Rust remains legal at host"
     );
     let unknown = cq_gpu_sequence_core::runs::record_representation(&physical, &structures, &program).unwrap();
@@ -112,7 +110,7 @@ fn scalar_fold_host_code_parses() {
             graded gpu { input at host; result at device.block; answer at host; }
         })
         .unwrap();
-        let analysis = check_grading(&physical, &structures, &program, &machine()).unwrap();
+        let analysis = cq_gpu_sequence::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         let generated = cq_gpu_sequence::translate(&physical, &structures, &program, &analysis)
             .unwrap()
             .to_token_stream()
@@ -171,6 +169,6 @@ fn host_choice_of_expanded_rows_preserves_upstream_range_translation() {
     for column in ["a", "b", "c"] {
         assert!(program.representation.identity.contains(column));
     }
-    let analysis = check_grading(&physical, &structures, &program, &machine()).unwrap();
+    let analysis = cq_gpu_sequence::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
     cq_gpu_sequence::translate(&physical, &structures, &program, &analysis).unwrap();
 }

@@ -31,7 +31,8 @@ fn node(
 fn machines() -> Vec<Machine> {
     vec![
         Machine {
-            gpu: None,
+            refine: None,
+            root_partition: None,
             layout: None,
             name: syn::parse_quote!(sequential),
             items: 1,
@@ -40,7 +41,8 @@ fn machines() -> Vec<Machine> {
             root: node("host", false, false, None, vec![]),
         },
         Machine {
-            gpu: None,
+            refine: None,
+            root_partition: None,
             layout: None,
             name: syn::parse_quote!(tasks),
             items: 1,
@@ -61,9 +63,10 @@ fn machines() -> Vec<Machine> {
             ),
         },
         Machine {
-            gpu: None,
+            refine: None,
+            root_partition: None,
             layout: None,
-            name: syn::parse_quote!(gpu),
+            name: syn::parse_quote!(target),
             items: 4,
             key_partition_threshold: 65536,
             key_partition_cache_threshold: 6 * 1024 * 1024,
@@ -510,7 +513,7 @@ fn catalog_provider_scope_is_the_read_level_not_the_host_store() {
     // An unauthored read can move to host; an explicitly authored descendant
     // read remains a catalog error rather than silently changing its grade.
     let authored =
-        cq_sequence_plan::rewrites::grade(&physical, &structures, &source, quote!(gpu, result at device)).unwrap();
+        cq_sequence_plan::rewrites::grade(&physical, &structures, &source, quote!(target, result at device)).unwrap();
     assert!(decompose(&physical, &structures, &authored, &machine, &available).is_err());
     available.providers[0].levels = vec![vec!["host".into(), "device".into(), "block".into()]];
     let planned = decompose(&physical, &structures, &source, &machine, &available).unwrap();
@@ -719,7 +722,7 @@ fn host_opaque_filter_uploads_projected_index_before_device_lookups() {
 
 #[test]
 fn automatic_h09_keeps_retained_dependencies_in_their_read_extent() {
-    // The GPU suite imports this shape: Part's opaque predicate is written
+    // A device target suite imports this shape: Part's opaque predicate is written
     // before Orders and the composite Lineitem/PartSupp join, not moved there.
     let physical = syn::parse_quote! {
         physical {
@@ -839,7 +842,7 @@ fn host_choice_publishes_counts_even_when_arms_do_not_read_the_counted_rows() {
             (Guard::Lt(length, 10), *inner.clone()),
             (Guard::Else, *inner.clone()),
         ]);
-        source.graded = Some(syn::parse_quote!(graded gpu { result at host; }));
+        source.graded = Some(syn::parse_quote!(graded target { result at host; }));
         let planned = decompose(&physical, &structures, &source, &machine, &catalog(&machine)).unwrap();
         let analysis = replay(&physical, &structures, &source, &machine, &planned);
         assert_eq!(analysis.levels["result"], ["host"]);

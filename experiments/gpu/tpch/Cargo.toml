@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+cq-lang-gpu = { path = "../sequence/ir" }
 bench-check = { path = "../../../testkit/bench-check" }
 cq-load = { path = "../../../io/cq-load", default-features = false }
 cq-gpu-runtime = { path = "../printer-runtime" }
@@ -23,6 +24,7 @@ csv = "1"
 sha2 = "0.10"
 
 [build-dependencies]
+cq-lang-gpu = { path = "../sequence/ir" }
 cq-workload-authored = { path = "../../../features/workloads/authored" }
 sha2 = "0.10"
 cq-stage = { path = "../../../facade/cq-stage" }

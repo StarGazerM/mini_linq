@@ -1,9 +1,7 @@
-//! Checked GPU launch and publication refinement. Emitters consume these records.
-pub mod bindings;
-pub mod publication;
-pub mod realization;
-
-use crate::{Analysis, Capability, Monoid, Obligation, OutputProtocol, Program, Term};
+//! GPU-Launch: checked launch records of every graded dispatch.
+use crate::Roots;
+use cq_lang_sequence::{Analysis, Monoid, Obligation, OutputProtocol, Program, Term};
+use cq_lang_structures::Capability;
 use cq_lang_structures::physical::symbol_name;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -19,9 +17,9 @@ pub struct Machine {
     /// SM); a smaller estimated root is cut into about this many tiles.
     pub root_tiles: usize,
     /// Target refinement records concrete provider/storage bindings upstream.
-    pub bindings: fn(&crate::structures::physical::Program, &crate::structures::Program, &Program, &crate::structures::Analysis, &Analysis) -> syn::Result<bindings::Bindings>,
+    pub bindings: fn(&cq_lang_structures::physical::Program, &cq_lang_structures::Program, &Program, &cq_lang_structures::Analysis, &crate::Analysis) -> syn::Result<crate::bindings::Bindings>,
     /// Target realization after publication storage is recorded.
-    pub realize: fn(&crate::structures::physical::Program, &crate::structures::Program, &Program, &crate::structures::Analysis, &Analysis) -> syn::Result<realization::Realization>,
+    pub realize: fn(&cq_lang_structures::physical::Program, &cq_lang_structures::Program, &Program, &cq_lang_structures::Analysis, &crate::Analysis) -> syn::Result<crate::realization::Realization>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,9 +58,9 @@ pub enum FoldCompletion {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Synchronization {
     CountAndFailure,
-    /// GPU-HeadCursor: count and failure are observed by the enclosing
+    /// GPU-CallerOwned: count and failure are observed by the enclosing
     /// publication point, never by this dispatch.
-    HeadCursor,
+    CallerOwned,
     RangeOffsets,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -193,10 +191,11 @@ const FRONTIER_MIN_CHUNKS: usize = 2;
 /// Formal rule GPU-Launch: grading records partition, fold completion and
 /// synchronization before emission; target realization owns launch preparation.
 pub(crate) fn derive(
-    physical: &crate::structures::physical::Program,
-    structure_analysis: &crate::structures::Analysis,
+    physical: &cq_lang_structures::physical::Program,
+    structure_analysis: &cq_lang_structures::Analysis,
     program: &Program,
     analysis: &Analysis,
+    refinement: &crate::Program,
     machine: &Machine,
 ) -> syn::Result<Vec<Execution>> {
     if machine.block_threads == 0 {
@@ -275,7 +274,7 @@ pub(crate) fn derive(
             // Formal rule GPU-DispatchReservation: seed the ordinary dispatch's
             // context-local count slot; neither a seed nor history is a bound.
             execution.capacity = match dispatch.concatenation {
-                OutputProtocol::ReservePrevious => InitialCapacity::PreviousCount,
+                OutputProtocol::Reserve if refinement.previous => InitialCapacity::PreviousCount,
                 _ if declared => InitialCapacity::DispatchCount(ReservationSeed::Declared),
                 _ => {
                     let seed = match prefix_rows(analysis, name) {
@@ -365,7 +364,7 @@ pub(crate) fn derive(
                 })
                 .collect();
             let width = dispatch.parts.unwrap_or(machine.block_threads as usize);
-            if (program.sequence.roots != crate::Roots::Spread || !fold_free(&execution))
+            if (refinement.roots != Roots::Spread || !fold_free(&execution))
                 && underfilled_expansion(&execution, &chains, analysis, width)
             {
                 execution.partition = Partition::Fanout { rows: width };
@@ -382,7 +381,7 @@ pub(crate) fn derive(
                 execution.partition = Partition::One { max_rows };
             }
         }
-        if let Some(max_rows) = spread_rows(program, &execution, dispatch.parts) {
+        if let Some(max_rows) = spread_rows(refinement, &execution, dispatch.parts) {
             execution.partition = Partition::Spread { max_rows };
             execution.share = shared_expansions(&execution);
         }
@@ -396,8 +395,8 @@ pub(crate) fn derive(
 /// a publication records `Spread`, bounded by its declared distributed tile or
 /// else one block pass of its widest source strip. Folds keep their declared
 /// partition, because block-local fold scopes depend on the root tile.
-fn spread_rows(program: &Program, execution: &Execution, parts: Option<usize>) -> Option<usize> {
-    (program.sequence.roots == crate::Roots::Spread
+fn spread_rows(refinement: &crate::Program, execution: &Execution, parts: Option<usize>) -> Option<usize> {
+    (refinement.roots == Roots::Spread
         && !execution.chains.is_empty()
         && fold_free(execution))
         .then(|| {
@@ -677,20 +676,15 @@ fn strip(operations: &[Step], source: bool, block: usize) -> Strip {
 }
 
 fn resident_raw_terminal<'a>(
-    program: &Program,
-    analysis: &'a Analysis,
-    dispatch: &crate::Dispatch,
-) -> Option<&'a publication::PublicationRecord> {
-    let (terminal, OutputProtocol::ReservePrevious) = analysis.output.as_ref()? else {
-        return None;
-    };
-    if dispatch.inner_stores.last() != Some(terminal)
-        || program.sequence.output != Some(OutputProtocol::ReservePrevious)
-        || dispatch.concatenation != OutputProtocol::ReservePrevious
-    {
+    analysis: &'a crate::Analysis,
+    index: usize,
+) -> Option<&'a crate::publication::PublicationRecord> {
+    let dispatch = &analysis.dispatches[index];
+    let (terminal, _) = analysis.output.as_ref()?;
+    if dispatch.inner_stores.last() != Some(terminal) || !analysis.previous(dispatch) {
         return None;
     }
-    let execution = dispatch.gpu.as_ref()?;
+    let execution = &analysis.launches[index];
     if execution.meta != Meta::Resident
         || execution.capacity != InitialCapacity::PreviousCount
         || execution.publication != Publication::Rows
@@ -702,63 +696,59 @@ fn resident_raw_terminal<'a>(
     analysis.gpu_publications.get(terminal).filter(|record| record.arena.is_some())
 }
 
-/// Formal rule GPU-HeadCursor: the enclosing binding can own completion of
+/// Formal rule GPU-CallerOwned: the enclosing binding can own completion of
 /// a raw terminal append only when no subsequent Sequence operation needs
 /// its length, offsets, or partial folds. Intermediate stores stay private.
-fn admits_head_cursor(program: &Program, analysis: &Analysis, dispatch: &crate::Dispatch) -> bool {
-    use publication::{Granularity, PackedKeys, PublicationStorage};
-    resident_raw_terminal(program, analysis, dispatch).is_some_and(|record| {
+fn admits_caller_owned(analysis: &crate::Analysis, index: usize) -> bool {
+    use crate::publication::{Granularity, PackedKeys, PublicationStorage};
+    resident_raw_terminal(analysis, index).is_some_and(|record| {
         matches!(&record.storage,
             PublicationStorage::PackedKeys(PackedKeys { granularity: Granularity::Rows, .. }))
     })
 }
 
-/// Refine the graded dispatch only at a binding-requested head terminal.
-/// A refusal leaves the ordinary arena protocol untouched.
-pub fn request_head_cursor(program: &Program, analysis: &mut Analysis) -> bool {
-    let Some(index) = analysis.dispatches.iter().position(|dispatch| {
-        admits_head_cursor(program, analysis, dispatch)
-            && dispatch.gpu.as_ref().is_some_and(|execution| matches!(
-                execution.synchronization.as_slice(),
-                [Synchronization::CountAndFailure] | [Synchronization::HeadCursor]
-            ))
+/// Checked GPU-IR rewrite at a binding-requested head terminal: the eligible
+/// dispatch's completion becomes caller-owned. A refusal leaves the ordinary
+/// arena protocol untouched; an accepted rewrite must satisfy GPU-Launch.
+pub fn request_caller_owned(program: &Program, analysis: &mut crate::Analysis) -> syn::Result<bool> {
+    let Some(index) = (0..analysis.dispatches.len()).find(|&index| {
+        admits_caller_owned(analysis, index)
+            && matches!(
+                analysis.launches[index].synchronization.as_slice(),
+                [Synchronization::CountAndFailure] | [Synchronization::CallerOwned]
+            )
     }) else {
-        return false;
+        return Ok(false);
     };
-    analysis.dispatches[index].gpu.as_mut().unwrap().synchronization[0] = Synchronization::HeadCursor;
-    true
+    analysis.launches[index].synchronization[0] = Synchronization::CallerOwned;
+    check(program, analysis)?;
+    Ok(true)
 }
 
 /// Formal rule GPU-FrontierResume: a resident raw terminal with a single
 /// expanding, fold-free spread chain can publish its unfinished intervals
 /// in one launch and resume them before the same arena attempt completes.
-fn admits_frontier(program: &Program, analysis: &Analysis, dispatch: &crate::Dispatch) -> bool {
-    resident_raw_terminal(program, analysis, dispatch).is_some()
-        && program.sequence.roots == crate::Roots::Spread
-        && dispatch.gpu.as_ref().is_some_and(|execution| {
-            expanding_spread(execution) && fold_free(execution)
-        })
+fn admits_frontier(analysis: &crate::Analysis, index: usize) -> bool {
+    let execution = &analysis.launches[index];
+    resident_raw_terminal(analysis, index).is_some()
+        && analysis.refinement.roots == Roots::Spread
+        && expanding_spread(execution)
+        && fold_free(execution)
 }
 
-/// Refine the graded terminal's expansion share at an explicit arena request.
-/// Unlike grouped append, an unsupported frontier is a translation error.
-/// GPU-FactorRoot: the hole's plan factors its delta root (DL-FactorRoot), so
-/// an eligible root chain is emitted factored. Translation-time only.
-pub fn request_factor_roots(analysis: &mut Analysis) {
-    analysis.factor_roots = true;
-}
-
-pub fn request_frontier(program: &Program, analysis: &mut Analysis, passes: u32) -> syn::Result<()> {
+/// Checked GPU-IR rewrite of the graded terminal's expansion share at an
+/// explicit arena request. Unlike caller-owned completion, an unsupported
+/// frontier is a translation error.
+pub fn request_frontier(program: &Program, analysis: &mut crate::Analysis, passes: u32) -> syn::Result<()> {
     if passes < 2 {
         return Err(syn::Error::new(
             proc_macro2::Span::call_site(),
             "GPU-FrontierResume requires at least two passes",
         ));
     }
-    let index = analysis.dispatches.iter().position(|dispatch| {
-        dispatch.gpu.as_ref().is_some_and(|execution| {
-            matches!(execution.share, Share::Expansions { slots: SHARE_SLOTS, .. })
-        }) && admits_frontier(program, analysis, dispatch)
+    let index = (0..analysis.dispatches.len()).find(|&index| {
+        matches!(analysis.launches[index].share, Share::Expansions { slots: SHARE_SLOTS, .. })
+            && admits_frontier(analysis, index)
     });
     let Some(index) = index else {
         return Err(syn::Error::new(
@@ -766,27 +756,27 @@ pub fn request_frontier(program: &Program, analysis: &mut Analysis, passes: u32)
             "GPU-FrontierResume requires a resident raw arena terminal with a single expanding, fold-free spread chain and the standard expansion pool",
         ));
     };
-    analysis.dispatches[index].gpu.as_mut().unwrap().share =
+    analysis.launches[index].share =
         Share::Frontier { slots: FRONTIER_SLOTS, min_chunks: FRONTIER_MIN_CHUNKS, passes };
-    Ok(())
+    check(program, analysis)
 }
 
 /// GPU-Launch checker: validate supplied launch records against the
 /// checked dispatches without selecting defaults. Any positive implicit strip
 /// is sound; explicit tiles, fold scopes and the output protocol are facts.
 /// Offset scans and synchronization follow the recorded publication kind.
-pub fn check(program: &Program, analysis: &Analysis) -> syn::Result<()> {
+pub fn check(program: &Program, analysis: &crate::Analysis) -> syn::Result<()> {
     let error = |message: &str| {
         syn::Error::new(
             proc_macro2::Span::call_site(),
             format!("GPU-Launch: {message}"),
         )
     };
+    if analysis.launches.len() != analysis.dispatches.len() {
+        return Err(error("dispatch lacks its launch record"));
+    }
     let (definitions, _, sources) = chain_sources(program, analysis);
-    for dispatch in &analysis.dispatches {
-        let Some(execution) = &dispatch.gpu else {
-            return Err(error("dispatch lacks its launch record"));
-        };
+    for (index, (dispatch, execution)) in analysis.dispatches.iter().zip(&analysis.launches).enumerate() {
         if execution.block_threads == 0 {
             return Err(error("zero block width"));
         }
@@ -797,11 +787,11 @@ pub fn check(program: &Program, analysis: &Analysis) -> syn::Result<()> {
         // total/failure readback after the producer's count/failure readback.
         // Rows have neither range offsets nor a range readback.
         let (offsets, synchronization): (_, &[Synchronization]) = match &execution.publication {
-            Publication::Rows if execution.synchronization == [Synchronization::HeadCursor] => {
-                if !admits_head_cursor(program, analysis, dispatch) {
-                    return Err(error("GPU-HeadCursor requires a resident raw packed-key terminal"));
+            Publication::Rows if execution.synchronization == [Synchronization::CallerOwned] => {
+                if !admits_caller_owned(analysis, index) {
+                    return Err(error("GPU-CallerOwned requires a resident raw packed-key terminal"));
                 }
-                (OffsetScan::None, &[Synchronization::HeadCursor])
+                (OffsetScan::None, &[Synchronization::CallerOwned])
             }
             Publication::Rows => (OffsetScan::None, &[Synchronization::CountAndFailure]),
             Publication::DeferredRange { .. } => (
@@ -821,7 +811,7 @@ pub fn check(program: &Program, analysis: &Analysis) -> syn::Result<()> {
             ));
         }
         // Explicit roots policy fixes spread geometry, independent of estimates.
-        let spreads = program.sequence.roots == crate::Roots::Spread
+        let spreads = analysis.refinement.roots == Roots::Spread
             && !execution.chains.is_empty()
             && fold_free(execution);
         let partition = match &execution.partition {
@@ -852,7 +842,7 @@ pub fn check(program: &Program, analysis: &Analysis) -> syn::Result<()> {
             }
         }
         if let Share::Frontier { slots, min_chunks, passes } = execution.share {
-            if !admits_frontier(program, analysis, dispatch)
+            if !admits_frontier(analysis, index)
                 || slots != FRONTIER_SLOTS
                 || min_chunks == 0
                 || u32::try_from(min_chunks).is_err()
@@ -892,17 +882,20 @@ pub fn check(program: &Program, analysis: &Analysis) -> syn::Result<()> {
         };
         use InitialCapacity::DispatchCount;
         let evidence = prefix_rows(analysis, name);
-        let capacity = match (&dispatch.concatenation, &execution.capacity, capacity) {
-            (OutputProtocol::ReservePrevious, InitialCapacity::PreviousCount, _) => true,
-            (OutputProtocol::Bounded | OutputProtocol::Count | OutputProtocol::Reserve,
-                DispatchCount(ReservationSeed::Declared), Some(_)) => true,
-            (OutputProtocol::Count | OutputProtocol::Reserve,
-                DispatchCount(ReservationSeed::Evidence(rows)), None) => Some(*rows) == evidence,
-            (OutputProtocol::Count, DispatchCount(ReservationSeed::Zero), None) => evidence.is_none(),
-            (OutputProtocol::Reserve, DispatchCount(ReservationSeed::Rows(rows)), None) => {
-                evidence.is_none() && *rows > 0
+        let capacity = if analysis.previous(dispatch) {
+            execution.capacity == InitialCapacity::PreviousCount
+        } else {
+            match (&dispatch.concatenation, &execution.capacity, capacity) {
+                (OutputProtocol::Bounded | OutputProtocol::Count | OutputProtocol::Reserve,
+                    DispatchCount(ReservationSeed::Declared), Some(_)) => true,
+                (OutputProtocol::Count | OutputProtocol::Reserve,
+                    DispatchCount(ReservationSeed::Evidence(rows)), None) => Some(*rows) == evidence,
+                (OutputProtocol::Count, DispatchCount(ReservationSeed::Zero), None) => evidence.is_none(),
+                (OutputProtocol::Reserve, DispatchCount(ReservationSeed::Rows(rows)), None) => {
+                    evidence.is_none() && *rows > 0
+                }
+                _ => false,
             }
-            _ => false,
         };
         if !capacity {
             return Err(error("initial capacity contradicts the output protocol"));

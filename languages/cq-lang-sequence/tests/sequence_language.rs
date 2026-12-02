@@ -706,7 +706,8 @@ fn node(name: &str, collaborative: bool, dynamic: bool, children: Vec<LevelNode>
 
 fn sequential() -> Machine {
     Machine {
-        gpu: None,
+        refine: None,
+        root_partition: None,
         layout: None,
         name: syn::parse_quote!(target),
         items: 1,
@@ -716,9 +717,10 @@ fn sequential() -> Machine {
     }
 }
 
-fn gpu() -> Machine {
+fn device() -> Machine {
     Machine {
-        gpu: None,
+        refine: None,
+        root_partition: None,
         layout: None,
         name: syn::parse_quote!(target),
         items: 4,
@@ -750,573 +752,6 @@ fn grade(program: &mut Program, grades: proc_macro2::TokenStream) {
 fn reject_grade(program: &Program, machine: &Machine, rule: &str) {
     let error = common::check_grading(program, machine).unwrap_err().to_string();
     assert!(error.contains(rule), "expected {rule}, got {error}");
-}
-
-fn gpu_launch_fixture(deferred: bool) -> (Program, Analysis) {
-    let mut p = lookup_program(quote! {
-        a = store flatten lookup r [a] rows l;
-        output count;
-    });
-    p.evidence = syn::parse_quote!(evidence from authored("launch fixture") { count L = 1024; });
-    grade(&mut p, quote!(a at device;));
-    let mut analysis = common::check_grading(&p, &gpu()).unwrap();
-    assert_eq!(analysis.dispatches.len(), 1);
-    let source = gpu::Strip {
-        rows: None,
-        items: 3,
-        nested: vec![],
-        fold: None,
-    };
-    let mut strips = vec![source];
-    if !deferred {
-        strips.push(gpu::Strip {
-            rows: Some(17),
-            items: 2,
-            nested: vec![],
-            fold: None,
-        });
-    }
-    // Supply launch facts directly: checking must not reproduce the producer's
-    // chosen defaults (these positive implicit sizes deliberately differ).
-    analysis.dispatches[0].gpu = Some(gpu::Execution {
-        partition: gpu::Partition::Tiles { rows: 19 },
-        block_threads: 256,
-        publication: if deferred {
-            gpu::Publication::DeferredRange {
-                provider: "r".into(),
-                keys: vec!["a".into()],
-            }
-        } else {
-            gpu::Publication::Rows
-        },
-        offsets: if deferred {
-            gpu::OffsetScan::DeviceExclusive
-        } else {
-            gpu::OffsetScan::None
-        },
-        fold: gpu::FoldCompletion::Local,
-        synchronization: if deferred {
-            vec![
-                gpu::Synchronization::CountAndFailure,
-                gpu::Synchronization::RangeOffsets,
-            ]
-        } else {
-            vec![gpu::Synchronization::CountAndFailure]
-        },
-        capacity: gpu::InitialCapacity::DispatchCount(gpu::ReservationSeed::Zero),
-        reservation: gpu::Reservation::StripeBatch,
-        chains: vec![gpu::ChainExecution { strips, split_child: None }],
-        share: gpu::Share::None,
-        meta: gpu::Meta::Fresh,
-    });
-    gpu::check(&p, &analysis).unwrap();
-    (p, analysis)
-}
-
-fn reject_gpu_launch(p: &Program, analysis: &Analysis) {
-    let error = gpu::check(p, analysis).unwrap_err().to_string();
-    assert!(error.contains("GPU-Launch:"), "{error}");
-}
-
-#[test]
-fn gpu_reservation_evidence_must_name_the_published_result_bound() {
-    use gpu::{InitialCapacity::DispatchCount, ReservationSeed};
-    let (p, mut analysis) = gpu_launch_fixture(false);
-    let result = analysis.results["a"].clone();
-    analysis.prefix_bounds.get_mut(&result).unwrap().rows = Some(17);
-    for (seed, accepted) in [
-        (ReservationSeed::Evidence(17), true),
-        (ReservationSeed::Evidence(16), false),
-        (ReservationSeed::Zero, false),
-        (ReservationSeed::Declared, false),
-    ] {
-        analysis.dispatches[0].gpu.as_mut().unwrap().capacity = DispatchCount(seed);
-        assert_eq!(gpu::check(&p, &analysis).is_ok(), accepted);
-    }
-}
-
-fn compact_publication_program(union: bool) -> Program {
-    let (union_definition, union_structure, output, body) = if union {
-        (
-            quote!(merged = let canon union j,j;),
-            quote!(merged rows = @sort as ::cq_storage::dedup::Sort; merged canon = rows;),
-            quote!(merged),
-            quote! {
-                joined = store flatten lookup r [a] left;
-                merged = store union [joined,joined];
-                out = store canon merged;
-            },
-        )
-    } else {
-        (
-            quote!(),
-            quote!(),
-            quote!(j),
-            quote! {
-                joined = store flatten lookup r [a] left;
-                out = store joined;
-            },
-        )
-    };
-    syn::parse2(quote! {
-        physical {
-            relation L(a:i32,parent:i32); relation R(a:i32,b:i32);
-            l = pipe rename L {a -> a,parent -> parent};
-            r = let rename R {a -> a,b -> b};
-            j = let canon probe first [a] l,r;
-            #union_definition
-            return #output as answer(a,parent,b);
-        }
-        structures {
-            providers {
-                reader = Reader { reads [exact, range, membership], build inferred };
-                provider = Provider { reads [exact, range, membership], build inferred };
-                sort = ::cq_storage::dedup::Sort { reads [distinct, comparator_rows], build inferred, shared };
-            }
-            l host scan = @reader as Reader [];
-            r host scan = @reader as Reader [];
-            r = @provider as Provider [a];
-            j rows = @sort as ::cq_storage::dedup::Sort; j canon = rows;
-            #union_structure
-        }
-        sequence {
-            left = store rows l;
-            right = store rows r;
-            #body
-        }
-    })
-    .unwrap()
-}
-
-fn publication_bounds(program: &Program, analysis: &mut Analysis) {
-    let structures = structures::contract::check(&program.physical, &program.structures).unwrap();
-    for column in structures.physical.headings.values().flatten() {
-        analysis
-            .gpu_bindings
-            .carriers
-            .insert(column.clone(), syn::parse_quote!(i32));
-        analysis.gpu_bindings.bounds.insert(
-            column.clone(),
-            gpu::bindings::ColumnBounds::Scalar {
-                ty: syn::parse_quote!(i32),
-            },
-        );
-    }
-}
-
-fn publication_rows(record: &gpu::publication::PublicationRecord) -> &gpu::publication::FlatRows {
-    let gpu::publication::PublicationStorage::FlatRows(rows) = &record.storage else {
-        panic!("expected a flat publication");
-    };
-    rows
-}
-
-#[test]
-fn gpu_flat_publications_record_each_heading_without_shared_padding() {
-    let p = compact_publication_program(false);
-    let mut analysis = common::check_grading(&p, &sequential()).unwrap();
-    publication_bounds(&p, &mut analysis);
-    let mut records = gpu::publication::derive(&p.physical, &p.program, &structures::contract::check(&p.physical, &p.structures).unwrap(), &analysis).unwrap();
-    for (name, columns) in [
-        ("left", vec!["a", "parent"]),
-        ("right", vec!["a", "b"]),
-        ("joined", vec!["a", "b", "parent"]),
-    ] {
-        let rows = publication_rows(&records[name]);
-        assert_eq!(rows.columns, columns);
-        assert_eq!(rows.width, columns.len());
-    }
-    gpu::publication::check(&p.physical, &p.program, &structures::contract::check(&p.physical, &p.structures).unwrap(), &analysis, &records).unwrap();
-    // Physical order belongs to the supplied record: checking does not replay
-    // the selector's sorted order.
-    let gpu::publication::PublicationStorage::FlatRows(rows) =
-        &mut records.get_mut("right").unwrap().storage
-    else {
-        unreachable!()
-    };
-    rows.columns.reverse();
-    gpu::publication::check(&p.physical, &p.program, &structures::contract::check(&p.physical, &p.structures).unwrap(), &analysis, &records).unwrap();
-}
-
-#[test]
-fn gpu_flat_publications_reject_missing_duplicate_unrelated_fields_and_stride() {
-    let p = compact_publication_program(false);
-    let mut analysis = common::check_grading(&p, &sequential()).unwrap();
-    publication_bounds(&p, &mut analysis);
-    let records = gpu::publication::derive(&p.physical, &p.program, &structures::contract::check(&p.physical, &p.structures).unwrap(), &analysis).unwrap();
-    for (columns, width) in [
-        (vec!["a"], 1),
-        (vec!["a", "a", "parent"], 3),
-        (vec!["a", "parent", "b"], 3),
-        (vec!["a", "b"], 2),
-        (vec!["a", "parent"], 0),
-        (vec!["a", "parent"], 3),
-        // The joined consumer reads `a` as its lookup key: a producer that
-        // omits it is illegal even though the shared logical carrier has `a`.
-        (vec!["parent"], 1),
-    ] {
-        let mut mutant = records.clone();
-        mutant.get_mut("left").unwrap().storage =
-            gpu::publication::PublicationStorage::FlatRows(gpu::publication::FlatRows {
-                columns: columns.into_iter().map(str::to_owned).collect(),
-                width,
-            });
-        let error = gpu::publication::check(&p.physical, &p.program, &structures::contract::check(&p.physical, &p.structures).unwrap(), &analysis, &mutant)
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("GPU-PublicationStorage:"), "{error}");
-    }
-}
-
-#[test]
-fn gpu_host_union_staging_has_its_own_checked_compact_heading() {
-    let p = compact_publication_program(true);
-    let mut analysis = common::check_grading(&p, &sequential()).unwrap();
-    publication_bounds(&p, &mut analysis);
-    let records = gpu::publication::derive(&p.physical, &p.program, &structures::contract::check(&p.physical, &p.structures).unwrap(), &analysis).unwrap();
-    let staging = records["merged"].union_staging.as_ref().unwrap();
-    assert_eq!(staging.columns, ["a", "b", "parent"]);
-    assert_eq!(staging.width, 3);
-    assert_eq!(staging, publication_rows(&records["merged"]));
-    gpu::publication::check(&p.physical, &p.program, &structures::contract::check(&p.physical, &p.structures).unwrap(), &analysis, &records).unwrap();
-    for (columns, width) in [
-        (vec!["a", "b"], 2),
-        (vec!["a", "b", "parent", "parent"], 4),
-        (vec!["a", "b", "parent", "unrelated"], 4),
-        (vec!["a", "b", "parent"], 4),
-    ] {
-        let mut mutant = records.clone();
-        mutant.get_mut("merged").unwrap().union_staging =
-            Some(gpu::publication::FlatRows {
-                columns: columns.into_iter().map(str::to_owned).collect(),
-                width,
-            });
-        assert!(gpu::publication::check(&p.physical, &p.program, &structures::contract::check(&p.physical, &p.structures).unwrap(), &analysis, &mutant).is_err());
-    }
-}
-
-#[test]
-fn gpu_deferred_publication_keeps_parent_fields_but_not_provider_payload() {
-    let mut p = compact_publication_program(false);
-    grade(
-        &mut p,
-        quote!(left at host; right at host; joined at device; out at host;),
-    );
-    let mut analysis = common::check_grading(&p, &gpu()).unwrap();
-    publication_bounds(&p, &mut analysis);
-    let (_, launch) = gpu_launch_fixture(true);
-    let joined = analysis
-        .dispatches
-        .iter_mut()
-        .find(|dispatch| dispatch.inner_stores.iter().any(|store| store == "joined"))
-        .unwrap();
-    joined.gpu = launch.dispatches[0].gpu.clone();
-    let provider = structures::contract::check(&p.physical, &p.structures).unwrap().built["r"][0].1.clone();
-    analysis.gpu_bindings.providers.insert(
-        "r".into(),
-        vec![gpu::bindings::ProviderLayout {
-            provider,
-            abi: gpu::bindings::ProviderAbi::Range,
-            keys: vec!["a".into()],
-            payload: vec!["b".into()],
-            directory: Some(gpu::bindings::DirectoryPolicy::DenseU32 {
-                terminal_entries: 1,
-            }),
-            radix: None,
-        }],
-    );
-    let records = gpu::publication::derive(&p.physical, &p.program, &structures::contract::check(&p.physical, &p.structures).unwrap(), &analysis).unwrap();
-    let rows = publication_rows(&records["joined"]);
-    assert_eq!(rows.columns, ["a", "parent"]);
-    assert_eq!(rows.width, 2);
-    gpu::publication::check(&p.physical, &p.program, &structures::contract::check(&p.physical, &p.structures).unwrap(), &analysis, &records).unwrap();
-    for columns in [vec!["a"], vec!["a", "b", "parent"]] {
-        let mut mutant = records.clone();
-        mutant.get_mut("joined").unwrap().storage =
-            gpu::publication::PublicationStorage::FlatRows(gpu::publication::FlatRows {
-                width: columns.len(),
-                columns: columns.into_iter().map(str::to_owned).collect(),
-            });
-        assert!(gpu::publication::check(&p.physical, &p.program, &structures::contract::check(&p.physical, &p.structures).unwrap(), &analysis, &mutant).is_err());
-    }
-}
-
-#[test]
-fn gpu_grouped_publications_store_only_the_group_result_fields() {
-    let p = grouped_program(
-        quote!(k),
-        quote! {
-            input = store rows r;
-            out = store group grouped canon input;
-        },
-    );
-    let analysis = common::check_grading(&p, &sequential()).unwrap();
-    let records = gpu::publication::derive(&p.physical, &p.program, &structures::contract::check(&p.physical, &p.structures).unwrap(), &analysis).unwrap();
-    assert_eq!(publication_rows(&records["input"]).columns, ["k", "value", "witness"]);
-    assert_eq!(
-        publication_rows(&records["out"]).columns,
-        ["high", "k", "low", "n", "total"]
-    );
-    assert_eq!(publication_rows(&records["out"]).width, 5);
-    gpu::publication::check(&p.physical, &p.program, &structures::contract::check(&p.physical, &p.structures).unwrap(), &analysis, &records).unwrap();
-}
-
-#[test]
-fn gpu_launch_checker_accepts_recorded_positive_implicit_sizes() {
-    for deferred in [false, true] {
-        let (p, mut analysis) = gpu_launch_fixture(deferred);
-        for rows in [1, 37, 1024] {
-            analysis.dispatches[0].gpu.as_mut().unwrap().partition = gpu::Partition::Tiles { rows };
-            gpu::check(&p, &analysis).unwrap();
-        }
-        analysis.dispatches[0].gpu.as_mut().unwrap().partition = gpu::Partition::One { max_rows: 1 };
-        reject_gpu_launch(&p, &analysis);
-        analysis.prefix_bounds.get_mut("l").unwrap().rows = Some(1);
-        if deferred {
-            gpu::check(&p, &analysis).unwrap();
-        } else {
-            reject_gpu_launch(&p, &analysis);
-        }
-    }
-}
-
-#[test]
-fn fanout_requires_materialized_children_and_refuses_tile_local_folds() {
-    let (p, mut deferred) = gpu_launch_fixture(true);
-    deferred.dispatches[0].gpu.as_mut().unwrap().partition = gpu::Partition::Fanout { rows: 19 };
-    assert!(gpu::check(&p, &deferred).unwrap_err().to_string().contains("GPU-FanoutLegal"));
-
-    let (p, mut materialized) = gpu_launch_fixture(false);
-    let execution = materialized.dispatches[0].gpu.as_mut().unwrap();
-    execution.partition = gpu::Partition::Fanout { rows: 19 };
-    execution.chains[0].strips[1].fold = Some(gpu::FoldScope::Tiles(1));
-    assert!(gpu::check(&p, &materialized).unwrap_err().to_string().contains("GPU-FanoutLegal"));
-}
-
-#[test]
-fn gpu_launch_checker_rejects_deferred_range_without_offsets() {
-    let (p, mut analysis) = gpu_launch_fixture(true);
-    analysis.dispatches[0].gpu.as_mut().unwrap().offsets = gpu::OffsetScan::None;
-    reject_gpu_launch(&p, &analysis);
-}
-
-#[test]
-fn gpu_launch_checker_rejects_row_publication_with_offsets() {
-    let (p, mut analysis) = gpu_launch_fixture(false);
-    analysis.dispatches[0].gpu.as_mut().unwrap().offsets = gpu::OffsetScan::DeviceExclusive;
-    reject_gpu_launch(&p, &analysis);
-}
-
-#[test]
-fn gpu_launch_checker_rejects_missing_count_synchronization() {
-    for deferred in [false, true] {
-        let (p, mut analysis) = gpu_launch_fixture(deferred);
-        analysis.dispatches[0]
-            .gpu
-            .as_mut()
-            .unwrap()
-            .synchronization
-            .remove(0);
-        reject_gpu_launch(&p, &analysis);
-    }
-}
-
-#[test]
-fn gpu_launch_checker_rejects_missing_range_synchronization() {
-    let (p, mut analysis) = gpu_launch_fixture(true);
-    analysis.dispatches[0]
-        .gpu
-        .as_mut()
-        .unwrap()
-        .synchronization
-        .pop();
-    reject_gpu_launch(&p, &analysis);
-}
-
-#[test]
-fn gpu_launch_checker_rejects_row_range_synchronization() {
-    let (p, mut analysis) = gpu_launch_fixture(false);
-    analysis.dispatches[0]
-        .gpu
-        .as_mut()
-        .unwrap()
-        .synchronization
-        .push(gpu::Synchronization::RangeOffsets);
-    reject_gpu_launch(&p, &analysis);
-}
-
-#[test]
-fn gpu_launch_checker_rejects_reordered_synchronization() {
-    let (p, mut analysis) = gpu_launch_fixture(true);
-    analysis.dispatches[0]
-        .gpu
-        .as_mut()
-        .unwrap()
-        .synchronization
-        .reverse();
-    reject_gpu_launch(&p, &analysis);
-}
-
-#[test]
-fn gpu_launch_checker_rejects_duplicate_synchronization() {
-    for deferred in [false, true] {
-        let (p, mut analysis) = gpu_launch_fixture(deferred);
-        let points = &mut analysis.dispatches[0].gpu.as_mut().unwrap().synchronization;
-        points.push(points.last().unwrap().clone());
-        reject_gpu_launch(&p, &analysis);
-    }
-}
-
-fn gpu_arena_fixture() -> (Program, Analysis) {
-    let (mut p, mut analysis) = gpu_launch_fixture(false);
-    publication_bounds(&p, &mut analysis);
-    let structures = structures::contract::check(&p.physical, &p.structures).unwrap();
-    analysis.gpu_publications =
-        gpu::publication::derive(&p.physical, &p.program, &structures, &analysis).unwrap();
-    assert!(!gpu::request_head_cursor(&p, &mut analysis)); // ordinary count
-    assert!(gpu::request_frontier(&p, &mut analysis, 2).is_err());
-    p.sequence.output = Some(OutputProtocol::ReservePrevious);
-    analysis.output = Some(("a".into(), OutputProtocol::ReservePrevious));
-    let dispatch = &mut analysis.dispatches[0];
-    dispatch.concatenation = OutputProtocol::ReservePrevious;
-    let execution = dispatch.gpu.as_mut().unwrap();
-    execution.capacity = gpu::InitialCapacity::PreviousCount;
-    execution.meta = gpu::Meta::Resident;
-    gpu::check(&p, &analysis).unwrap();
-    (p, analysis)
-}
-
-#[test]
-fn head_cursor_refines_only_the_checked_raw_terminal() {
-    let (p, mut analysis) = gpu_arena_fixture();
-
-    // A binding request is permission, not a change to every arena dispatch.
-    assert_eq!(analysis.dispatches[0].gpu.as_ref().unwrap().synchronization,
-        [gpu::Synchronization::CountAndFailure]);
-    let before = analysis.clone();
-    assert!(gpu::request_head_cursor(&p, &mut analysis));
-    assert_eq!(analysis.dispatches[0].gpu.as_ref().unwrap().synchronization,
-        [gpu::Synchronization::HeadCursor]);
-    gpu::check(&p, &analysis).unwrap();
-
-    let refused = |mutate: fn(&mut Analysis)| {
-        let mut fallback = before.clone();
-        mutate(&mut fallback);
-        assert!(!gpu::request_head_cursor(&p, &mut fallback));
-        assert_eq!(fallback.dispatches[0].gpu.as_ref().unwrap().synchronization,
-            [gpu::Synchronization::CountAndFailure]);
-        let mut forged = analysis.clone();
-        mutate(&mut forged);
-        reject_gpu_launch(&p, &forged);
-    };
-    refused(|a| a.dispatches[0].gpu.as_mut().unwrap().meta = gpu::Meta::Fresh);
-    refused(|a| a.dispatches[0].gpu.as_mut().unwrap().offsets = gpu::OffsetScan::DeviceExclusive);
-    refused(|a| a.dispatches[0].gpu.as_mut().unwrap().fold =
-        gpu::FoldCompletion::BlockPartials { monoids: vec![Monoid::Count] });
-    refused(|a| a.output = Some(("other".into(), OutputProtocol::ReservePrevious)));
-    refused(|a| a.gpu_publications.get_mut("a").unwrap().arena = None);
-    refused(|a| a.gpu_publications.get_mut("a").unwrap().storage =
-        gpu::publication::PublicationStorage::FlatRows(gpu::publication::FlatRows {
-            columns: vec!["a".into(), "b".into()], width: 2,
-        }));
-}
-
-#[test]
-fn frontier_refines_only_the_checked_expanding_arena_terminal() {
-    let (mut p, mut analysis) = gpu_arena_fixture();
-    p.sequence.roots = Roots::Spread;
-    let execution = analysis.dispatches[0].gpu.as_mut().unwrap();
-    execution.partition = gpu::Partition::Spread { max_rows: 5 };
-    execution.share = gpu::Share::Expansions { slots: 256, min_chunks: 32 };
-    gpu::check(&p, &analysis).unwrap();
-
-    let before = analysis.clone();
-    assert!(gpu::request_frontier(&p, &mut analysis.clone(), 1).is_err());
-    gpu::request_frontier(&p, &mut analysis, 3).unwrap();
-    let frontier = gpu::Share::Frontier { slots: 1024, min_chunks: 2, passes: 3 };
-    assert_eq!(analysis.dispatches[0].gpu.as_ref().unwrap().share, frontier);
-    gpu::check(&p, &analysis).unwrap();
-    assert!(gpu::request_head_cursor(&p, &mut analysis));
-    assert_eq!(analysis.dispatches[0].gpu.as_ref().unwrap().share, frontier);
-    gpu::check(&p, &analysis).unwrap();
-
-    // Both explicit requests and forged records must respect eligibility.
-    let refused = |mutate: fn(&mut Analysis)| {
-        let mut invalid = before.clone();
-        mutate(&mut invalid);
-        assert!(gpu::request_frontier(&p, &mut invalid, 2).unwrap_err().to_string()
-            .contains("GPU-FrontierResume"));
-        invalid.dispatches[0].gpu.as_mut().unwrap().share = frontier;
-        reject_gpu_launch(&p, &invalid);
-    };
-    refused(|a| a.dispatches[0].gpu.as_mut().unwrap().meta = gpu::Meta::Fresh);
-    refused(|a| a.dispatches[0].gpu.as_mut().unwrap().partition = gpu::Partition::One { max_rows: 1 });
-    refused(|a| a.dispatches[0].gpu.as_mut().unwrap().chains[0].strips.truncate(1));
-    refused(|a| a.dispatches[0].gpu.as_mut().unwrap().chains[0].strips[0].fold =
-        Some(gpu::FoldScope::Whole));
-    refused(|a| a.output = Some(("other".into(), OutputProtocol::ReservePrevious)));
-    refused(|a| a.gpu_publications.get_mut("a").unwrap().arena = None);
-
-    for (slots, min_chunks, passes) in [(256, 2, 2), (1024, 0, 2), (1024, 2, 1)] {
-        let mut forged = before.clone();
-        forged.dispatches[0].gpu.as_mut().unwrap().share = gpu::Share::Frontier { slots, min_chunks, passes };
-        reject_gpu_launch(&p, &forged);
-    }
-    let mut wrong_pool = before;
-    wrong_pool.dispatches[0].gpu.as_mut().unwrap().share =
-        gpu::Share::Expansions { slots: 7, min_chunks: 2 };
-    assert!(gpu::request_frontier(&p, &mut wrong_pool, 2).is_err());
-}
-
-#[test]
-fn gpu_launch_checker_rejects_zero_partition_rows() {
-    let (p, mut analysis) = gpu_launch_fixture(false);
-    analysis.dispatches[0].gpu.as_mut().unwrap().partition = gpu::Partition::Tiles { rows: 0 };
-    reject_gpu_launch(&p, &analysis);
-}
-
-#[test]
-fn gpu_launch_checker_accepts_any_legal_spread_share_and_meta() {
-    let (mut p, mut analysis) = gpu_launch_fixture(false);
-    p.sequence.roots = Roots::Spread;
-    let execution = analysis.dispatches[0].gpu.as_mut().unwrap();
-    // Any positive bound, slot count and batch threshold is sound; none is
-    // the producer's default.
-    execution.partition = gpu::Partition::Spread { max_rows: 5 };
-    execution.share = gpu::Share::Expansions { slots: 7, min_chunks: 0 };
-    gpu::check(&p, &analysis).unwrap();
-    // Sharing and resident words are optional.
-    analysis.dispatches[0].gpu.as_mut().unwrap().share = gpu::Share::None;
-    gpu::check(&p, &analysis).unwrap();
-}
-
-#[test]
-fn gpu_launch_checker_rejects_illegal_spread_share_and_meta() {
-    let (mut p, analysis) = gpu_launch_fixture(false);
-    let mutated = |p: &Program, mutate: &dyn Fn(&mut gpu::Execution)| {
-        let mut analysis = analysis.clone();
-        mutate(analysis.dispatches[0].gpu.as_mut().unwrap());
-        gpu::check(p, &analysis).is_err()
-    };
-    // Without `roots spread` a dispatch neither spreads nor shares.
-    assert!(mutated(&p, &|execution| {
-        execution.partition = gpu::Partition::Spread { max_rows: 5 }
-    }));
-    assert!(mutated(&p, &|execution| {
-        execution.share = gpu::Share::Expansions { slots: 7, min_chunks: 2 }
-    }));
-    // Resident words need the arena terminal protocol.
-    assert!(mutated(&p, &|execution| execution.meta = gpu::Meta::Resident));
-    p.sequence.roots = Roots::Spread;
-    // Under `roots spread` a fold-free dispatch spreads with a positive bound.
-    assert!(mutated(&p, &|_| {}));
-    assert!(mutated(&p, &|execution| {
-        execution.partition = gpu::Partition::Spread { max_rows: 0 }
-    }));
-    assert!(mutated(&p, &|execution| {
-        execution.partition = gpu::Partition::Spread { max_rows: 5 };
-        execution.share = gpu::Share::Expansions { slots: 0, min_chunks: 2 };
-    }));
 }
 
 #[test]
@@ -1502,7 +937,7 @@ fn bind_rejects_provider_without_requested_key_capability() {
 fn bind_records_range_obligations_without_inspecting_type_names() {
     let mut p = lookup_program(quote!(a = flatten lookup r [a] tile 8 rows l;));
     grade(&mut p, quote!(a at device.block;));
-    let a = common::check_grading(&p, &gpu()).unwrap();
+    let a = common::check_grading(&p, &device()).unwrap();
     assert_eq!(
         a.capabilities[&("r".into(), vec!["a".into()])],
         Capability::Range
@@ -1546,7 +981,7 @@ fn native_lookup_is_checked_again_after_range_grading() {
     );
     common::check_grading(&p, &sequential()).unwrap();
     grade(&mut p, quote!(a at device.block;));
-    assert!(common::check_grading(&p, &gpu()).is_err());
+    assert!(common::check_grading(&p, &device()).is_err());
 }
 
 #[test]
@@ -1692,7 +1127,7 @@ fn unknown_host_store_grows_but_separated_store_needs_capacity() {
     let mut p = lookup_program(quote!(a = store lookup r [a] rows l; out = flatten lookup r [a] rows l;));
     common::check_grading(&p, &sequential()).unwrap();
     grade(&mut p, quote!(a at device; out at host;));
-    reject_grade(&p, &gpu(), "BE-Length");
+    reject_grade(&p, &device(), "BE-Length");
     let p = lookup_program(quote!(
         a = store capacity 100 lookup r [a] rows l;
         out = store capacity 100 flatten lookup r [a] rows l;
@@ -1710,64 +1145,11 @@ fn output_requires_final_store_and_bounded_capacity() {
         &program(quote!(a = store rows r; output bounded;)),
         "BE-Length",
     );
-    for protocol in [
-        quote!(count),
-        quote!(reserve),
-        quote!(reserve_previous),
-        quote!(bounded),
-    ] {
+    for protocol in [quote!(count), quote!(reserve), quote!(bounded)] {
         common::check(&program(
             quote!(a = store capacity 8 rows r; output #protocol;),
         ))
         .unwrap();
-    }
-}
-
-#[test]
-fn reserve_previous_round_trips_without_claiming_capacity() {
-    let p = program(quote!(a = store rows r; output reserve_previous;));
-    assert_eq!(p.sequence.output, Some(OutputProtocol::ReservePrevious));
-    assert_eq!(
-        OutputProtocol::ReservePrevious
-            .to_token_stream()
-            .to_string(),
-        "reserve_previous"
-    );
-    assert_eq!(syn::parse2::<Program>(p.to_token_stream()).unwrap(), p);
-    let analysis = common::check(&p).unwrap();
-    assert_eq!(
-        analysis.output,
-        Some(("a".into(), OutputProtocol::ReservePrevious))
-    );
-    reject(
-        &program(quote!(a = rows r; output reserve_previous;)),
-        "BE-Length",
-    );
-    let default = program(quote!(a = store rows r;));
-    assert_eq!(default.sequence.output, None);
-    assert_eq!(analysis.stores, common::check(&default).unwrap().stores);
-    assert_eq!(
-        common::check(&default).unwrap().output,
-        Some(("a".into(), OutputProtocol::Count))
-    );
-}
-
-#[test]
-fn roots_spread_round_trips_before_output() {
-    let p = program(quote!(a = store rows r; roots spread; output reserve_previous;));
-    assert_eq!(p.sequence.roots, Roots::Spread);
-    assert_eq!(syn::parse2::<Program>(p.to_token_stream()).unwrap(), p);
-    common::check(&p).unwrap();
-    assert_eq!(
-        program(quote!(a = store rows r;)).sequence.roots,
-        Roots::Declared
-    );
-    // The statement follows every definition and precedes output.
-    for misplaced in [
-        quote!(sequence { roots spread; a = store rows r; }),
-        quote!(sequence { a = store rows r; output count; roots spread; }),
-    ] {
-        assert!(syn::parse2::<Sequence>(misplaced).is_err());
     }
 }
 
@@ -1827,7 +1209,7 @@ fn choose_unknown_lengths_need_capacity_only_when_stored() {
     let mut stored = program(quote!(a = store #body;));
     common::check_grading(&stored, &sequential()).unwrap();
     grade(&mut stored, quote!(a at device;));
-    reject_grade(&stored, &gpu(), "BE-Length");
+    reject_grade(&stored, &device(), "BE-Length");
     common::check(&program(quote!(a = store capacity 42 #body;))).unwrap();
 }
 
@@ -1837,13 +1219,13 @@ fn separated_store_uses_checked_lengths_through_maps_and_choices() {
         a = store map r choose [len r < 3 => rows r, else => canon rows r];
     });
     grade(&mut unknown, quote!(a at device;));
-    reject_grade(&unknown, &gpu(), "BE-Length");
+    reject_grade(&unknown, &device(), "BE-Length");
 
     let mut equal = program(quote! {
         a = store choose [len r < 3 => rows r, else => map r rows r];
     });
     grade(&mut equal, quote!(a at device;));
-    common::check_grading(&equal, &gpu()).unwrap();
+    common::check_grading(&equal, &device()).unwrap();
 }
 
 #[test]
@@ -1882,16 +1264,16 @@ fn annotation_contract_is_available() {
 fn scope_rejects_missing_and_unknown_grades() {
     let mut p = program(quote!(a = rows r;));
     grade(&mut p, quote!());
-    reject_grade(&p, &gpu(), "BE-Scope");
+    reject_grade(&p, &device(), "BE-Scope");
     grade(&mut p, quote!(a at absent;));
-    reject_grade(&p, &gpu(), "BE-Scope");
+    reject_grade(&p, &device(), "BE-Scope");
 }
 
 #[test]
 fn boundary_derives_dispatch_and_failure_path() {
     let mut p = program(quote!(a = store rows r; b = map r a; c = store b;));
     grade(&mut p, quote!(a at host; b at device; c at device;));
-    let a = common::check_grading(&p, &gpu()).unwrap();
+    let a = common::check_grading(&p, &device()).unwrap();
     assert_eq!(a.dispatches.len(), 1);
     let d = &a.dispatches[0];
     assert_eq!(d.outer_store, "a");
@@ -1911,10 +1293,10 @@ fn collectives_obey_machine_labels_not_machine_names() {
     let mut p = program(quote!(a = store rows r; b = fold count a; out = store rows r;));
     grade(&mut p, quote!(a at host; b at host; out at host;));
     common::check_grading(&p, &sequential()).unwrap();
-    common::check_grading(&p, &gpu()).unwrap();
+    common::check_grading(&p, &device()).unwrap();
     grade(&mut p, quote!(a at host; b at device; out at host;));
-    reject_grade(&p, &gpu(), "BE-Collective");
-    let mut collaborative = gpu();
+    reject_grade(&p, &device(), "BE-Collective");
+    let mut collaborative = device();
     collaborative.root.children[0].collaborative = true;
     common::check_grading(&p, &collaborative).unwrap();
 }
@@ -1927,7 +1309,7 @@ fn worker_guards_are_uniform_for_collective_participation() {
         out = store rows r;
     ));
     grade(&mut p, quote!(a at host; b at device; out at host;));
-    let mut collaborative = gpu();
+    let mut collaborative = device();
     collaborative.root.children[0].collaborative = true;
     let facts = common::check_grading(&p, &collaborative).unwrap();
     assert_eq!(facts.lengths["b"], Len::Lit(1));
@@ -1938,7 +1320,7 @@ fn worker_guards_are_uniform_for_collective_participation() {
 fn abort_rejects_machine_without_host_failure_root() {
     let mut p = program(quote!(a = rows r;));
     grade(&mut p, quote!(a at host;));
-    let mut m = gpu();
+    let mut m = device();
     m.root.name = syn::parse_quote!(device);
     reject_grade(&p, &m, "BE-Abort");
 }
@@ -1947,7 +1329,7 @@ fn abort_rejects_machine_without_host_failure_root() {
 fn scope_rejects_unstored_ancestor_views() {
     let mut p = program(quote!(a = rows r; b = a;));
     grade(&mut p, quote!(a at host; b at device;));
-    reject_grade(&p, &gpu(), "BE-Scope");
+    reject_grade(&p, &device(), "BE-Scope");
 }
 
 #[test]
@@ -1966,7 +1348,7 @@ fn separate_rejects_direct_sibling_exchange() {
 fn separated_publication_keeps_collaborative_store_in_its_dispatch() {
     let mut p = program(quote!(a = store store rows r;));
     grade(&mut p, quote!(a at device;));
-    let analysis = common::check_grading(&p, &gpu()).unwrap();
+    let analysis = common::check_grading(&p, &device()).unwrap();
     assert_eq!(analysis.dispatches.len(), 1);
     assert_eq!(
         analysis.dispatches[0].producer_level,
@@ -1989,11 +1371,11 @@ fn rust_without_identity_representation_stays_host() {
         } sequence { a = store map b rows r; }
     };
     grade(&mut p, quote!(a at device;));
-    reject_grade(&p, &gpu(), "BE-RustRepresentation");
+    reject_grade(&p, &device(), "BE-RustRepresentation");
     p.representation.encoded.insert("a".into());
-    reject_grade(&p, &gpu(), "BE-RustRepresentation");
+    reject_grade(&p, &device(), "BE-RustRepresentation");
     grade(&mut p, quote!(a at host;));
-    common::check_grading(&p, &gpu()).unwrap();
+    common::check_grading(&p, &device()).unwrap();
 }
 
 #[test]
@@ -2017,9 +1399,9 @@ fn device_bind_requires_one_scalar_result_even_with_identity_inputs() {
             representation { identity [#columns]; }
         };
         grade(&mut p, quote!(a at device;));
-        reject_grade(&p, &gpu(), "BE-RustRepresentation");
+        reject_grade(&p, &device(), "BE-RustRepresentation");
         grade(&mut p, quote!(a at host;));
-        common::check_grading(&p, &gpu()).unwrap();
+        common::check_grading(&p, &device()).unwrap();
     }
 }
 
@@ -2040,7 +1422,7 @@ fn arbitrary_rust_on_identity_columns_earns_device_placement() {
         representation { identity [a,n]; }
     };
     grade(&mut p, quote!(a at device;));
-    common::check_grading(&p, &gpu()).unwrap();
+    common::check_grading(&p, &device()).unwrap();
 }
 
 #[test]
@@ -2170,13 +1552,14 @@ fn ungraded_programs_default_to_host_only() {
     let p = program(quote!(a = store rows r;));
     let analysis = common::check_grading(&p, &sequential()).unwrap();
     assert_eq!(analysis.levels["a"], ["host"]);
-    reject_grade(&p, &gpu(), "BE-Scope");
+    reject_grade(&p, &device(), "BE-Scope");
 }
 
 #[test]
 fn leaf_flatten_is_sequential_but_parent_fold_needs_collaboration() {
     let tasks = Machine {
-        gpu: None,
+        refine: None,
+        root_partition: None,
         layout: None,
         name: syn::parse_quote!(target),
         items: 1,
@@ -2201,7 +1584,7 @@ fn leaf_flatten_is_sequential_but_parent_fold_needs_collaboration() {
     grade(&mut p, quote!(a at pool; out at host;));
     reject_grade(&p, &tasks, "BE-Collective");
     grade(&mut p, quote!(a at device.block; out at host;));
-    common::check_grading(&p, &gpu()).unwrap();
+    common::check_grading(&p, &device()).unwrap();
 }
 
 #[test]
@@ -2279,13 +1662,13 @@ fn row_stores_need_exact_and_collective_or_distributed_reads_need_range() {
     let mut distributed = lookup_program(quote!(a = store tile 8 flatten lookup r [a] rows l;));
     grade(&mut distributed, quote!(a at device;));
     assert_eq!(
-        common::check_grading(&distributed, &gpu()).unwrap().capabilities[&key],
+        common::check_grading(&distributed, &device()).unwrap().capabilities[&key],
         Capability::Range
     );
     let mut collective = streaming;
     grade(&mut collective, quote!(a at device.block;));
     assert_eq!(
-        common::check_grading(&collective, &gpu()).unwrap().capabilities[&key],
+        common::check_grading(&collective, &device()).unwrap().capabilities[&key],
         Capability::Range
     );
 }
@@ -2386,7 +1769,7 @@ fn unit_opaque_maps_and_union_preserve_explicit_arms() {
         &mut p,
         quote!(su at host; sv at host; sa at host; sg at host; sb at host; result at host;),
     );
-    common::check_grading(&p, &gpu()).unwrap();
+    common::check_grading(&p, &device()).unwrap();
     p.sequence.definitions[5].term = syn::parse_quote!(union[sg]);
     reject(&p, "BE-Alpha");
     p.sequence.definitions[5].term = syn::parse_quote!(map out sg);
@@ -2404,7 +1787,7 @@ fn lookup_and_flatten_are_lifted_under_tiles() {
         Len::CeilDiv(Box::new(Len::Input("l".into())), 256)
     );
     grade(&mut p, quote!(a at device.block;));
-    let analysis = common::check_grading(&p, &gpu()).unwrap();
+    let analysis = common::check_grading(&p, &device()).unwrap();
     assert_eq!(analysis.dispatches.len(), 1);
     assert_eq!(analysis.dispatches[0].outer_store, "l");
 }
@@ -2413,7 +1796,7 @@ fn lookup_and_flatten_are_lifted_under_tiles() {
 fn device_store_publishes_tiled_parts_at_block() {
     let mut p = lookup_program(quote!(a = store tile 256 flatten lookup r [a] rows l;));
     grade(&mut p, quote!(a at device;));
-    let analysis = common::check_grading(&p, &gpu()).unwrap();
+    let analysis = common::check_grading(&p, &device()).unwrap();
     assert_eq!(
         analysis.dispatches[0].producer_level,
         ["host", "device", "block"]
@@ -2425,7 +1808,7 @@ fn device_store_publishes_tiled_parts_at_block() {
 fn device_store_publishes_collaborative_flatten() {
     let mut p = lookup_program(quote!(a = store flatten lookup r [a] rows l;));
     grade(&mut p, quote!(a at device;));
-    let analysis = common::check_grading(&p, &gpu()).unwrap();
+    let analysis = common::check_grading(&p, &device()).unwrap();
     assert_eq!(
         analysis.dispatches[0].producer_level,
         ["host", "device", "block"]
@@ -2438,14 +1821,14 @@ fn device_store_publishes_collaborative_flatten() {
 fn publication_distributes_once_and_inner_tiles_strip_mine() {
     let mut p = program(quote!(a = store tile 1024 items 4 tile 256 rows r;));
     grade(&mut p, quote!(a at device;));
-    let analysis = common::check_grading(&p, &gpu()).unwrap();
+    let analysis = common::check_grading(&p, &device()).unwrap();
     assert_eq!(analysis.tilings["a"], [Tiling::Strip, Tiling::Distribute]);
     assert_eq!(analysis.dispatches[0].parts, Some(256));
     grade(&mut p, quote!(a at device.block;));
-    let analysis = common::check_grading(&p, &gpu()).unwrap();
+    let analysis = common::check_grading(&p, &device()).unwrap();
     assert_eq!(analysis.tilings["a"], [Tiling::Strip, Tiling::Strip]);
     grade(&mut p, quote!(a at device.block.lane;));
-    reject_grade(&p, &gpu(), "BE-Scope");
+    reject_grade(&p, &device(), "BE-Scope");
 }
 
 #[test]
@@ -2465,7 +1848,7 @@ fn publication_resolves_named_views_without_changing_tile_order() {
             result at device;
         },
     );
-    let analysis = common::check_grading(&p, &gpu()).unwrap();
+    let analysis = common::check_grading(&p, &device()).unwrap();
     assert_eq!(
         analysis.tilings["view"],
         [Tiling::Strip, Tiling::Distribute]
@@ -2491,7 +1874,7 @@ fn publication_tile_resolution_stops_at_named_storage() {
             result at device;
         },
     );
-    let analysis = common::check_grading(&p, &gpu()).unwrap();
+    let analysis = common::check_grading(&p, &device()).unwrap();
     assert_eq!(analysis.dispatches.len(), 2);
     assert_eq!(analysis.dispatches[0].parts, Some(32));
     assert_eq!(analysis.dispatches[1].parts, Some(256));
@@ -2811,7 +2194,7 @@ fn grouped_fold_cannot_move_into_a_separated_or_leaf_execution_level() {
             },
         );
         grade(&mut program, quote!(r at host; groups at #level;));
-        reject_grade(&program, &gpu(), "BE-Group");
+        reject_grade(&program, &device(), "BE-Group");
     }
 }
 
@@ -2868,12 +2251,12 @@ fn shared_checker_retains_source_analysis_across_candidate_exploration() {
         reserved.output,
         Some(("out".into(), OutputProtocol::Reserve))
     );
-    output.sequence.output = Some(OutputProtocol::ReservePrevious);
-    let previous = checker.check_shared(&output.physical, &output.structures, &output.program).unwrap();
-    assert!(!std::rc::Rc::ptr_eq(&reserved, &previous));
+    output.sequence.output = Some(OutputProtocol::Count);
+    let counted = checker.check_shared(&output.physical, &output.structures, &output.program).unwrap();
+    assert!(!std::rc::Rc::ptr_eq(&reserved, &counted));
     assert_eq!(
-        previous.output,
-        Some(("out".into(), OutputProtocol::ReservePrevious))
+        counted.output,
+        Some(("out".into(), OutputProtocol::Count))
     );
     output.sequence.output = Some(OutputProtocol::Bounded);
     assert!(checker.check_shared(&output.physical, &output.structures, &output.program).is_err());
@@ -2914,11 +2297,11 @@ fn shared_structural_proof_does_not_cache_machine_grading() {
     let mut source = program(quote!(out = store rows r;));
     grade(&mut source, quote!(out at host;));
     let mut checker = contract::Checker::default();
-    checker.check_grading(&source.physical, &source.structures, &source.program, &gpu()).unwrap();
+    checker.check_grading(&source.physical, &source.structures, &source.program, &device()).unwrap();
     let original = source.clone();
     grade(&mut source, quote!(out at unknown;));
     checker.check_rewrite_in(&original.physical, &original.structures, &original.program, &source.physical, &source.structures, &source.program).unwrap();
-    assert!(checker.check_grading(&source.physical, &source.structures, &source.program, &gpu()).is_err());
+    assert!(checker.check_grading(&source.physical, &source.structures, &source.program, &device()).is_err());
     let invalid = program(quote!(out = store rows missing;));
     assert!(checker.check_rewrite_in(&invalid.physical, &invalid.structures, &invalid.program, &invalid.physical, &invalid.structures, &invalid.program).is_err());
 }
@@ -2930,7 +2313,7 @@ fn resource_rejects_oversized_authored_dispatches_before_translation() {
         out = store flatten lookup r [a] tile 256 rows l;
     });
     grade(&mut p, quote!(sr at host; out at device;));
-    let mut machine = gpu();
+    let mut machine = device();
     machine.root.children[0].children[0].shared_bytes = Some(64);
     machine.layout = Some(|_| Ok(65));
     let error = common::check_grading(&p, &machine).unwrap_err().to_string();
@@ -2984,7 +2367,8 @@ fn key_pool() -> Machine {
     );
     pool.width = Some(4);
     Machine {
-        gpu: None,
+        refine: None,
+        root_partition: None,
         key_partition_threshold: 65536,
         root: node("host", false, false, vec![pool]),
         ..sequential()

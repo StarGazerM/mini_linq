@@ -864,7 +864,7 @@ fn compile_stage(
         "decompose(machine)",
         &authored.program,
         if pipeline.complete {
-            Ok(cq_sequence_plan::Planned {
+            Ok(cq_gpu_sequence::plan::Planned {
                 physical: authored.physical.clone(),
                 structures: authored.structures.clone(),
                 program: authored.program.clone(),
@@ -872,10 +872,11 @@ fn compile_stage(
             })
         } else if host {
             cq_sequence_plan::decompose(&authored.physical, &authored.structures, &authored.program, &machine, &catalog)
+                .map(Into::into)
         } else if let Some(schedule) = &recipe.schedule {
             advice::hand_schedule(&authored.physical, &authored.structures, &authored.program, schedule)
         } else {
-            cq_sequence_plan::decompose(
+            cq_gpu_sequence::plan::decompose(
                 &authored.physical,
                 &authored.structures,
                 &authored.program,
@@ -910,7 +911,12 @@ fn compile_stage(
     let analysis = checked(
         "machine_grade",
         &planned.program,
-        cq_lang_sequence::check_grading(&planned.physical, &planned.structures, &planned.program, &machine),
+        if host {
+            cq_lang_sequence::check_grading(&planned.physical, &planned.structures, &planned.program, &machine)
+                .map(cq_lang_gpu::Analysis::from)
+        } else {
+            cq_gpu_sequence::check_grading(&planned.physical, &planned.structures, &planned.program, &Default::default())
+        },
     )?;
     let device_captures = checked(
         "device handle bindings", &planned.program,
@@ -952,14 +958,14 @@ fn compile_stage(
         std::collections::BTreeMap::new();
     for record in analysis.gpu_publications.values() {
         match &record.storage {
-            cq_lang_sequence::gpu::publication::PublicationStorage::FlatRows(rows) => {
+            cq_lang_gpu::publication::PublicationStorage::FlatRows(rows) => {
                 for column in &rows.columns {
                     if computed_field(column) {
                         computed_fields.entry(column.clone()).or_default().insert("payload");
                     }
                 }
             }
-            cq_lang_sequence::gpu::publication::PublicationStorage::PackedKeys(keys) => {
+            cq_lang_gpu::publication::PublicationStorage::PackedKeys(keys) => {
                 for field in keys.codec.fields() {
                     if computed_field(&field.column) {
                         computed_fields.entry(field.column.clone()).or_default().insert("canonical identity");

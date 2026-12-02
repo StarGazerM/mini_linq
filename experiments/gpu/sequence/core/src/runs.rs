@@ -452,7 +452,7 @@ mod tests {
         let recorded = record_representation(&physical, &structures, &program).unwrap();
         assert!(recorded.representation.identity.contains("x"));
         assert!(recorded.representation.identity.contains("y"));
-        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &recorded, &crate::machine()).unwrap();
+        let analysis = crate::check_grading(&physical, &structures, &recorded, &Default::default()).unwrap();
         assert!(analysis.gpu_bindings.native.is_empty());
     }
 
@@ -482,10 +482,10 @@ mod tests {
             graded gpu { input at host; result_rows at host.device; }
         };
         let mut recorded = record_representation(&physical, &structures, &program).unwrap();
-        cq_lang_sequence::check_grading(&physical, &structures, &recorded, &crate::machine()).unwrap();
+        crate::check_grading(&physical, &structures, &recorded, &Default::default()).unwrap();
         recorded.representation.identity.remove("x");
         recorded.representation.encoded.insert("x".into());
-        assert!(cq_lang_sequence::check_grading(&physical, &structures, &recorded, &crate::machine()).is_err());
+        assert!(crate::check_grading(&physical, &structures, &recorded, &Default::default()).is_err());
     }
 
     #[test]

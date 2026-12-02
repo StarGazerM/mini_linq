@@ -222,30 +222,15 @@ target.sequence.definitions[index].term =
     Term::Choose(vec![(guard, Term::Ref(yes)), (Guard::Else, Term::Ref(no))]);
 checked_in(checker, physical, structures, source, target) }
 
-/// Set `count`, `reserve`, `reserve_previous` or `bounded` on the final store.
+/// Set `count`, `reserve` or `bounded` on the final store.
 /// Bounded output requires the store's declared capacity; this pass never
-/// invents one. `reserve_previous` requires an arena terminal and uses the last
-/// validated count only as a capacity hint, with checked overflow replay.
-/// Formal rule EXT-SeqOutput: Count, reserve, reserve_previous and bounded change storage interpretation, not support; bounded requires capacity.
+/// invents one.
+/// Formal rule EXT-SeqOutput: Count, reserve and bounded change storage interpretation, not support; bounded requires capacity.
 pub fn output(physical: &cq_lang_sequence::structures::physical::Program, structures: &cq_lang_sequence::structures::Program, source: &Program, arguments: TokenStream) -> syn::Result<Program> { output_in(&mut Default::default(), physical, structures, source, arguments) }
 
 pub fn output_in(checker: &mut cq_lang_sequence::contract::Checker, physical: &cq_lang_sequence::structures::physical::Program, structures: &cq_lang_sequence::structures::Program, source: &Program, arguments: TokenStream,) -> syn::Result<Program> { let protocol: OutputProtocol = syn::parse2(arguments)?;
 let mut target = source.clone();
 target.sequence.output = Some(protocol);
-checked_in(checker, physical, structures, source, target) }
-
-/// Record the root partition policy: `roots(spread)` sizes every fold-free
-/// dispatch's root tiles at launch from the resident block count, never above
-/// the declared tile. Rows, their order within a part and support are unchanged.
-/// Formal rule EXT-SeqRoots: Root partition policy changes only how roots are tiled across blocks, not the construction or its support.
-pub fn roots(physical: &cq_lang_sequence::structures::physical::Program, structures: &cq_lang_sequence::structures::Program, source: &Program, arguments: TokenStream) -> syn::Result<Program> { roots_in(&mut Default::default(), physical, structures, source, arguments) }
-
-pub fn roots_in(checker: &mut cq_lang_sequence::contract::Checker, physical: &cq_lang_sequence::structures::physical::Program, structures: &cq_lang_sequence::structures::Program, source: &Program, arguments: TokenStream,) -> syn::Result<Program> { let policy: Ident = syn::parse2(arguments)?;
-if policy != "spread" {
-    return Err(syn::Error::new_spanned(policy, "expected roots(spread)"));
-}
-let mut target = source.clone();
-target.sequence.roots = cq_lang_sequence::Roots::Spread;
 checked_in(checker, physical, structures, source, target) }
 
 struct Grades {

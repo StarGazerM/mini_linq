@@ -13,6 +13,17 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
 
 ## Unreleased
 
+- Sequence names no machine. The GPU launch, binding, publication and
+  realization records, `output reserve_previous` and `roots spread` moved
+  out of `cq-lang-sequence` into the GPU refinement IR `cq-lang-gpu`
+  (`experiments/gpu/sequence/ir`), stacked on the Sequence stack with the new
+  `cq_stage::Refinement` carrier. GPU pipelines spell the advice
+  `::cq_gpu_sequence::output(reserve_previous)` and
+  `::cq_gpu_sequence::roots(spread)`; `cq_sequence_rewrites` no longer offers
+  them. Root-tile and retention planning are GPU advice
+  (`cq_gpu_sequence::plan`); the core planner keeps the neutral
+  `Machine::refine` and `Machine::root_partition` hooks.
+
 - GPU admission takes small and counted publications from the writer's device
   cursor. One pass over the sorted bag marks the first occurrence of each key
   not already committed and counts distinct keys on the device; the host reads

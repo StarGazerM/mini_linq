@@ -20,7 +20,8 @@ use syn::Ident;
 /// The native iterator target executes entirely at the host level.
 pub fn machine() -> cq_lang_sequence::Machine {
     cq_lang_sequence::Machine {
-        gpu: None,
+        refine: None,
+        root_partition: None,
         layout: None,
         name: syn::parse_quote!(sequential),
         items: 1,
@@ -1270,12 +1271,6 @@ fn translate_host(
     analysis: &Analysis,
     profile: bool,
 ) -> syn::Result<syn::Expr> {
-    if program.sequence.output == Some(cq_lang_sequence::OutputProtocol::ReservePrevious) {
-        return Err(syn::Error::new_spanned(
-            program,
-            "output reserve_previous requires an arena terminal; sequential pull is not supported",
-        ));
-    }
     if analysis
         .levels
         .values()

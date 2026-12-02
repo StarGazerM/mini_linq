@@ -19,9 +19,6 @@ mod decomposition;
 mod key_partition;
 mod placement;
 mod planner;
-mod retain;
-mod root_tile;
-pub use root_tile::authored_tile;
 pub use key_partition::{KeyPartitionPolicy, decompose_with_key_partitions};
 pub mod rewrites;
 pub use planner::Planner;
@@ -35,13 +32,6 @@ pub enum Advice {
     KeyPartition(crate::rewrites::KeyPartition),
     Store(Ident),
     StoreLevel(Ident),
-    /// GR-RetainPrefix: store an expansion whose evidence bound is `rows`.
-    Retain {
-        name: Ident,
-        rows: u128,
-        tile: usize,
-        minimum: usize,
-    },
     Publish {
         name: Ident,
         producer: Ident,
@@ -106,12 +96,6 @@ impl Advice {
             Self::KeyPartition(_) => unreachable!("handled above"),
             Self::Store(name) => rewrites::store_in(checker, physical, structures, source, quote!(#name)),
             Self::StoreLevel(name) => rewrites::store_level_in(checker, physical, structures, source, quote!(#name)),
-            Self::Retain {
-                name,
-                rows,
-                tile,
-                minimum,
-            } => retain::apply_in(checker, physical, structures, source, name, *rows, *tile, *minimum),
             Self::Publish { name, producer } => {
                 rewrites::publish_in(checker, physical, structures, source, name, producer)
             }
@@ -196,21 +180,8 @@ fn decompose_in(
     catalog: &Catalog,
     policies: &[KeyPartitionPolicy],
 ) -> syn::Result<Planned> {
-    let analysis = checker.check_shared(physical, structures, program)?;
+    checker.check_shared(physical, structures, program)?;
     key_partition::validate(program, policies)?;
-    let mut prepared = Planned {
-        physical: physical.clone(),
-        structures: structures.clone(),
-        program: program.clone(),
-        trace: Vec::new(),
-    };
-    for advice in retain::advise(&prepared.program, &analysis, machine) {
-        push(checker, &mut prepared, advice)?;
-    }
-    let physical = &prepared.physical;
-    let structures = &prepared.structures;
-    let program = &prepared.program;
-    let prefix_trace = prepared.trace.clone();
     if machine.items == 0 {
         return Err(syn::Error::new(
             machine.name.span(),
@@ -302,7 +273,6 @@ fn decompose_in(
                     single,
                 )?
             };
-            stores.trace.splice(0..0, prefix_trace.iter().cloned());
             let mut placed = prepare(checker, &stores.physical, &stores.structures, &stores.program, machine, catalog, parallel)?;
             stores.trace.append(&mut placed.trace);
             placed.trace = stores.trace;
@@ -391,8 +361,7 @@ fn decompose_in(
         // Complete host execution is an explicit final candidate, not a
         // replacement for an authored grade or an ignored admission failure.
         let host = prepare(checker, physical, structures, program, machine, catalog, false)
-            .and_then(|mut prepared| {
-                prepared.trace.splice(0..0, prefix_trace.iter().cloned());
+            .and_then(|prepared| {
                 candidate(
                     checker, &prepared, machine, catalog, None, 1, false,
                     program, policies, false, false,
@@ -557,7 +526,7 @@ fn candidate(
             }
         ) {
             OutputProtocol::Bounded
-        } else if machine.gpu.is_some() || variable_output(&planned.physical, &last.term, &planned.program) {
+        } else if reserving(&machine.root) || variable_output(&planned.physical, &last.term, &planned.program) {
             OutputProtocol::Reserve
         } else {
             OutputProtocol::Count
@@ -651,6 +620,13 @@ fn push(
     }
     planned.trace.push(advice);
     Ok(())
+}
+
+/// Formal rule PL-Reserve: a level that executes no host Rust publishes by
+/// reservation (counting and writing together), never by a host replay of its
+/// producer, so a machine with such a level reserves its unbounded final store.
+pub(crate) fn reserving(level: &cq_lang_sequence::LevelNode) -> bool {
+    !level.host_rust || level.children.iter().any(reserving)
 }
 
 fn variable_output(physical: &physical::Program, term: &Term, program: &Program) -> bool {

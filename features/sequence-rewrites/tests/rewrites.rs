@@ -171,21 +171,20 @@ fn output_sets_each_protocol_and_enforces_capacity() {
     for (advice, protocol) in [
         (quote!(count), OutputProtocol::Count),
         (quote!(reserve), OutputProtocol::Reserve),
-        (quote!(reserve_previous), OutputProtocol::ReservePrevious),
         (quote!(bounded), OutputProtocol::Bounded),
     ] {
         let target = apply(output, &physical, &structures, &source, advice);
         assert_eq!(target.sequence.output, Some(protocol));
     }
     let (physical, structures, unbounded) = program(quote!(a = store rows r;));
-    let target = apply(output, &physical, &structures, &unbounded, quote!(reserve_previous));
+    let target = apply(output, &physical, &structures, &unbounded, quote!(reserve));
     assert_eq!(
         target.sequence.output,
-        Some(OutputProtocol::ReservePrevious)
+        Some(OutputProtocol::Reserve)
     );
     assert_eq!(target.sequence.definitions, unbounded.sequence.definitions);
     for (body, advice) in [
-        (quote!(a = rows r;), quote!(reserve_previous)),
+        (quote!(a = rows r;), quote!(reserve)),
         (quote!(a = store rows r;), quote!(bounded)),
         (quote!(a = rows r;), quote!(count)),
     ] {

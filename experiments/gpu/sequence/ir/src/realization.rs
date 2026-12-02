@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cq_lang_structures::syntax::algebra::Theta;
 
-use super::Grid;
+use crate::Grid;
 
 /// Where a device source's rows come from.
 #[derive(Clone, Debug, PartialEq, Eq)]

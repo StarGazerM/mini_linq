@@ -214,8 +214,23 @@ impl Checker {
         program: &Program,
         machine: &crate::Machine,
     ) -> syn::Result<Analysis> {
+        let refine = |refining: &crate::Refining<'_>| {
+            Ok(((), machine.refine.map_or(Ok(crate::RangePublications::new()), |refine| refine(refining))?))
+        };
+        self.check_refined(physical, structures, program, machine, refine).map(|(analysis, ())| analysis)
+    }
+
+    /// Grade with a caller-supplied refinement in place of `machine.refine`.
+    pub fn check_refined<R>(
+        &mut self,
+        physical: &physical::Program,
+        structures: &cq_lang_structures::Program,
+        program: &Program,
+        machine: &crate::Machine,
+        refine: impl FnOnce(&crate::Refining<'_>) -> syn::Result<(R, crate::RangePublications)>,
+    ) -> syn::Result<(Analysis, R)> {
         let proof = analyze(physical, structures, program, self)?;
-        crate::grading::check_grading_in(physical, structures, program, machine, (*proof.analysis).clone(), &proof.prefix.analysis)
+        crate::grading::check_grading_in(physical, structures, program, machine, (*proof.analysis).clone(), &proof.prefix.analysis, refine)
     }
 }
 
@@ -333,13 +348,10 @@ fn analyze_in(
             stores: BTreeMap::new(),
             publications: BTreeMap::new(),
             task_execution: Default::default(),
-            gpu_bindings: Default::default(),
-            gpu_publications: BTreeMap::new(),
             host_sources: BTreeMap::new(),
             host_tiles: BTreeMap::new(),
             routed_providers: BTreeMap::new(),
             capabilities: BTreeMap::new(),
-            factor_roots: false,
             lookup_capabilities: BTreeMap::new(),
             lookup_readers: BTreeMap::new(),
             provider_reads: BTreeMap::new(),

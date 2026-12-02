@@ -175,5 +175,5 @@ pub struct Bindings {
     pub uploads: BTreeMap<String, UploadAdapter>,
     /// Source access, publication steps, transfers, captures and auxiliary
     /// kernels selected by the target before printing.
-    pub realization: super::realization::Realization,
+    pub realization: crate::realization::Realization,
 }

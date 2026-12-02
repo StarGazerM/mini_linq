@@ -1,12 +1,13 @@
 //! GPU publication storage and equality-key recipes selected before printing.
 // DESIGN gpu-full-row-set
-use crate::{Analysis, Monoid, Program, Term};
+use crate::Analysis;
+use cq_lang_sequence::{Monoid, Program, Term};
 use cq_lang_structures::physical::symbol_name;
 use proc_macro2::TokenStream;
 use quote::{ToTokens, quote};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub use super::bindings::ColumnBounds;
+pub use crate::bindings::ColumnBounds;
 
 /// Enumerate nullable columns in the order of their presence lanes.
 pub fn presence_slots(nullable: &[bool]) -> impl Iterator<Item = usize> + '_ {
@@ -136,7 +137,7 @@ pub struct ArenaColumn {
 }
 
 /// The caller-owned arena encoding of a raw-candidate device terminal
-/// (`gpu_datalog_runtime::Packing`): fields in recorded order, high-first;
+/// (the arena runtime's packing): fields in recorded order, high-first;
 /// signed fields sign-flipped; keys of at most two u64 lanes store their low
 /// lane first, wider keys their high lane first.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -214,7 +215,7 @@ impl ToTokens for PublicationRecord {
 /// Recorded Sequence facts shared by selection and checking. No storage
 /// policy lives here.
 struct Facts<'a> {
-    structure_analysis: &'a crate::structures::Analysis,
+    structure_analysis: &'a cq_lang_structures::Analysis,
     analysis: &'a Analysis,
     definitions: BTreeMap<String, &'a Term>,
     /// The outermost store of each device dispatch.
@@ -226,7 +227,7 @@ struct Facts<'a> {
 }
 
 impl<'a> Facts<'a> {
-    fn new(physical: &crate::structures::physical::Program, program: &'a Program, structure_analysis: &'a crate::structures::Analysis, analysis: &'a Analysis) -> syn::Result<Self> {
+    fn new(physical: &cq_lang_structures::physical::Program, program: &'a Program, structure_analysis: &'a cq_lang_structures::Analysis, analysis: &'a Analysis) -> syn::Result<Self> {
         let definitions: BTreeMap<_, _> = program
             .sequence
             .definitions
@@ -297,17 +298,16 @@ impl<'a> Facts<'a> {
     /// This reads the already recorded launch and binding facts; it does not
     /// choose a provider or a publication representation.
     fn deferred_payload(&self, name: &str) -> syn::Result<&[String]> {
-        let publication = self.analysis.dispatches.iter().find_map(|dispatch| {
+        let publication = self.analysis.dispatches.iter().zip(&self.analysis.launches).find_map(|(dispatch, execution)| {
             dispatch
                 .inner_stores
                 .iter()
                 .rev()
                 .find(|name| matches!(self.definitions.get(*name), Some(Term::Store { .. })))
                 .filter(|publication| publication.as_str() == name)
-                .and_then(|_| dispatch.gpu.as_ref())
-                .map(|execution| &execution.publication)
+                .map(|_| &execution.publication)
         });
-        let Some(super::Publication::DeferredRange { provider, keys }) = publication else {
+        let Some(crate::Publication::DeferredRange { provider, keys }) = publication else {
             return Ok(&[]);
         };
         let layouts = self
@@ -350,7 +350,7 @@ impl<'a> Facts<'a> {
             .obligations
             .iter()
             .find_map(|obligation| match obligation {
-                crate::Obligation::Canon {
+                cq_lang_sequence::Obligation::Canon {
                     result,
                     canonical: Some(canonical),
                     ..
@@ -540,9 +540,9 @@ impl<'a> Context<'a> {
 /// Formal rule GPU-PublicationStorage: upstream records own compact flat layout,
 /// ordered FOR recipes with their bounds sources, and equality granularity.
 pub fn derive(
-    physical: &crate::structures::physical::Program,
+    physical: &cq_lang_structures::physical::Program,
     program: &Program,
-    structure_analysis: &crate::structures::Analysis,
+    structure_analysis: &cq_lang_structures::Analysis,
     analysis: &Analysis,
 ) -> syn::Result<BTreeMap<String, PublicationRecord>> {
     let context = Context {
@@ -693,9 +693,9 @@ fn root_fold<'a>(facts: &Facts<'a>, term: &'a Term) -> Option<&'a Monoid> {
 /// never invokes storage selection; where several records are sound it
 /// accepts each of them.
 pub fn check(
-    physical: &crate::structures::physical::Program,
+    physical: &cq_lang_structures::physical::Program,
     program: &Program,
-    structure_analysis: &crate::structures::Analysis,
+    structure_analysis: &cq_lang_structures::Analysis,
     analysis: &Analysis,
     records: &BTreeMap<String, PublicationRecord>,
 ) -> syn::Result<()> {
@@ -808,7 +808,7 @@ pub fn check(
                 check_codec(&facts, name, term, codec)?;
             }
         }
-        if let Some(dispatch) = analysis.dispatches.iter().find(|dispatch| {
+        if let Some((_, execution)) = analysis.dispatches.iter().zip(&analysis.launches).find(|(dispatch, _)| {
             dispatch
                 .inner_stores
                 .iter()
@@ -816,12 +816,8 @@ pub fn check(
                 .find(|name| matches!(facts.definitions.get(*name), Some(Term::Store { .. })))
                 .is_some_and(|publication| publication == name)
         }) {
-            if dispatch.gpu.as_ref().is_some_and(|execution| {
-                matches!(
-                    execution.publication,
-                    super::Publication::DeferredRange { .. }
-                )
-            }) && record.storage.codec().is_some()
+            if matches!(execution.publication, crate::Publication::DeferredRange { .. })
+                && record.storage.codec().is_some()
             {
                 return Err(error("deferred ranges cannot publish packed row keys"));
             }

@@ -149,15 +149,13 @@ impl Cost {
                 )))?)?;
             }
         }
-        // A validated GPU dispatch reservation counts and writes together.
-        // Only charge mandatory Count replay to an ordinary count producer;
-        // references to already materialized dependencies do not repeat.
+        // PL-Reserve: a dispatch at a level that executes no host Rust counts
+        // and writes together. Only charge mandatory Count replay to an
+        // ordinary count producer; references to already materialized
+        // dependencies do not repeat.
         if let Some((name, OutputProtocol::Count)) = &analysis.output
             && !analysis.dispatches.iter().any(|d| {
-                d.inner_stores.last() == Some(name)
-                    && d.gpu.as_ref().is_some_and(|gpu| matches!(
-                        gpu.capacity, cq_lang_sequence::gpu::InitialCapacity::DispatchCount(_)
-                    ))
+                d.inner_stores.last() == Some(name) && !host_rust(&machine.root, &d.level)
             })
         {
             let fact = &evaluator.facts[name];
@@ -280,6 +278,19 @@ enum Atom {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 struct Sum(BTreeMap<Atom, u128>);
+
+/// Whether the machine level at `path` (from the root) executes host Rust;
+/// an absent path is the host.
+fn host_rust(root: &cq_lang_sequence::LevelNode, path: &[String]) -> bool {
+    let mut node = root;
+    for name in path.iter().skip(1) {
+        match node.children.iter().find(|child| symbol_name(&child.name) == *name) {
+            Some(child) => node = child,
+            None => return true,
+        }
+    }
+    node.host_rust
+}
 
 fn overflow() -> syn::Error {
     syn::Error::new(
@@ -1090,7 +1101,8 @@ mod tests {
 
     fn sequential() -> Machine {
         Machine {
-            gpu: None,
+            refine: None,
+            root_partition: None,
             layout: None,
             name: syn::parse_quote!(target),
             items: 1,
@@ -1206,7 +1218,7 @@ mod tests {
                 out at host; result at device.block;
             }
         });
-        let mut machine = gpu();
+        let mut machine = device();
         machine.root.children[0].width = Some(4);
         let mut copied = alias.clone();
         copied.sequence.definitions[2].term = syn::parse_quote!(store flatten tile 8 source);
@@ -1264,7 +1276,7 @@ mod tests {
                 out at device.block;
             }
         };
-        let mut machine = gpu();
+        let mut machine = device();
         machine.root.children[0].width = Some(4);
         let mut analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &machine).unwrap();
         assert_eq!(
@@ -1354,7 +1366,7 @@ mod tests {
         assert!(first.better_than(&second));
     }
 
-    fn gpu() -> Machine {
+    fn device() -> Machine {
         let mut machine = sequential();
         machine.items = 4;
         machine.root.children.push(LevelNode {
@@ -1419,12 +1431,12 @@ mod tests {
             store canon flatten flatten tile 32 items 4
                 store flatten lookup r [a] tile 8 left
         ));
-        let a = cost(&a_physical, &a_structures, &a, &gpu()).unwrap();
+        let a = cost(&a_physical, &a_structures, &a, &device()).unwrap();
         for (candidate_physical, candidate_structures, candidate) in [
             (b_physical, b_structures, b),
             (r_physical, r_structures, r),
         ] {
-            let candidate = cost(&candidate_physical, &candidate_structures, &candidate, &gpu()).unwrap();
+            let candidate = cost(&candidate_physical, &candidate_structures, &candidate, &device()).unwrap();
             assert_eq!(
                 candidate.work, a.work,
                 "partitioning preserves evaluated positions"
@@ -1463,8 +1475,8 @@ mod tests {
             },
         ]);
         assert_eq!(
-            cost(&named_physical, &named_structures, &named, &gpu()).unwrap(),
-            cost(&inline_physical, &inline_structures, &inline, &gpu()).unwrap()
+            cost(&named_physical, &named_structures, &named, &device()).unwrap(),
+            cost(&inline_physical, &inline_structures, &inline, &device()).unwrap()
         );
     }
 
@@ -1475,8 +1487,8 @@ mod tests {
             store canon flatten flatten tile 32 items 4
                 store flatten lookup r [a] tile 8 left
         ));
-        let plain = cost(&plain_physical, &plain_structures, &plain, &gpu()).unwrap();
-        let segmented = cost(&segmented_physical, &segmented_structures, &segmented, &gpu()).unwrap();
+        let plain = cost(&plain_physical, &plain_structures, &plain, &device()).unwrap();
+        let segmented = cost(&segmented_physical, &segmented_structures, &segmented, &device()).unwrap();
         assert_eq!(plain.work, segmented.work);
         assert_eq!(plain.span.compare(&segmented.span), Some(Ordering::Equal));
         assert!(plain.better_than(&segmented));
@@ -1492,8 +1504,8 @@ mod tests {
             store canon flatten flatten tile 32 items 4
                 store flatten lookup r [a] tile 8 left
         ));
-        let one = cost(&one_physical, &one_structures, &one, &gpu()).unwrap();
-        let four = cost(&four_physical, &four_structures, &four, &gpu()).unwrap();
+        let one = cost(&one_physical, &one_structures, &one, &device()).unwrap();
+        let four = cost(&four_physical, &four_structures, &four, &device()).unwrap();
         assert_eq!(one, four);
         assert_eq!(one.stores, 4);
         assert!(one.to_string().contains("maxpart("));
