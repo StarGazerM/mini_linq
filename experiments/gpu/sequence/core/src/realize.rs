@@ -1310,6 +1310,14 @@ impl<'f, 'a> Steps<'f, 'a> {
             Term::Map(name, inner) | Term::Compact(name, inner) => {
                 let mut shapes = self.shapes(inner)?;
                 for shape in &mut shapes {
+                    // Semi/anti steps run as membership tests (Rows::map_steps).
+                    if let Some(definition) = facts
+                        .map_definitions(&symbol_name(name), &shape.result)?
+                        .into_iter()
+                        .find(|d| matches!(d.operator, Operator::Probe(..) | Operator::Merge(..)))
+                    {
+                        return Err(crate::rows::expanding_path_step(definition));
+                    }
                     shape.maps.push((symbol_name(name), shape.result.clone()));
                     shape.result = symbol_name(name);
                     shape.operations = true;

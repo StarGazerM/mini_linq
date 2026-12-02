@@ -789,3 +789,64 @@ fn ordered_canon_consumes_verified_source_without_hashing() {
     detached.sequence.definitions[0].term = syn::parse_quote!(canon store rows r);
     assert!(contract::check(&physical, &structures, &detached).is_err());
 }
+
+/// BE-Alpha row paths: one `map`/`compact` term naming a Physical result
+/// several steps past its input runs every step, keyed ones included, as one
+/// per-row pipeline with the single partition level the checker records.
+#[test]
+fn multi_step_row_paths_run_inner_probes_once_nested() {
+    let structures = quote! { structures {
+        providers {
+            hash_index = ::cq_storage::HashIndex<'_, _, _> { reads [exact, membership], supports [keys], build typed, join_filter };
+            sort = ::cq_storage::dedup::Sort { reads [distinct, comparator_rows], build inferred, shared };
+            host_scan = ::core::iter::Map<_, _> { reads [], build typed };
+        }
+        r0 host scan = @host_scan as ::core::iter::Map<_, _> [];
+        r1 host scan = @host_scan as ::core::iter::Map<_, _> [];
+        r1 host result(r2) = @hash_index as ::cq_storage::HashIndex<'_, _, _> [a];
+        out canon = rows; out rows = @sort as ::cq_storage::dedup::Sort;
+    } };
+    // r2 = probe; `out` is a project (F1) or a project over a select (F2).
+    let project = quote! {
+        physical {
+            relation L(a:i32); relation R(a:i32,b:i32);
+            r0 = pipe rename L {a -> a}; r1 = pipe rename R {a -> a, b -> b};
+            r2 = pipe probe first [a] r0, r1; out = let canon project r2 keep {b};
+            return out as answer(b);
+        }
+    };
+    let select = quote! {
+        physical {
+            relation L(a:i32); relation R(a:i32,b:i32);
+            r0 = pipe rename L {a -> a}; r1 = pipe rename R {a -> a, b -> b};
+            r2 = pipe probe first [a] r0, r1; r3 = pipe select r2 if (b = 5);
+            out = let canon project r3 keep {b};
+            return out as answer(b);
+        }
+    };
+    let cases = [
+        (&project, quote!(out = store canon flatten map out r0;), vec!["(5,)", "(6,)"]),
+        (&project, quote!(out = store canon flatten flatten map out tile 1 r0;), vec!["(5,)", "(6,)"]),
+        (&select, quote!(r3 = flatten compact r3 r0; out = store canon map out r3;), vec!["(5,)"]),
+        (&select, quote!(r3 = compact r3 r0; out = store canon flatten map out r3;), vec!["(5,)"]),
+        (&select, quote!(out = store canon flatten map out r0;), vec!["(5,)"]),
+    ];
+    let checks = cases
+        .into_iter()
+        .map(|(physical, body, expected)| {
+            let Stack { physical, structures, program } = syn::parse_quote! {
+                #physical #structures
+                sequence { r0 = rows r0; r1 = rows r1; #body __sequence_output = store out; }
+            };
+            let analysis = contract::check(&physical, &structures, &program).unwrap();
+            let output = cq_sequence_pull::translate(&physical, &structures, &program, &analysis).unwrap();
+            quote!({
+                let L = [(1i32,), (2,)];
+                let R = [(1i32, 5i32), (2, 5), (2, 6), (3, 7)];
+                let rows: Vec<String> = (#output).into_iter().map(|row| format!("{row:?}")).collect();
+                assert_eq!(rows, vec![#(#expected),*]);
+            })
+        })
+        .collect::<Vec<_>>();
+    run(quote!(fn main() { #(#checks)* }));
+}

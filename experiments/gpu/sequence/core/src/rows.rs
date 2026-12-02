@@ -1665,6 +1665,45 @@ impl Rows {
             .collect())
     }
 
+    /// BE-Alpha: the steps of a checked `map`/`compact` row path from
+    /// `input_result` to `name`, oldest first, as the lane executes them.
+    /// Maximal runs of row functions stay one map; a semi or anti is its
+    /// provider's membership test, exactly as the one-step decomposition
+    /// `compact s (lookup b [K] (map in(s) t))` executes it. A probe or merge
+    /// is rejected (see `expanding_path_step`).
+    pub(crate) fn map_steps(&self, name: &str, input_result: &str) -> syn::Result<Vec<PathStep>> {
+        let definitions = self.map_definitions(name, input_result)?;
+        let mut steps = Vec::new();
+        let mut start = input_result.to_owned();
+        for definition in definitions.into_iter().rev() {
+            let step = symbol_name(&definition.name);
+            let (keyed, negated) = match &definition.operator {
+                Operator::Semi(_, keyed) => (keyed, false),
+                Operator::Anti(_, keyed) => (keyed, true),
+                Operator::Probe(_, _) | Operator::Merge(_, _) => {
+                    return Err(expanding_path_step(definition));
+                }
+                _ => continue,
+            };
+            let left = symbol_name(&keyed.left);
+            if left != start {
+                steps.push(PathStep::Map(left.clone(), start));
+            }
+            let mut keys: Vec<_> = keyed.columns.iter().map(symbol_name).collect();
+            keys.sort();
+            steps.push(PathStep::Member {
+                provider: self.provider_name(&symbol_name(&keyed.right), &keys)?,
+                keys,
+                negated,
+            });
+            start = step;
+        }
+        if steps.is_empty() || start != name {
+            steps.push(PathStep::Map(name.to_owned(), start));
+        }
+        Ok(steps)
+    }
+
     /// Backward demand over the checked Physical operators. Bind/Guard reads
     /// are the recorded Rust dependencies; relational reads are structured
     /// Theta columns. Renames/projects do not execute a row assignment.
@@ -1693,9 +1732,9 @@ impl Rows {
                     live.extend(select.condition.columns().iter()
                         .filter_map(|column| self.columns.get(column)).copied());
                 }
-                Operator::Rename(_) | Operator::Project(_) | Operator::Unit(_)
-                | Operator::Semi(_, _) | Operator::Anti(_, _) | Operator::Probe(_, _)
-                | Operator::Merge(_, _) => {}
+                Operator::Rename(_) | Operator::Project(_) | Operator::Unit(_) => {}
+                Operator::Semi(_, _) | Operator::Anti(_, _) | Operator::Probe(_, _)
+                | Operator::Merge(_, _) => return Err(keyed_map_step(definition)),
                 Operator::Group(_) | Operator::Union(_) => {
                     return Err(error("GPU-KernelAbi: row demand requires a flat checked map"));
                 }
@@ -1760,9 +1799,7 @@ impl Rows {
                 Operator::Semi(_, _)
                 | Operator::Anti(_, _)
                 | Operator::Probe(_, _)
-                | Operator::Merge(_, _) => {
-                    // The Sequence Lookup constructor already executed the keyed operation.
-                }
+                | Operator::Merge(_, _) => return Err(keyed_map_step(definition)),
                 Operator::Bind(bind) => {
                     if let Some(source) = self.code_copies.get(&symbol_name(&definition.name)) {
                         let from = self.columns[source];
@@ -1829,6 +1866,41 @@ impl Rows {
         }
         Ok(output)
     }
+}
+
+/// One lane step of a checked row path (`Rows::map_steps`).
+pub(crate) enum PathStep {
+    /// Row functions from the second result's row to the first's.
+    Map(String, String),
+    /// The membership test of a semi (or, negated, an anti) step.
+    Member { provider: String, keys: Vec<String>, negated: bool },
+}
+
+/// BE-Alpha/T-Gpu: a probe or merge inside a `map`/`compact` row path.
+/// GPU expansion is a separate staged operation: its payload parents
+/// (BE-Resource), strips and offsets are recorded only for a Sequence
+/// `lookup b [K] t`, so the device has no checked resources to enumerate the
+/// bucket. Reject instead of printing a kernel that skips the join.
+pub(crate) fn expanding_path_step(definition: &Definition) -> syn::Error {
+    syn::Error::new_spanned(
+        &definition.name,
+        format!(
+            "T-Gpu: map/compact row path step `{}` is a probe or merge; the GPU expands buckets only for a Sequence lookup, so write the path as `flatten lookup b [K] (map ...)` around that step",
+            symbol_name(&definition.name)
+        ),
+    )
+}
+
+/// A keyed step reached by a single row map. `Rows::map_steps` splits checked
+/// paths at their keyed steps, so reaching one here would skip its test.
+fn keyed_map_step(definition: &Definition) -> syn::Error {
+    syn::Error::new_spanned(
+        &definition.name,
+        format!(
+            "T-Gpu: keyed step `{}` must execute as a lookup, not inside a row map",
+            symbol_name(&definition.name)
+        ),
+    )
 }
 
 /// Sources admitted by a dispatch, a native provider, a whole-relation

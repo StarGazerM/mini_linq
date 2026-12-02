@@ -172,3 +172,43 @@ fn host_choice_of_expanded_rows_preserves_upstream_range_translation() {
     let analysis = cq_gpu_sequence::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
     cq_gpu_sequence::translate(&physical, &structures, &program, &analysis).unwrap();
 }
+
+/// BE-Alpha/T-Gpu: a probe inside a `map` row path has no recorded GPU
+/// expansion (payload parents, strips, offsets), so it is rejected rather
+/// than printed as a kernel that skips the join.
+#[test]
+fn map_path_through_a_probe_is_rejected() {
+    let Stack { physical, structures, program } = syn::parse_quote! {
+        physical {
+            relation R(a:u32) = (&data.r);
+            relation P(a:u32,b:u32) = (&data.p);
+            r = pipe rename R {a -> a};
+            p = let rename P {a -> a,b -> b};
+            joined = pipe probe first [a] r,p;
+            answer = let canon project joined keep {a,b};
+            return answer as output(a,b);
+        }
+        structures { providers { device_columns = ::cq_gpu_runtime::DeviceColumns<_> { reads [], build typed, abi columns, bounds resident_columns }; range_provider = ::cq_gpu_sequence_runtime::RangeProvider { reads [exact, range, membership], build inferred, abi range, contiguous_range }; radix_set = ::gpu_datalog_runtime::RadixLayout<::gpu_datalog_runtime::radix_run::EncodedRow, (), ::gpu_datalog_runtime::radix_run::PackedRow, u64, ()> { reads [distinct, resident], build inferred }; }
+            r host scan = @device_columns input { keys 0; columns [u32 => u32] } as ::cq_gpu_runtime::DeviceColumns<'static,(u32,)> [];
+            p host scan = @device_columns input { keys 0; columns [u32 => u32, u32 => u32] } as ::cq_gpu_runtime::DeviceColumns<'static,(u32,u32)> [];
+            p = @range_provider as ::cq_gpu_sequence_runtime::RangeProvider [a];
+            answer rows = @radix_set as ::gpu_datalog_runtime::RadixLayout<::gpu_datalog_runtime::radix_run::EncodedRow, (), ::gpu_datalog_runtime::radix_run::PackedRow, u64, ()>;
+            answer canon = rows;
+        }
+        sequence {
+            input = store rows r;
+            index = store rows p;
+            feed = canon flatten map answer flatten tile 256 input;
+            result = store feed;
+            output count;
+        }
+        graded gpu { input at host; index at host; feed at device.block; result at device; }
+    };
+    let program = cq_gpu_sequence_core::runs::record_representation(&physical, &structures, &program).unwrap();
+    cq_lang_sequence::contract::check(&physical, &structures, &program).unwrap();
+    let error = cq_gpu_sequence::check_grading(&physical, &structures, &program, &Default::default())
+        .and_then(|analysis| cq_gpu_sequence::translate(&physical, &structures, &program, &analysis))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("`joined` is a probe or merge"), "{error}");
+}

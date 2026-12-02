@@ -742,12 +742,29 @@ impl<'a> Compiler<'a> {
                 "T-Gpu: group requires an explicit host publication boundary",
             )),
             Term::Map(name, inner) | Term::Compact(name, inner) => {
+                // BE-Alpha: the row path runs every step, keyed ones included.
+                let name = symbol_name(name);
                 let mut chains = self.fold(inner)?;
                 for chain in &mut chains {
-                    chain
-                        .operations
-                        .push(Operation::Map(symbol_name(name), chain.result.clone()));
-                    chain.result = symbol_name(name);
+                    for step in self.rows.map_steps(&name, &chain.result)? {
+                        chain.operations.push(match step {
+                            crate::rows::PathStep::Map(result, input) => {
+                                Operation::Map(result, input)
+                            }
+                            crate::rows::PathStep::Member {
+                                provider,
+                                keys,
+                                negated,
+                            } => Operation::Lookup {
+                                provider,
+                                keys,
+                                membership: true,
+                                negated,
+                                smallest: None,
+                            },
+                        });
+                    }
+                    chain.result.clone_from(&name);
                 }
                 Ok(chains)
             }

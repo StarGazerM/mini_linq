@@ -417,7 +417,42 @@ impl<'a> Emitter<'a> {
         Ok(output)
     }
 
-    fn map(&mut self, name: &Ident, mut input: Value, expand: bool) -> syn::Result<Value> {
+    /// BE-Alpha: `map r t` (and a non-membership `compact r t`) evaluates its
+    /// row path as one flat per-row pipeline, then adds the single partition
+    /// level the checker records when any step is a probe or merge (Shape).
+    /// A membership compact passes `expand = false`: its probe is a test.
+    fn map(&mut self, name: &Ident, input: Value, expand: bool) -> syn::Result<Value> {
+        let nested = expand && self.path_expands(&symbol_name(name), input.result.as_deref());
+        let mut value = self.path(name, input, expand)?;
+        if nested {
+            let rows = value.rows;
+            value.rows = quote!(::core::iter::once(#rows));
+            value.depth = 1;
+        }
+        Ok(value)
+    }
+
+    /// Whether the row path from `input` to `result` contains a probe or merge.
+    fn path_expands(&self, result: &str, input: Option<&str>) -> bool {
+        let mut current = result.to_owned();
+        while input != Some(current.as_str()) {
+            let Some(definition) = self.context().physical.get(&current) else {
+                return false;
+            };
+            if matches!(definition.operator, Operator::Probe(..) | Operator::Merge(..)) {
+                return true;
+            }
+            let Some(parent) = definition.operator.input() else {
+                return false;
+            };
+            current = symbol_name(parent);
+        }
+        false
+    }
+
+    /// The flat rows of `name` along its row path from `input`: each step's
+    /// adapter consumes the previous step's rows (Kleisli composite, flattened).
+    fn path(&mut self, name: &Ident, mut input: Value, expand: bool) -> syn::Result<Value> {
         let partition = input.partitioned;
         let result = symbol_name(name);
         if input.result.as_ref() == Some(&result) {
@@ -426,19 +461,10 @@ impl<'a> Emitter<'a> {
         }
         self.register(&result);
         if let Some(rows) = self.adapters.intersection(&result)? {
-            let nested = expand
-                && matches!(
-                    self.context().physical[&result].operator,
-                    Operator::Probe(..)
-                );
             return Ok(Value {
-                rows: if nested {
-                    quote!(::core::iter::once(#rows))
-                } else {
-                    rows
-                },
+                rows,
                 result: Some(result),
-                depth: usize::from(nested),
+                depth: 0,
                 stored: false,
                 partitioned: partition,
             });
@@ -468,7 +494,7 @@ impl<'a> Emitter<'a> {
         let operand = if let Some(parent) = definition.operator.input() {
             let parent_name = symbol_name(parent);
             if input.result.as_deref() != Some(&parent_name) {
-                input = self.map(parent, input, expand)?;
+                input = self.path(parent, input, expand)?;
             }
             let positional = !partition
                 && self.structures_analysis.reads.contains_key(&result)
@@ -499,15 +525,15 @@ impl<'a> Emitter<'a> {
             self.adapters.operator(&result, operand)?
         };
         let rows = self.context().profile_stream(&result, rows);
-        // Physical fan-out adapters already flatten their row iterator. Rewrap
-        // only an expanding constructor: Compact consumes membership directly,
-        // including a Probe whose recorded provider is a membership projection.
-        let nested = expand
+        // Physical fan-out adapters already flatten their row iterator; `map`
+        // adds the term's partition level. Compact consumes membership
+        // directly, including a Probe whose recorded provider is a membership
+        // projection, so a membership compact decorates no expansion.
+        let fanout = (expand
             && matches!(
                 definition.operator,
                 Operator::Probe(..) | Operator::Merge(..)
-            );
-        let fanout = nested
+            ))
             || matches!(&definition.operator, Operator::Bind(bind) if bind.for_token.is_some());
         let rows = if fanout {
             self.expansion(rows, &result)
@@ -515,20 +541,18 @@ impl<'a> Emitter<'a> {
             rows
         };
         Ok(Value {
-            rows: if nested {
-                quote!(::core::iter::once(#rows))
-            } else {
-                rows
-            },
+            rows,
             result: Some(result),
-            depth: usize::from(nested),
+            depth: 0,
             stored: false,
             partitioned: partition,
         })
     }
 
-    fn compact(&mut self, name: &Ident, input: Value) -> syn::Result<Value> {
-        self.map(name, input, false)
+    /// A membership compact reads its operator's existence test; any other
+    /// compact is a map whose path ends in a select (BE-Alpha).
+    fn compact(&mut self, name: &Ident, input: Value, membership: bool) -> syn::Result<Value> {
+        self.map(name, input, !membership)
     }
 
     fn flatten(&self, mut input: Value) -> Value {
@@ -1402,9 +1426,10 @@ fn translate_with_profile(
             Term::Map(name, _) => emitter.lift(input(), input().depth, &mut |emitter, rows| {
                 emitter.map(name, rows, true)
             })?,
-            Term::Compact(name, _) => {
+            Term::Compact(name, inner) => {
+                let membership = matches!(inner.as_ref(), Term::Lookup { .. });
                 emitter.lift(input(), input().depth, &mut |emitter, rows| {
-                    emitter.compact(name, rows)
+                    emitter.compact(name, rows, membership)
                 })?
             }
             Term::Flatten(_) => emitter.lift(
