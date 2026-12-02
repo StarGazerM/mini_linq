@@ -65,14 +65,17 @@ column. A \emph{space} is a shape considered on its own: a finite index set
 with lexicographic order and nesting.
 
 \subsection{Terms}
-$f$ ranges over per-position Physical maps, including unchanged Rust
-expressions under the totality premise; device execution additionally requires
-BE-RustRepresentation. $b$ ranges over providers.
+$r$ ranges over Physical result names and $b$ over providers. \code{map} and
+\code{compact} name a Physical result rather than carry a function: the name
+stands for the row path of Physical operators from the input's result to it
+(Map and compact, below), including unchanged Rust expressions under the
+totality premise; device execution additionally requires BE-RustRepresentation.
 \begin{lstlisting}
 t ::= rows r                     // the positions of a retained result or host
-    | map f t                    // per-position total map
+    | map r t                    // row path from t's result to r, per row
     | flatten t                  // join; offsets are the scan of lengths
-    | compact p t                // total filter, order-preserving
+    | compact r t                // map whose path ends in a select; or
+                                 // r a membership read of lookup b [K] t
     | tile n t                   // view: regroup into runs of n
     | partition_k[K](P) t        // key-disjoint redistribution into P parts
     | lookup b [K] t             // per-position bucket of provider b
@@ -94,7 +97,7 @@ each source identity fact remains identity and each source encoded fact
 remains encoded, while an unlisted column may acquire either fact.
 The two sets remain disjoint and every listed column must exist.
 \code{tile}, \code{flatten} over known offsets, \code{lookup} over a range
-cursor and the gathers inside $f$ are \emph{views}: bijections on positions
+cursor and the gathers inside a row function are \emph{views}: bijections on positions
 that change addressing and materialize nothing (Lift's layout patterns,
 Descend's views~\cite{paper-lift,paper-descend}). \code{store} materializes,
 and \code{partition\_k} redistributes an ancestor store into owned parts;
@@ -134,11 +137,91 @@ the provider cursor's order, not the order of an arbitrary tile of its row
 stream. Therefore neither reopening that complete cursor once per tile nor
 silently treating the tile as sorted is admissible. The existing legal
 schedule evaluates the complete merge before tiling its output.
+
+\paragraph{Map and compact.}
+Every Physical operator except \code{unit}, \code{union} and \code{group}
+reads one row stream $\mathsf{in}(r)$: its input, the left operand of a keyed
+operator, or the host relation of a \code{rename}
+(\code{Operator::input}, languages/cq-lang-physical/src/lib.rs).
+Its RA$'$ erasure (Section~\ref{sec:physical}, Meaning) is therefore a
+Kleisli extension in the written-order monad of
+Section~\ref{sec:denotation}, $\sem r=\sem{\mathsf{in}(r)}\bind\rho_r$, for
+the \emph{row function} $\rho_r:X\to T\,Y$ of $r$:
+\[
+\rho_r(x)=\begin{cases}
+\{\delta_m(\pi_{\operatorname{dom}m}x)\mid x\models C\} & \text{rename with column map }m\text{ and constants }C\\
+\eta(f_r(x)) & \text{project, scalar bind}\\
+\{x\mid c_r(x)\} & \text{select, point, range, guard}\\
+G_{p,e}(x) & \text{generator bind}\\
+\{x\mid \exists y\in\sem b.\ y|_K=x|_K\} & \text{semi }[K]\,l,b\text{; anti negates the test, with }K=F\\
+\{x\bowtie y\mid y\in\sem b,\ y|_K=x|_K\} & \text{probe, merge }[K]\,l,b
+\end{cases}
+\]
+The right operand $b$ of a keyed operator is closed over through the provider
+read the checker records, not streamed. A realization evaluates $\rho_r$ as
+$\rho^{\rm Seq}_r:X\to\mathrm{Seq}\,Y$ with
+$\mathrm{supp}\circ\alpha\circ\rho^{\rm Seq}_r=\rho_r$; this is the obligation
+of the realization adapters (T-Pull, T-Gpu).
+
+The \emph{row path} of \code{map r t} or \code{compact r t} is
+$\pi=\langle r_1,\ldots,r_k\rangle$ with $r_k=r$ and
+$r_i=\mathsf{in}(r_{i+1})$. Its start $s_0=\mathsf{in}(r_1)$ is the nearest
+ancestor of $r$, possibly $r$ itself ($k=0$), whose support equals that of the
+meaning of $t$ (mutual CQ containment, as for BE-Choose), or the relation $R$
+of a first \code{rename} when $t$ reads host $R$. No $r_i$ is a union or a group;
+those require explicit \code{union} and \code{group} terms. For \code{compact},
+$\mathrm{op}(r)$ is a select. A membership \code{compact r (lookup b [K] t)}
+instead has the one-step path $\langle r\rangle$: $\mathrm{op}(r)$ is a semi,
+an anti, or a probe whose provider $b$ on $K$ is a membership build
+(STR-Existential, STR-FullKey), with $\mathsf{left}(r)$ support-equal to $t$'s
+meaning, $\mathsf{right}(r)=b$ and key set $K$; then $|\rho_r(x)|\le 1$
+(membership case of \code{Checked::term}, languages/cq-lang-sequence/src/contract.rs). The path's row function
+is the Kleisli composite
+\[
+\rho^{\rm Seq}_\pi=\rho^{\rm Seq}_{r_k}\circ_K\cdots\circ_K\rho^{\rm Seq}_{r_1},\qquad
+(g\circ_K f)(x)=\mathsf{flatten}(\mathsf{map}\,g\,(f\,x)),\qquad
+\rho^{\rm Seq}_{\langle\rangle}=\eta,
+\]
+where $\mathsf{map}$ is the functor action of $\mathrm{Seq}$, as in BE-Bind and
+BE-Partition, not the Sequence term.
+
+\emph{Meaning.} BE-Alpha gives
+$\alpha(\mathsf{map}\,r\,t)=\biguplus_{x\in\alpha t}\alpha(\rho^{\rm Seq}_\pi x)$,
+and the same for \code{compact}. Since $\alpha$ and $\mathrm{supp}$ are monad
+morphisms, $\mathrm{supp}\,\alpha(\mathsf{map}\,r\,t)
+=\sem{s_0}\bind\rho_{r_1}\bind\cdots\bind\rho_{r_k}=\sem r$ whenever
+$\mathrm{supp}\,\alpha t=\sem{s_0}$: \code{map r t} and \code{compact r t}
+erase to $r$, the meaning the checker assigns (\code{Checked::term}).
+Per-position maps and
+filters are the special cases $\rho_r=\eta\circ f$, giving
+$\mathrm{Bag}(f)(\alpha t)$, and $\rho_r(x)=\{x\mid c(x)\}$, giving
+$\alpha t|_c$; BE-Bind is the one-step probe case, flattened. Associativity of
+$\circ_K$ gives the path law: for $s=\mathsf{in}(r)$ on a path of length at
+least two,
+\[
+\alpha(\mathsf{map}\,r\,t)=\alpha(\mathsf{map}\,r\,(\mathsf{map}\,s\,t)),\qquad
+\alpha(\mathsf{compact}\,r\,t)=\alpha(\mathsf{compact}\,r\,(\mathsf{map}\,s\,t)),
+\]
+with equal erasure. A path is thus the composite of the one-step maps that
+L-Sequence emits, one per Physical definition, and needs no fused construct:
+one-step maps joined by unstored references already evaluate as one per-row
+pipeline (pull inlines the reference's iterator, \code{Emitter::reference} in
+passes/cq-sequence-pull/src/lib.rs; the GPU folds it into the same chain,
+\code{Compiler::fold} in experiments/gpu/sequence/core/src/emit.rs), and a
+multi-step term must be realized as that same pipeline. Only \code{store}
+materializes.
+
+\emph{Shape.} A path containing a probe or merge adds one inner partition
+level of unknown length, which \code{flatten} removes and $\alpha$ forgets.
+The level is added once per term, however many expanding steps the path has.
+Otherwise a map whose path has only projections and constant-free renames
+keeps its input length; every other map, and every compact, has the scan
+length of its owner (\code{Checked::term}).
 \begin{mathpar}
-\Rule{BE-Alpha}{}
- {\alpha(\mathsf{map}\,f\,t)=\mathrm{Bag}(f)(\alpha t)\quad
+\Rule{BE-Alpha}{\pi\text{ the row path of }\mathsf{map}\,r\,t\text{ or }\mathsf{compact}\,r\,t}
+ {\alpha(\mathsf{map}\,r\,t)=\alpha(\mathsf{compact}\,r\,t)=\textstyle\biguplus_{x\in\alpha t}\alpha(\rho^{\rm Seq}_\pi\,x)\quad
   \alpha(\mathsf{flatten}\,t)=\alpha t\quad\alpha(\mathsf{tile}_n t)=\alpha t\quad
-  \alpha(\mathsf{compact}\,p\,t)=\alpha t|_p\quad\alpha(\mathsf{store}\,t)=\alpha t}
+  \alpha(\mathsf{store}\,t)=\alpha t}
 
 \Rule{BE-Bind}{}
  {\sem{\mathsf{probe}[K](l,b)}=\mathrm{supp}\,\alpha\big(\mathsf{flatten}(\mathsf{map}\,(x\mapsto x\bowtie\mathsf{lookup}_b[K]\,x)\,l)\big)}
@@ -755,7 +838,9 @@ Let $t_0=t$, $t_i=r_i(t_{i-1})$, and let $A(t)$ record authored choices.
 BE-Length consumes the structural checker's recorded store length, never a
 second syntactic size analysis. A reference to a completed store with an
 unknown construction length has the runtime length of that publication.
-Maps preserve their input length; choices join the checked lengths of their
+A map whose row path has only projections and constant-free renames keeps its
+input length, and other maps and compacts record their owner's scan length;
+choices join the checked lengths of their
 arms. Host stores may grow, and a completed host producer supplies its length
 before downward publication.
 Group work and host merge costs consume the constructor-preorder mode in
@@ -1047,7 +1132,7 @@ grading, lengths and views.
 \begin{mathpar}
 \Rule{T-Pull}{t\text{ checked}\quad\text{every grade is }\mathsf{host}}
  {\mathsf{run}_{\rm seq}(t)=\text{the fold: }\mathsf{rows}\mapsto\text{host rows},\
-  \mathsf{map}/\mathsf{compact}\mapsto\text{the Physical row function},\
+  \mathsf{map}/\mathsf{compact}\mapsto\text{the row path's adapters, in order},\
   \mathsf{lookup}\mapsto\text{the recorded capability},\
   \mathsf{flatten}\mapsto\text{iterator concatenation},\
   \mathsf{tile}\mapsto\text{contiguous groups},\
@@ -1087,9 +1172,9 @@ propagates Rust failure by unwinding.
 \begin{mathpar}
 \Rule{L-Sequence}{P,S\text{ checked Physical and Structures}}
  {\mathsf{lower}(P,S):\ \text{host rename}\mapsto\mathsf{rows};\
-  \text{unary step}\mapsto\mathsf{map}/\mathsf{compact};\
-  \text{probe, merge}\mapsto\mathsf{flatten}(\mathsf{lookup});\
-  \text{semi, anti}\mapsto\mathsf{compact}(\mathsf{lookup}_{\rm membership});\
+  \text{unary step }r\mapsto\mathsf{map}/\mathsf{compact}\,r\,\mathsf{in}(r);\
+  \text{other probe, merge}\mapsto\mathsf{flatten}(\mathsf{lookup});\
+  \text{semi, anti, membership probe}\mapsto\mathsf{compact}(\mathsf{lookup});\
   \text{union}\mapsto\mathsf{union};\
   \text{let}\mapsto\mathsf{store}\ (\text{except a canon let whose rows record moves by value, STR-RowsByValue});\
   \text{canon}\mapsto\mathsf{canon};\
