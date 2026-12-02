@@ -38,20 +38,30 @@ let is_int s =
 
 (* ---- values ---- *)
 
+let quoted (e : Sexp.t) : string =
+  match e with
+  | Atom a -> (match unquote a with Some s -> s | None -> fail "expected a quoted string, got %s" a)
+  | _ -> fail "expected a quoted string, got %s" (to_string e)
+
 let rec value : Sexp.t -> C.value = function
   | Atom "true" -> C.VBool true
   | Atom "false" -> C.VBool false
   | Atom "none" -> C.VNone
   | List [ Atom "some"; v ] -> C.VSome (value v)
+  | List [ Atom "str"; s ] -> C.VStr (quoted s)
+  | List [ Atom "char"; s ] -> C.VChar (quoted s)
   | Atom s when is_int s -> C.VInt (z_of_string s)
   | e -> fail "expected a value, got %s" (to_string e)
 
-(* Option values (a min/max fold, Option<T>) print as `none` / `(some v)`. *)
+(* Option values (a min/max fold, Option<T>) print as `none` / `(some v)`;
+   strings and characters as `(str "..")` / `(char "..")`. *)
 let rec string_of_value : C.value -> string = function
   | C.VInt z -> string_of_z z
   | C.VBool b -> if b then "true" else "false"
   | C.VNone -> "none"
   | C.VSome v -> "(some " ^ string_of_value v ^ ")"
+  | C.VStr s -> "(str " ^ quote s ^ ")"
+  | C.VChar s -> "(char " ^ quote s ^ ")"
 
 let name : Sexp.t -> string = function
   | Atom s -> s
@@ -88,6 +98,8 @@ let rec rexpr (e : Sexp.t) : C.rexpr =
   match e with
   | List [ Atom "var"; x ] -> C.RVar (name x)
   | List [ Atom "int"; Atom n ] -> C.RInt (z_of_string n)
+  | List [ Atom "str"; s ] -> C.RStr (quoted s)
+  | List [ Atom "char"; s ] -> C.RChar (quoted s)
   | List [ Atom "bool"; v ] -> (
       match value v with C.VBool b -> C.RBool b | _ -> fail "bad bool %s" (to_string e))
   | List [ Atom "neg"; a ] -> C.RNeg (rexpr a)
@@ -141,18 +153,29 @@ let eq_value (e : Sexp.t) : C.value C.eq_value =
   | List [ Atom "lit"; v ] -> C.ELit (value v)
   | _ -> fail "expected (var y) or (lit v), got %s" (to_string e)
 
+let dfun : Sexp.t -> C.dfun = function
+  | Atom "exact" -> C.DExact
+  | Atom "lower" -> C.DLower
+  | Atom "upper" -> C.DUpper
+  | e -> fail "expected exact, lower or upper, got %s" (to_string e)
+
+(* (let k (domain "KEY" FN OPERAND)): the A-Domain capture of FORMAT.md. *)
 let capture (e : Sexp.t) : (C.value, C.payload) C.capture =
   match e with
+  | List [ Atom "let"; x; List [ Atom "domain"; d; f; a ] ] ->
+      let k = name x in
+      C.CapLet (k, C.PDomain (k, quoted d, dfun f, scalar a))
   | List [ Atom "let"; x; a ] -> C.CapLet (name x, scalar a)
   | List [ Atom "if"; a ] -> C.CapGuard (scalar a)
   | _ -> fail "expected a capture, got %s" (to_string e)
 
 (* ---- CQ normal form ---- *)
 
-let atom_arg (e : Sexp.t) : C.value C.atom_arg =
+let atom_arg (e : Sexp.t) : (C.value, C.payload) C.atom_arg =
   match e with
   | List [ Atom "var"; x ] -> C.AVar (name x)
   | List [ Atom "lit"; v ] -> C.ALit (value v)
+  | List [ Atom "closed"; x ] -> C.AClosed (scalar x)
   | _ -> fail "expected an atom argument, got %s" (to_string e)
 
 let neg_arg (e : Sexp.t) : (C.value, C.payload) C.neg_arg =

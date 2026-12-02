@@ -11,14 +11,19 @@
     [validate_tokens_sound]: when the pair is accepted, the two texts have
     meanings [s] (surface CQ, [Text.cq_meaning]) and [p] (RA′,
     [Text.ra_meaning]), unique by [Text.cq_meaning_unique] and
-    [Text.ra_meaning_unique], and on every database of the declared widths
-    and every parameter row on which the host-once captures evaluate, [p]
-    has the answers of [s] ([SurfaceConcrete.ra_validate_surface_sound]:
-    the verified normaliser composed with [Concrete.ra_validate_sound]). *)
+    [Text.ra_meaning_unique], and for every codec satisfying the trusted
+    laws ([Domain.codec_laws]), every logical database [L] of the declared
+    widths stored as [S] ([Domain.stored], through the declared code domains
+    [sdoms s]) and every parameter row on which the host-once captures
+    evaluate with that codec's codes ([SurfaceConcrete.host_codec]), [p] run
+    over [S] has exactly the encodings of the answers of [s] over [L]
+    ([SurfaceConcrete.ra_validate_surface_sound]: the verified normaliser
+    and A-Domain composed with [Concrete.ra_validate_sound]).  Without code
+    domains the encoding is the identity and [S] holds the tuples of [L]. *)
 
 From Stdlib Require Import List String.
 From MiniLinq Require Import Premises Rows Relational RustFragment Surface Normalize Concrete
-  SurfaceConcrete.
+  Domain SurfaceConcrete.
 From MiniLinq Require CQ RA.
 From MiniLinqParser Require Import Raw Text.
 
@@ -26,7 +31,7 @@ Local Open Scope string_scope.
 
 Definition normalized (s : sprogram value payload) : res nform :=
   match normalize_any s with
-  | NOk n => inl n
+  | NOk (n, _) => inl n
   | NErr m => inr ("normalize: " ++ m)
   end.
 
@@ -40,13 +45,16 @@ Theorem validate_tokens_sound cq ra :
   validate_tokens cq ra = inl None ->
   exists s p,
     cq_meaning cq s /\ ra_meaning ra p /\
-    forall db, db_wf (sinputs s) db = true ->
+    forall C, codec_laws concrete_host C ->
+    forall L S, db_wf (sinputs s) L = true -> stored C (sdoms s) (sinputs s) L S ->
     forall params, (exists hf g, captures_eval concrete_host params (RA.p_captures p) = Some (hf, g)) ->
-    forall t, RA.answers_den concrete_host db p params t <-> sanswers_den concrete_host db s params t.
+    host_codec C (RA.p_captures p) params ->
+    forall t, RA.answers_den concrete_host S p params t <->
+              exists t', sanswers_den concrete_host L s params t' /\ enct C (surface_out_doms s) t' t.
 Proof.
   unfold validate_tokens, normalized.
   destruct (read_cq cq) as [s|] eqn:C; simpl; [|discriminate].
-  destruct (normalize_any s) as [q|] eqn:N; simpl; [|discriminate].
+  destruct (normalize_any s) as [[q od]|] eqn:N; simpl; [|discriminate].
   destruct (read_ra ra) as [p|] eqn:R; simpl; [|discriminate].
   intros E. injection E as E. exists s, p.
   split; [apply read_cq_sound; exact C|]. split; [apply read_ra_sound; exact R|].

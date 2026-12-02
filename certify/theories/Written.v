@@ -114,9 +114,9 @@ Lemma env_req (rho rho' : row) e : req rho rho' ->
 Proof. intros E. apply Hfvp. intros n _. unfold env. rewrite E. reflexivity. Qed.
 
 Lemma atom_den_req args t (rho rho' r : row) :
-  CQ.atom_den args t rho r -> req rho rho' -> exists r', CQ.atom_den args t rho' r' /\ req r r'.
+  CQ.atom_den H h args t rho r -> req rho rho' -> exists r', CQ.atom_den H h args t rho' r' /\ req r r'.
 Proof.
-  revert t rho rho' r. induction args as [|[x|c] args IH]; intros [|v t] rho rho' r; simpl;
+  revert t rho rho' r. induction args as [|[x|c|e] args IH]; intros [|v t] rho rho' r; simpl;
     try contradiction.
   - intros -> E. exists rho'. auto.
   - intros [[Ex Hr]|[Ex Hr]] E.
@@ -124,6 +124,7 @@ Proof.
     + destruct (IH t (update rho x v) (update rho' x v) r Hr (update_req _ _ _ _ E)) as [r' [Hr' Er]].
       exists r'. split; auto. right. rewrite <- E. auto.
   - intros [<- Hr] E. destruct (IH t rho rho' r Hr E) as [r' [Hr' Er]]. exists r'. auto.
+  - intros [Ee Hr] E. destruct (IH t rho rho' r Hr E) as [r' [Hr' Er]]. exists r'. auto.
 Qed.
 
 Lemma neg_den_req args (rho rho' : row) t : req rho rho' ->
@@ -250,15 +251,16 @@ Record wstate : Type := WState { w_next : nat; w_defs : list (string * operator)
 Definition emit (st : wstate) (op : operator) : wstate * string :=
   (WState (S (w_next st)) (w_defs st ++ [(wname (w_next st), op)]), wname (w_next st)).
 
-Definition avars (args : list (CQ.atom_arg V)) : list string :=
-  flat_map (fun a => match a with CQ.AVar x => [x] | CQ.ALit _ => [] end) args.
+Definition avars (args : list (CQ.atom_arg V Rust)) : list string :=
+  flat_map (fun a => match a with CQ.AVar x => [x] | _ => [] end) args.
 
-Fixpoint atom_parts (cols : list string) (args : list (CQ.atom_arg V))
+Fixpoint atom_parts (cols : list string) (args : list (CQ.atom_arg V Rust))
   : option (list (string * string) * list (string * term V Rust)) :=
   match cols, args with
   | [], [] => Some ([], [])
   | c :: cols', CQ.AVar x :: args' => p <- atom_parts cols' args' ;; Some ((c, x) :: fst p, snd p)
   | c :: cols', CQ.ALit v :: args' => p <- atom_parts cols' args' ;; Some (fst p, (c, TLit v) :: snd p)
+  | c :: cols', CQ.AClosed e :: args' => p <- atom_parts cols' args' ;; Some (fst p, (c, TClosed e) :: snd p)
   | _, _ => None
   end.
 
@@ -507,34 +509,36 @@ Proof.
 Qed.
 
 (** Positive atoms: the CQ reading of [atom_den]. *)
-Fixpoint avals (args : list (CQ.atom_arg V)) (t : list V) (x : string) : option V :=
+Fixpoint avals (args : list (CQ.atom_arg V Rust)) (t : list V) (x : string) : option V :=
   match args, t with
   | CQ.AVar y :: args', v :: t' => if String.eqb x y then Some v else avals args' t' x
-  | CQ.ALit _ :: args', _ :: t' => avals args' t' x
+  | CQ.ALit _ :: args', _ :: t' | CQ.AClosed _ :: args', _ :: t' => avals args' t' x
   | _, _ => None
   end.
 
-Fixpoint alits_ok (args : list (CQ.atom_arg V)) (t : list V) : Prop :=
+Fixpoint alits_ok (args : list (CQ.atom_arg V Rust)) (t : list V) : Prop :=
   match args, t with
   | [], [] => True
   | CQ.ALit c :: args', v :: t' => c = v /\ alits_ok args' t'
+  | CQ.AClosed e :: args', v :: t' => rust_value H e (lookup h) = Some v /\ alits_ok args' t'
   | CQ.AVar _ :: args', _ :: t' => alits_ok args' t'
   | _, _ => False
   end.
 
 Lemma avals_in args t x v : avals args t x = Some v -> In x (avars args).
 Proof.
-  revert t. induction args as [|[y|c] args IH]; intros [|w t]; simpl; try discriminate.
+  revert t. induction args as [|[y|c|e] args IH]; intros [|w t]; simpl; try discriminate.
   - destruct (String.eqb x y) eqn:E; [apply String.eqb_eq in E; auto|]. intros Hv. right. eauto.
+  - eauto.
   - eauto.
 Qed.
 
 Lemma atom_den_sound args t (rho r : row V) :
-  NoDup (avars args) -> CQ.atom_den args t rho r ->
+  NoDup (avars args) -> CQ.atom_den H h args t rho r ->
   alits_ok args t /\ (forall x v, avals args t x = Some v -> lookup rho x = None \/ lookup rho x = Some v) /\
   forall y, lookup r y = match lookup rho y with Some v => Some v | None => avals args t y end.
 Proof.
-  revert t rho. induction args as [|[x|c] args IH]; intros [|v t] rho Hnd Hd; simpl in *; try contradiction.
+  revert t rho. induction args as [|[x|c|e] args IH]; intros [|v t] rho Hnd Hd; simpl in *; try contradiction.
   - subst. split; auto. split; [discriminate|]. intros y. destruct (lookup rho y); auto.
   - inversion Hnd as [|? ? Hx Hnd']; subst.
     destruct Hd as [[Ex Hd]|[Ex Hd]].
@@ -550,14 +554,15 @@ Proof.
         -- apply String.eqb_eq in E. subst. rewrite Ex. reflexivity.
         -- destruct (lookup rho y); auto.
   - destruct Hd as [<- Hd]. destruct (IH t rho Hnd Hd) as [Hlit [Hvar Hl]]. auto.
+  - destruct Hd as [Ee Hd]. destruct (IH t rho Hnd Hd) as [Hlit [Hvar Hl]]. auto.
 Qed.
 
 Lemma atom_den_complete args t (rho : row V) :
   NoDup (avars args) -> alits_ok args t ->
   (forall x v, avals args t x = Some v -> lookup rho x = None \/ lookup rho x = Some v) ->
-  exists r, CQ.atom_den args t rho r.
+  exists r, CQ.atom_den H h args t rho r.
 Proof.
-  revert t rho. induction args as [|[x|c] args IH]; intros [|v t] rho Hnd Hlit Hvar; simpl in *;
+  revert t rho. induction args as [|[x|c|e] args IH]; intros [|v t] rho Hnd Hlit Hvar; simpl in *;
     try contradiction; eauto.
   - inversion Hnd as [|? ? Hx Hnd']; subst.
     destruct (lookup rho x) as [w|] eqn:Ex.
@@ -573,11 +578,12 @@ Proof.
         -- apply Hvar. rewrite E'. auto.
       * exists r. right. auto.
   - destruct Hlit as [<- Hlit]. destruct (IH t rho Hnd Hlit Hvar) as [r Hr]. exists r. auto.
+  - destruct Hlit as [Ee Hlit]. destruct (IH t rho Hnd Hlit Hvar) as [r Hr]. exists r. auto.
 Qed.
 
 Lemma atom_parts_len cols args p : atom_parts (V:=V) (Rust:=Rust) cols args = Some p -> List.length cols = List.length args.
 Proof.
-  revert args p. induction cols as [|c cols IH]; intros [|[x|v] args] p E; simpl in *; try discriminate; auto;
+  revert args p. induction cols as [|c cols IH]; intros [|[x|v|e] args] p E; simpl in *; try discriminate; auto;
     apply bind_some in E as [q [Eq E]]; f_equal; eauto.
 Qed.
 
@@ -588,7 +594,7 @@ Lemma atom_parts_spec cols args m C (t : list V) :
   ((forall p, In p C -> exists v, term_value H h [] (snd p) = Some v /\ colval cols t (fst p) = Some v) <->
    alits_ok args t).
 Proof.
-  revert args m C t. induction cols as [|c cols IH]; intros [|[x|v] args] m C [|w t] Hnd E Hl;
+  revert args m C t. induction cols as [|c cols IH]; intros [|[x|v|e] args] m C [|w t] Hnd E Hl;
     simpl in *; try discriminate.
   - inversion E; subst. simpl. split; [tauto|split; [tauto|split; [reflexivity|tauto]]].
   - apply bind_some in E as [[m' C'] [E' E]]. injection E as E1 E2. subst m C. simpl.
@@ -621,6 +627,25 @@ Proof.
         rewrite colval_tail in Ecu'; auto. intros Eq. apply Hc. rewrite <- Eq. apply HC; auto.
       * intros [<- Hcst] p [<-|Hp].
         -- exists v. simpl. split; auto. unfold colval. simpl. rewrite String.eqb_refl. auto.
+        -- destruct (Hcst p Hp) as [u [Eu Ecu]]. exists u. split; auto.
+           rewrite colval_tail; auto. intros Eq. apply Hc. rewrite <- Eq. apply HC; auto.
+  - apply bind_some in E as [[m' C'] [E' E]]. injection E as E1 E2. subst m C. simpl.
+    inversion Hnd as [|? ? Hc Hnd']; subst.
+    destruct (IH args m' C' t Hnd' E' (eq_add_S _ _ Hl)) as [Hm [HC [Hval Hlit]]]. split; [|split; [|split]].
+    + intros p Hp; auto.
+    + intros p [<-|Hp]; auto.
+    + intros z. rewrite <- Hval. destruct (assoc (swap m') z) as [c'|] eqn:A; simpl; auto.
+      apply colval_tail. intros ->. apply Hc.
+      apply assoc_in in A. apply in_map_iff in A as [[a b] [Eab Hab]]. inversion Eab; subst.
+      exact (Hm _ Hab).
+    + rewrite <- Hlit. split.
+      * intros Hcst. destruct (Hcst (c, TClosed e) (or_introl eq_refl)) as [u [Eu Ecu]]. simpl in Eu, Ecu.
+        unfold colval in Ecu. simpl in Ecu. rewrite String.eqb_refl in Ecu.
+        inversion Ecu; subst. split; auto.
+        intros p Hp. destruct (Hcst p (or_intror Hp)) as [u' [Eu' Ecu']]. exists u'. split; auto.
+        rewrite colval_tail in Ecu'; auto. intros Eq. apply Hc. rewrite <- Eq. apply HC; auto.
+      * intros [Ee Hcst] p [<-|Hp].
+        -- exists w. simpl. split; auto. unfold colval. simpl. rewrite String.eqb_refl. auto.
         -- destruct (Hcst p Hp) as [u [Eu Ecu]]. exists u. split; auto.
            rewrite colval_tail; auto. intros Eq. apply Hc. rewrite <- Eq. apply HC; auto.
 Qed.
@@ -1043,19 +1068,21 @@ Proof.
   intros t Ht. apply (proj1 (forallb_forall _ _) Hd t) in Ht. apply Nat.eqb_eq. auto.
 Qed.
 
-Lemma atom_den_len args (t : list V) (rho r : row) : CQ.atom_den args t rho r -> List.length args = List.length t.
+Lemma atom_den_len args (t : list V) (rho r : row) : CQ.atom_den H h args t rho r -> List.length args = List.length t.
 Proof.
-  revert t rho. induction args as [|[x|c] args IH]; intros [|v t] rho Hd; simpl in *; try contradiction; auto.
+  revert t rho. induction args as [|[x|c|e] args IH]; intros [|v t] rho Hd; simpl in *; try contradiction; auto.
   - destruct Hd as [[_ Hd]|[_ Hd]]; f_equal; eauto.
+  - destruct Hd as [_ Hd]. f_equal. eauto.
   - destruct Hd as [_ Hd]. f_equal. eauto.
 Qed.
 
 Lemma avals_some args (t : list V) z :
-  List.length args = List.length t -> In z (avars args) -> avals args t z <> None.
+  List.length args = List.length t -> In z (avars (Rust:=Rust) args) -> avals args t z <> None.
 Proof.
-  revert t. induction args as [|[x|c] args IH]; intros [|v t] Hl Hz; simpl in *; try discriminate; try contradiction.
+  revert t. induction args as [|[x|c|e] args IH]; intros [|v t] Hl Hz; simpl in *; try discriminate; try contradiction.
   - destruct (String.eqb z x) eqn:E; [discriminate|]. destruct Hz as [->|Hz]; [rewrite String.eqb_refl in E; discriminate|].
     apply IH; auto.
+  - apply IH; auto.
   - apply IH; auto.
 Qed.
 
@@ -1082,7 +1109,7 @@ Proof.
     assert (RP : RA.rel (den st1) P = RA.rel (den st) P) by (apply rel_ext; auto).
     split; [eapply ext_trans; eauto|split; [auto|split; [auto|split]]].
     + intros rho r Hd [ts' [Ets' [t [Ht Hat]]]]. rewrite Ets in Ets'. inversion Ets'; subst ts'.
-      destruct (atom_den_sound args t rho r Na Hat) as [_ [_ Hl]]. split.
+      destruct (atom_den_sound H h args t rho r Na Hat) as [_ [_ Hl]]. split.
       * intros z. rewrite Hl, in_app_iff. split.
         -- intros [Hz|Hz].
            ++ apply Hd in Hz. destruct (lookup rho z); [discriminate|contradiction].
@@ -1103,14 +1130,14 @@ Proof.
         { intros z v Ev. destruct (lookup x z) eqn:Ex; auto. right. f_equal. apply (Hc z); auto.
           - apply lookup_in_dom. congruence.
           - rewrite Hly, Hval. auto. }
-        destruct (atom_den_complete args t x Na (proj1 Hlit Hcst) Hvar) as [r' Hr'].
+        destruct (atom_den_complete H h args t x Na (proj1 Hlit Hcst) Hvar) as [r' Hr'].
         exists r'. split; [exists x; split; auto; exists ts; split; auto; exists t; auto|].
-        destruct (atom_den_sound args t x r' Na Hr') as [_ [_ Hl]].
+        destruct (atom_den_sound H h args t x r' Na Hr') as [_ [_ Hl]].
         intros z. rewrite Hl, lookup_merge, Hly, Hval. reflexivity.
       * intros s [rho [Hrho [ts' [Ets' [t [Ht Hat]]]]]]. rewrite Ets in Ets'. inversion Ets'; subst ts'.
         pose proof (Hlen t Ht) as Lt.
         destruct (atom_parts_spec H h cols args m C t Nc Ep Lt) as [Hm [HC [Hval Hlit]]].
-        destruct (atom_den_sound args t rho s Na Hat) as [Hl0 [Hvar Hl]].
+        destruct (atom_den_sound H h args t rho s Na Hat) as [Hl0 [Hvar Hl]].
         destruct (rename_complete H h cols t m C Lt Hm HC (proj2 Hlit Hl0)) as [prep [y [Eprep [Hcd Er]]]].
         destruct (rename_sound H h cols t m C prep y Lt Eprep Hcd Er) as [_ Hly].
         exists (merge rho y). split.

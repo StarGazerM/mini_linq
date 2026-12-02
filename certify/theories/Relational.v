@@ -15,7 +15,10 @@
     - [equality]    = [cq_syntax::Equality] (equality.rs:7-33), the
                       normalisation identity [x = y] / [x = literal].
     - [capture]     = [cq_syntax::Capture::{Let, Guard}] (capture.rs:141-145).
-                      [Domain] captures are outside the modelled fragment.
+                      An A-Domain capture [Capture::Domain] is a [CapLet]
+                      whose payload is the host's code ([RustFragment.PDomain]);
+                      [dfun] is its [DomainFunction] (exact, lower, upper;
+                      ir_cq.tex:205-207).
 
     The denotations follow denotation.tex:40-57: [v_h(t, rho)] is [term_value],
     [=_R] and [<=_R] are the host's representation equality and order. *)
@@ -60,6 +63,16 @@ Inductive capture (V Rust : Type) : Type :=
 | CapGuard (e : Rust).
 Arguments CapLet {V Rust} x e.
 Arguments CapGuard {V Rust} e.
+
+(** The translation function of an A-Domain capture (ir_cq.tex:205-207;
+    passes.tex:75-82). *)
+Inductive dfun : Type := DExact | DLower | DUpper.
+
+Definition dfun_eqb (a b : dfun) : bool :=
+  match a, b with DExact, DExact | DLower, DLower | DUpper, DUpper => true | _, _ => false end.
+
+Lemma dfun_eqb_eq a b : dfun_eqb a b = true <-> a = b.
+Proof. destruct a, b; simpl; split; congruence. Qed.
 
 (** A declaration: relation name and declared column names, in order. *)
 Definition decl : Type := (string * list string)%type.

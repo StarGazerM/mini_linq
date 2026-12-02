@@ -99,4 +99,14 @@ Print Assumptions NormalizeSound.normalize_g_sound.
 Print Assumptions GroupValidate.validate_grouped_sound.
 Print Assumptions SurfaceConcrete.nform_answers_sound.
 Print Assumptions SurfaceConcrete.validate_nform_sound.
-Print Assumptions SurfaceConcrete.normalize_any_sound.
+
+(* Code domains (A-Domain): the codec laws are theorem premises, not axioms. *)
+From MiniLinq Require Domain.
+Print Assumptions Domain.translation_sound.
+Print Assumptions Domain.tr_body_sound.
+Print Assumptions Domain.output_sim.
+Print Assumptions Domain.adom_sound.
+Print Assumptions Domain.adom_captures.
+Print Assumptions Domain.adom_dcaps.
+Print Assumptions SurfaceConcrete.dom_step_sound.
+Print Assumptions SurfaceConcrete.normalize_any.

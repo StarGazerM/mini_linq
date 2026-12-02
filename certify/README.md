@@ -26,13 +26,14 @@ The scripts call `opam exec --switch=mini-linq`.
 | `theories/Relational.v` | shared `Term`, `Comparison`, `Constraint` (`where`), `Equality`, captures, output |
 | `theories/CQ.v` | CQ_NF syntax, written-order denotation, interpreter, `answers_sound` |
 | `theories/RA.v` | RA′ syntax, DAG denotation, interpreter, `answers_sound` |
-| `theories/RustFragment.v` | the concrete host: int/bool values, a small Rust fragment, its premise proofs |
+| `theories/RustFragment.v` | the concrete host: int/bool/option/string/char values, a small Rust fragment, its premise proofs |
 | `theories/Certify.v` | the instances `cq_answers` and `ra_answers` and their soundness theorems |
 | `theories/NF.v` | normal forms: unions of conjunctive views with opaque Rust and negation; join/semijoin lemmas |
 | `theories/Symbolic.v` | `sym_plan`: RA′ to normal form, `sym_plan_sound` |
 | `theories/Written.v` | W = `written`: CQ_NF to written-order RA′, `written_sound` |
 | `theories/Validate.v` | `validate` / `validate_reason` (normalisation, checked homomorphisms, mutual containment), `validate_sound` |
 | `theories/Concrete.v` | payload equality and `ra_validate` for the concrete host, `ra_validate_sound` |
+| `theories/Domain.v` | code domains: the codec and its trusted laws (as premises), the A-Domain pass `adom` on CQ_NF, `adom_sound` (section "Strings and code domains") |
 | `parser/Lexer.v` | lexer of observer token text (a `stringify!` payload) into tokens, in Rocq |
 | `parser/Grammar.vy` | Menhir grammar (Rocq back end) of the `relational_plan` and `cq` token text; the generated parser is checked by MenhirLib |
 | `parser/Raw.v` | the raw syntax the grammar builds, and its reading into RA′ (`lower_plan`) and the surface CQ (`lower_query`) |
@@ -122,7 +123,10 @@ payload is evaluated against its row plus the host names.
 
 **Concrete host** (`RustFragment.v`):
 
-* values are `VInt Z | VBool bool`, with ints ordered before bools;
+* values are `VInt Z | VBool bool | VNone | VSome v | VStr s | VChar s`;
+  values of different kinds order by kind (ints, bools, options, strings,
+  chars), strings and chars by their UTF-8 bytes (Rust's `str` and `char`
+  order; section "Code domains");
 * Rust `/` and `%` are `Z.quot` and `Z.rem`;
 * `&&` and `||` short-circuit, and `!` on an int is bitwise complement;
 * generators are `lo..hi`, `lo..=hi`, `vec![..]` (also `[..]` and
@@ -140,12 +144,12 @@ the Rocq syntax has no form for them:
   in the fragment since section "Aggregation"); a `group` that is not the
   plan's output definition;
 * unexpanded `name!{..}` extension clauses;
-* A-Domain code-domain captures (`domain k: T in [id] (D) = f(t)`) and
-  string-typed values;
+* A-Domain code-domain captures in an *authored* surface `capture { .. }`
+  clause (the normaliser produces them, section "Code domains");
 * destructuring patterns in `let`, `for` and `bind` (only one identifier or `_`);
 * RA′ occurrence constants naming a variable (the Rust contract rejects them
   too: algebra.rs:329-352);
-* non-integer literals (float, char, string);
+* float, raw-string and byte-string literals;
 * Rust syntax outside the fragment (`FORMAT.md`).
 
 The Rocq syntax is slightly more permissive than WF: for example, the left
@@ -864,6 +868,11 @@ A first planner sweep with four boundaries reported 17 observation failures
 concurrently, recreated the shared observer crate's `src/bin`. Run alone, the
 sweep has none. Concurrent runs of the same xtask command are not supported.
 
+(This table is the state before code domains and strings entered the
+fragment; the D and S features are no longer out of fragment. The current
+counts and the kernels newly accepted are in section "Strings and code
+domains".)
+
 Per kernel. The verdict of every queue is the same in all 13 pipelines. The
 features are those of the observed `cq` payload that lie outside the fragment:
 G aggregation head (`sum`/`count`/`min`/`max`: CQ `group`, RA′ `Group`);
@@ -1292,3 +1301,163 @@ Sequence and the printer realise; they are not certified.
    correctly, by normal forms, since both plans are valid for the CQ. A
    mixed pair can never be accepted wrongly, but the reported verdicts are
    then not about one compile. Do not run two catalog certifications at once.
+
+## Strings and code domains (`theories/Domain.v`)
+
+String and character values and dictionary-coded columns
+(`c : T in [id] (D)`, ir_cq.tex:11, 29-32) are in the fragment. The surface
+CQ and its meaning stay over **logical** values; the compiled plans run over
+**stored** values, which are codes at code-domain columns. One verified pass,
+A-Domain (`Domain.adom`, the Rocq counterpart of
+`languages/cq-lang-cq/src/domain.rs`, run after the normaliser as
+normal.rs:169-174 runs it), is the only step that crosses from logical to
+stored values, and it is the only step that uses any codec law.
+
+### Values and syntax
+
+* `VStr s` and `VChar s` hold the value's UTF-8 bytes and compare
+  byte-lexicographically (`RustFragment.str_leb`): Rust's `Ord` for `str`
+  is byte order, and UTF-8 byte order is code-point order for `char`.
+* The lexer reads string and character literals with their escapes
+  (`Lexer.lex_string`, `lex_quote`); raw and byte strings stay out.
+* A column's domain is keyed by the text of `D` printed canonically
+  (`Raw.rx_key`; the encoder's `domain_key` prints the same text). The
+  compiler identifies a domain by its interned id, which
+  `cq_syntax::intern_domains` assigns by the same spelling
+  (languages/cq-syntax/src/lib.rs:250-297).
+* An A-Domain capture `domain k : T in [id] (D) = f(e)` is the payload
+  `PDomain k D f e`. The concrete host reads its value from the reserved
+  host name `domain k` (`RustFragment.dslot`): the code is the host's,
+  computed by `::cq_storage::domain::f(&(D), &(e))`
+  (languages/cq-syntax/src/capture.rs:123-136).
+* An A-DomainLiteral (a literal at a code-domain column of a positive atom,
+  passes.tex:86-88) is the closed atom argument `AClosed e` of CQ_NF
+  (`CQ.atom_arg`), the reference to its exact code capture: RL-Occurrence
+  writes it as the rename constant `@(k)` (passes.tex:897-899).
+
+### Trusted laws
+
+The codec is a record `codec V := { c_present : string -> V -> Prop;
+c_code : string -> dfun -> V -> option V }` (per domain key: which logical
+values the dictionary holds, and `exact`/`lower`/`upper`). It is not an
+axiom: every theorem below takes it as an argument, with these premises.
+
+| Premise (`Domain.v`, `SurfaceConcrete.v`) | Statement | Realised by |
+|---|---|---|
+| `exact_law` | for a present `x`: `exact(x) = exact(v) ⇔ x = v` | an absent `v` gets a code no stored value has (`StringCode::MAX`, io/cq-load/src/intern.rs:34-107) |
+| `lower_law` | for a present `x`: `x < v ⇔ exact(x) < lower(v)` | runtime/cq-storage/src/lib.rs:202-205 |
+| `upper_law` | for a present `x`: `x ≤ v ⇔ exact(x) < upper(v)` | runtime/cq-storage/src/lib.rs:202-205 |
+| `stored C (sdoms s) decls L S` | each declared relation of the stored database `S` holds exactly the column-wise encodings of the tuples of the logical database `L` (codes at domain columns, the value elsewhere) | the loader's dictionaries, one per key |
+| `host_codec C caps params` | in the run, the host's value at `domain k` is `C`'s `f`-code of the operand's value | `::cq_storage::domain::{exact,lower,upper}` |
+
+The order laws are needed only for `lower`/`upper` captures (the compiler
+emits them for ordered comparisons with a closed operand); `exact_law` alone
+covers equality, `!=` and memberships.
+
+### Theorems (closed; `check.sh`: `91 of 91 results closed`)
+
+* `Domain.adom_sound`: if A-Domain turns `q0` into `q1` with answer domains
+  `od`, then for every lawful codec, every `S` that stores `L`, and every run
+  whose generated captures evaluate to the codec's codes,
+  `CQ.answers_den S q1 t ⇔ ∃ t', CQ.answers_den L q0 t' ∧ enct C od t' t`.
+  `adom_captures` (same gate) and `adom_dcaps` (the generated captures)
+  connect it to the concrete host.
+* `SurfaceConcrete.ra_validate_surface_sound`, and with it
+  `Tokens.validate_tokens_sound` and
+  `PhysicalTokens.validate_physical_tokens_sound`, now read: for every lawful
+  codec `C`, every logical database `L` of the declared widths stored as `S`,
+  and every parameter row on which the captures evaluate with `C`'s codes,
+  the RA′ (IX, Physical) program run over `S` has exactly the encodings, by
+  `surface_out_doms s`, of the surface answers over `L`. Without code
+  domains `enct` is equality and `stored` says that `S` holds the tuples of
+  `L`, which is the former statement.
+
+### What A-Domain accepts, and what it leaves out
+
+Accepted (as the Rust pass translates them, domain.rs:137-446): variables at
+code-domain columns, which then range over codes; literals at such columns
+in atoms and negations (exact code captures); `where` comparisons and
+memberships of a coded variable with a literal or closed operand (`==`/`!=`
+with `exact`, `<`/`>=` with `lower`, `<=`/`>` with `upper`, a membership as
+a disjunction of `exact` equalities); equalities and `!=` between variables
+of the same domain. Head variables of a code domain are answered as codes
+(`surface_out_doms`).
+
+Out of the fragment (`NErr`, a verdict "out of fragment", never an accept):
+* an **ordered comparison between two variables of one code domain**
+  (finding 1 below);
+* a comparison of variables of different domains, or of a coded variable
+  with an uncoded one;
+* opaque Rust (`if`, `let`, `for`, computed arguments) reading a coded
+  variable, and a `let`/`for` binding one;
+* a grouped head over coded variables (any coded variable among the
+  valuation's columns; finding 2);
+* an authored `domain` capture in the surface program.
+
+### Results (run 2026-12-02)
+
+Before = the previous certify (`certify-baseline.exe`) on the same payloads.
+
+| Run | Before | After |
+|---|---|---|
+| `cargo xtask certify --all`, default + 12 planner variants (754 case verdicts) | 728 accept / 0 reject / 26 out | 728 / 0 / 26 (the catalog has no code domain) |
+| `cargo xtask certify --tpch`, authored pipeline, kernel configurations (summary.tsv) | 69 accept / 251 out | 191 accept / 129 out |
+| same, module `default` only (29 kernels) | 6 accept / 23 out | 16 accept / 13 out |
+| same, distinct queues (`physical-validate-tokens`, both certify builds on the identical payloads) | 72 accept / 149 out | 145 accept / 76 out; no queue changed from accept, none rejected |
+| `cargo xtask certify --tpch`, 12 planner variants, kernels (module `default`) | each variant 6 accept / 22 out (28 kernels; earlier tree) | each variant 16 accept / 13 out (29 kernels) |
+| same, distinct queues of the 12 variants (both certify builds on the identical payloads) | 124 accept / 245 out | 221 accept / 148 out; no queue changed from accept, none rejected |
+| `validate.sh 20` | 1275 / 1275 | 1275 / 1275 accepted; token text = document 1275 / 1275 |
+| `diff.sh 100` (1000) | 1093 / 1093 at 1000 seeds (earlier tree) | 294 / 294 (1194 / 1194 at 1000 seeds) |
+| `certify ra-text-check` on the TPC-H `default` plans with a `domain` capture | — | 122 / 122 token readings equal the encoder's document (same domain keys) |
+
+Newly accepted kernels (module `default`): `retail_h03`, `h05`, `h07`,
+`h07_block`, `h08`, `h12`, `h21_positive`, `d19`, `d27`, `d85`. The 76
+distinct queues still out of fragment all stop at Rust outside
+`RustFragment.v`: method `scaled` (40), `Expr::Call` (26),
+`Expr::MethodCall` (6), an `if` expression (4). None stops at a code domain
+or a string. **Rejections: none**, so there is no validator incompleteness
+or compile bug to classify on these runs.
+
+### Findings
+
+1. **Ordered comparisons of two coded variables rely on an unstated law.**
+   `where m < n` with `m`, `n` at columns of one code domain normalises with
+   no capture and no `OrderedCodeDomain` bound (domain.rs:224-233 keeps the
+   comparison; `check`, domain.rs:478-488, only asks for equal domains), so
+   the compiled code compares codes with `<`. That equals the value order
+   only if the domain's codes are order-preserving. The contract says an
+   ordered comparison on an unordered domain "is rejected by rustc"
+   (passes.tex:99-101; runtime/cq-storage/src/lib.rs:213-215): true for a
+   closed operand (it needs `lower`/`upper`), false here. Reachability:
+   every `CodeDomain` in the repository is order-preserving and implements
+   `OrderedCodeDomain`: `StringDictionary` (io/cq-load/src/intern.rs:92-107,
+   sorted, `partition_point`), `DictionaryDomain`
+   (experiments/gpu/tpch/src/manifest.rs:57-80, sorted), `KeyDomain` and
+   `Domain` (experiments/gpu/device-columns/src/domain.rs:56-64, 179-187,
+   offset and rank codes), the test `Sorted`
+   (runtime/cq-storage/tests/access_laws.rs:224-241), and the `&T`
+   forwarding impls (lib.rs:223-237). So no in-repository compile returns a
+   wrong answer; a user-defined first-sight interner implementing only
+   `CodeDomain` would. The law is relied on and not documented: the
+   `CodeDomain` contract (lib.rs:196-211) and A-Domain's text
+   (passes.tex:94-101) should state that a variable-to-variable ordered
+   comparison on a code domain requires an order-preserving domain, or
+   A-Domain should require an `OrderedCodeDomain` witness there. certify
+   leaves it out of the fragment.
+2. **`min`/`max` over coded variables rely on the same law.**
+   `answer(a, max(m)) :- R(a, m)` with `m` coded is accepted by the Rust
+   normaliser with no check: the fold runs over codes, and its result is the
+   code of the logical maximum only for an order-preserving domain. The same
+   reachability holds. certify leaves grouped heads over coded variables out.
+3. **Validator incompleteness of the Rust A-Domain (no miscompile).**
+   `answer(a) :- R(a, x), { R(a, y), !T(y) } | { R(a, z) };` with `m`
+   columns coded fails to normalise: "a capture reads no query variable and
+   is written Rust". domain.rs:377-393 checks a negated variable against
+   `self.logical` (top-level binders and interfaces), not the branch's
+   binders. The same program without domains normalises. The program never
+   reaches certify (no payload), so this is a completeness gap of the
+   compiler, not of certify.
+4. **Storage premise.** certify cannot see the loader: that a column
+   declared `in (D)` is stored with the dictionary that `D` evaluates to in
+   the captures is the `stored` premise, and that the same spelling of `D`
+   names one dictionary within a program is part of it.

@@ -14,9 +14,15 @@
     them ([return], [const]: Physical and IX); the languages' contextual keywords have their own tokens (the
     grammar accepts most of them as names again).  Integer literals: decimal,
     [0x], [0o], [0b], with [_] separators and an optional integer-type suffix,
-    read as their value (syn [base10_digits]).  Floats, strings, characters
-    and lifetimes are [OTHERLIT]: they are outside the fragment.  Any other
-    character (including non-ASCII outside a literal) is a lexical error. *)
+    read as their value (syn [base10_digits]).  String and character literals
+    are [STR] and [CHAR], read as their value's UTF-8 bytes (syn
+    [LitStr::value], [LitChar::value]; the escapes of the Rust reference,
+    Tokens: backslash before n, r, t, backslash, 0, quote or double quote,
+    [x] with two hexadecimal digits up to 7F, [u{..}] with up to six, and a
+    backslash line continuation in strings).  Raw and byte strings, floats
+    and lifetimes are outside the fragment ([OTHERLIT] or a lexical error).
+    Any other character (including non-ASCII outside a literal) is a lexical
+    error. *)
 
 From Stdlib Require Import List String Ascii ZArith Bool.
 Import ListNotations.
@@ -107,27 +113,107 @@ Definition int_literal (w : list ascii) : option Z :=
   then None
   else Some (fold_left (fun z c => z * base + digit_value c)%Z ds 0%Z).
 
-(** ** Literals that are outside the fragment *)
+(** ** String and character literals *)
 
-(** The rest of a string literal after its opening quote. *)
-Fixpoint skip_string (l : list ascii) : option (list ascii) :=
-  match l with
-  | [] => None
-  | "\" :: _ :: l' => skip_string l'
-  | """" :: l' => Some l'
-  | _ :: l' => skip_string l'
+Definition hex_digit (c : ascii) : option Z :=
+  if is_ident_char c && (digit_value c <? 16)%Z then Some (digit_value c) else None.
+
+Definition byte (n : Z) : ascii := ascii_of_N (Z.to_N n).
+
+(** The UTF-8 bytes of the scalar value [n] (not a surrogate). *)
+Definition utf8 (n : Z) : option (list ascii) :=
+  if (n <? 0)%Z then None
+  else if (n <? 128)%Z then Some [byte n]
+  else if (n <? 2048)%Z then Some [byte (192 + n / 64); byte (128 + n mod 64)]
+  else if (n <? 65536)%Z then
+    if ((55296 <=? n) && (n <=? 57343))%Z then None
+    else Some [byte (224 + n / 4096); byte (128 + (n / 64) mod 64); byte (128 + n mod 64)]
+  else if (n <? 1114112)%Z then
+    Some [byte (240 + n / 262144); byte (128 + (n / 4096) mod 64);
+          byte (128 + (n / 64) mod 64); byte (128 + n mod 64)]
+  else None.
+
+(** One escape after its [\]: the bytes it denotes and the rest. *)
+Definition escape1 (c : ascii) (r : list ascii) : option (list ascii * list ascii) :=
+  if Ascii.eqb c "n" then Some (["010"], r)
+  else if Ascii.eqb c "r" then Some (["013"], r)
+  else if Ascii.eqb c "t" then Some (["009"], r)
+  else if Ascii.eqb c "\" then Some (["\"], r)
+  else if Ascii.eqb c "0" then Some (["000"], r)
+  else if Ascii.eqb c "'" then Some (["'"], r)
+  else if Ascii.eqb c """" then Some ([""""], r)
+  else if Ascii.eqb c "x" then
+    match r with
+    | h1 :: h2 :: r' =>
+        match hex_digit h1, hex_digit h2 with
+        | Some a, Some b => if (a * 16 + b <? 128)%Z then Some ([byte (a * 16 + b)], r') else None
+        | _, _ => None
+        end
+    | _ => None
+    end
+  else if Ascii.eqb c "u" then
+    match r with
+    | "{" :: r' =>
+        let '(ds, r'') := span (fun c => Ascii.eqb c "_" || match hex_digit c with Some _ => true | None => false end) r' in
+        let ds := filter (fun c => negb (Ascii.eqb c "_")) ds in
+        match ds, r'' with
+        | _ :: _, "}" :: r3 =>
+            if (List.length ds <=? 6)%nat then
+              option_map (fun bs => (bs, r3))
+                (utf8 (fold_left (fun z c => z * 16 + digit_value c)%Z ds 0%Z))
+            else None
+        | _, _ => None
+        end
+    | _ => None
+    end
+  else None.
+
+(** The value of a string literal after its opening quote, and the rest. *)
+Fixpoint lex_string (fuel : nat) (l : list ascii) (acc : list ascii) : option (list ascii * list ascii) :=
+  match fuel with
+  | O => None
+  | S f =>
+      match l with
+      | [] => None
+      | """" :: r => Some (rev acc, r)
+      | "\" :: "010" :: r => lex_string f (snd (span is_space r)) acc
+      | "\" :: c :: r =>
+          match escape1 c r with
+          | Some (bs, r') => lex_string f r' (rev bs ++ acc)
+          | None => None
+          end
+      | c :: r => lex_string f r (c :: acc)
+      end
   end.
 
-(** The rest after a ['] that starts a character literal or a lifetime. *)
-Definition skip_quote (l : list ascii) : option (list ascii) :=
+(** The number of bytes of the UTF-8 sequence led by [c] (0: not a lead). *)
+Definition utf8_len (c : ascii) : nat :=
+  let n := N_of_ascii c in
+  if (n <? 128)%N then 1 else if (n <? 192)%N then 0 else if (n <? 224)%N then 2
+  else if (n <? 240)%N then 3 else if (n <? 248)%N then 4 else 0.
+
+(** After a ['] : a character literal ([CHAR] with its bytes), a lifetime
+    ([OTHERLIT]), or a lexical error. *)
+Definition lex_quote (l : list ascii) : option (token * list ascii) :=
   match l with
-  | "\" :: l' =>
-      match span (fun c => negb (Ascii.eqb c "'")) l' with
-      | (_, "'" :: r) => Some r
+  | "\" :: c :: r =>
+      match escape1 c r with
+      | Some (bs, "'" :: r') => Some (CHAR (string_of_list_ascii bs), r')
       | _ => None
       end
-  | _ :: "'" :: r => Some r
-  | c :: r => if is_ident_start c then Some (snd (span is_ident_char r)) else None
+  | c :: r =>
+      let n := utf8_len c in
+      match n with
+      | O => None
+      | S m =>
+          match skipn m r with
+          | "'" :: r' =>
+              if (List.length (firstn m r) =? m)%nat
+              then Some (CHAR (string_of_list_ascii (c :: firstn m r)), r')
+              else None
+          | _ => if is_ident_start c then Some (OTHERLIT tt, snd (span is_ident_char r)) else None
+          end
+      end
   | [] => None
   end.
 
@@ -186,8 +272,9 @@ Definition next (l : list ascii) : option (token * list ascii) :=
       if is_ident_start c then
         let '(w, rest) := span is_ident_char (c :: r) in Some (IDENT (string_of_list_ascii w), rest)
       else None
-  | """" :: r => option_map (fun rest => (OTHERLIT tt, rest)) (skip_string r)
-  | "'" :: r => option_map (fun rest => (OTHERLIT tt, rest)) (skip_quote r)
+  | """" :: r =>
+      option_map (fun '(s, rest) => (STR (string_of_list_ascii s), rest)) (lex_string (S (List.length r)) r [])
+  | "'" :: r => lex_quote r
   | c :: r =>
       if is_ident_start c then
         let '(w, rest) := span is_ident_char l in Some (word (string_of_list_ascii w), rest)
@@ -233,7 +320,9 @@ Definition token_text (t : token) : string :=
   match t with
   | IDENT x => x
   | INT _ => "integer literal"
-  | OTHERLIT _ => "non-integer literal"
+  | STR _ => "string literal"
+  | CHAR _ => "character literal"
+  | OTHERLIT _ => "other literal"
   | KEYWORD _ => "Rust keyword"
   | OTHERPUNCT _ => "punctuation"
   | EOF _ => "end of input"

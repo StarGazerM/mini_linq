@@ -18,16 +18,18 @@
     [inl (Some reason)]: rejected, the reason naming the stage.
 
     [validate_physical_tokens_sound]: when accepted, the four texts have
-    meanings [s], [p], [x], [e] (unique by [Text.*_meaning_unique]) and, on
-    every database of the declared widths and every parameter row on which
-    the host-once captures evaluate, the RA′, IX and Physical programs all
-    have the answers of the surface CQ [s]; for Physical both in its erasure
-    meaning and in the keyed reading of probe/merge/semi
-    ([PhysicalKeys.keyed_answers_den]). *)
+    meanings [s], [p], [x], [e] (unique by [Text.*_meaning_unique]) and,
+    for every codec satisfying the trusted laws, every logical database [L]
+    of the declared widths stored as [S], and every parameter row on which
+    the host-once captures evaluate with the codec's codes (the premises of
+    [Tokens.validate_tokens_sound]), the RA′, IX and Physical programs run
+    over [S] all have exactly the encodings of the answers of the surface CQ
+    [s] over [L]; for Physical both in its erasure meaning and in the keyed
+    reading of probe/merge/semi ([PhysicalKeys.keyed_answers_den]). *)
 
 From Stdlib Require Import List String.
 From MiniLinq Require Import Premises Rows Relational RustFragment Surface Normalize Concrete
-  SurfaceConcrete PhysicalValidate.
+  Domain SurfaceConcrete PhysicalValidate.
 From MiniLinq Require CQ RA IX Physical PhysicalKeys.
 From MiniLinqParser Require Import Raw Text Tokens.
 
@@ -58,22 +60,29 @@ Definition validate_physical_tokens (cq ra ix ph : string) : res (option string)
 Lemma tagged_inl {A} stage (r : res A) a : tagged stage r = inl a -> r = inl a.
 Proof. destruct r; simpl; congruence. Qed.
 
+(** The encodings of the surface answers over the logical database. *)
+Definition surface_answers (C : Domain.codec value) (L : database value) (s : sprogram value payload)
+  (params : row value) (t : list value) : Prop :=
+  exists t', sanswers_den concrete_host L s params t' /\ enct C (surface_out_doms s) t' t.
+
 Theorem validate_physical_tokens_sound cq ra ix ph :
   validate_physical_tokens cq ra ix ph = inl None ->
   exists s p x e,
     cq_meaning cq s /\ ra_meaning ra p /\ ix_meaning ix x /\ physical_meaning ph e /\
-    forall db, db_wf (sinputs s) db = true ->
+    forall C, codec_laws concrete_host C ->
+    forall L S, db_wf (sinputs s) L = true -> stored C (sdoms s) (sinputs s) L S ->
     forall params, (exists hf g, captures_eval concrete_host params (RA.p_captures p) = Some (hf, g)) ->
+    host_codec C (RA.p_captures p) params ->
     forall t,
-      (RA.answers_den concrete_host db p params t <-> sanswers_den concrete_host db s params t) /\
-      (IX.answers_den concrete_host db x params t <-> sanswers_den concrete_host db s params t) /\
-      (Physical.answers_den concrete_host db e params t <-> sanswers_den concrete_host db s params t) /\
-      (PhysicalKeys.keyed_answers_den concrete_host db e params t <-> sanswers_den concrete_host db s params t).
+      (RA.answers_den concrete_host S p params t <-> surface_answers C L s params t) /\
+      (IX.answers_den concrete_host S x params t <-> surface_answers C L s params t) /\
+      (Physical.answers_den concrete_host S e params t <-> surface_answers C L s params t) /\
+      (PhysicalKeys.keyed_answers_den concrete_host S e params t <-> surface_answers C L s params t).
 Proof.
   unfold validate_physical_tokens, normalized.
-  destruct (tagged "cq" (read_cq cq)) as [s|] eqn:C; simpl; [|discriminate].
-  apply tagged_inl in C.
-  destruct (normalize_any s) as [q|] eqn:N; simpl; [|discriminate].
+  destruct (tagged "cq" (read_cq cq)) as [s|] eqn:Cq; simpl; [|discriminate].
+  apply tagged_inl in Cq.
+  destruct (normalize_any s) as [[q od]|] eqn:N; simpl; [|discriminate].
   destruct (tagged "relational_plan" (read_ra ra)) as [p|] eqn:R; simpl; [|discriminate].
   apply tagged_inl in R.
   destruct (tagged "index_requirements" (read_ix ix)) as [x|] eqn:X; simpl; [|discriminate].
@@ -84,17 +93,17 @@ Proof.
   destruct (ix_validate p x) as [m|] eqn:Ex; [discriminate|].
   destruct (physical_validate (IX.ix_plan x) e) as [m|] eqn:Ee; [discriminate|].
   intros _. exists s, p, x, e.
-  split; [apply read_cq_sound; exact C|]. split; [apply read_ra_sound; exact R|].
+  split; [apply read_cq_sound; exact Cq|]. split; [apply read_ra_sound; exact R|].
   split; [apply read_ix_sound; exact X|]. split; [apply read_physical_sound; exact P|].
-  intros db Hwf params Hcap t.
-  assert (Hra : RA.answers_den concrete_host db p params t <-> sanswers_den concrete_host db s params t).
+  intros C HC L S Hwf Hst params Hcap Hcod t.
+  assert (Hra : RA.answers_den concrete_host S p params t <-> surface_answers C L s params t).
   { apply (ra_validate_surface_sound s p); auto. unfold ra_validate_surface. rewrite N. exact Ea. }
-  assert (Hix : IX.answers_den concrete_host db x params t <-> RA.answers_den concrete_host db p params t)
-    by exact (ix_validate_sound p x Ex db params t).
-  assert (Hph : Physical.answers_den concrete_host db e params t <-> IX.answers_den concrete_host db x params t)
-    by exact (physical_validate_sound (IX.ix_plan x) e Ee db params t).
-  assert (Hk : PhysicalKeys.keyed_answers_den concrete_host db e params t <-> IX.answers_den concrete_host db x params t)
-    by exact (physical_validate_keyed_sound (IX.ix_plan x) e Ee db params t).
+  assert (Hix : IX.answers_den concrete_host S x params t <-> RA.answers_den concrete_host S p params t)
+    by exact (ix_validate_sound p x Ex S params t).
+  assert (Hph : Physical.answers_den concrete_host S e params t <-> IX.answers_den concrete_host S x params t)
+    by exact (physical_validate_sound (IX.ix_plan x) e Ee S params t).
+  assert (Hk : PhysicalKeys.keyed_answers_den concrete_host S e params t <-> IX.answers_den concrete_host S x params t)
+    by exact (physical_validate_keyed_sound (IX.ix_plan x) e Ee S params t).
   split; [exact Hra|]. split; [rewrite Hix; exact Hra|].
   split; [rewrite Hph, Hix; exact Hra|rewrite Hk, Hix; exact Hra].
 Qed.

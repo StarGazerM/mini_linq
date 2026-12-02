@@ -15,9 +15,13 @@
     | [Block k bs]      | [Block] ([|] union or [else] fallback)       |
 
     [query] = [cq::Query] without [group] (aggregation is rejected), with its
-    [captures] ([Let]/[Guard]; [Domain] captures are rejected).  Positive atom
-    literals are values; closed atom operands are already a fresh column plus
-    a relational equality to a closed term after A-Closed (ir_cq.tex:131-135).
+    [captures] ([Let]/[Guard]; an A-Domain capture is a [Let] whose payload
+    is the host's code, [Domain.v]).  Positive atom literals are values;
+    closed atom operands are already a fresh column plus a relational
+    equality to a closed term after A-Closed (ir_cq.tex:131-135).  A literal
+    at a code-domain column is read as the closed reference [AClosed] to its
+    A-DomainLiteral code capture, as RL-Occurrence reads it
+    (passes.tex:897-899: [kappa_j(a) = @(k)]).
 
     Denotation (ir_cq.tex:253-256; denotation.tex:36-79, 141-162; guards.tex:87-96):
     [T X = Set_fin X] with [eta] and Kleisli [bind]; here a set of rows is a
@@ -30,11 +34,13 @@ From Stdlib Require Import List String Bool.
 Import ListNotations.
 From MiniLinq Require Import Premises Rows Relational.
 
-Inductive atom_arg (V : Type) : Type :=
+Inductive atom_arg (V Rust : Type) : Type :=
 | AVar (x : string)
-| ALit (v : V).
-Arguments AVar {V} x.
-Arguments ALit {V} v.
+| ALit (v : V)
+| AClosed (e : Rust).
+Arguments AVar {V Rust} x.
+Arguments ALit {V Rust} v.
+Arguments AClosed {V Rust} e.
 
 Inductive neg_arg (V Rust : Type) : Type :=
 | NTerm (t : term V Rust)
@@ -45,7 +51,7 @@ Arguments NWild {V Rust}.
 Inductive kind : Type := Union | Fallback.
 
 Inductive item (V Rust : Type) : Type :=
-| Positive (relation : string) (args : list (atom_arg V))
+| Positive (relation : string) (args : list (atom_arg V Rust))
 | Negation (relation : string) (args : list (neg_arg V Rust))
 | Identity (e : equality V)
 | Where (c : constraint V Rust)
@@ -127,33 +133,41 @@ End ItemInd.
 
     An occurrence restricts the declared relation at its literal positions,
     renames the remaining columns to its variables, and is joined with the
-    incoming row: [delta_m(pi_dom m sigma_C I(R)) join {rho}].  The relational
-    reading compares by identity; the interpreter by [v_eqb]. *)
-Fixpoint atom_match (args : list (atom_arg V)) (t : list V) (rho : row) : option row :=
+    incoming row: [delta_m(pi_dom m sigma_C I(R)) join {rho}].  A closed
+    restriction [AClosed e] is the host-once value of [e] (read against the
+    host names [h] only, as [term_value]).  The relational reading compares
+    by identity; the interpreter by [v_eqb]. *)
+Fixpoint atom_match (h : row) (args : list (atom_arg V Rust)) (t : list V) (rho : row) : option row :=
   match args, t with
   | [], [] => Some rho
-  | ALit c :: args', v :: t' => if v_eqb H c v then atom_match args' t' rho else None
+  | ALit c :: args', v :: t' => if v_eqb H c v then atom_match h args' t' rho else None
+  | AClosed e :: args', v :: t' =>
+      match rust_value H e (lookup h) with
+      | Some c => if v_eqb H c v then atom_match h args' t' rho else None
+      | None => None
+      end
   | AVar x :: args', v :: t' =>
       match lookup rho x with
-      | Some w => if v_eqb H w v then atom_match args' t' rho else None
-      | None => atom_match args' t' (update rho x v)
+      | Some w => if v_eqb H w v then atom_match h args' t' rho else None
+      | None => atom_match h args' t' (update rho x v)
       end
   | _, _ => None
   end.
 
-Fixpoint atom_den (args : list (atom_arg V)) (t : list V) (rho r : row) : Prop :=
+Fixpoint atom_den (h : row) (args : list (atom_arg V Rust)) (t : list V) (rho r : row) : Prop :=
   match args, t with
   | [], [] => r = rho
-  | ALit c :: args', v :: t' => c = v /\ atom_den args' t' rho r
+  | ALit c :: args', v :: t' => c = v /\ atom_den h args' t' rho r
+  | AClosed e :: args', v :: t' => rust_value H e (lookup h) = Some v /\ atom_den h args' t' rho r
   | AVar x :: args', v :: t' =>
-      (lookup rho x = Some v /\ atom_den args' t' rho r) \/
-      (lookup rho x = None /\ atom_den args' t' (update rho x v) r)
+      (lookup rho x = Some v /\ atom_den h args' t' rho r) \/
+      (lookup rho x = None /\ atom_den h args' t' (update rho x v) r)
   | _, _ => False
   end.
 
-Lemma atom_match_spec args t rho r : atom_match args t rho = Some r <-> atom_den args t rho r.
+Lemma atom_match_spec h args t rho r : atom_match h args t rho = Some r <-> atom_den h args t rho r.
 Proof.
-  revert t rho. induction args as [|[x|c] args IH]; intros [|v t] rho; simpl;
+  revert t rho. induction args as [|[x|c|e] args IH]; intros [|v t] rho; simpl;
     try (split; [discriminate|tauto]).
   - split; [intros E; inversion E; auto|intros ->; auto].
   - destruct (lookup rho x) as [w|] eqn:Ex.
@@ -166,6 +180,11 @@ Proof.
   - destruct (v_eqb H c v) eqn:Ec.
     + apply (v_eqb_spec H) in Ec. subst. rewrite IH. tauto.
     + apply (v_eqb_false H) in Ec. split; [discriminate|]. intros [Hcv _]. contradiction.
+  - destruct (rust_value H e (lookup h)) as [c|] eqn:Ee.
+    + destruct (v_eqb H c v) eqn:Ec.
+      * apply (v_eqb_spec H) in Ec. subst. rewrite IH. tauto.
+      * apply (v_eqb_false H) in Ec. split; [discriminate|]. intros [Hcv _]. congruence.
+    + split; [discriminate|]. intros [Hcv _]. discriminate.
 Qed.
 
 (** ** Negated atoms (guards.tex:87-96): [{rho}] when no tuple matches, where
@@ -213,7 +232,7 @@ Fixpoint common (ls : list (list string)) : list string :=
 
 Fixpoint item_binders (i : item) : list string :=
   match i with
-  | Positive _ args => flat_map (fun a => match a with AVar x => [x] | ALit _ => [] end) args
+  | Positive _ args => flat_map (fun a => match a with AVar x => [x] | _ => [] end) args
   | Let x _ => [x]
   | For x _ => [x]
   | Block _ bs => common (map (flat_map item_binders) bs)
@@ -236,7 +255,7 @@ Fixpoint interp_item (h : row) (i : item) (rho : row) {struct i} : option (list 
   match i with
   | Positive R args =>
       ts <- assoc db R ;;
-      Some (dedup_rows H (flat_map (fun t => match atom_match args t rho with
+      Some (dedup_rows H (flat_map (fun t => match atom_match h args t rho with
                                              | Some r => [r] | None => [] end) ts))
   | Negation R args =>
       ts <- assoc db R ;; b <- existsM (neg_match h args rho) ts ;;
@@ -269,7 +288,7 @@ Fixpoint kleisli (F : item -> row -> row -> Prop) (b : list item) (rho r : row) 
 Fixpoint item_den (h : row) (i : item) (rho r : row) {struct i} : Prop :=
   match i with
   | Positive R args =>
-      exists ts, assoc db R = Some ts /\ exists t, In t ts /\ atom_den args t rho r
+      exists ts, assoc db R = Some ts /\ exists t, In t ts /\ atom_den h args t rho r
   | Negation R args =>
       exists ts, assoc db R = Some ts /\ r = rho /\ ~ (exists t, In t ts /\ neg_den h args rho t)
   | Identity e => r = rho /\ equality_den rho e

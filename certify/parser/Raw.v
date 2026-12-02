@@ -14,7 +14,7 @@
     text means; they are definitions, not theorems, and so are part of the
     trusted base (certify/README.md). *)
 
-From Stdlib Require Import List String ZArith Bool.
+From Stdlib Require Import List String Ascii ZArith Bool.
 Import ListNotations.
 From MiniLinq Require Import Relational RustFragment Group.
 From MiniLinq Require RA CQ Surface IX Physical.
@@ -37,6 +37,9 @@ Inductive binop : Type :=
 Inductive rx : Type :=
 | XPath (global : bool) (segments : list string)      (** [a::b], [::a::b] *)
 | XInt (z : Z)                                         (** integer literal, suffix dropped *)
+| XStr (s : string)                                    (** string literal, escapes decoded (UTF-8 bytes) *)
+| XChar (s : string)                                   (** character literal, its UTF-8 bytes *)
+| XField (receiver : rx) (field : string)              (** [e.f] *)
 | XBool (b : bool)
 | XParen (e : rx)
 | XUnary (op : unop) (e : rx)
@@ -60,7 +63,15 @@ Notation rconstraint := (constraint value rx).
 
 Inductive rcapture : Type :=
 | RCapLet (p : rpat) (reference : bool) (e : rx)   (** [let p = [capture] e] *)
-| RCapIf (reference : bool) (e : rx).              (** [if [capture] e] *)
+| RCapIf (reference : bool) (e : rx)               (** [if [capture] e] *)
+| RCapDomain (k : string) (d : rx) (f : string) (e : rx).
+    (** [domain k : T in [id] (d) = f(e)] (cq_syntax [DomainCapture]) *)
+
+(** A declaration as written: each column with its code domain's
+    expression, if any. *)
+Definition rdecl : Type := (string * list (string * option rx))%type.
+Definition rdecl_decl (d : rdecl) : decl := (fst d, map fst (snd d)).
+Definition rdecl_doms (d : rdecl) : string * list (option rx) := (fst d, map snd (snd d)).
 
 Inductive rop : Type :=
 | OUnit
@@ -106,6 +117,7 @@ Record rquery : Type := RQuery {
   rq_head : list rx;
   rq_body : list ritem;
   rq_captures : list rcapture;
+  rq_doms : list (string * list (option rx));
 }.
 
 (** ** Raw IX syntax ([cq-lang-ix] [Program]): the RA′ program and its
@@ -199,7 +211,8 @@ Definition binder (p : rpat) : string := match p with PName x => x | PWild => "_
 
 Definition kind (e : rx) : string :=
   match e with
-  | XPath _ _ => "Expr::Path" | XInt _ | XBool _ => "Expr::Lit" | XParen _ => "Expr::Paren"
+  | XPath _ _ => "Expr::Path" | XInt _ | XBool _ | XStr _ | XChar _ => "Expr::Lit" | XParen _ => "Expr::Paren"
+  | XField _ _ => "Expr::Field"
   | XUnary _ _ => "Expr::Unary" | XBinary _ _ _ => "Expr::Binary" | XCall _ _ => "Expr::Call"
   | XMethod _ _ _ => "Expr::MethodCall" | XBlock _ _ => "Expr::Block" | XRange _ _ _ => "Expr::Range"
   | XArray _ => "Expr::Array" | XMacro _ _ _ => "Expr::Macro" | XClosure _ _ => "Expr::Closure"
@@ -212,6 +225,8 @@ Fixpoint lower_expr (e : rx) : res rexpr :=
   match e with
   | XParen e' => lower_expr e'
   | XInt z => inl (RInt z)
+  | XStr s => inl (RStr s)
+  | XChar s => inl (RChar s)
   | XBool b => inl (RBool b)
   | XPath false [x] => inl (RVar x)
   | XPath g segs =>
@@ -299,11 +314,78 @@ Fixpoint lower_constraint (c : rconstraint) : res (constraint value payload) :=
       do bs' <- map_res (fun b => map_res lower_constraint b) bs; inl (Or bs')
   end.
 
+(** The key of a code domain: the text of its expression [D], printed
+    canonically (certify.rs [domain_key] prints the same text from the syn
+    tree).  Within one program the same text names the same runtime
+    domain; the compiler identifies a domain by its interned id, which
+    [cq_syntax::intern_domains] assigns by this same spelling
+    (languages/cq-syntax/src/lib.rs:250-297). *)
+Definition escape (s : string) : string :=
+  string_of_list_ascii
+    (flat_map (fun c => if Ascii.eqb c "\"%char then ["\"%char; c]
+                        else if Ascii.eqb c """"%char then ["\"%char; c]
+                        else if Ascii.eqb c "'"%char then ["\"%char; c]
+                        else [c]) (list_ascii_of_string s)).
+
+Fixpoint rx_key (e : rx) : option string :=
+  let args := fix go (l : list rx) : option (list string) :=
+    match l with
+    | [] => Some []
+    | a :: l' => match rx_key a, go l' with Some x, Some xs => Some (x :: xs) | _, _ => None end
+    end in
+  match e with
+  | XPath g segs => Some (path_text g segs)
+  | XStr s => Some ("""" ++ escape s ++ """")
+  | XChar s => Some ("'" ++ escape s ++ "'")
+  | XBool b => Some (if b then "true" else "false")
+  | XParen e' => option_map (fun a => "(" ++ a ++ ")") (rx_key e')
+  | XField r f => option_map (fun a => a ++ "." ++ f) (rx_key r)
+  | XMethod r m l =>
+      match rx_key r, args l with
+      | Some a, Some xs => Some (a ++ "." ++ m ++ "(" ++ join "," xs ++ ")")
+      | _, _ => None
+      end
+  | XCall f l =>
+      match rx_key f, args l with
+      | Some a, Some xs => Some (a ++ "(" ++ join "," xs ++ ")")
+      | _, _ => None
+      end
+  | XUnary UDeref e' => option_map (fun a => "*" ++ a) (rx_key e')
+  | _ => None
+  end.
+
+Definition domain_key (d : rx) : res string :=
+  match rx_key d with
+  | Some k => inl k
+  | None => inr ("code domain expression of kind `" ++ kind d ++ "`")
+  end.
+
+Definition dfun_of (f : string) : res dfun :=
+  if String.eqb f "exact" then inl DExact
+  else if String.eqb f "lower" then inl DLower
+  else if String.eqb f "upper" then inl DUpper
+  else inr ("domain function `" ++ f ++ "`").
+
+(** A capture; a domain capture [domain k : T in (D) = f(e)] is the payload
+    [PDomain k D f e] (RustFragment.v): its value is the host's code of [e]
+    in [D]. *)
 Definition lower_capture (c : rcapture) : res (capture value payload) :=
   match c with
   | RCapLet p _ e => do a <- lower_scalar e; inl (CapLet (binder p) a)
   | RCapIf _ e => do a <- lower_scalar e; inl (CapGuard a)
+  | RCapDomain k d f e =>
+      do key <- domain_key d; do fn <- dfun_of f; do a <- lower_scalar e;
+      inl (CapLet k (PDomain k key fn a))
   end.
+
+(** The code domains of the declared columns, by key. *)
+Definition lower_doms (ds : list (string * list (option rx))) : res (list (string * list (option string))) :=
+  map_res (fun '(R, cols) =>
+             do ks <- map_res (fun o => match o with
+                                       | Some d => do k <- domain_key d; inl (Some k)
+                                       | None => inl None
+                                       end) cols;
+             inl (R, ks)) ds.
 
 (** [Theta::push_constraint]: a one-branch [or] is its conjuncts; a
     comparison [x = y] or [x = literal] is an equality; anything else a
@@ -443,11 +525,13 @@ Definition lower_physical (p : rphys) : res (Physical.program value payload) :=
 (** ** Reading the CQ surface ([Surface.v]) *)
 
 (** [cq_syntax::equality::literal]: a literal, or [-] applied to an
-    integer literal (non-integer literals do not parse). *)
+    integer literal. *)
 Definition literal (e : rx) : option value :=
   match e with
   | XInt z => Some (VInt z)
   | XBool b => Some (VBool b)
+  | XStr s => Some (VStr s)
+  | XChar s => Some (VChar s)
   | XUnary UNeg (XInt z) => Some (VInt (Z.opp z))
   | _ => None
   end.
@@ -529,11 +613,13 @@ Definition lower_head (e : rx) : res (Surface.shead_arg payload) :=
   | _ => lower_plain_head e
   end.
 
-(** Authored captures; a capture reference ([let p = capture c]) is out of
-    the surface fragment. *)
+(** Authored captures; a capture reference ([let p = capture c]) and a
+    code-domain capture (A-Domain's output, not authored) are out of the
+    surface fragment. *)
 Definition lower_surface_capture (c : rcapture) : res (capture value payload) :=
   match c with
   | RCapLet _ true _ | RCapIf true _ => inr "capture reference in a capture clause"
+  | RCapDomain _ _ _ _ => inr "code-domain capture in a surface program"
   | _ => lower_capture c
   end.
 
@@ -541,4 +627,5 @@ Definition lower_query (q : rquery) : res (Surface.sprogram value payload) :=
   do head <- map_res lower_head (rq_head q);
   do body <- map_res lower_item (rq_body q);
   do caps <- map_res lower_surface_capture (rq_captures q);
-  inl (Surface.SProgram (rq_decls q) (Surface.SQuery (rq_head_relation q) head body caps)).
+  do doms <- lower_doms (rq_doms q);
+  inl (Surface.SProgram (rq_decls q) (Surface.SQuery (rq_head_relation q) head body caps) doms).

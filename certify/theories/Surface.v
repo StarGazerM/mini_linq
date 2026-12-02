@@ -141,13 +141,21 @@ Arguments shead {V Rust} _.
 Arguments sbody {V Rust} _.
 Arguments scaptures {V Rust} _.
 
+(** [sdoms]: the code domain of each declared column ([c : T in [id] (D)],
+    ir_cq.tex:11, 29-32), by relation, column by column: [Some d] with [d]
+    the domain's key (the text of [D]), [None] for a column that stores its
+    values.  It is a fact about the storage, not about the query's meaning:
+    the meaning [sanswers_den] is over logical values, and [Domain.v]
+    relates the stored database to the logical one through it. *)
 Record sprogram (V Rust : Type) : Type := SProgram {
   sdecls : list decl;
   squery_of : squery V Rust;
+  sdoms : list (string * list (option string));
 }.
-Arguments SProgram {V Rust} sdecls squery_of.
+Arguments SProgram {V Rust} sdecls squery_of sdoms.
 Arguments sdecls {V Rust} _.
 Arguments squery_of {V Rust} _.
+Arguments sdoms {V Rust} _.
 
 (** The input relations: every declaration except the head's (lib.rs:118-122). *)
 Definition sinputs {V Rust} (p : sprogram V Rust) : list decl :=
@@ -271,7 +279,7 @@ Definition sgroup {V Rust} (q : squery V Rust)
   end.
 
 Definition with_head {V Rust} (p : sprogram V Rust) (hd : list (shead_arg Rust)) : sprogram V Rust :=
-  SProgram (sdecls p) (SQuery (shead_rel (squery_of p)) hd (sbody (squery_of p)) (scaptures (squery_of p))).
+  SProgram (sdecls p) (SQuery (shead_rel (squery_of p)) hd (sbody (squery_of p)) (scaptures (squery_of p))) (sdoms p).
 
 (** Written-order Kleisli composition (generic in the clause type). *)
 Fixpoint kl {A V : Type} (F : A -> row V -> row V -> Prop) (b : list A) (rho r : row V) : Prop :=

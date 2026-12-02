@@ -1,11 +1,13 @@
-(** * A concrete host: integer/boolean values and a small Rust expression fragment
+(** * A concrete host: integer/boolean/string values and a small Rust expression fragment
 
     This file instantiates [Premises.Host] so the interpreters can run.  It is
     the trusted *specification* of the opaque Rust the corpus uses; it is not
-    a semantics of Rust.  Values are mathematical integers and booleans.
+    a semantics of Rust.  Values are mathematical integers, booleans, strings
+    and characters.
 
-    Rust fragment (integer literals, arithmetic, comparison, boolean
-    connectives, [let] blocks and the finite iterables the fuzz corpus prints):
+    Rust fragment (integer, boolean, string and character literals,
+    arithmetic, comparison, boolean connectives, [let] blocks and the finite
+    iterables the fuzz corpus prints):
     - [/] and [%] are Rust's truncating [Z.quot]/[Z.rem]; division by zero is a
       panic, i.e. [None] (outside the totality premise).
     - Integer overflow is NOT modelled: arithmetic is exact in [Z].  It agrees
@@ -14,6 +16,10 @@
       release builds, which this model does not reproduce).
     - [!] on an integer is bitwise complement ([Z.lnot]), on a bool negation.
     - [&&] and [||] short-circuit, as in Rust.
+    - A string ([&str]/[String]) is its UTF-8 bytes; a [char] is the UTF-8
+      encoding of its scalar value.  Both compare as Rust does: [Ord for str]
+      is the lexicographic order of the bytes, and the byte order of UTF-8
+      encodings is the order of the scalar values ([Ord for char]).
     - A generator denotes the finite list of yielded values; order and
       duplicates are unobservable downstream (denotation.tex:74-75).
     - Group folds: [count()] is [VInt] of the number of distinct valuations;
@@ -26,13 +32,21 @@
       the exact sum whenever the exact sum fits the type.  Option values are
       ordered [VNone] before [VSome], [VSome] by its content (Rust's
       [Ord for Option]).
+    - A code-domain capture [domain k : T in [id] (D) = f(t)]
+      ([PDomain k D f t]) is realised as
+      [::cq_storage::domain::f(&(D), &(t))] (ir_cq.tex:205-207): a call on
+      the host's code domain [D].  The host supplies its value: the payload
+      reads the reserved host name [dslot k] (a name no Rust identifier can
+      spell, so no capture or parameter of the program binds it).  What that
+      value must be is the codec premise of [Domain.v]: the code [f(t)] of a
+      lawful codec; the theorems quantify over the host, hence over the codec.
 
     Proved here: the Leibniz and Order premises for [value]
     ([concrete_host]) and free-variable preservation
     ([concrete_free_variable_preservation]).  Totality is NOT a theorem of this
     host (division by zero fails); the interpreter reports [None] instead. *)
 
-From Stdlib Require Import List String Bool ZArith Lia Permutation.
+From Stdlib Require Import List String Ascii Bool ZArith NArith Lia Permutation.
 Import ListNotations.
 From MiniLinq Require Import Premises Rows Relational.
 
@@ -42,7 +56,54 @@ Inductive value : Type :=
 | VInt (z : Z)
 | VBool (b : bool)
 | VNone
-| VSome (v : value).
+| VSome (v : value)
+| VStr (s : string)
+| VChar (s : string).
+
+(** ** Byte strings in lexicographic order ([Ord for str]) *)
+
+Fixpoint str_leb (a b : string) : bool :=
+  match a, b with
+  | EmptyString, _ => true
+  | String _ _, EmptyString => false
+  | String c a', String d b' =>
+      if Ascii.eqb c d then str_leb a' b' else N.leb (N_of_ascii c) (N_of_ascii d)
+  end.
+
+Lemma ascii_N_inj c d : N_of_ascii c = N_of_ascii d -> c = d.
+Proof. intros E. rewrite <- (ascii_N_embedding c), <- (ascii_N_embedding d), E. reflexivity. Qed.
+
+Lemma str_leb_refl a : str_leb a a = true.
+Proof. induction a as [|c a IH]; simpl; auto. rewrite Ascii.eqb_refl. exact IH. Qed.
+
+Lemma str_leb_antisym a b : str_leb a b = true -> str_leb b a = true -> a = b.
+Proof.
+  revert b. induction a as [|c a IH]; intros [|d b]; simpl; auto; try discriminate.
+  rewrite (Ascii.eqb_sym d c). destruct (Ascii.eqb c d) eqn:E.
+  - apply Ascii.eqb_eq in E. subst. intros A B. f_equal. auto.
+  - intros A B. apply N.leb_le in A, B. apply Ascii.eqb_neq in E. exfalso. apply E.
+    apply ascii_N_inj. lia.
+Qed.
+
+Lemma str_leb_total a b : str_leb a b = true \/ str_leb b a = true.
+Proof.
+  revert b. induction a as [|c a IH]; intros [|d b]; simpl; auto.
+  rewrite (Ascii.eqb_sym d c). destruct (Ascii.eqb c d); auto.
+  rewrite !N.leb_le. lia.
+Qed.
+
+Lemma str_leb_trans a b c : str_leb a b = true -> str_leb b c = true -> str_leb a c = true.
+Proof.
+  revert b c. induction a as [|x a IH]; intros [|y b] [|z c]; simpl; auto; try discriminate.
+  destruct (Ascii.eqb x y) eqn:Exy, (Ascii.eqb y z) eqn:Eyz.
+  - apply Ascii.eqb_eq in Exy, Eyz. subst. rewrite Ascii.eqb_refl. apply IH.
+  - apply Ascii.eqb_eq in Exy. subst. rewrite Eyz. auto.
+  - apply Ascii.eqb_eq in Eyz. subst. rewrite Exy. auto.
+  - intros A B. apply N.leb_le in A, B. destruct (Ascii.eqb x z) eqn:Exz.
+    + apply Ascii.eqb_eq in Exz. subst. apply Ascii.eqb_neq in Exy. exfalso. apply Exy.
+      apply ascii_N_inj. lia.
+    + apply N.leb_le. lia.
+Qed.
 
 Fixpoint value_eqb (a b : value) : bool :=
   match a, b with
@@ -50,13 +111,17 @@ Fixpoint value_eqb (a b : value) : bool :=
   | VBool x, VBool y => Bool.eqb x y
   | VNone, VNone => true
   | VSome x, VSome y => value_eqb x y
+  | VStr x, VStr y | VChar x, VChar y => String.eqb x y
   | _, _ => false
   end.
 
-(** Integers, then booleans, then options; integers by [Z.leb]; [false <=
-    true]; [VNone] before [VSome], [VSome] by its content. *)
+(** Integers, then booleans, then options, then strings, then characters;
+    integers by [Z.leb]; [false <= true]; [VNone] before [VSome], [VSome] by
+    its content; strings and characters by their bytes.  Values of different
+    kinds are never compared by well-typed Rust; their relative order only
+    makes the order total. *)
 Definition value_rank (a : value) : Z :=
-  match a with VInt _ => 0 | VBool _ => 1 | VNone => 2 | VSome _ => 3 end.
+  match a with VInt _ => 0 | VBool _ => 1 | VNone => 2 | VSome _ => 3 | VStr _ => 4 | VChar _ => 5 end.
 
 Fixpoint value_leb (a b : value) : bool :=
   match a, b with
@@ -64,43 +129,52 @@ Fixpoint value_leb (a b : value) : bool :=
   | VBool x, VBool y => implb x y
   | VNone, VNone => true
   | VSome x, VSome y => value_leb x y
+  | VStr x, VStr y | VChar x, VChar y => str_leb x y
   | _, _ => Z.leb (value_rank a) (value_rank b)
   end.
 
 Lemma value_eqb_spec a b : value_eqb a b = true <-> a = b.
 Proof.
-  revert b. induction a as [x|x| |x IH]; intros [y|y| |y]; simpl;
+  revert b. induction a as [x|x| |x IH|x|x]; intros [y|y| |y|y|y]; simpl;
     try (split; [discriminate|intros E; inversion E]).
   - rewrite Z.eqb_eq. split; [intros ->; auto|intros E; inversion E; auto].
   - rewrite eqb_true_iff. split; [intros ->; auto|intros E; inversion E; auto].
   - split; auto.
   - rewrite IH. split; [intros ->; auto|intros E; inversion E; auto].
+  - rewrite String.eqb_eq. split; [intros ->; auto|intros E; inversion E; auto].
+  - rewrite String.eqb_eq. split; [intros ->; auto|intros E; inversion E; auto].
 Qed.
 
 Lemma value_leb_refl a : value_leb a a = true.
-Proof. induction a as [x|[]| |x IH]; simpl; auto. apply Z.leb_refl. Qed.
+Proof. induction a as [x|[]| |x IH|x|x]; simpl; auto; try apply Z.leb_refl; apply str_leb_refl. Qed.
 
 Lemma value_leb_trans a b c : value_leb a b = true -> value_leb b c = true -> value_leb a c = true.
 Proof.
-  revert b c. induction a as [x|x| |x IH]; intros [y|y| |y] [z|z| |z]; simpl; auto;
+  revert b c. induction a as [x|x| |x IH|x|x]; intros [y|y| |y|y|y] [z|z| |z|z|z]; simpl; auto;
     try discriminate; rewrite ?Z.leb_le; try lia.
   - destruct x, y, z; auto.
   - apply IH.
+  - apply str_leb_trans.
+  - apply str_leb_trans.
 Qed.
 
 Lemma value_leb_antisym a b : value_leb a b = true -> value_leb b a = true -> a = b.
 Proof.
-  revert b. induction a as [x|x| |x IH]; intros [y|y| |y]; simpl; auto; try discriminate;
+  revert b. induction a as [x|x| |x IH|x|x]; intros [y|y| |y|y|y]; simpl; auto; try discriminate;
     rewrite ?Z.leb_le; try lia.
   - intros. f_equal. lia.
   - destruct x, y; auto; discriminate.
   - intros A B. f_equal. auto.
+  - intros A B. f_equal. apply str_leb_antisym; auto.
+  - intros A B. f_equal. apply str_leb_antisym; auto.
 Qed.
 
 Lemma value_leb_total a b : value_leb a b = true \/ value_leb b a = true.
 Proof.
-  revert b. induction a as [x|x| |x IH]; intros [y|y| |y]; simpl; auto; rewrite ?Z.leb_le; try lia.
-  destruct x, y; auto.
+  revert b. induction a as [x|x| |x IH|x|x]; intros [y|y| |y|y|y]; simpl; auto; rewrite ?Z.leb_le; try lia.
+  - destruct x, y; auto.
+  - apply str_leb_total.
+  - apply str_leb_total.
 Qed.
 
 (** [sum]: exact integer addition from [0]; a non-integer is outside the
@@ -116,8 +190,8 @@ Lemma value_sum_perm l1 l2 : Permutation l1 l2 -> value_sum l1 = value_sum l2.
 Proof.
   induction 1 as [|x l1 l2 _ IH|x y l|l1 l2 l3 _ IH1 _ IH2]; simpl; auto.
   - rewrite IH. reflexivity.
-  - destruct x as [za| | |], y as [zb| | |]; auto.
-    destruct (value_sum l) as [[zc| | |]|]; auto. f_equal. f_equal. lia.
+  - destruct x as [za| | | | |], y as [zb| | | | |]; auto.
+    destruct (value_sum l) as [[zc| | | | |]|]; auto. f_equal. f_equal. lia.
   - congruence.
 Qed.
 
@@ -131,6 +205,8 @@ Inductive rexpr : Type :=
 | RVar (x : string)
 | RInt (z : Z)
 | RBool (b : bool)
+| RStr (s : string)
+| RChar (s : string)
 | RNeg (e : rexpr)
 | RNot (e : rexpr)
 | RArith (op : arith) (l r : rexpr)
@@ -147,11 +223,18 @@ Inductive rgen : Type :=
 | GLet (x : string) (e : rexpr) (g : rgen)
 | GMap (x : option string) (g : rgen) (body : rexpr).
 
-(** One opaque Rust payload: an expression ([let], [if], closed operand)
-    or an iterable ([for]). *)
+(** One opaque Rust payload: an expression ([let], [if], closed operand),
+    an iterable ([for]), or the realisation of a code-domain capture
+    [domain k : T in [id] (D) = f(t)]: the capture binder [k], the domain
+    [D] (its key, [Domain.v]), the function [f] and the operand [t]. *)
 Inductive payload : Type :=
 | PScalar (e : rexpr)
-| PIter (g : rgen).
+| PIter (g : rgen)
+| PDomain (k d : string) (f : dfun) (t : payload).
+
+(** The reserved host name of the code of domain capture [k]: a space never
+    occurs in a Rust identifier. *)
+Definition dslot (k : string) : string := String.append "domain " k.
 
 Definition extend (s : string -> option value) (x : string) (v : value) : string -> option value :=
   fun y => if String.eqb y x then Some v else s y.
@@ -166,6 +249,12 @@ Definition arith_eval (op : arith) (a b : Z) : option Z :=
   end.
 
 Definition cmp_value (c : comparison) (a b : value) : option bool :=
+  let by_leb := fun (leb : bool) (geb : bool) (eq : bool) =>
+    Some (match c with
+          | CEq => eq | CNe => negb eq
+          | CLt => leb && negb eq | CLe => leb
+          | CGt => geb && negb eq | CGe => geb
+          end) in
   match a, b with
   | VInt x, VInt y =>
       Some (match c with
@@ -179,6 +268,7 @@ Definition cmp_value (c : comparison) (a b : value) : option bool :=
             | CLt => negb x && y | CLe => implb x y
             | CGt => x && negb y | CGe => implb y x
             end)
+  | VStr x, VStr y | VChar x, VChar y => by_leb (str_leb x y) (str_leb y x) (String.eqb x y)
   | _, _ => None
   end.
 
@@ -187,6 +277,8 @@ Fixpoint eval_r (s : string -> option value) (e : rexpr) : option value :=
   | RVar x => s x
   | RInt z => Some (VInt z)
   | RBool b => Some (VBool b)
+  | RStr t => Some (VStr t)
+  | RChar t => Some (VChar t)
   | RNeg e => match eval_r s e with Some (VInt z) => Some (VInt (- z)) | _ => None end
   | RNot e =>
       match eval_r s e with
@@ -244,7 +336,7 @@ Definition remove_name (x : string) (l : list string) : list string :=
 Fixpoint fv_r (e : rexpr) : list string :=
   match e with
   | RVar x => [x]
-  | RInt _ | RBool _ => []
+  | RInt _ | RBool _ | RStr _ | RChar _ => []
   | RNeg e | RNot e => fv_r e
   | RArith _ l r | RCmp _ l r | RAnd l r | ROr l r => fv_r l ++ fv_r r
   | RLet x e body => fv_r e ++ remove_name x (fv_r body)
@@ -260,19 +352,43 @@ Fixpoint fv_g (g : rgen) : list string :=
   end.
 
 Definition host_value (p : payload) (s : string -> option value) : option value :=
-  match p with PScalar e => eval_r s e | PIter _ => None end.
+  match p with PScalar e => eval_r s e | PIter _ => None | PDomain k _ _ _ => s (dslot k) end.
 
 Definition host_test (p : payload) (s : string -> option value) : option bool :=
   match p with
   | PScalar e => match eval_r s e with Some (VBool b) => Some b | _ => None end
   | PIter _ => None
+  | PDomain k _ _ _ => match s (dslot k) with Some (VBool b) => Some b | _ => None end
   end.
 
 Definition host_iter (p : payload) (s : string -> option value) : option (list value) :=
-  match p with PIter g => eval_g s g | PScalar _ => None end.
+  match p with PIter g => eval_g s g | PScalar _ | PDomain _ _ _ _ => None end.
 
 Definition host_fv (p : payload) : list string :=
-  match p with PScalar e => fv_r e | PIter g => fv_g g end.
+  match p with PScalar e => fv_r e | PIter g => fv_g g | PDomain k _ _ _ => [dslot k] end.
+
+(** A literal's Rust spelling, as the token text reads it back ([-5] is
+    [-] applied to [5]); [None] for a value with no literal. *)
+Definition value_literal (v : value) : option payload :=
+  match v with
+  | VInt z => Some (PScalar (if Z.ltb z 0 then RNeg (RInt (- z)) else RInt z))
+  | VBool b => Some (PScalar (RBool b))
+  | VStr s => Some (PScalar (RStr s))
+  | VChar s => Some (PScalar (RChar s))
+  | VNone | VSome _ => None
+  end.
+
+Lemma value_literal_value v e s : value_literal v = Some e -> host_value e s = Some v.
+Proof.
+  destruct v as [z|b| | |x|x]; simpl; intros E; inversion E; subst; simpl; auto.
+  destruct (Z.ltb z 0); simpl; [|reflexivity]. f_equal. f_equal. lia.
+Qed.
+
+Lemma value_literal_fv v e : value_literal v = Some e -> host_fv e = [].
+Proof.
+  destruct v as [z|b| | |x|x]; simpl; intros E; inversion E; subst; simpl; auto.
+  destruct (Z.ltb z 0); reflexivity.
+Qed.
 
 Definition concrete_host : Host value payload := {|
   v_eqb := value_eqb;
@@ -311,7 +427,7 @@ Qed.
 
 Lemma eval_r_fv e : forall s1 s2, agree_on (fv_r e) s1 s2 -> eval_r s1 e = eval_r s2 e.
 Proof.
-  induction e as [x|z|b|e IH|e IH|op l IHl r IHr|c l IHl r IHr|l IHl r IHr|l IHl r IHr|x e IHe b IHb];
+  induction e as [x|z|b|s|s|e IH|e IH|op l IHl r IHr|c l IHl r IHr|l IHl r IHr|l IHl r IHr|x e IHe b IHb];
     intros s1 s2 Ha; simpl in *; auto.
   - apply Ha. simpl. auto.
   - rewrite (IH s1 s2 Ha). reflexivity.
@@ -351,7 +467,8 @@ Qed.
 
 Theorem concrete_free_variable_preservation : FreeVariablePreservation concrete_host.
 Proof.
-  intros [e|g] s1 s2 Ha; simpl in *; unfold host_value, host_test, host_iter.
+  intros [e|g|k d f t] s1 s2 Ha; simpl in *; unfold host_value, host_test, host_iter.
   - rewrite (eval_r_fv e s1 s2 Ha). auto.
   - rewrite (eval_g_fv g s1 s2 Ha). auto.
+  - rewrite (Ha (dslot k) (or_introl eq_refl)). auto.
 Qed.

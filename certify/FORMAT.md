@@ -20,9 +20,12 @@ verified** and is part of the trusted base until Phase 2 replaces it (see
 ```
 
 `VALUE` is a decimal integer (optionally negative, arbitrary size), `true` /
-`false`, or an `Option` value `none` / `(some VALUE)` (the result of a `min` /
-`max` fold). Every declared relation must appear in `db` and every tuple must have
-the declared width; otherwise `certify` reports no answer.
+`false`, a string `(str "..")` or character `(char "..")` (the UTF-8 bytes
+of the value between double quotes, `\` escaping `"` and `\`), or an
+`Option` value `none` / `(some VALUE)` (the result of a `min` / `max` fold).
+Every declared relation must appear in `db` and every tuple must have the
+declared width; otherwise `certify` reports no answer. A column with a code
+domain holds codes in `db` (the stored database).
 
 ## CQ normal form (`theories/CQ.v`)
 
@@ -30,7 +33,7 @@ the declared width; otherwise `certify` reports no answer.
 PROGRAM ::= (query (head x ...) (body ITEM ...) (captures CAPTURE ...) [GROUP])
 GROUP   ::= (group (valuation x ...) (keys k ...) (aggs AGG ...))   ; cq::group::HeadGroup
 AGG     ::= (name KIND) | (name KIND x)        ; KIND ::= count | sum | min | max; the type is dropped
-ITEM    ::= (atom R ARG ...)               ; positive atom, ARG ::= (var x) | (lit VALUE)
+ITEM    ::= (atom R ARG ...)               ; positive atom, ARG ::= (var x) | (lit VALUE) | (closed EXPR)
           | (not R NARG ...)               ; negated atom, NARG ::= TERM | _
           | (identity x (var y))           ; normalisation identity x = y
           | (identity x (lit VALUE))       ; normalisation identity x = literal
@@ -41,12 +44,22 @@ ITEM    ::= (atom R ARG ...)               ; positive atom, ARG ::= (var x) | (l
           | (union (ITEM ...) (ITEM ...) ...)     ; { B1 } | { B2 } | ...
           | (fallback (ITEM ...) (ITEM ...) ...)  ; { B1 } else { B2 } else ...
 CAPTURE ::= (let x EXPR) | (if EXPR)       ; host-once captures, in dependency order
+          | (let k (domain "KEY" FN EXPR)) ; A-Domain capture, FN ::= exact | lower | upper
 TERM    ::= (var x) | (lit VALUE) | (closed EXPR)
 PRED    ::= (cmp OP TERM TERM)             ; OP ::= = | != | < | <= | > | >=
           | (between TERM TERM TERM)       ; inclusive range
           | (in TERM VALUE ...)            ; literal membership
           | (or (PRED ...) (PRED ...) ...) ; disjunction of conjunctions
 ```
+
+An A-Domain capture `domain k : T in [id] (D) = f(e)` binds `k` to the host's
+code of `e` in the domain `D` (`::cq_storage::domain::f`); certify reads the
+code from the host name `domain k` (`RustFragment.dslot`). `KEY` is the
+text of `D` printed canonically (`Raw.rx_key`, certify.rs `domain_key`:
+paths, calls, field accesses, method calls, string and character literals,
+no whitespace). A literal at a code-domain column of a positive atom stays in
+the Rust normal form (A-DomainLiteral); the encoder writes it as its recorded
+exact capture `(closed (var k))` (`cq::literal_code`).
 
 Head names are row variables or capture/parameter names.
 
@@ -80,7 +93,7 @@ ORIGIN  ::= none | (block (free x ...) (interface x ...) (fallback true|false)
 ## Rust fragment (`theories/RustFragment.v`)
 
 ```
-EXPR ::= (var x) | (int N) | (bool true|false)
+EXPR ::= (var x) | (int N) | (bool true|false) | (str "..") | (char "..")
        | (neg EXPR) | (not EXPR)
        | (+ EXPR EXPR) | (- EXPR EXPR) | (* EXPR EXPR) | (/ EXPR EXPR) | (% EXPR EXPR)
        | (== EXPR EXPR) | (!= EXPR EXPR) | (< EXPR EXPR) | (<= EXPR EXPR)
@@ -126,13 +139,15 @@ with the validator:
    `||`) is one token only when its characters are adjacent, as proc-macro2's
    joint spacing that syn requires; `- >` and `->` are both `-` `>`. `r#x` is
    the name `x`. Integer literals are read as their value (decimal, `0x`,
-   `0o`, `0b`, `_` separators, an integer-type suffix dropped); float,
-   string and character literals are out of the fragment.
+   `0o`, `0b`, `_` separators, an integer-type suffix dropped); string and
+   character literals as their value's UTF-8 bytes (escapes decoded); raw
+   and byte strings, floats and lifetimes are out of the fragment.
 2. `parser/Grammar.vy`: tokens to raw syntax. It follows the syn `Parse`
    impls of `cq-lang-ra`, `cq-syntax` and `cq-lang-cq` on the fragment:
    relation declarations (column types, logical ids, values and host
-   declarations are not read; a code domain `in [id] (D)` is out of the
-   fragment), captures, every RA′ operator (`group` included: its fold
+   declarations are not read; a code domain `in [id] (D)` is read as the
+   text of `D`), captures (an A-Domain capture `domain k : T in [id] (D) =
+   f(e)` included), every RA′ operator (`group` included: its fold
    types are not read), the CQ query with
    atoms, negations, `where`, `if`, `let`, `for`, `|`/`else` blocks and an
    authored `capture { .. }` clause, and Rust expressions with syn's

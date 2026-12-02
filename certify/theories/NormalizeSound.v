@@ -264,8 +264,12 @@ Proof.
   apply String.eqb_eq in E. subst. exfalso. auto.
 Qed.
 
-(** CQ atoms ([CQ.atom_den]). *)
-Fixpoint cx (args : list (CQ.atom_arg V)) (t : list V) (rho : row V) : row V :=
+(** CQ atoms ([CQ.atom_den]).  The normaliser's atoms have no closed
+    restriction ([AClosed]: A-DomainLiteral codes, [Domain.v]). *)
+Definition noclosed (args : list (CQ.atom_arg V Rust)) : bool :=
+  forallb (fun a => match a with CQ.AClosed _ => false | _ => true end) args.
+
+Fixpoint cx (args : list (CQ.atom_arg V Rust)) (t : list V) (rho : row V) : row V :=
   match args, t with
   | CQ.AVar x :: a', v :: t' =>
       cx a' t' (match lookup rho x with Some _ => rho | None => update rho x v end)
@@ -273,7 +277,7 @@ Fixpoint cx (args : list (CQ.atom_arg V)) (t : list V) (rho : row V) : row V :=
   | _, _ => rho
   end.
 
-Fixpoint cconds (args : list (CQ.atom_arg V)) (t : list V) (r : row V) : Prop :=
+Fixpoint cconds (args : list (CQ.atom_arg V Rust)) (t : list V) (r : row V) : Prop :=
   match args, t with
   | [], [] => True
   | CQ.AVar x :: a', v :: t' => lookup r x = Some v /\ cconds a' t' r
@@ -281,14 +285,14 @@ Fixpoint cconds (args : list (CQ.atom_arg V)) (t : list V) (r : row V) : Prop :=
   | _, _ => False
   end.
 
-Fixpoint cfirst (args : list (CQ.atom_arg V)) (t : list V) (y : string) : option V :=
+Fixpoint cfirst (args : list (CQ.atom_arg V Rust)) (t : list V) (y : string) : option V :=
   match args, t with
   | CQ.AVar x :: a', v :: t' => if String.eqb x y then Some v else cfirst a' t' y
   | _ :: a', _ :: t' => cfirst a' t' y
   | _, _ => None
   end.
 
-Definition cnames (args : list (CQ.atom_arg V)) : list string :=
+Definition cnames (args : list (CQ.atom_arg V Rust)) : list string :=
   flat_map (fun a => match a with CQ.AVar x => [x] | _ => [] end) args.
 
 Lemma cx_lookup args : forall t rho y,
@@ -308,23 +312,24 @@ Qed.
 Lemma cx_keep args t rho y w : lookup rho y = Some w -> lookup (cx args t rho) y = Some w.
 Proof. intros E. rewrite cx_lookup, E. reflexivity. Qed.
 
-Lemma atom_den_iff args : forall t rho r, CQ.atom_den args t rho r <-> r = cx args t rho /\ cconds args t r.
+Lemma atom_den_iff (H : Host V Rust) h args : noclosed args = true ->
+  forall t rho r, CQ.atom_den H h args t rho r <-> r = cx args t rho /\ cconds args t r.
 Proof.
-  induction args as [|a args IH]; intros t rho r; destruct t as [|v t].
+  induction args as [|a args IH]; intros Nc t rho r; destruct t as [|v t].
   - simpl. split; [intros ->; auto|intros [-> _]; auto].
   - simpl. split; [intros []|intros [_ []]].
-  - destruct a; simpl; split; [intros []|intros [_ []]|intros []|intros [_ []]].
-  - destruct a as [x|c]; simpl.
+  - destruct a; simpl; split; first [intros [_ []] | intros []].
+  - destruct a as [x|c|e]; simpl in Nc; [| |discriminate]; simpl.
     + destruct (lookup rho x) as [w|] eqn:Ex.
-      * rewrite !IH. split.
+      * rewrite !(IH Nc). split.
         -- intros [[Ew [-> Hc]]|[En _]]; [|discriminate]. inversion Ew; subst.
            split; auto. split; auto. apply cx_keep. exact Ex.
         -- intros [-> [Hx Hc]]. left. rewrite (cx_keep _ _ _ _ _ Ex) in Hx. split; auto.
-      * rewrite !IH. split.
+      * rewrite !(IH Nc). split.
         -- intros [[Ew _]|[_ [-> Hc]]]; [discriminate|]. split; auto. split; auto.
            apply cx_keep. rewrite NF.lookup_update, String.eqb_refl. reflexivity.
         -- intros [-> [_ Hc]]. right. auto.
-    + rewrite IH. split; [intros [-> [-> Hc]]|intros [-> [-> Hc]]]; auto.
+    + rewrite (IH Nc). split; [intros [-> [-> Hc]]|intros [-> [-> Hc]]]; auto.
 Qed.
 
 Lemma cconds_len args : forall t r, cconds args t r -> List.length args = List.length t.
@@ -346,13 +351,13 @@ Qed.
 Lemma cfirst_none args t y : ~ In y (cnames args) -> cfirst args t y = None.
 Proof.
   revert t. induction args as [|a args IH]; intros [|v t] Hy; [reflexivity|reflexivity|destruct a; reflexivity|].
-  destruct a as [x|c]; simpl in *; try (apply IH; tauto).
+  destruct a as [x|c|e]; simpl in *; try (apply IH; tauto).
   destruct (String.eqb x y) eqn:E; [|apply IH; tauto].
   apply String.eqb_eq in E. subst. exfalso. auto.
 Qed.
 
 (** Conditions on the names already bound in the incoming row. *)
-Fixpoint cbound (args : list (CQ.atom_arg V)) (t : list V) (rho : row V) : Prop :=
+Fixpoint cbound (args : list (CQ.atom_arg V Rust)) (t : list V) (rho : row V) : Prop :=
   match args, t with
   | [], [] => True
   | CQ.AVar a :: a', v :: t' => (forall w, lookup rho a = Some w -> w = v) /\ cbound a' t' rho
@@ -1293,6 +1298,9 @@ Proof. induction ps as [|p ps IH]; [reflexivity|]. destruct p; simpl; rewrite IH
 Lemma cnames_arg ps : cnames (map pos_arg ps) = flat_map pos_avar ps.
 Proof. induction ps as [|p ps IH]; [reflexivity|]. destruct p; simpl; rewrite IH; reflexivity. Qed.
 
+Lemma noclosed_arg ps : noclosed (map pos_arg ps) = true.
+Proof. induction ps as [|p ps IH]; [reflexivity|]. destruct p; simpl; exact IH. Qed.
+
 Lemma avar_split ps y : In y (flat_map pos_avar ps) -> In y (flat_map pos_names ps) \/ In y (flat_map pos_gen ps).
 Proof.
   induction ps as [|p ps IH]; simpl; [tauto|]. intros Hy. rewrite !in_app_iff in *.
@@ -1458,10 +1466,10 @@ Proof.
     destruct (proj2 (post_sem ps _ NdL (Hloc_none t) Hld) Hpo) as [r [Hk [Hrow Hl]]].
     exists r. split.
     + cbn [CQ.kleisli]. exists (cx (map pos_arg ps) t rn0). split; [|exact Hk].
-      cbn [CQ.item_den]. exists ts. split; auto. exists t. split; auto. apply atom_den_iff. auto.
+      cbn [CQ.item_den]. exists ts. split; auto. exists t. split; auto. apply (atom_den_iff H hf _ (noclosed_arg ps)). auto.
     + apply Hrel; auto.
   - intros rn Hn. cbn [CQ.kleisli] in Hn. destruct Hn as [r1 [Hp Hk]]. cbn [CQ.item_den] in Hp.
-    destruct Hp as [ts [Ets [t [Ht Ha]]]]. apply atom_den_iff in Ha as [-> Hcc].
+    destruct Hp as [ts [Ets [t [Ht Ha]]]]. apply (atom_den_iff H hf _ (noclosed_arg ps)) in Ha as [-> Hcc].
     destruct (proj1 (post_sem ps _ NdL (Hloc_none t) Hld) rn Hk) as [Hpo [Hrow Hl]].
     destruct (proj2 (match_pos _ _ ps t (G1n t) (PE t) (LE t) Hcc) Hpo) as [Hsc Hcm].
     exists (sx (map pos_src ps) t rs0). split.
@@ -2203,7 +2211,7 @@ Proof.
   unfold normalize. destruct (sgrouped (shead (squery_of sp))) eqn:Eg; [discriminate|].
   intros E db params Hc t. rewrite (sanswers_den_plain H db sp params t Eg).
   rewrite (normalize_with_sound _ _ _ _ E db params Hc t), map_snd_combine_seq.
-  destruct sp as [ds [r hd' b cs]]. reflexivity.
+  destruct sp as [ds [r hd' b cs] dm]. reflexivity.
 Qed.
 
 Lemma caps_lets_gate h0 cs h g :

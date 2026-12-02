@@ -306,7 +306,7 @@ Notation item := (CQ.item V Rust).
 Notation sitem := (sitem V Rust).
 Notation fv := (rust_fv H).
 
-Definition pos_arg (p : apos V Rust) : CQ.atom_arg V :=
+Definition pos_arg (p : apos V Rust) : CQ.atom_arg V Rust :=
   match p with
   | PName x => CQ.AVar x
   | PLit c => CQ.ALit c
@@ -798,6 +798,34 @@ Definition normalize (sp : sprogram V Rust) : nres (CQ.program V Rust) :=
   let hd := shead (squery_of sp) in
   if sgrouped hd then NErr "aggregate head"
   else normalize_with sp (combine (seq 0 (List.length hd)) hd) [].
+
+(** Where A-Domain continues ([Domain.adom], normal.rs:169-174): the names
+    the program mentions ([fresh_capture] avoids them), the number of branch
+    captures drawn so far (the next capture is the [m]-th fresh name), and
+    the number of captures before the head's.  Recomputed from the same
+    passes as [normalize_with]; no proof depends on these numbers (a wrong
+    count only renames or reorders captures, which the validator's
+    syntactic capture comparison then refuses). *)
+Definition normalize_info (sp : sprogram V Rust) : list string * nat * nat :=
+  let q := squery_of sp in
+  let body := sbody q in
+  let R := squery_names H q in
+  let positions := capture_positions body in
+  let N0 := R ++ decl_names (sdecls sp) ++ [shead_rel q] in
+  match hoisted_caps body positions with
+  | NErr _ => (N0, 0, 0)
+  | NOk hc =>
+      let K := flat_map cap_binder (filter (fun c => match c with CapLet x _ => negb (String.eqb x "_") | _ => false end) hc) in
+      let post := map snd (filter (fun p => negb (existsb (Nat.eqb (fst p)) positions))
+                                  (combine (seq 0 (List.length body)) body)) in
+      let logical := flat_map sbinders post in
+      let cx := Ctx (sinputs sp) R K N0 logical in
+      match n_top cx logical positions [] [] (TS N0 0 0 []) 0 0 body with
+      | NOk (_, st, _, _) =>
+          (N0, List.length (t_caps st), List.length (scaptures q) + List.length hc + List.length (t_caps st))
+      | NErr _ => (N0, 0, 0)
+      end
+  end.
 
 (** A grouped head (normal.rs:176-236): the query whose head is the tuple
     columns of [Surface.sgroup], with the aggregate results' fresh names

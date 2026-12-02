@@ -27,6 +27,7 @@ From MiniLinqParser Require Import Raw.
 
 %token<string> IDENT
 %token<Z> INT
+%token<string> STR CHAR
 %token OTHERLIT KEYWORD OTHERPUNCT
 %token SEMI COMMA COLON COLON2 EQ EQEQ NE LT LE GT GE PLUS MINUS STAR SLASH PERCENT BANG
 %token ANDAND OROR PIPE AMP DOT DOTDOT DOTDOTEQ AT POUND UNDERSCORE
@@ -47,10 +48,11 @@ From MiniLinqParser Require Import Raw.
 %type<list string> names names1
 %type<unit> tok_plain ty_tok tt tts group ty_item ty_items angle_item angle_items rest_item decl_rest
 %type<unit> ty_annot vis evidence
-%type<list decl> decls
-%type<decl> decl
-%type<list string> columns
-%type<string> column
+%type<list rdecl> decls
+%type<rdecl> decl
+%type<list (string * option rx)> columns
+%type<string * option rx> column
+%type<unit> dom_id
 %type<list rcapture> captures cap_items
 %type<rcapture> cap_item
 %type<bool * rx> cap_value
@@ -74,7 +76,7 @@ From MiniLinqParser Require Import Raw.
 %type<value> lit
 %type<list value> lits
 %type<comparison> rel_cmp rust_cmp
-%type<rx> expr closure range_e or_e and_e cmp_e add_e mul_e unary_e postfix_e primary block
+%type<rx> expr closure range_e or_e and_e cmp_e add_e mul_e unary_e postfix_e primary block dom_expr
 %type<rx> add_nb mul_nb unary_nb postfix_nb primary_nb
 %type<list (rpat * rx)> stmts
 %type<list rx> exprs
@@ -115,7 +117,7 @@ ra_text:
 
 ra_body:
 | RELATIONAL LBRACE decls captures defs OUTPUT name AS name LPAREN exprs RPAREN SEMI RBRACE
-    { RPlan $3 $4 $5 $7 $9 $11 }
+    { RPlan (map rdecl_decl $3) $4 $5 $7 $9 $11 }
 
 defs:
 |               { [] }
@@ -188,7 +190,7 @@ supply:
 physical_text:
 | PHYSICAL LBRACE decls captures facts pdefs RETURN canon_flag dedup_flag name_ret
     AS name LPAREN exprs RPAREN SEMI RBRACE EOF
-    { RPhys $3 $4 $5 $6 $8 $9 $10 $12 $14 }
+    { RPhys (map rdecl_decl $3) $4 $5 $6 $8 $9 $10 $12 $14 }
 
 (* Fact ::= "consumer" "canonical" ";" (a second one is a syn error). *)
 facts:
@@ -338,6 +340,8 @@ lit:
 | MINUS INT { VInt (Z.opp $2) }
 | TRUE      { VBool true }
 | FALSE     { VBool false }
+| STR       { VStr $1 }
+| CHAR      { VChar $1 }
 
 lits:
 | lit            { [$1] }
@@ -359,14 +363,14 @@ rel_cmp:
 
 cq_text:
 | vis STRUCT name SEMI evidence decls head COLON MINUS items1 captures SEMI EOF
-    { RQuery $6 (fst $7) (snd $7) $10 $11 }
+    { RQuery (map rdecl_decl $6) (fst $7) (snd $7) $10 $11 (map rdecl_doms $6) }
 
 (* `declared_evidence "<JSON>" { .. }` (cq_syntax::declared_evidence,
    parse_optional): recorded dataset evidence, which has no meaning
    (ir_vo.tex:250-253); it is not read. *)
 evidence:
 |                                               { tt }
-| DECLARED_EVIDENCE OTHERLIT LBRACE tts RBRACE  { tt }
+| DECLARED_EVIDENCE STR LBRACE tts RBRACE       { tt }
 
 vis:
 |                         { tt }
@@ -424,9 +428,26 @@ columns:
 | column COMMA columns   { $1 :: $3 }
 
 (* ColumnDecl: the type and its logical id are not read; a code domain
-   `in [id] (D)` is out of the fragment. *)
+   `in [id] (D)` (ir_cq.tex:11, 29-32) is read as its expression [D]. *)
 column:
-| name COLON ty_items { $1 }
+| name COLON ty_items                                { ($1, None) }
+| name COLON ty_items IN dom_id LPAREN dom_expr RPAREN   { ($1, Some $7) }
+
+(* The domain's interned id ([cq_syntax::CodeDomain], optional): not read. *)
+dom_id:
+|                     { tt }
+| LBRACK INT RBRACK   { tt }
+
+(* A code domain's expression [D]: a path, a call of a path, a field access
+   or a method call on one, a string or character literal (the field
+   access is read only here, where no `(` can follow it). *)
+dom_expr:
+| path                                     { XPath (fst $1) (snd $1) }
+| path LPAREN exprs RPAREN                 { XCall (XPath (fst $1) (snd $1)) $3 }
+| STR                                      { XStr $1 }
+| CHAR                                     { XChar $1 }
+| dom_expr DOT name                        { XField $1 $3 }
+| dom_expr DOT name LPAREN exprs RPAREN    { XMethod $1 $3 $5 }
 
 decl_rest:
 |                     { tt }
@@ -446,6 +467,8 @@ cap_items:
 cap_item:
 | LET pat ty_annot EQ cap_value { RCapLet $2 (fst $5) (snd $5) }
 | IF cap_value                  { RCapIf (fst $2) (snd $2) }
+| DOMAIN name COLON ty_items IN dom_id LPAREN dom_expr RPAREN EQ name LPAREN expr RPAREN
+    { RCapDomain $2 $8 $11 $13 }
 
 (* IF-Capture `capture c`: exactly one capture binder. *)
 cap_value:
@@ -496,7 +519,7 @@ tok_plain:
 | ty_tok { tt } | IN { tt }
 
 ty_tok:
-| IDENT { tt } | INT { tt } | OTHERLIT { tt } | KEYWORD { tt } | OTHERPUNCT { tt }
+| IDENT { tt } | INT { tt } | STR { tt } | CHAR { tt } | OTHERLIT { tt } | KEYWORD { tt } | OTHERPUNCT { tt }
 | COLON { tt } | COLON2 { tt } | EQEQ { tt } | NE { tt } | LE { tt } | GE { tt }
 | PLUS { tt } | MINUS { tt } | STAR { tt } | SLASH { tt } | PERCENT { tt } | BANG { tt }
 | ANDAND { tt } | OROR { tt } | PIPE { tt } | AMP { tt } | DOT { tt } | DOTDOT { tt }
@@ -642,6 +665,8 @@ postfix_e:
 
 primary:
 | INT                              { XInt $1 }
+| STR                              { XStr $1 }
+| CHAR                             { XChar $1 }
 | TRUE                             { XBool true }
 | FALSE                            { XBool false }
 | UNDERSCORE                       { XWild }
@@ -679,6 +704,8 @@ postfix_nb:
 
 primary_nb:
 | INT                              { XInt $1 }
+| STR                              { XStr $1 }
+| CHAR                             { XChar $1 }
 | TRUE                             { XBool true }
 | FALSE                            { XBool false }
 | UNDERSCORE                       { XWild }

@@ -22,6 +22,7 @@ Fixpoint rexpr_eqb (a b : rexpr) : bool :=
   | RVar x, RVar y => String.eqb x y
   | RInt z, RInt w => Z.eqb z w
   | RBool x, RBool y => Bool.eqb x y
+  | RStr x, RStr y | RChar x, RChar y => String.eqb x y
   | RNeg e, RNeg f => rexpr_eqb e f
   | RNot e, RNot f => rexpr_eqb e f
   | RArith o l r, RArith o' l' r' => arith_eqb o o' && rexpr_eqb l l' && rexpr_eqb r r'
@@ -67,17 +68,22 @@ Proof.
            end; subst; f_equal; auto.
 Qed.
 
-Definition payload_eqb (a b : payload) : bool :=
+Fixpoint payload_eqb (a b : payload) : bool :=
   match a, b with
   | PScalar e, PScalar f => rexpr_eqb e f
   | PIter g, PIter g' => rgen_eqb g g'
+  | PDomain k d f t, PDomain k' d' f' t' =>
+      String.eqb k k' && String.eqb d d' && dfun_eqb f f' && payload_eqb t t'
   | _, _ => false
   end.
 
-Lemma payload_eqb_sound a b : payload_eqb a b = true -> a = b.
+Lemma payload_eqb_sound a : forall b, payload_eqb a b = true -> a = b.
 Proof.
-  destruct a, b; simpl; intros E; try discriminate; f_equal;
-    [apply rexpr_eqb_sound|apply rgen_eqb_sound]; auto.
+  induction a as [e|g|k d f t IH]; intros [e'|g'|k' d' f' t'] E; simpl in E; try discriminate.
+  - f_equal. apply rexpr_eqb_sound; auto.
+  - f_equal. apply rgen_eqb_sound; auto.
+  - rewrite !andb_true_iff in E. destruct E as [[[Ek Ed] Ef] Et].
+    apply String.eqb_eq in Ek, Ed. apply dfun_eqb_eq in Ef. subst. f_equal. apply IH. exact Et.
 Qed.
 
 (** [None]: accepted; [Some reason]: rejected. *)

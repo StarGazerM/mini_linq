@@ -284,10 +284,10 @@ let validate_surface surface_path ra_path =
     | Sexp.Error m -> Printf.eprintf "certify: %s: %s\n" ra_path m; exit 2
     | Sys_error m -> Printf.eprintf "certify: %s\n" m; exit 2
   in
-  match C.normalize_surface s with
+  match C.normalize_any s with
   | C.NErr m -> Printf.eprintf "certify: out of fragment: normalize: %s\n" m; exit 3
-  | C.NOk q -> (
-      match C.ra_validate q p with
+  | C.NOk (n, _) -> (
+      match C.validate_nform n p with
       | None -> print_endline "accepted"
       | Some reason -> Printf.eprintf "certify: rejected: %s\n" reason; exit 1)
 

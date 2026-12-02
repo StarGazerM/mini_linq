@@ -76,6 +76,8 @@ let program (doc : Sexp.t list) : (C.value, C.payload) C.sprogram =
                 sbody = List.map sitem (field "body" q);
                 scaptures = List.map capture (field "captures" q);
               };
+            (* The surface document declares no code domain. *)
+            sdoms = [];
           }
       | _ -> fail "expected (program (squery ...))")
   | _ -> fail "expected a single (surface ...) form"
@@ -93,6 +95,8 @@ let arith_string : C.arith -> string = function
 let rec pr_rexpr : C.rexpr -> string = function
   | C.RVar x -> Printf.sprintf "(var %s)" x
   | C.RInt z -> Printf.sprintf "(int %s)" (string_of_z z)
+  | C.RStr s -> Printf.sprintf "(str %s)" (quote s)
+  | C.RChar s -> Printf.sprintf "(char %s)" (quote s)
   | C.RBool b -> Printf.sprintf "(bool %b)" b
   | C.RNeg e -> Printf.sprintf "(neg %s)" (pr_rexpr e)
   | C.RNot e -> Printf.sprintf "(not %s)" (pr_rexpr e)
@@ -109,7 +113,13 @@ let rec pr_rgen : C.rgen -> string = function
   | C.GMap (x, g, b) ->
       Printf.sprintf "(map %s %s %s)" (Option.value x ~default:"_") (pr_rgen g) (pr_rexpr b)
 
-let pr_payload : C.payload -> string = function C.PScalar e -> pr_rexpr e | C.PIter g -> pr_rgen g
+let rec pr_payload : C.payload -> string = function
+  | C.PScalar e -> pr_rexpr e
+  | C.PIter g -> pr_rgen g
+  | C.PDomain (_, d, f, e) ->
+      Printf.sprintf "(domain %s %s %s)" (quote d)
+        (match f with C.DExact -> "exact" | C.DLower -> "lower" | C.DUpper -> "upper")
+        (pr_payload e)
 
 let pr_term : (C.value, C.payload) C.term -> string = function
   | C.TVar x -> Printf.sprintf "(var %s)" x
@@ -131,7 +141,10 @@ let rec pr_item : (C.value, C.payload) C.item -> string = function
       "(atom " ^ r
       ^ String.concat ""
           (List.map
-             (function C.AVar x -> " (var " ^ x ^ ")" | C.ALit v -> " (lit " ^ string_of_value v ^ ")")
+             (function
+               | C.AVar x -> " (var " ^ x ^ ")"
+               | C.ALit v -> " (lit " ^ string_of_value v ^ ")"
+               | C.AClosed p -> " (closed " ^ pr_payload p ^ ")")
              args)
       ^ ")"
   | C.Negation (r, args) ->

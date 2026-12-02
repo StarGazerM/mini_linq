@@ -7,8 +7,11 @@
 //! the result with `cq::normal::check` before encoding, so certify always
 //! starts from CQ_NF. [`ra_document`] encodes an RA′ program as written.
 //! Both return `Err(reason)` for programs outside certify's fragment
-//! (aggregate `agg` clauses, extension clauses, A-Domain captures, destructuring patterns,
-//! non-integer literals, Rust syntax outside `certify/theories/RustFragment.v`).
+//! (aggregate `agg` clauses, extension clauses, destructuring patterns,
+//! Rust syntax outside `certify/theories/RustFragment.v`). A-Domain captures
+//! encode as `(let k (domain "KEY" FN OPERAND))` and a literal at a
+//! code-domain column of a positive atom as its recorded code capture
+//! `(closed (var k))` (FORMAT.md).
 //!
 //! The translation of Rust syntax into the fragment is syntactic and listed in
 //! `certify/FORMAT.md`. This encoder is not verified: a certify verdict is
@@ -45,7 +48,13 @@ pub fn cq_document(program: &cq::Program, database: &Database, parameters: &Para
         .iter()
         .map(|a| cq::rust::variable(a).map(name).ok_or("non-variable head argument"))
         .collect::<Result<Vec<_>, _>>()?;
-    let body = items(&query.body, &logical)?;
+    let domains: Domains = normal
+        .declarations
+        .iter()
+        .map(|d| (name(&d.name), d.columns.iter().map(|c| c.domain.as_ref().and_then(|d| d.id)).collect()))
+        .collect();
+    let context = Context { logical: &logical, domains: &domains, captures: &query.captures };
+    let body = items(&query.body, &context)?;
     let group = match &query.group {
         Some(group) => format!(
             " (group (valuation {}) (keys {}) (aggs {}))",
@@ -105,12 +114,26 @@ pub fn int_database(database: &crate::Database) -> Database {
         .collect()
 }
 
-/// A typed fuzz value; only integers are in the fragment.
+/// A typed fuzz value: integers, and strings as `(str "..")`.
 pub fn typed_value(value: &Value) -> Result<String> {
-    value
-        .as_i128()
-        .map(|v| v.to_string())
-        .ok_or_else(|| "string-typed value".to_string())
+    match value {
+        Value::Str(s) => Ok(format!("(str {})", quote_str(s))),
+        other => other.as_i128().map(|v| v.to_string()).ok_or_else(|| "untyped value".to_string()),
+    }
+}
+
+/// A quoted S-expression string: `\` and `"` escaped by `\` (certify/bin/sexp.ml).
+fn quote_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        if c == '"' || c == '\\' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
 }
 
 /// The database and closed host parameters of a fuzz case.
@@ -184,13 +207,17 @@ fn literal(expr: &syn::Expr) -> Result<String> {
     match cq_syntax::rust::unparen(expr) {
         syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(i), .. }) => Ok(i.base10_digits().to_string()),
         syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Bool(b), .. }) => Ok(b.value.to_string()),
+        syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) => Ok(format!("(str {})", quote_str(&s.value()))),
+        syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Char(c), .. }) => {
+            Ok(format!("(char {})", quote_str(&c.value().to_string())))
+        }
         syn::Expr::Unary(syn::ExprUnary { op: syn::UnOp::Neg(_), expr, .. }) => match &**expr {
             syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(i), .. }) => {
                 Ok(format!("-{}", i.base10_digits()))
             }
-            other => Err(format!("non-integer literal `{}`", other.to_token_stream())),
+            other => Err(format!("literal `-{}`", other.to_token_stream())),
         },
-        other => Err(format!("non-integer literal `{}`", other.to_token_stream())),
+        other => Err(format!("literal `{}`", other.to_token_stream())),
     }
 }
 
@@ -261,10 +288,54 @@ fn captures(captures: &Captures) -> Result<String> {
                 format!("(let {} {})", single_binder(&binding.pattern)?, rexpr(&binding.expression)?)
             }
             Capture::Guard(guard) => format!("(if {})", rexpr(&guard.condition)?),
-            Capture::Domain(_) => return Err("code-domain capture (A-Domain)".into()),
+            Capture::Domain(domain) => {
+                let function = match domain.function {
+                    cq_syntax::capture::DomainFunction::Exact => "exact",
+                    cq_syntax::capture::DomainFunction::Lower => "lower",
+                    cq_syntax::capture::DomainFunction::Upper => "upper",
+                };
+                format!(
+                    "(let {} (domain {} {function} {}))",
+                    name(&domain.name),
+                    quote_str(&domain_key(&domain.domain.expression)?),
+                    rexpr(&domain.operand)?
+                )
+            }
         });
     }
     Ok(format!("(captures {})", items.join(" ")))
+}
+
+/// The key of a code domain: its expression printed canonically, the same
+/// text as certify's `Raw.rx_key` reads from the token text (paths, calls,
+/// field accesses, method calls, string and character literals).
+fn domain_key(expr: &syn::Expr) -> Result<String> {
+    use syn::{Expr, Lit};
+    let args = |list: &syn::punctuated::Punctuated<Expr, syn::Token![,]>| -> Result<String> {
+        Ok(list.iter().map(domain_key).collect::<Result<Vec<_>>>()?.join(","))
+    };
+    let escape = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"").replace('\'', "\\'");
+    Ok(match expr {
+        Expr::Group(g) => domain_key(&g.expr)?,
+        Expr::Paren(p) => format!("({})", domain_key(&p.expr)?),
+        Expr::Path(p) if p.qself.is_none() && p.path.segments.iter().all(|s| s.arguments.is_none()) => {
+            let segments: Vec<_> = p.path.segments.iter().map(|s| name(&s.ident)).collect();
+            format!("{}{}", if p.path.leading_colon.is_some() { "::" } else { "" }, segments.join("::"))
+        }
+        Expr::Lit(syn::ExprLit { lit: Lit::Str(s), .. }) => format!("\"{}\"", escape(&s.value())),
+        Expr::Lit(syn::ExprLit { lit: Lit::Char(c), .. }) => format!("'{}'", escape(&c.value().to_string())),
+        Expr::Lit(syn::ExprLit { lit: Lit::Bool(b), .. }) => b.value.to_string(),
+        Expr::Field(f) => match &f.member {
+            syn::Member::Named(field) => format!("{}.{}", domain_key(&f.base)?, name(field)),
+            syn::Member::Unnamed(_) => return Err("code domain expression with a tuple field".into()),
+        },
+        Expr::MethodCall(m) if m.turbofish.is_none() => {
+            format!("{}.{}({})", domain_key(&m.receiver)?, name(&m.method), args(&m.args)?)
+        }
+        Expr::Call(c) => format!("{}({})", domain_key(&c.func)?, args(&c.args)?),
+        Expr::Unary(syn::ExprUnary { op: syn::UnOp::Deref(_), expr, .. }) => format!("*{}", domain_key(expr)?),
+        other => return Err(format!("code domain expression of kind `{}`", kind(other))),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -308,6 +379,10 @@ fn rexpr(expr: &syn::Expr) -> Result<String> {
         Expr::Group(g) => rexpr(&g.expr)?,
         Expr::Lit(syn::ExprLit { lit: syn::Lit::Int(i), .. }) => format!("(int {})", i.base10_digits()),
         Expr::Lit(syn::ExprLit { lit: syn::Lit::Bool(b), .. }) => format!("(bool {})", b.value),
+        Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) => format!("(str {})", quote_str(&s.value())),
+        Expr::Lit(syn::ExprLit { lit: syn::Lit::Char(c), .. }) => {
+            format!("(char {})", quote_str(&c.value().to_string()))
+        }
         Expr::Path(p) if p.qself.is_none() => match p.path.get_ident() {
             Some(id) => format!("(var {})", name(id)),
             None => format!(
@@ -450,23 +525,44 @@ fn binders(body: &cq_syntax::CommaList<cq::BodyItem>, out: &mut BTreeSet<String>
     }
 }
 
-fn items(body: &cq_syntax::CommaList<cq::BodyItem>, logical: &BTreeSet<String>) -> Result<String> {
+/// Relation name to the interned code domain of each column.
+type Domains = BTreeMap<String, Vec<Option<cq_syntax::DomainId>>>;
+
+/// What the CQ_NF encoding reads besides the item: the logical binders, the
+/// code domains of the declared columns, and the A-Domain captures.
+struct Context<'a> {
+    logical: &'a BTreeSet<String>,
+    domains: &'a Domains,
+    captures: &'a Captures,
+}
+
+fn items(body: &cq_syntax::CommaList<cq::BodyItem>, context: &Context) -> Result<String> {
     Ok(body
         .iter()
-        .map(|item| body_item(item, logical))
+        .map(|item| body_item(item, context))
         .collect::<Result<Vec<_>>>()?
         .join(" "))
 }
 
-fn body_item(item: &cq::BodyItem, logical: &BTreeSet<String>) -> Result<String> {
+fn body_item(item: &cq::BodyItem, context: &Context) -> Result<String> {
     use cq::BodyItem;
+    let logical = context.logical;
     Ok(match item {
         BodyItem::Positive { atom } => {
-            let mut text = format!("(atom {}", name(&atom.relation));
-            for argument in &atom.args {
-                match cq::rust::variable(argument) {
-                    Some(v) => write!(text, " (var {})", name(v)).unwrap(),
-                    None => write!(text, " (lit {})", literal(argument)?).unwrap(),
+            let relation = name(&atom.relation);
+            let columns = context.domains.get(&relation);
+            let mut text = format!("(atom {relation}");
+            for (position, argument) in atom.args.iter().enumerate() {
+                let domain = columns.and_then(|c| c.get(position).copied().flatten());
+                match (cq::rust::variable(argument), domain) {
+                    (Some(v), _) => write!(text, " (var {})", name(v)).unwrap(),
+                    // A-DomainLiteral: the literal's recorded exact code.
+                    (None, Some(domain)) => {
+                        let code = cq::literal_code(context.captures, domain, argument)
+                            .ok_or("a code-domain literal without its code capture")?;
+                        write!(text, " (closed (var {}))", name(code)).unwrap()
+                    }
+                    (None, None) => write!(text, " (lit {})", literal(argument)?).unwrap(),
                 }
             }
             text + ")"
@@ -500,7 +596,7 @@ fn body_item(item: &cq::BodyItem, logical: &BTreeSet<String>) -> Result<String> 
             let branches = b
                 .branches
                 .iter()
-                .map(|branch| Ok(format!("({})", items(&branch.body, logical)?)))
+                .map(|branch| Ok(format!("({})", items(&branch.body, context)?)))
                 .collect::<Result<Vec<_>>>()?;
             format!("({kind} {})", branches.join(" "))
         }
