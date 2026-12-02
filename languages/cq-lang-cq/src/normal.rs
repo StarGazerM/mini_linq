@@ -449,14 +449,17 @@ pub(super) fn capture(item: BodyItem) -> cq_syntax::Capture {
 }
 
 /// A-Capture: a top-level `let` or `if` is a capture when its
-/// expression reads no query variable and its binders are bound nowhere else.
+/// expression reads no query binder and its binders are bound nowhere else.
+/// As in WF-Capture, both sides range over every query binder, including
+/// branch-local ones: hoisting `let k` would turn a branch atom's use of `k`
+/// into a fresh binder.
 /// Captures are found in dependency order; references to them then resolve
 /// like any host name (`where` operands become closed terms).
 fn capturable(item: &BodyItem, body: &super::CommaList<BodyItem>, position: usize) -> bool {
-    let logical: BTreeSet<_> = super::blocks::bound(body).into_keys().collect();
+    let query = super::blocks::binders(body);
     let closed = |expression: &syn::Expr| {
         rust::free_variables(expression)
-            .dependencies(&logical)
+            .dependencies(&query)
             .is_empty()
     };
     match item {
@@ -468,11 +471,11 @@ fn capturable(item: &BodyItem, body: &super::CommaList<BodyItem>, position: usiz
                 .filter(|(index, _)| *index != position)
                 .map(|(_, item)| item.clone())
                 .collect();
-            let elsewhere = super::blocks::bound(&others);
+            let elsewhere = super::blocks::binders(&others);
             closed(&binding.expression)
                 && rust::bindings(&binding.pattern)
                     .iter()
-                    .all(|binder| !elsewhere.contains_key(&symbol_name(binder)))
+                    .all(|binder| !elsewhere.contains(&symbol_name(binder)))
         }
         _ => false,
     }

@@ -528,8 +528,10 @@ fn check_query(
     check_result_atom(schema, &query.head)?;
     let logical: BTreeSet<_> = blocks::bound(&query.body).into_keys().collect();
     blocks::types(schema, &query.body, &BTreeMap::new())?;
-    // Formal rule WF-Capture: captures read no query variable and bind host names only.
-    query.captures.check(&logical)?;
+    // Formal rule WF-Capture: captures read no query binder and bind host
+    // names only; Q includes branch-local binders.
+    let all_names = blocks::binders(&query.body);
+    query.captures.check(&all_names)?;
     let body_variables = check_body(schema, &query.body, &logical, query.captures.names())?;
     let check_uses = |expr: &syn::Expr, bound: &BTreeSet<String>| -> syn::Result<()> {
         if let Some(name) = rust::known_uses(expr, &logical).difference(bound).next() {
@@ -542,21 +544,6 @@ fn check_query(
         }
         Ok(())
     };
-    let all_names: BTreeSet<_> = blocks::walk(&query.body)
-        .into_iter()
-        .flat_map(|item| match item {
-            BodyItem::Positive { atom } => atom.variables().map(symbol_name).collect::<Vec<_>>(),
-            BodyItem::Let(binding) => rust::bindings(&binding.pattern)
-                .iter()
-                .map(symbol_name)
-                .collect(),
-            BodyItem::For(binding) => rust::bindings(&binding.pattern)
-                .iter()
-                .map(symbol_name)
-                .collect(),
-            _ => Vec::new(),
-        })
-        .collect();
     for expression in &query.head.args {
         if let Some(name) = rust::known_uses(expression, &all_names)
             .difference(&body_variables)

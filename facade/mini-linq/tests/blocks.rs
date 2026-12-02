@@ -55,6 +55,29 @@ fn binding_union_deduplicates_overlap_and_drops_local_witnesses() {
 }
 
 #[test]
+fn a_closed_let_restricts_a_branch_atom_that_uses_its_binder() {
+    let P = [(1,), (2,), (3,)];
+    let R = [(1, 5), (2, 7)];
+    let S = [(3,)];
+    let union: BTreeSet<_> = mini_linq::compile! {
+        pipeline {}
+        struct Q; relation R(x:i32,k:i32); relation S(x:i32);
+        answer(x, k) :- let k:i32 = 5, { R(x, k) } | { S(x) };
+    }
+    .map(|(x, k)| (*x, k))
+    .collect();
+    assert_eq!(union, [(1, 5), (3, 5)].into());
+    let fallback: BTreeSet<_> = mini_linq::compile! {
+        pipeline {}
+        struct Q; relation P(x:i32); relation R(x:i32,k:i32); relation S(x:i32);
+        answer(x, k) :- P(x), let k:i32 = 5, { R(x, k) } else { S(x) };
+    }
+    .map(|(x, k)| (*x, k))
+    .collect();
+    assert_eq!(fallback, [(1, 5), (3, 5)].into());
+}
+
+#[test]
 fn fallback_is_per_free_variable_and_preserves_the_suffix() {
     let P = [(1,), (2,), (3,)];
     let R = [(1, 10), (1, 11)];

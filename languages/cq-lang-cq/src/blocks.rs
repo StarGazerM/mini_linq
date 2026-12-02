@@ -214,6 +214,20 @@ pub fn bound(body: &CommaList<BodyItem>) -> BTreeMap<String, Ident> {
     names
 }
 
+/// Every query binder (the set Q of WF-Capture), including branch-local
+/// atom variables and `let`/`for` binders of nested blocks.
+pub fn binders(body: &CommaList<BodyItem>) -> BTreeSet<String> {
+    walk(body)
+        .into_iter()
+        .flat_map(|item| match item {
+            BodyItem::Positive { atom } => atom.variables().map(symbol_name).collect(),
+            BodyItem::Let(binding) => rust::bindings(&binding.pattern).iter().map(symbol_name).collect(),
+            BodyItem::For(binding) => rust::bindings(&binding.pattern).iter().map(symbol_name).collect(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
 /// Names bound before a clause, including the caller context and block interfaces.
 pub fn bound_before(
     body: &CommaList<BodyItem>,
