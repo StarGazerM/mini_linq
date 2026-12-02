@@ -20,6 +20,7 @@ pub mod kw {
     syn::custom_keyword!(exact);
     syn::custom_keyword!(lower);
     syn::custom_keyword!(upper);
+    syn::custom_keyword!(ordered);
 }
 
 /// IF-Capture: `capture c` in a binding or guard value position
@@ -71,11 +72,19 @@ pub fn check_reference(
 }
 
 /// A-Domain's recorded operation, never inferred from a Rust call.
+///
+/// `Ordered` translates no operand: it records that a comparison of two codes
+/// of the domain (an ordered `where` between two of its variables, a `min` or
+/// `max` over one) reads the code order as the value order. Its capture is
+/// `domain k : ::cq_storage::domain::Ordered in [d] (D) = ordered(_)`,
+/// realized as the zero-sized `OrderedCodeDomain` witness
+/// `::cq_storage::domain::ordered(&(D))`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DomainFunction {
     Exact,
     Lower,
     Upper,
+    Ordered,
 }
 
 impl syn::parse::Parse for DomainFunction {
@@ -86,6 +95,9 @@ impl syn::parse::Parse for DomainFunction {
         } else if input.peek(kw::lower) {
             input.parse::<kw::lower>()?;
             Ok(Self::Lower)
+        } else if input.peek(kw::ordered) {
+            input.parse::<kw::ordered>()?;
+            Ok(Self::Ordered)
         } else {
             input.parse::<kw::upper>()?;
             Ok(Self::Upper)
@@ -99,6 +111,7 @@ impl ToTokens for DomainFunction {
             Self::Exact => kw::exact::default().to_tokens(tokens),
             Self::Lower => kw::lower::default().to_tokens(tokens),
             Self::Upper => kw::upper::default().to_tokens(tokens),
+            Self::Ordered => kw::ordered::default().to_tokens(tokens),
         }
     }
 }
@@ -132,6 +145,9 @@ impl DomainCapture {
             ..
         } = self;
         let domain = &domain.expression;
+        if *function == DomainFunction::Ordered {
+            return syn::parse_quote!(let #name: #ty = ::cq_storage::domain::ordered(&(#domain)));
+        }
         syn::parse_quote!(let #name: #ty = ::cq_storage::domain::#function(&(#domain), &(#operand)))
     }
 }

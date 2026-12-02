@@ -853,8 +853,12 @@ dependencies = [
 name = "cq-lang-cq"
 version = "0.1.0"
 dependencies = [
+ "cq-load",
  "cq-stage",
+ "cq-storage",
  "cq-syntax",
+ "cq-testkit",
+ "mini-linq",
  "proc-macro2",
  "quote",
  "syn 2.0.119",

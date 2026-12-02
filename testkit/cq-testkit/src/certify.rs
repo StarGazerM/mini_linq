@@ -293,6 +293,9 @@ fn captures(captures: &Captures) -> Result<String> {
                     cq_syntax::capture::DomainFunction::Exact => "exact",
                     cq_syntax::capture::DomainFunction::Lower => "lower",
                     cq_syntax::capture::DomainFunction::Upper => "upper",
+                    cq_syntax::capture::DomainFunction::Ordered => {
+                        return Err("domain function `ordered`".into());
+                    }
                 };
                 format!(
                     "(let {} (domain {} {function} {}))",

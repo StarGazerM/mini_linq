@@ -73,7 +73,7 @@ arguments, fresh $k$ starts at \code{__cq_i_j}; cases are tried in order:
  {q\leadsto_{NF}q[y:=x]\text{ without the solved identity}}
 
 \Rule{A-Domain}{x\ op\ t\text{ (in }\code{where}\text{, a negated-atom position, a non-literal closed atom position, membership or range)}\quad
- x\text{ at a column of recorded domain id }d\text{ and payload }D:T\quad Q\vdash t:\mathsf{Closed}\quad k\text{ fresh}\\
+ x\in Q\text{ at a column of recorded domain id }d\text{ and payload }D:T\quad Q\vdash t:\mathsf{Closed}\quad k\text{ fresh}\\
  (op',f)=\begin{cases}(op,\mathsf{exact})&op\in\{=,\ne\}\text{ or a position}\\
  (op,\mathsf{lower})&op\in\{<,\geq\}\\
  (<,\mathsf{upper})&op={\leq}\\
@@ -82,6 +82,10 @@ arguments, fresh $k$ starts at \code{__cq_i_j}; cases are tried in order:
 
 \Rule{A-DomainLiteral}{R(\ldots,t,\ldots)\text{ positive}\quad t\text{ literal at column }c\text{ of recorded domain id }d\text{ and payload }D:T}
  {R(\ldots,t,\ldots)\text{ unchanged}\quad[\mathsf{captures}:=\mathsf{captures}\concat[\mathsf{Domain}(k,T,\mathsf{exact},d,D,t)]\text{ unless it records }(d,\mathsf{exact},t)]}
+
+\Rule{A-DomainOrder}{x\ op\ y\text{ in }\code{where},\ op\in\{<,\leq,>,\geq\},\ x,y\in Q\text{ at columns of recorded domain id }d\text{ and payload }D\\
+ \text{or a head aggregate }\mathsf{min}(x)\text{ or }\mathsf{max}(x),\ x\text{ at a column of }d\quad k\text{ fresh}}
+ {\text{the comparison or aggregate unchanged}\quad[\mathsf{captures}:=\mathsf{captures}\concat[\mathsf{Domain}(k,\mathsf{Ordered},\mathsf{ordered},d,D,\_)]\text{ unless it records }(d,\mathsf{ordered})]}
 \end{mathpar}
 A positive-atom literal is an occurrence restriction, not a predicate read:
 A-DomainLiteral keeps it in its atom and only records its code, once per
@@ -98,7 +102,27 @@ $x\leq t\iff\varphi(x)<\mathsf{upper}(t)$ (first code $>t$); an absent
 \textsf{exact} value is the domain's non-member code (\code{StringCode::MAX}),
 which no row carries. \textsf{exact} needs \code{CodeDomain};
 \textsf{lower}/\textsf{upper} need \code{OrderedCodeDomain}, so an ordered
-comparison on an unordered domain is rejected by rustc. Columns without a
+comparison with a closed operand on an unordered domain is rejected by rustc.
+An ordered comparison of two variables of one domain, and a \textsf{min} or
+\textsf{max} over one, have no operand to translate: execution compares or
+folds the stored codes, which agrees with the logical values only by the same
+order-preservation law. A-DomainOrder therefore records the domain's
+\textsf{ordered} requirement, once per domain id. Its Rust realization is the
+zero-sized witness \code{::cq\_storage::domain::ordered(\&(D))} of type
+\code{::cq\_storage::domain::Ordered}, which needs \code{OrderedCodeDomain}, so
+these reads of the code order are rejected by rustc on an unordered domain
+too; nothing reads the witness and no runtime work remains. Equality, $\ne$,
+joins, negations and memberships need \textsf{exact} alone, and \textsf{count}
+reads no code. A head aggregate argument at a code-domain column denotes the
+logical value, but the fold consumes stored codes; a domain maps values to
+codes only (\code{CodeDomain} has no decode), and a sum of codes is neither
+the value nor the code of the sum, so normalization rejects \textsf{sum}$(x)$
+for $x$ at a column of a recorded domain (WF-Domain) rather than answer it.
+In both rules $Q$ is the set of query binders
+visible at the clause: the enclosing binders and, inside a branch, the
+branch's own binders, so a branch-local variable under negation or in a
+comparison is a query variable, never a closed operand.
+Columns without a
 domain keep their operands unchanged. The captured code is then an ordinary
 closed operand (A-Closed, IF-Capture); its typed domain record is carried unchanged.
 Already recorded translations with the same domain id stay unchanged.
