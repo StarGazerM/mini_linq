@@ -415,8 +415,8 @@ fn machine_has_separated_dynamic_pool_and_sequential_leaf() {
 #[test]
 fn collective_at_separated_pool_is_rejected() {
     let program = program(
-        quote::quote!(input = store rows r; result = fold count input;),
-        quote::quote!(input at host; result at pool;),
+        quote::quote!(input = store rows r; result = fold count input; answer = store rows r;),
+        quote::quote!(input at host; result at pool; answer at host;),
     );
     let error = check_grading(&program.physical, &program.structures, &program.program, &machine()).unwrap_err();
     assert!(error.to_string().contains("BE-Collective"), "{error}");
@@ -425,8 +425,8 @@ fn collective_at_separated_pool_is_rejected() {
 #[test]
 fn leaf_task_fold_is_a_sequential_loop() {
     let program = program(
-        quote::quote!(input = store rows r; result = store fold count input;),
-        quote::quote!(input at host; result at pool.task;),
+        quote::quote!(input = store rows r; result = store fold count input; answer = store rows r;),
+        quote::quote!(input at host; result at pool.task; answer at host;),
     );
     let analysis = check_grading(&program.physical, &program.structures, &program.program, &machine()).unwrap();
     let expression = translate(&program.physical, &program.structures, &program.program, &analysis)
@@ -2318,25 +2318,36 @@ fn covering_filters_leave_provider_capabilities_to_the_rust_boundary() {
 
 #[test]
 fn tiled_folds_count_rows_within_each_tile_not_joined_tile_iterators() {
-    let program = program(
-        quote::quote! {
-            input = store rows r;
-            result = store fold count tile 2 input;
-        },
-        quote::quote!(input at host; result at pool;),
-    );
+    // BE-Output: the per-tile fold values are no longer the answer. The returned
+    // global Group folds each distributed tile and merges the partial counts, so
+    // counting tile iterators instead of their rows changes the printed count.
+    let physical = syn::parse_quote! {
+        physical {
+            relation R(a:i32);
+            r = pipe rename R {a -> a};
+            g = pipe group r by [] { n: usize = count(); };
+            return g as answer(n);
+        }
+    };
+    let structures = cq_structure_selection::compile(&physical).unwrap();
+    let program: Fixture = syn::parse_quote! {
+        #physical
+        #structures
+        sequence { input = store rows r; result = store group g tile 2 input; }
+        graded tasks { input at host; result at pool; }
+    };
     let facts = check_grading(&program.physical, &program.structures, &program.program, &machine()).unwrap();
     assert_eq!(
         facts.tilings["result"],
         vec![cq_lang_sequence::Tiling::Distribute]
     );
+    assert_eq!(facts.partial_groups["result"], [true]);
     let tasks = translate(&program.physical, &program.structures, &program.program, &facts).unwrap();
     run_partition_fixture(quote::quote! {
         fn main() {
             for R in [&[][..], &[(1i32,)][..], &[(1,), (2,), (3,), (4,), (5,)][..]] {
-                let actual: Vec<usize> = (#tasks).collect();
-                let expected: Vec<usize> = R.chunks(2).map(<[_]>::len).collect();
-                assert_eq!(actual, expected);
+                let actual: Vec<String> = (#tasks).map(|row| format!("{row:?}")).collect();
+                assert_eq!(actual, vec![format!("({},)", R.len())]);
             }
         }
     });
@@ -2460,13 +2471,16 @@ fn routed_provider_projects_the_stored_key_after_constant_elision() {
 
 #[test]
 fn nested_tiles_keep_canonicalization_at_the_innermost_rows() {
-    let program = witness_program(
+    let mut program = witness_program(
         quote::quote! {
             input = store map r rows raw;
             result = store canon tile 2 tile 4 input;
         },
         quote::quote!(input at host; result at pool;),
     );
+    // BE-Output: innermost-tile canon leaves cross-tile duplicates in the answer,
+    // which is a query answer only when a canonical consumer owns the set boundary.
+    program.physical.program.consumer_canonical = Some(syn::parse_quote!(consumer canonical;));
     let facts = check_grading(&program.physical, &program.structures, &program.program, &machine()).unwrap();
     assert!(facts.tilings["result"].contains(&cq_lang_sequence::Tiling::Distribute));
     let tasks = translate(&program.physical, &program.structures, &program.program, &facts).unwrap();

@@ -1297,15 +1297,20 @@ mod tests {
 
     #[test]
     fn a_fold_evaluates_its_input_not_its_single_output() {
-        let (folded_physical, folded_structures, folded) = program(quote!(a = store fold count rows r; output reserve;));
+        // BE-Output: the fold is a non-final definition beside the returned answer.
+        let (plain_physical, plain_structures, plain) = program(quote!(answer = store rows r; output reserve;));
+        let (folded_physical, folded_structures, folded) =
+            program(quote!(a = store fold count rows r; answer = store rows r; output reserve;));
+        let plain = cost(&plain_physical, &plain_structures, &plain, &sequential()).unwrap();
         let evaluated = cost(&folded_physical, &folded_structures, &folded, &sequential()).unwrap();
         let mut expected = Sum::positions(&Size::Input("r".into())).unwrap();
         expected.add(&expected.clone()).unwrap();
-        assert_eq!(evaluated.work, expected);
-        assert_eq!(
-            evaluated.copies,
-            Sum::positions(&Size::Constant(1)).unwrap()
-        );
+        let mut work = plain.work.clone();
+        work.add(&expected).unwrap();
+        assert_eq!(evaluated.work, work);
+        let mut copies = plain.copies.clone();
+        copies.add(&Sum::positions(&Size::Constant(1)).unwrap()).unwrap();
+        assert_eq!(evaluated.copies, copies);
         assert_eq!(evaluated.span, expected);
     }
 

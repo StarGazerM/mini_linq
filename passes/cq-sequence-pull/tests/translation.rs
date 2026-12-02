@@ -296,30 +296,61 @@ fn sequence_owned_store_keeps_independent_row_accounting_live() {
     }
 }
 
+/// `simple`'s answer read by a canonical consumer (CTX-Consumer): the printed
+/// answer may repeat rows, so per-tile streams are observable as the answer.
+fn consumed(body: TokenStream) -> Stack {
+    let physical = syn::parse_quote! {
+        physical {
+            relation R(a:i32,witness:i32);
+            consumer canonical;
+            input = pipe rename R {a -> a,witness -> witness};
+            r = let canon project input keep {a};
+            return r as answer(a);
+        }
+    };
+    let structures = cq_structure_selection::compile(&physical).unwrap();
+    syn::parse_quote!(#physical #structures sequence { #body })
+}
+
+/// Keyed (`by [a]`) or global counts and sums over the same input rows; the
+/// aggregate is the returned answer.
+fn grouped(keys: TokenStream, body: TokenStream) -> Stack {
+    let head = if keys.is_empty() { quote!() } else { quote!(#keys,) };
+    let physical = syn::parse_quote! {
+        physical {
+            relation R(a:i32,witness:i32);
+            input = pipe rename R {a -> a,witness -> witness};
+            g = pipe group input by [#keys] { n: usize = count(); s: i32 = sum(a); };
+            return g as answer(#head n, s);
+        }
+    };
+    let structures = cq_structure_selection::compile(&physical).unwrap();
+    syn::parse_quote!(#physical #structures sequence { #body })
+}
+
 #[test]
 fn constructors_execute_and_choose_uses_the_else_arm() {
+    // BE-Output: a `fold` value is not a query answer. The former
+    // `fold count`/`fold sum a` cases execute as the returned global Group;
+    // `fold or` has no query form and is checked structurally elsewhere.
     let cases = [
+        (simple(quote!(out = store canon flatten tile 3 map r rows input;)), vec!["(1,)", "(2,)"]),
+        (grouped(quote!(), quote!(out = store group g rows input;)), vec!["(3, 4)"]),
         (
-            quote!(out = store canon flatten tile 3 map r rows input;),
-            quote!(vec![(&1i32,), (&2i32,)]),
-        ),
-        (quote!(out = store fold count map r rows input;), quote!(vec![3usize])),
-        (quote!(out = store fold or map r rows input;), quote!(vec![true])),
-        (quote!(out = store fold sum a map r rows input;), quote!(vec![4i32])),
-        (
-            quote!(out = store canon choose [len R < 2 => map r rows input, else => map r rows input];),
-            quote!(vec![(&1i32,), (&2i32,)]),
+            simple(quote!(out = store canon choose [len R < 2 => map r rows input, else => map r rows input];)),
+            vec!["(1,)", "(2,)"],
         ),
     ];
     let checks = cases
         .into_iter()
-        .map(|(body, expected)| {
-            let Stack { physical, structures, program } = simple(body);
+        .map(|(stack, expected)| {
+            let Stack { physical, structures, program } = stack;
             let analysis = contract::check(&physical, &structures, &program).unwrap();
             let output = cq_sequence_pull::translate(&physical, &structures, &program, &analysis).unwrap();
             quote!({
                 let R = vec![(1i32, 0i32), (1, 1), (2, 2)];
-                assert_eq!((#output).into_iter().collect::<Vec<_>>(), #expected);
+                let rows: Vec<String> = (#output).into_iter().map(|row| format!("{row:?}")).collect();
+                assert_eq!(rows, vec![#(#expected),*]);
             })
         })
         .collect::<Vec<_>>();
@@ -643,37 +674,34 @@ fn non_host_exists_is_stored_before_a_membership_read() {
 
 #[test]
 fn lifted_maps_folds_and_canon_preserve_tile_boundaries() {
+    // A canonical consumer makes the per-tile stream itself the answer. The
+    // former per-tile `fold count`/`fold sum a` cases execute as a keyed Group
+    // folded per tile and merged (BE-GroupPartial).
+    // The keyed Group's merged row order is unspecified; only its rows are
+    // compared. Key 1 occurs in both tiles, so its partial states merge.
     let cases = [
+        (consumed(quote!(out = store map r tile 2 rows input;)), vec!["(1,)", "(2,)", "(1,)"], false),
         (
-            quote!(out = store map r tile 2 rows input;),
-            quote!(vec![(&1i32,), (&1,), (&2,)]),
+            grouped(quote!(a), quote!(out = store group g tile 2 rows input;)),
+            vec!["(1, 2, 2)", "(2, 1, 2)"],
+            true,
         ),
-        (
-            quote!(out = store fold count tile 2 map r rows input;),
-            quote!(vec![2usize, 1]),
-        ),
-        (
-            quote!(out = store canon tile 2 map r rows input;),
-            quote!(vec![(&1i32,), (&2,)]),
-        ),
-        (
-            quote!(out = store fold sum a tile 2 map r rows input;),
-            quote!(vec![2i32, 2]),
-        ),
-        (
-            quote!(out = store flatten tile 1 tile 2 map r rows input;),
-            quote!(vec![(&1i32,), (&1,), (&2,)]),
-        ),
+        (consumed(quote!(out = store canon tile 2 map r rows input;)), vec!["(1,)", "(2,)", "(1,)"], false),
+        (consumed(quote!(out = store flatten tile 1 tile 2 map r rows input;)), vec!["(1,)", "(2,)", "(1,)"], false),
     ];
     let checks = cases
         .into_iter()
-        .map(|(body, expected)| {
-            let Stack { physical, structures, program } = simple(body);
+        .map(|(stack, expected, sorted)| {
+            let Stack { physical, structures, program } = stack;
             let analysis = contract::check(&physical, &structures, &program).unwrap();
             let output = cq_sequence_pull::translate(&physical, &structures, &program, &analysis).unwrap();
             quote!({
-                let R = vec![(1i32, 0i32), (1, 1), (2, 2)];
-                assert_eq!((#output).into_iter().collect::<Vec<_>>(), #expected);
+                let R = vec![(1i32, 0i32), (2, 2), (1, 1)];
+                let mut rows: Vec<String> = (#output).into_iter().map(|row| format!("{row:?}")).collect();
+                if #sorted {
+                    rows.sort();
+                }
+                assert_eq!(rows, vec![#(#expected),*]);
             })
         })
         .collect::<Vec<_>>();

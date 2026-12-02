@@ -197,11 +197,15 @@ fn whole_input_fold_combines_block_partials_including_empty_identity() -> Result
             &mut Dictionary::default(),
             &[Codec::For],
         )?;
+        // BE-Output: a fold value is not a query answer. The returned keyless
+        // Group combines its per-block partial sums and keeps one identity row
+        // for empty input (GPU-GroupGridFold).
         let result = cq_gpu_sequence_test_macros::sequence! {
             physical {
                 relation R(a:i64) = (&data);
                 r = let canon rename R {a -> a};
-                return r as answer(a);
+                total = pipe group r by [] { sum:i64 = sum(a); };
+                return total as answer(sum);
             }
             structures { providers { device_columns = ::cq_gpu_runtime::DeviceColumns<_> { reads [], build typed, abi columns, bounds resident_columns }; radix_set = ::gpu_datalog_runtime::RadixLayout<::gpu_datalog_runtime::radix_run::EncodedRow, (), ::gpu_datalog_runtime::radix_run::PackedRow, u64, ()> { reads [distinct, resident], build inferred }; }
                 r host scan = @device_columns input { keys 0; columns [i64 => i64] } as ::cq_gpu_runtime::DeviceColumns<'static,(i64,)> [];
@@ -209,11 +213,11 @@ fn whole_input_fold_combines_block_partials_including_empty_identity() -> Result
                 r canon = rows;
             }
             sequence {
-                input = store rows r;
-                result = store capacity 1 fold sum a input;
-                output bounded;
+                input = rows r;
+                result = store group total input;
+                output count;
             }
-            graded gpu { input at host; result at device.block; }
+            graded gpu { input at host; result at host; }
         };
         // DECODE P: publish the final scalar fold answer to the host correctness oracle.
         let actual: Vec<(i64,)> = result.to_host()?;

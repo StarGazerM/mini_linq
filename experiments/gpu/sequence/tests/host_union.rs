@@ -6,10 +6,14 @@ use quote::quote;
 fn host_union_concatenates_published_dispatches_before_optional_canon() {
     for canonical in [false, true] {
         let canon = canonical.then(|| quote!(canon));
+        // BE-Output: without the union's canon, a canonical consumer owns the
+        // returned set boundary of the duplicate-bearing answer.
+        let consumer = (!canonical).then(|| quote!(consumer canonical;));
         let Stack { physical, structures, program } = syn::parse2(quote! {
             physical {
                 relation R(a:u32) = (&data.r);
                 relation S(a:u32) = (&data.s);
+                #consumer
                 r = pipe rename R {a -> a};
                 s = pipe rename S {a -> a};
                 answer = let canon union r,s;

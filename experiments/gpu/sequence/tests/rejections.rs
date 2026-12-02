@@ -18,8 +18,9 @@ fn fold_at_noncollaborative_device_is_rejected() {
         sequence {
             input = store rows r;
             count = fold count input;
+            answer = store rows r;
         }
-        graded gpu { input at host; count at device; }
+        graded gpu { input at host; count at device; answer at host; }
     };
     let error = check_grading(&physical, &structures, &program, &machine()).unwrap_err().to_string();
     assert!(error.contains("BE-Collective"), "{error}");
@@ -106,9 +107,9 @@ fn scalar_fold_host_code_parses() {
             sequence {
                 input = store rows r;
                 result = store capacity 1024 #operation;
-                output bounded;
+                answer = store rows r;
             }
-            graded gpu { input at host; result at device.block; }
+            graded gpu { input at host; result at device.block; answer at host; }
         })
         .unwrap();
         let analysis = check_grading(&physical, &structures, &program, &machine()).unwrap();

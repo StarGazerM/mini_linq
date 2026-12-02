@@ -182,6 +182,26 @@ schedule evaluates the complete merge before tiling its output.
    \mathsf{unique}_{=}(\mathsf{sortUnstable}_{\preceq}(R_i))\big)
    =\iota(\mathrm{supp}\,\alpha t)}
 
+\Rule{BE-CanonUnique}{d=\mathsf{canon}\,t\quad \mathsf{meaning}(t)=r\quad
+ \mathsf{depth}(t)=0\ \lor\ t\text{ is one key-disjoint partition level}\\
+ \mathsf{canonical}(r)=\mathsf{host}\ \lor\
+ (\mathsf{canonical}(r)=\mathsf{rows}\land\mathsf{mode}(r)=\mathsf{let})\ \lor\
+ \mathsf{blockedCanonRead}(r)}
+ {\mathsf{unique}(d)=\mathsf{heading}(r)}
+
+\Rule{BE-CanonPublished}{d=\mathsf{store}\,(\mathsf{canon}\,t)\quad \mathsf{meaning}(t)=r\quad
+ \mathsf{depth}(t)=0\quad \neg\mathsf{partitioned}(t)\\
+ \mathsf{canonical}(r)=\mathsf{rows}\quad \mathsf{mode}(r)\ne\mathsf{pipe}\quad
+ \mathsf{rowsHeld}(r)\quad r\notin\mathrm{dom}(\mathsf{selections})}
+ {\mathsf{unique}(d)=\mathsf{heading}(r)}
+
+\Rule{BE-Output}{d\text{ is the final definition}\quad
+ \mathsf{meaning}(d)\equiv\mathsf{returned}(P)\quad
+ \mathsf{headDedup}(\mathsf{returned}(P))\Rightarrow\mathsf{meaning}(d)=\mathsf{returned}(P)\\
+ \mathsf{unique}(d)\ne\bot\ \lor\ \mathsf{headDedup}(\mathsf{returned}(P))\ \lor\
+ \mathsf{consumerCanonical}(P)}
+ {\text{the printed answer is }\mathsf{head}(\llbracket P\rrbracket(\mathsf{returned}(P)))\text{, duplicate-free unless }\mathsf{consumerCanonical}(P)}
+
 \Rule{BE-Code}{\mathsf{dec}\text{ injective on }K\text{ (both sides)}\quad
  \mathsf{enc}\text{ monotone on }c}
  {\text{equality, hashing and canon on }K\text{, and order reads on }c\text{, act on codes}}
@@ -251,6 +271,39 @@ Push consumers obey the same whole-stream provider-build barrier: publication
 callbacks begin only after its input is collected and canonicalized. A push
 printer may not substitute per-element hash insertion to preserve earlier
 callback timing; that would ignore the recorded canonical index.
+
+Uniqueness is a property of the positions a printer emits, not of the
+recorded canonical reference. A \code{canon} term proves a key only where every
+printer executes a complete distinct-row build at that constructor
+(\textsc{BE-CanonUnique}). Sequential pull and Tasks sort a
+\code{let} result's canonical rows record in the stream, sort a verified host
+carrier per equal-prefix run, or compare cached global ordinals for a blocked
+canonical read. GPU dispatches realize \code{canon} only at their recorded
+canonical publication and reject any other placement. An existence-only
+\code{[K]} reference and the rows record of an \code{exists} result leave the
+stream unchanged at the constructor. The \code{exists} rows record is built when a
+flat \code{store (canon t)} publishes the result and its rows record is held:
+later readers scan the distinct record, not the canonicalized stream
+(\textsc{BE-CanonPublished}). A pass-through canon keeps only the key its input
+already proved, and a canon below a tile forgets the global key. No other
+constructor creates uniqueness. Physical transfer keys
+(\textsc{BE-GroupKey}) still apply. Thus \code{group} and partial folds
+(\textsc{BE-Group}, \textsc{BE-GroupPartial}) consume only executed
+boundaries.
+
+The checker also ties the printed answer to Physical
+(\textsc{BE-Output}). The final definition must denote Physical's
+\code{return} result under the support equivalence of \textsc{BE-Choose},
+and it must be duplicate-free. A recorded answer index (\code{head},
+\textsc{PH-HeadDedup}) deduplicates the projected answer itself, and then the
+final definition must name that result exactly. Under \code{consumer canonical}
+(\textsc{CTX-Consumer}) the invoking consumer owns the returned set boundary.
+Duplicate-freeness is then not required, but the output must still be the
+returned result. A program whose last term is a \code{fold}, an unflattened
+\code{lookup} or a non-returned result is not a query program. Because both
+endpoints of \code{check\_rewrite} are checked, a rewrite can neither retarget
+the output nor remove the answer's canonicalization where the set boundary is
+the program's own.
 
 \paragraph{Key-disjoint partitions.}
 Let $B=\alpha t$ be a bag of complete valuations $V$, $K$ a tuple of

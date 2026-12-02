@@ -103,7 +103,7 @@ fn routed_publication_checks_native_representation_and_stored_key_coverage() {
     let mut p = lookup_program(quote! {
         input = store rows r;
         r = store partition_k[a](4) input;
-        out = rows l;
+        out = flatten lookup r [a] rows l;
     });
     let entry = p
         .structures
@@ -139,7 +139,9 @@ fn routed_publication_checks_native_representation_and_stored_key_coverage() {
     );
 
     p.sequence.definitions[1].term = syn::parse_quote!(store partition_k[b](4) input);
-    reject(&p, "BE-Publication");
+    // The final answer's own read of `r` rejects the uncovered routing key
+    // before publication derivation checks its stored key coverage.
+    reject(&p, "BE-KeyPartProvider");
     p.sequence.definitions[1].term = syn::parse_quote!(store partition_k[a](4) input);
     let entry = p
         .structures
@@ -158,7 +160,7 @@ fn routed_publication_checks_native_representation_and_stored_key_coverage() {
 
 #[test]
 fn a_non_routed_token_is_not_a_routed_provider() {
-    let mut p = lookup_program(quote! { input = store rows r; out = rows l; });
+    let mut p = lookup_program(quote! { input = store rows r; out = flatten lookup r [a] rows l; });
     let entry = p
         .structures
         .structures
@@ -364,15 +366,12 @@ fn deferred_rows_reject_shared_raw_rows_lengths_and_consumer_replay() {
             "{extra}"
         );
     }
+    // A Parts cover is not Physical's returned answer: it cannot be final.
     let p = deferred_publication_program(quote! {
         input = store compact selected rows r;
         #cover
     });
-    assert_eq!(
-        common::check(&p).unwrap().publications["input"],
-        Publication::OwnRows { staged: true },
-        "a final Parts output replays the publication"
-    );
+    reject(&p, "BE-Output");
 }
 
 #[test]
@@ -845,7 +844,7 @@ fn compact_publication_program(union: bool) -> Program {
             quote! {
                 joined = store flatten lookup r [a] left;
                 merged = store union [joined,joined];
-                out = store merged;
+                out = store canon merged;
             },
         )
     } else {
@@ -1554,7 +1553,7 @@ fn native_lookup_is_checked_again_after_range_grading() {
 fn native_lookup_and_map_use_their_own_reader_record() {
     for body in [
         quote!(a = flatten lookup r [a] rows l;),
-        quote!(a = map j rows l;),
+        quote!(a = canon flatten map j rows l;),
     ] {
         let p = native_lookup_program(body);
         let analysis = common::check(&p).unwrap();
@@ -1608,6 +1607,7 @@ fn mixed_native_exact_and_merge_fallback_keep_reader_requirements_separate() {
             sequence {
                 #probe
                 out = flatten lookup r [a] rows s;
+                published = canon union [flatten lookup r [a] rows l, out];
             }
         })
         .unwrap();
@@ -1620,11 +1620,8 @@ fn mixed_native_exact_and_merge_fallback_keep_reader_requirements_separate() {
             )
         };
         assert_eq!(analysis.lookup_capabilities[&key("m")], Capability::Ordered);
-        if probe.is_empty() {
-            assert!(!analysis.lookup_capabilities.contains_key(&key("j")));
-        } else {
-            assert_eq!(analysis.lookup_capabilities[&key("j")], Capability::Exact);
-        }
+        // The returned union reads `r` for both readers; each keeps its own requirement.
+        assert_eq!(analysis.lookup_capabilities[&key("j")], Capability::Exact);
     }
 }
 
@@ -1686,20 +1683,24 @@ fn offsets_rejects_flat_input() {
 
 #[test]
 fn canon_preserves_outer_tile_partitions() {
-    let analysis = common::check(&program(quote!(a = canon tile 8 rows r;))).unwrap();
+    let analysis = common::check(&program(quote!(a = canon tile 8 rows r; out = store rows r;))).unwrap();
     assert_eq!(analysis.shapes["a"].len(), 2);
 }
 
 #[test]
 fn unknown_host_store_grows_but_separated_store_needs_capacity() {
-    let mut p = lookup_program(quote!(a = store lookup r [a] rows l;));
+    let mut p = lookup_program(quote!(a = store lookup r [a] rows l; out = flatten lookup r [a] rows l;));
     common::check_grading(&p, &sequential()).unwrap();
-    grade(&mut p, quote!(a at device;));
+    grade(&mut p, quote!(a at device; out at host;));
     reject_grade(&p, &gpu(), "BE-Length");
-    let p = lookup_program(quote!(a = store capacity 100 lookup r [a] rows l; output bounded;));
+    let p = lookup_program(quote!(
+        a = store capacity 100 lookup r [a] rows l;
+        out = store capacity 100 flatten lookup r [a] rows l;
+        output bounded;
+    ));
     let a = common::check(&p).unwrap();
     assert_eq!(a.stores["a"], Len::Unknown(Some(100)));
-    assert_eq!(a.output, Some(("a".into(), OutputProtocol::Bounded)));
+    assert_eq!(a.output, Some(("out".into(), OutputProtocol::Bounded)));
 }
 
 #[test]
@@ -1907,11 +1908,11 @@ fn boundary_derives_dispatch_and_failure_path() {
 
 #[test]
 fn collectives_obey_machine_labels_not_machine_names() {
-    let mut p = program(quote!(a = store rows r; b = fold count a;));
-    grade(&mut p, quote!(a at host; b at host;));
+    let mut p = program(quote!(a = store rows r; b = fold count a; out = store rows r;));
+    grade(&mut p, quote!(a at host; b at host; out at host;));
     common::check_grading(&p, &sequential()).unwrap();
     common::check_grading(&p, &gpu()).unwrap();
-    grade(&mut p, quote!(a at host; b at device;));
+    grade(&mut p, quote!(a at host; b at device; out at host;));
     reject_grade(&p, &gpu(), "BE-Collective");
     let mut collaborative = gpu();
     collaborative.root.children[0].collaborative = true;
@@ -1923,8 +1924,9 @@ fn worker_guards_are_uniform_for_collective_participation() {
     let mut p = program(quote!(
         a = store rows r;
         b = choose [workers < 2 => fold count a, else => fold count a];
+        out = store rows r;
     ));
-    grade(&mut p, quote!(a at host; b at device;));
+    grade(&mut p, quote!(a at host; b at device; out at host;));
     let mut collaborative = gpu();
     collaborative.root.children[0].collaborative = true;
     let facts = common::check_grading(&p, &collaborative).unwrap();
@@ -2011,7 +2013,7 @@ fn device_bind_requires_one_scalar_result_even_with_identity_inputs() {
                 r host scan = @reader as Reader [];
                 b canon = rows;
                 b rows = @sort as ::cq_storage::dedup::Sort;
-            } sequence { a = store map b rows r; }
+            } sequence { a = store canon map b rows r; }
             representation { identity [#columns]; }
         };
         grade(&mut p, quote!(a at device;));
@@ -2195,10 +2197,10 @@ fn leaf_flatten_is_sequential_but_parent_fold_needs_collaboration() {
     let mut p = lookup_program(quote!(a = flatten lookup r [a] rows l;));
     grade(&mut p, quote!(a at pool.task;));
     assert!(common::check_grading(&p, &tasks).unwrap().collectives.is_empty());
-    let mut p = program(quote!(a = fold count rows r;));
-    grade(&mut p, quote!(a at pool;));
+    let mut p = program(quote!(a = fold count rows r; out = store rows r;));
+    grade(&mut p, quote!(a at pool; out at host;));
     reject_grade(&p, &tasks, "BE-Collective");
-    grade(&mut p, quote!(a at device.block;));
+    grade(&mut p, quote!(a at device.block; out at host;));
     common::check_grading(&p, &gpu()).unwrap();
 }
 
@@ -3121,8 +3123,9 @@ fn key_partition_does_not_authorize_a_collective_at_separated_pool() {
     let mut p = program(quote!(
         input = store rows r;
         out = fold count partition_k[a](4) input;
+        answer = store rows r;
     ));
-    grade(&mut p, quote!(input at host; out at pool;));
+    grade(&mut p, quote!(input at host; out at pool; answer at host;));
     reject_grade(&p, &key_pool(), "BE-Collective");
 }
 

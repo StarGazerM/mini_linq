@@ -2968,13 +2968,6 @@ mod tests {
     /// The store `r` publishes the resident rename `r` below host (its inner
     /// store result equals its outer source), and `r` records a Range provider.
     fn republished() -> (Stack, Analysis) {
-        republished_after(false)
-    }
-
-    /// With `late`, the lookup of `r` precedes its republication.
-    fn republished_after(late: bool) -> (Stack, Analysis) {
-        let early = (!late).then(|| quote::quote!(r = store rows r;));
-        let late = late.then(|| quote::quote!(r = store rows r;));
         let Stack { physical, structures, program } = syn::parse_quote! {
             physical {
                 relation R(a:i64,b:i64) = (&data);
@@ -2996,10 +2989,9 @@ mod tests {
                 joined canon = rows;
             }
             sequence {
-                #early
+                r = store rows r;
                 input = store rows driver;
                 output_rows = store canon map joined flatten lookup r [a] flatten tile 256 input;
-                #late
                 output count;
             }
             graded gpu { r at host.device; input at host; output_rows at device; }
@@ -3052,42 +3044,6 @@ mod tests {
         assert!(check(&physical, &structures, &program, &structure_analysis, &analysis, &duplicated).is_err());
     }
 
-    #[test]
-    fn a_reader_before_the_publication_keeps_the_source_owner() {
-        let (Stack { physical, structures, program }, analysis) = republished_after(true);
-        let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
-        let realization = select(&physical, &structures, &program, &structure_analysis, &analysis).unwrap();
-        assert_eq!(realization.rejection, None);
-        assert!(matches!(
-            realization.sources["r"].access,
-            SourceAccess::Provider { .. }
-        ));
-        let (_, Step::Dispatch { provider, .. }) = realization
-            .steps
-            .iter()
-            .find(|(name, _)| name == "r")
-            .unwrap()
-        else {
-            unreachable!("r republishes below host")
-        };
-        assert_eq!(*provider, None);
-        // Moving ownership to the later publication leaves the reader unserved.
-        let built = Steps::new(
-            &Facts::new(&physical, &structures, &program, &structure_analysis, &analysis).unwrap(),
-            &realization.sources,
-        )
-        .provider("r")
-        .unwrap();
-        let mut late_owner = realization.clone();
-        late_owner.sources.get_mut("r").unwrap().access = SourceAccess::Scan;
-        for (name, step) in &mut late_owner.steps {
-            if let (true, Step::Dispatch { provider, .. }) = (name == "r", step) {
-                *provider = Some(built.clone());
-            }
-        }
-        assert!(check(&physical, &structures, &program, &structure_analysis, &analysis, &late_owner).is_err());
-    }
-
     fn graded(Stack { physical, structures, program }: Stack) -> (Stack, Analysis) {
         let program = crate::runs::record_representation(&physical, &structures, &program).unwrap();
         let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
@@ -3100,6 +3056,9 @@ mod tests {
             physical {
                 relation R(a:u32) = (&data.r);
                 relation S(a:u32) = (&data.s);
+                // BE-Output: the canonical consumer owns the set boundary of
+                // this duplicate-bearing host union answer.
+                consumer canonical;
                 r = pipe rename R {a -> a};
                 s = pipe rename S {a -> a};
                 answer = let canon union r,s;
