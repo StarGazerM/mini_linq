@@ -361,6 +361,7 @@ dependencies = [
 name = "cq-datalog-storage"
 version = "0.0.0"
 dependencies = [
+ "cq-datalog-fork",
  "cq-datalog-support",
  "cq-lang-datalog-incremental",
  "cq-lang-datalog-storage",
@@ -699,6 +700,9 @@ dependencies = [
  "cq-evidence",
  "cq-lang-cq",
  "cq-lang-datalog-storage",
+ "cq-lang-ix",
+ "cq-lang-vo",
+ "cq-planning",
  "cq-stage",
  "cq-syntax",
  "proc-macro2",

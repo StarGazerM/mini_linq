@@ -72,20 +72,6 @@ impl<W: Word> PackedSet<W> {
         self.runs[0] = Arc::new(replacement);
         Ok(())
     }
-    /// Adopt a reordered run in a newly constructed provider. The bijection
-    /// preserves disjointness; its requested ratio can differ from the source.
-    pub(super) unsafe fn append_reordered(&mut self, mut run: Arc<PackedRun<W>>) -> Result<()> {
-        let rows = run.len();
-        let mut keep = self.runs.len();
-        while keep > 0 && self.runs[keep - 1].len() / self.ratio < run.len() {
-            run = Arc::new(self.runs[keep - 1].merge(&run)?);
-            keep -= 1;
-        }
-        self.runs.truncate(keep);
-        self.runs.push(run);
-        self.rows += rows;
-        Ok(())
-    }
     pub fn len(&self) -> usize { self.rows }
     pub fn is_empty(&self) -> bool { self.rows == 0 }
     pub fn runs(&self) -> &[Arc<PackedRun<W>>] { &self.runs }

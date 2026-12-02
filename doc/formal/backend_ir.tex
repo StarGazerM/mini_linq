@@ -1984,8 +1984,16 @@ providers). The first key is
 reconstructed from the probe, later keys remain payload, and scans retain their
 complete payload. The domain is symbolic until bounds are available; the runtime
 checks and consumes the allocation rather than selecting its policy.
-Native lookups record either a borrowed leading-prefix view or a complete
-materialized permutation; printers cannot invent a sorted provider.
+Native lookups borrow their host's view in its maintained order; a lookup
+whose keys are not a leading prefix of that order is rejected, never
+re-sorted per call (Storage binds a leading layout, \textsc{DL-LookupDemand}):
+\begin{mathpar}
+\Rule{GPU-LeadingLookup}{h\text{ a native radix host in order }\bar c\quad
+ \text{lookup of }h\text{ on keys }K}
+ {\{\bar c[0..|K|)\}=K\ \Rightarrow\ \text{borrowed view of }h\qquad
+  \text{otherwise rejected}}
+\end{mathpar}
+Printers cannot invent a sorted provider.
 Downloaded host scans consume a recorded host adapter replacement; every
 resident scan has exactly one such record. Uploads consume the recorded
 empty-row or numeric-column adapter and its declared carrier tuple.

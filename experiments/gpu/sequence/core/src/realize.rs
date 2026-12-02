@@ -1841,11 +1841,10 @@ pub(crate) fn check(
                     if !facts.runs.contains(host) || source.access != SourceAccess::Scan {
                         return Err(error("packed runs have no interval or provider access"));
                     }
-                    if providers
-                        .iter()
-                        .any(|provider| !analysis.gpu_bindings.native.contains_key(provider))
-                    {
-                        return Err(error("run source names an unrecorded native lookup"));
+                    for provider in providers {
+                        let lookup = analysis.gpu_bindings.native.get(provider)
+                            .ok_or_else(|| error("run source names an unrecorded native lookup"))?;
+                        crate::bindings::leading_lookup(lookup)?;
                     }
                 }
                 &structure_analysis.host_layouts[host]

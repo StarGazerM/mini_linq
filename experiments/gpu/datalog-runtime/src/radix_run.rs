@@ -3125,41 +3125,6 @@ impl<K, W: Word + 'static, O: OffsetWord> RadixLayout<K, (), W, O, ()> {
             );
         }
     }
-
-    /// Bijective full-heading permutation: unique input still requires sorting.
-    pub fn permuted_provider<P: ScalarTuple>(
-        &self, pool: &Arc<Pool>, order: &[usize], params: RadixRunParams,
-        permutation_threads: u32, active_bits: u32,
-    ) -> Result<RadixLayout<P, (), W, O, ()>> {
-        check_execution(self.pool(), pool)?;
-        self.require_full_key_set()?;
-        let packing = self.packing().permute(order)?;
-        RadixLayout::<P, (), W, O, ()>::check_schema(&packing)?;
-        if permutation_threads != 256 {
-            return Err("permutation kernel requires exactly 256 threads per block".into());
-        }
-        if active_bits < packing.bits() {
-            return Err("set active bits do not cover its packing".into());
-        }
-        let mut state = DeviceRadixRun::<W, O, ()>::new_set(pool.clone(), params, active_bits)?;
-        #[cfg(feature = "packed-radix")]
-        state.bind_packing(&packing)?;
-        #[cfg(feature = "packed-radix")]
-        if let Some(source) = &self.snapshot().packed {
-            let set = PackedSet::permuted(pool.clone(), packing.clone(), order, params.ratio,
-                &source.runs, |words, rows| unsafe { state.sort_known_unique(words, rows) })?;
-            state.packed = Some(Box::new(PackedBacking { packing: OnceLock::from(packing.clone()), set: Some(set) }));
-        }
-        for run in &self.snapshot().runs {
-            let permuted = self.packing().permute_device_on(
-                pool, &run.keys, run.key_count, order, permutation_threads,
-            )?;
-            // SAFETY: a full-column permutation is bijective on the full-key set.
-            let batch = unsafe { state.sort_known_unique(&permuted, run.key_count)? };
-            unsafe { state.append_sorted(batch)?; }
-        }
-        RadixLayout::publish(&state, packing)
-    }
 }
 
 impl<K: ScalarTuple, V: ScalarTuple, W: Word + 'static, O: OffsetWord, C: SourceItemColumns>

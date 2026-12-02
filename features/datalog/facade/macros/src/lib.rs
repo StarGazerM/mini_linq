@@ -274,15 +274,13 @@ pub fn incremental(input: TokenStream) -> TokenStream {
     .into()
 }
 
-/// Incremental → explicit storage and read bindings.
+/// Incremental → explicit storage and read bindings, serving the lookups of
+/// the holes Fork plans with the same `cq`/`lower`/`plan`/`terminals` arguments.
 #[proc_macro]
 pub fn storage(input: TokenStream) -> TokenStream {
     cq_stage::pass::<cq_lang_datalog_incremental::Program, cq_lang_datalog_storage::Program>(
         input.into(),
-        |source, args| {
-            no_arguments(args)?;
-            cq_datalog_storage::compile(source)
-        },
+        cq_datalog_storage::compile_with,
     )
     .into()
 }

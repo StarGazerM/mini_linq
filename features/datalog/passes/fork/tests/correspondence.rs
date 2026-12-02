@@ -711,7 +711,8 @@ fn positive_constant_probes_preserve_repeats_wildcards_and_later_delta() {
         (
             stratum.steps[0].hole,
             (Some(2), vec![0, 1, 2, 3]),
-            quote!(#third(7,y,_), where y != 0, #delta(x), #fourth(x,x,7)),
+            // E(x,x,7) is probed on its first x and the constant (DL-LookupDemand).
+            quote!(#third(7,y,_), where y != 0, #delta(x), #fourth(x,7,x)),
         ),
     ] {
         let planning = target.holes[index].planning.as_ref().unwrap();

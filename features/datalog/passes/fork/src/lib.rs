@@ -113,6 +113,20 @@ pub fn compile_with(source: &storage::Program, args: TokenStream) -> syn::Result
     } = syn::parse2(args)?;
     construct(source, pipeline, terminals, timing, lower, plan, shared_demand)
 }
+/// The lookup demands (DL-LookupDemand) of the holes Fork builds from
+/// `source` with the argument packet `args`, before Storage binds them.
+pub fn lookups(source: &storage::Program, args: TokenStream) -> syn::Result<Vec<storage::Demand>> {
+    let Arguments {
+        pipeline,
+        terminals,
+        timing,
+        lower,
+        plan,
+        shared_demand,
+    } = syn::parse2(args)?;
+    let program = build(source, pipeline, terminals, timing, lower, plan, shared_demand)?;
+    round::demands::derive(&program)
+}
 /// Formal rule CK-DL-Fork: independently check storage embedding and every hole.
 pub fn check(source: &storage::Program, target: &Program) -> syn::Result<()> {
     round::contract::check(target)?;
@@ -126,7 +140,7 @@ pub fn check(source: &storage::Program, target: &Program) -> syn::Result<()> {
         target,
         "fork must not introduce execution certificates",
     )?;
-    Ok(())
+    round::demands::check(target)
 }
 
 fn negation(atom: &cq_syntax::Atom, key: &KeySet) -> BodyItem {
@@ -514,6 +528,20 @@ fn publication(context: &RoundContext, relation: usize) -> Publication {
 }
 /// Lower variants, key projections and view holes, retaining the recorded schedule.
 fn construct(
+    source: &storage::Program,
+    pipeline: cq_stage::Pipeline,
+    terminals: TerminalRegistry,
+    timing: Ident,
+    lower: Option<usize>,
+    plan: Option<usize>,
+    shared_demand: Option<Vec<Vec<round::SharedDemand>>>,
+) -> syn::Result<Program> {
+    let target = build(source, pipeline, terminals, timing, lower, plan, shared_demand)?;
+    check(source, &target)?;
+    Ok(target)
+}
+/// The unchecked Round program of `construct`.
+fn build(
     source: &storage::Program,
     pipeline: cq_stage::Pipeline,
     terminals: TerminalRegistry,
@@ -997,7 +1025,7 @@ fn construct(
         })
         .collect();
     let schedule = cq_lang_datalog_round::Schedule::whole(source, &analysis, &context)?;
-    let target = Program {
+    Ok(Program {
         storage: source.clone(),
         context,
         holes,
@@ -1005,7 +1033,5 @@ fn construct(
         execution: Vec::new(),
         policy: RoundPolicy { timing },
         schedule,
-    };
-    check(source, &target)?;
-    Ok(target)
+    })
 }

@@ -96,17 +96,13 @@ pub(crate) fn check(program: &Program, analysis: &Analysis) -> syn::Result<()> {
         let query = &program.incremental.strata.source.rules[variant.rule];
         let head = analysis.positions[&symbol_name(&query.head.relation)];
         let component = analysis.component[head].expect("checked IDB component");
-        let mut bound = BTreeSet::new();
-        let order = crate::incremental::variant_order(query, variant)?;
-        for (position, &source_position) in order.iter().enumerate() {
-            // DL-FanBack's re-read reads the changing occurrence again.
-            let item = &query.body[variant.source_occurrence(source_position)];
+        crate::walk(query, variant, |position, entry, item, bound| {
             match item {
                 BodyItem::Positive { atom } => {
                     let read = reads.remove(&(variant_index, position)).ok_or_else(|| {
                         syn::Error::new_spanned(atom, "storage omitted a read binding")
                     })?;
-                    let is_delta = variant.reads_delta(source_position);
+                    let is_delta = variant.reads_delta(entry);
                     if source.guard(&atom.relation) {
                         // DL-ViewGuard (Storage): a zero-column view
                         // occurrence is a guard read of the view, delta exactly
@@ -170,13 +166,6 @@ pub(crate) fn check(program: &Program, analysis: &Analysis) -> syn::Result<()> {
                             )?;
                         }
                     }
-                    bound.extend(atom.variables().map(symbol_name));
-                }
-                BodyItem::Let(binding) => {
-                    bound.extend(rust::bindings(&binding.pattern).iter().map(symbol_name));
-                }
-                BodyItem::For(binding) => {
-                    bound.extend(rust::bindings(&binding.pattern).iter().map(symbol_name));
                 }
                 BodyItem::Negation(negative) => {
                     let atom = &negative.atom;
@@ -193,7 +182,8 @@ pub(crate) fn check(program: &Program, analysis: &Analysis) -> syn::Result<()> {
                 }
                 _ => {}
             }
-        }
+            Ok(())
+        })?;
     }
     ensure(
         reads.is_empty(),
@@ -214,6 +204,59 @@ pub(crate) fn check(program: &Program, analysis: &Analysis) -> syn::Result<()> {
         program,
         "storage negative projection coverage changed",
     )?;
+    // Formal rule DL-LookupDemand: each recorded lookup demand copies the
+    // full, delta or direct binding of a non-guard read and names its
+    // relation; its key set (sorted, distinct source columns) is exactly the
+    // leading columns of the bound layout (declaration order for a direct
+    // read). Demands are listed once each, in order.
+    ensure(
+        program.demands.windows(2).all(|pair| pair[0] < pair[1]),
+        program,
+        "lookup demands must be listed once each, in order",
+    )?;
+    let bindings: BTreeMap<_, _> = program
+        .reads
+        .iter()
+        .map(|read| ((read.variant, read.position), read))
+        .collect();
+    for demand in &program.demands {
+        let read = bindings
+            .get(&(demand.variant, demand.position))
+            .filter(|read| {
+                read.kind == demand.kind
+                    && read.index == demand.index
+                    && crate::guard_read(&read.kind).is_none()
+            })
+            .ok_or_else(|| {
+                syn::Error::new_spanned(
+                    demand,
+                    "lookup demand must copy the full, delta or direct binding of its read",
+                )
+            })?;
+        let (relation, columns) = match &read.kind {
+            kind if kind == "direct" => (&source.declarations[read.index].name, &read.columns),
+            kind => {
+                let layout = if kind == "delta" {
+                    &program.delta_layouts[read.index]
+                } else {
+                    &program.layouts[read.index]
+                };
+                (&layout.relation, &layout.columns)
+            }
+        };
+        ensure(
+            symbol_name(relation) == symbol_name(&demand.relation),
+            demand,
+            "lookup demand names a relation other than its read's",
+        )?;
+        ensure(
+            !demand.columns.is_empty()
+                && demand.columns.windows(2).all(|pair| pair[0] < pair[1])
+                && crate::leads(columns, &[demand.columns.as_slice()]),
+            demand,
+            "a lookup demand's key set must be the leading columns of its bound layout",
+        )?;
+    }
     // Formal rule DL-LayoutProtocol: a negation key set is a payload-free set
     // of projected keys; its token declares that protocol and its spelling is
     // the token's spelling of the recorded hasher over the inferred key row.

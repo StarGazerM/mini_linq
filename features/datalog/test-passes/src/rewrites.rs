@@ -39,15 +39,26 @@ pub fn merge_strata(source: &strata::Program) -> syn::Result<strata::Program> {
     Ok(target)
 }
 
+/// Rebind the first full read whose lookups (DL-LookupDemand) lead an
+/// alternate column order to a key-zero layout in that order.
 pub fn alternate_storage(source: &storage::Program) -> syn::Result<storage::Program> {
     storage::contract::check(source)?;
     let mut target = source.clone();
-    if let Some(read) = target.reads.iter_mut().find(|r| r.kind == "full") {
+    let chosen = source.reads.iter().enumerate().find_map(|(index, read)| {
+        if read.kind != "full" {
+            return None;
+        }
         let old = &source.layouts[read.index];
         let mut columns: Vec<_> = (0..old.columns.len()).rev().collect();
         if columns == old.columns && columns.len() > 1 {
             columns.rotate_left(1);
         }
+        let lookups: Vec<&[usize]> = source.lookups(read.variant, read.position).collect();
+        storage::leads(&columns, &lookups).then_some((index, columns))
+    });
+    if let Some((index, columns)) = chosen {
+        let read = &mut target.reads[index];
+        let old = &source.layouts[read.index];
         let declaration = source
             .incremental
             .strata
@@ -82,6 +93,7 @@ pub fn alternate_storage(source: &storage::Program) -> syn::Result<storage::Prog
             }
         };
         read.columns = columns;
+        target.rebind_demands();
     }
     Ok(target)
 }
@@ -149,18 +161,27 @@ pub fn ordered_storage(source: &storage::Program) -> syn::Result<storage::Progra
     Ok(target)
 }
 
+/// Read every later delta occurrence whose lookups lead the declaration
+/// order (DL-LookupDemand) directly.
 pub fn direct_later_delta(source: &storage::Program) -> syn::Result<storage::Program> {
     let analysis = storage::contract::check(source)?;
     let mut target = source.clone();
     for read in &mut target.reads {
         if read.kind == "delta" && read.position > 0 {
             let layout = &source.delta_layouts[read.index];
+            let relation = analysis.positions[&symbol_name(&layout.relation)];
+            let columns: Vec<usize> =
+                (0..source.incremental.strata.source.declarations[relation].arity()).collect();
+            let lookups: Vec<&[usize]> = source.lookups(read.variant, read.position).collect();
+            if !storage::leads(&columns, &lookups) {
+                continue;
+            }
             read.kind = syn::parse_quote!(direct);
-            read.index = analysis.positions[&symbol_name(&layout.relation)];
-            read.columns =
-                (0..source.incremental.strata.source.declarations[read.index].arity()).collect();
+            read.index = relation;
+            read.columns = columns;
         }
     }
+    target.rebind_demands();
     Ok(target)
 }
 

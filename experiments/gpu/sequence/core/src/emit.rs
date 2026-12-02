@@ -5686,9 +5686,9 @@ mod tests {
         let Stack { physical, structures, program } = syn::parse_quote! {
             physical {
                 relation Driver(b:i32) = (&data.driver);
-                relation R(a:i32,b:i32) = (&data.r);
+                relation R(b:i32,a:i32) = (&data.r);
                 d = pipe rename Driver {b -> b};
-                r = let rename R {a -> a,b -> b};
+                r = let rename R {b -> b,a -> a};
                 joined = pipe probe first [b] d,r;
                 result = let canon project joined keep {a,b};
                 return result as answer(a,b);
@@ -7461,9 +7461,9 @@ mod tests {
         };
         let set = quote::quote!(@radix_set as ::gpu_datalog_runtime::RadixLayout<::gpu_datalog_runtime::radix_run::EncodedRow, (), ::gpu_datalog_runtime::radix_run::PackedRow, u64, ()>);
         let tokens = match form {
-            // A permuted (materialized) lookup and a leading (borrowed) one.
-            "permuted" | "leading" => {
-                let key = if form == "permuted" { quote::quote!(b) } else { quote::quote!(a) };
+            // A leading lookup, and a nonleading one GPU-LeadingLookup rejects.
+            "nonleading" | "leading" => {
+                let key = if form == "nonleading" { quote::quote!(b) } else { quote::quote!(a) };
                 quote::quote! {
                     physical {
                         relation Driver(#key:i32) = (&data.driver);
@@ -7550,7 +7550,7 @@ mod tests {
         syn::parse2(tokens).unwrap()
     }
 
-    const RADIX_FORMS: [&str; 5] = ["permuted", "leading", "member", "prefix_member", "root"];
+    const RADIX_FORMS: [&str; 4] = ["leading", "member", "prefix_member", "root"];
 
     /// GPU-FixedPrefix: without `fixed`, the printed program of every radix
     /// form is byte-identical to the base printer's (digests recorded from
@@ -7566,29 +7566,36 @@ mod tests {
 
     /// GPU-FixedPrefix as a root and as a lookup target: every keyed read
     /// prepends the input's fixed values, decoded fields shift past them,
-    /// a permutation keeps them leading, and the root domain is computed in
-    /// the kernel from the per-run intervals (no host readback).
+    /// and the root domain is computed in the kernel from the per-run
+    /// intervals (no host readback). A nonleading lookup is rejected
+    /// (GPU-LeadingLookup), fixed prefix or not.
     #[test]
     fn fixed_prefix_inputs_prepend_fixed_values_to_every_read() {
-        let permuted = emitted(radix_stack("permuted", true));
+        let leading = emitted(radix_stack("leading", true));
         // Fixed values are encoded once at setup and passed by value.
-        assert!(permuted.contains("let __cq_fixed_Driver_0 : i64 = < u32 as :: gpu_datalog_runtime :: Scalar > :: encode"));
-        assert!(permuted.contains("let __cq_fixed_R_0 : i64 ="));
-        assert!(permuted.contains("view_on (& __cq_pool) ? , __cq_fixed_Driver_0 , __cq_fixed_R_0 ,"));
+        assert!(leading.contains("let __cq_fixed_Driver_0 : i64 = < u32 as :: gpu_datalog_runtime :: Scalar > :: encode"));
+        assert!(leading.contains("let __cq_fixed_R_0 : i64 ="));
+        assert!(leading.contains("__cq_fixed_Driver_0"));
         // Root: positions address the fixed prefix's concatenated intervals,
         // and each block computes that domain in the kernel.
-        assert!(permuted.contains("radix_run :: device :: locate_prefix (__cq_sequence_runs_Driver , __fixed . as_ptr () , 1u32"));
-        assert!(permuted.contains("let __cq_domain_0 : u32 = (unsafe { let __fixed : [i64 ; 1u32 as usize] = [__cq_fixed_Driver_0] ; :: gpu_datalog_runtime :: radix_run :: device :: prefix_rows (__cq_sequence_runs_Driver"));
-        assert!(!permuted.contains("locate_key"));
-        assert!(permuted.contains("decode_key (__cq_sequence_runs_Driver , __run_index , __run_position , 1usize as u32)"));
-        // Lookup: the permuted provider keeps the fixed field leading.
-        assert!(permuted.contains("permuted_provider :: < (u32 , i32 , i32 ,) > (& __cq_pool , & [0usize , 2usize , 1usize]"));
-        assert!(permuted.contains("let __values : [i64 ; 2u32 as usize] = [__cq_fixed_R_0 , __code_"));
-        // Its payload decodes physical fields past the fixed prefix.
-        assert!(permuted.contains("decode_key (__cq_native_view_r , __cq_run_r , (__child_position) as u64 , 2usize as u32)"));
-        let leading = emitted(radix_stack("leading", true));
+        assert!(leading.contains("radix_run :: device :: locate_prefix (__cq_sequence_runs_Driver , __fixed . as_ptr () , 1u32"));
+        assert!(leading.contains("let __cq_domain_0 : u32 = (unsafe { let __fixed : [i64 ; 1u32 as usize] = [__cq_fixed_Driver_0] ; :: gpu_datalog_runtime :: radix_run :: device :: prefix_rows (__cq_sequence_runs_Driver"));
+        assert!(!leading.contains("locate_key"));
+        assert!(leading.contains("decode_key (__cq_sequence_runs_Driver , __run_index , __run_position , 1usize as u32)"));
+        // Lookup: the fixed value leads the probed key.
         assert!(leading.contains("let __values : [i64 ; 2u32 as usize] = [__cq_fixed_R_0 , __code_"));
         assert!(!leading.contains("permuted_provider"));
+        for fixed in [false, true] {
+            let Stack { physical, structures, program } = radix_stack("nonleading", fixed);
+            let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
+            let message = crate::runs::record_representation(&physical, &structures, &program)
+                .and_then(|program| {
+                    let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine())?;
+                    crate::rows::Rows::new(&physical, &structures, &program, &structure_analysis, &analysis).map(|_| ())
+                })
+                .err().expect("nonleading lookup rejected").to_string();
+            assert!(message.contains("GPU-LeadingLookup"), "{message}");
+        }
         // Membership: the fixed value completes the exact physical key.
         let member = emitted(radix_stack("member", true));
         assert!(member.contains("let __values : [i64 ; 3u32 as usize] = [__cq_fixed_R_0 , __code_"));
@@ -7637,8 +7644,7 @@ mod tests {
 
     /// FNV-1a digests of the base printer's (`ee2b0c9f`) programs for
     /// `RADIX_FORMS`, computed by this module's `emitted` and `digest`.
-    const GOLDEN_DIGESTS: [(&str, u64); 5] = [
-        ("permuted", 0xfc1b_e5e0_bab3_64ab),
+    const GOLDEN_DIGESTS: [(&str, u64); 4] = [
         ("leading", 0xde23_c7a3_a1a5_add9),
         ("member", 0x9619_a630_16c0_31c8),
         ("prefix_member", 0x0e64_0f3d_4985_5119),

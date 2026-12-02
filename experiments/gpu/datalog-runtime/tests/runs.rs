@@ -882,7 +882,6 @@ fn full_key_readers_reject_occurrence_publications_and_delta_reuses_metadata() -
     )?;
     let occurrences = Layout::publish(&state, packing.clone())?;
     assert!(occurrences.validate(&[Column::U32]).is_err());
-    assert!(occurrences.permuted_provider::<(u32,)>(&pool, &[0], PARAMS, 256, 64).is_err());
     let batch = unsafe { state.sort_unique(&input, 3) }?;
     assert!(unsafe { state.append_sorted(batch.clone()) }.is_err());
     assert!(state.replace_sorted(batch.clone()).is_err());

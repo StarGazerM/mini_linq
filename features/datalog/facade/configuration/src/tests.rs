@@ -71,13 +71,15 @@ fn named_phases_preserve_order_and_opaque_arguments() {
         ::mini_linq::passes::stage, ::mini_linq::passes::sequence,
         ::mini_linq::passes::sequential, ::mini_linq::passes::translate_pull
     } };
+    let terminals = quote::quote!([
+        ::mini_linq::passes::translate_pull => pull, mini_linq::passes::translate_pull => pull,
+        ::cq_datalog::passes::print_push => push
+    ]);
+    // Storage and Fork receive the same CQ queue arguments after authored ones.
     let expected: Pipeline = syn::parse_quote! { pipeline {
         sugar(opaque(tokens)), sugar_two, components(one), ::cq_datalog::passes::specialize,
-        variants(two), stores(three),
-        rewrite_a(four), rewrite_b, holes(five; cq = #cq; lower = 3; plan = 1; terminals = [
-            ::mini_linq::passes::translate_pull => pull, mini_linq::passes::translate_pull => pull,
-            ::cq_datalog::passes::print_push => push
-        ];),
+        variants(two), stores(three cq = #cq; lower = 3; plan = 1; terminals = #terminals;),
+        rewrite_a(four), rewrite_b, holes(five; cq = #cq; lower = 3; plan = 1; terminals = #terminals;),
         round_a(six), round_b, terminal(seven)
     } };
     assert_eq!(

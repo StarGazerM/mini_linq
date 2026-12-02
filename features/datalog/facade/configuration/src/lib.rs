@@ -103,6 +103,9 @@ impl DatalogConfiguration {
     /// Resolve all phases and record the resolved CQ continuation and exact
     /// terminal interface declarations in fork args. Replacement fork passes receive
     /// `cq = pipeline { ... }; terminals = [path => pull, ...];` after authored arguments.
+    /// The storage phase receives the same `cq`, `lower`, `plan` and
+    /// `terminals` arguments: it binds the lookups of the holes Fork plans
+    /// with them (DL-DemandLayout).
     pub fn resolve(self, defaults: Self) -> syn::Result<Pipeline> {
         let missing = || {
             syn::Error::new(
@@ -117,11 +120,12 @@ impl DatalogConfiguration {
         let plan = syn::Index::from(cq_configuration.surface.len());
         let cq = cq_datalog_fork::resolve_cq(cq_configuration)?;
         let mut fork = self.fork.or(defaults.fork).ok_or_else(missing)?;
-        fork.arguments
-            .extend(quote!(cq = #cq; lower = #lower; plan = #plan;));
         let terminals = self.terminals.or(defaults.terminals).unwrap_or_default();
         terminals.check()?;
-        fork.arguments.extend(quote!(terminals = #terminals;));
+        let queue = quote!(cq = #cq; lower = #lower; plan = #plan; terminals = #terminals;);
+        fork.arguments.extend(queue.clone());
+        let mut storage = self.storage.or(defaults.storage).ok_or_else(missing)?;
+        storage.arguments.extend(queue);
         let mut passes = self.surface.or(defaults.surface).unwrap_or_default();
         passes.push(self.stratify.or(defaults.stratify).ok_or_else(missing)?);
         passes.push(self.specialize.or(defaults.specialize).ok_or_else(missing)?);
@@ -130,7 +134,7 @@ impl DatalogConfiguration {
                 .or(defaults.incremental)
                 .ok_or_else(missing)?,
         );
-        passes.push(self.storage.or(defaults.storage).ok_or_else(missing)?);
+        passes.push(storage);
         passes.extend(
             self.storage_rewrites
                 .or(defaults.storage_rewrites)

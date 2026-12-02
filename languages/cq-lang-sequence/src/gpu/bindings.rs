@@ -67,29 +67,14 @@ pub struct RadixRealization {
     pub reads: Vec<(Vec<String>, RadixRead)>,
 }
 
-/// A complete permutation of a full-key relation materialized as a declared
-/// provider before the lookup reads it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Materialization {
-    /// Source key position of each physical column in the new key order.
-    pub permutation: Vec<usize>,
-    /// The declared materialized provider instance.
-    pub provider: cq_lang_structures::Provider,
-    pub params: RadixParams,
-    /// Complete codec width or conservative full word width, printed verbatim.
-    pub active_bits: syn::Expr,
-    /// Block width of the permutation kernel.
-    pub permutation_threads: u32,
-}
-
+/// A native full-key lookup borrowing its host's maintained order, whose
+/// leading columns are its keys (GPU-LeadingLookup).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeLookup {
     pub host: String,
+    /// The host's columns in its maintained order.
     pub source: Vec<String>,
     pub keys: Vec<String>,
-    pub payload: Vec<String>,
-    /// None borrows the existing view.
-    pub materialization: Option<Materialization>,
     /// Full physical key schema and retained snapshot read contract.
     pub radix: RadixRelationRead,
 }
@@ -113,7 +98,7 @@ pub struct RadixRelationRead {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RadixWordCapture {
     /// A `Word` kernel generic, prepared with a zero-value type witness inferred
-    /// from this input's `RadixLayoutView<W, u64>`. Permutations share its `W`.
+    /// from this input's `RadixLayoutView<W, u64>`.
     InputView { host: String },
 }
 
