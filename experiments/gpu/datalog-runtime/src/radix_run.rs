@@ -4794,8 +4794,11 @@ mod fixed_prefix_tests {
         for (column, values) in [
             (Column::I64, vec![i64::MIN, -1, 0, 0, 9, i64::MAX]),
             (Column::U64, vec![0, 1, 1, i64::MAX, i64::MIN, -1]),
+            (Column::I8, vec![-128, -1, 0, 0, 126, 127]),
+            (Column::U8, vec![0, 1, 1, 128, 200, 255]),
         ] {
-            let number = |v: i64| if column == Column::I64 { v as i128 } else { v as u64 as i128 };
+            let signed = matches!(column, Column::I64 | Column::I8);
+            let number = |v: i64| if signed { v as i128 } else { v as u64 as i128 };
             let packing = Packing::with_columns(&[column]).unwrap();
             let fields = packing.packed_fields().collect::<Vec<_>>();
             let words: Vec<_> = values.iter().map(|&v| packing.pack::<u64>(&[number(v)]).unwrap()).collect();
@@ -4807,7 +4810,8 @@ mod fixed_prefix_tests {
                 keys: RadixKeysView { runs: &run, run_count: 1, reserved: 0, items: run.items, snapshot: 1 },
                 fields: fields.as_ptr(), field_count: 1, bits: packing.bits(), count: std::ptr::null(),
             };
-            for &lo in &values { for &hi in &values {
+            let bounds: Vec<i64> = values.iter().copied().chain([i64::MIN, i64::MAX, -129, 256]).collect();
+            for &lo in &bounds { for &hi in &bounds {
                 for strict_lo in [false, true] { for inclusive_hi in [false, true] {
                     let first = unsafe { device::partition_field(view, 0, 0, 0, run.keys_len, lo, strict_lo) };
                     let end = unsafe { device::partition_field(view, 0, 0, first, run.keys_len, hi, inclusive_hi) };

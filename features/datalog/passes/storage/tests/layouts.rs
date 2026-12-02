@@ -132,7 +132,7 @@ fn correlated_bounds_order_the_rhs_without_claiming_an_equality_key() {
         relation Hits(id:i64, x:i64) = (hits);
         relation Out(id:i64);
         output Out;
-        Out(*id) :- Windows(lo,hi), Hits(id,x), where hi > x, where lo <= x;
+        Out(*id) :- Windows(lo,hi), let ceiling:i64 = *hi - 1, Hits(id,x), where ceiling > x;
     });
     let read = &plan.reads[1];
     let rhs = &plan.layouts[read.index];
