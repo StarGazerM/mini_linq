@@ -666,6 +666,14 @@ impl<'a> View<'a> {
                     }
                 }
             }
+        } else if matches!(node.kind, Kind::Rust(_)) {
+            // As `Structure::rust`: a Rust step carries its input's row views.
+            // The original's view ids name rows of the source DAG, while this
+            // view rebuilds restricted reads under fresh ids: a stale id would
+            // record a projected read and its own restricted row as unrelated.
+            let input = &self.result.nodes[node.operands[0]];
+            node.views = input.views.clone();
+            node.pruned = input.pruned.clone();
         }
         node.range_base = original.range_base.and_then(|n| self.memo.get(&n).copied());
         node.owner = original.owner.filter(|id| {
