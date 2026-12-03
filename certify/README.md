@@ -1350,13 +1350,19 @@ c_code : string -> dfun -> V -> option V }` (per domain key: which logical
 values the dictionary holds, and `exact`/`lower`/`upper`). It is not an
 axiom: every theorem below takes it as an argument, with these premises.
 
-| Premise (`Domain.v`, `SurfaceConcrete.v`) | Statement | Realised by |
-|---|---|---|
-| `exact_law` | for a present `x`: `exact(x) = exact(v) ⇔ x = v` | an absent `v` gets a code no stored value has (`StringCode::MAX`, io/cq-load/src/intern.rs:34-107) |
-| `lower_law` | for a present `x`: `x < v ⇔ exact(x) < lower(v)` | runtime/cq-storage/src/lib.rs:202-205 |
-| `upper_law` | for a present `x`: `x ≤ v ⇔ exact(x) < upper(v)` | runtime/cq-storage/src/lib.rs:202-205 |
-| `stored C (sdoms s) decls L S` | each declared relation of the stored database `S` holds exactly the column-wise encodings of the tuples of the logical database `L` (codes at domain columns, the value elsewhere) | the loader's dictionaries, one per key |
-| `host_codec C caps params` | in the run, the host's value at `domain k` is `C`'s `f`-code of the operand's value | `::cq_storage::domain::{exact,lower,upper}` |
+| Premise (`Domain.v`, `SurfaceConcrete.v`) | Statement | Realised by | Status (`runtime/verify.sh`) |
+|---|---|---|---|
+| `exact_law` | for a present `x`: `exact(x) = exact(v) ⇔ x = v` | an absent `v` gets a code no stored value has (`StringCode::MAX`, io/cq-load/src/intern.rs:34-107) | proved for `StringDictionary`'s algorithm at every size (Verus `codec_laws.rs`), assuming std's `binary_search_by`/`partition_point` contracts and at most `u32::MAX` values (the interner asserts it); real code checked by Kani for one value, any seed (`string_dictionary_laws_len1`, `string_dictionary_empty`) |
+| `lower_law` | for a present `x`: `x < v ⇔ exact(x) < lower(v)` | runtime/cq-storage/src/lib.rs:202-205 | proved, as `exact_law` |
+| `upper_law` | for a present `x`: `x ≤ v ⇔ exact(x) < upper(v)` | runtime/cq-storage/src/lib.rs:202-205 | proved, as `exact_law` |
+| `stored C (sdoms s) decls L S` | each declared relation of the stored database `S` holds exactly the column-wise encodings of the tuples of the logical database `L` (codes at domain columns, the value elsewhere) | the loader's dictionaries, one per key | trusted; only the dictionary half (`StringDictionary::encode` returns `exact` of each row) is checked, by Kani for one row (`string_dictionary_encode_is_exact_len1`) |
+| `host_codec C caps params` | in the run, the host's value at `domain k` is `C`'s `f`-code of the operand's value | `::cq_storage::domain::{exact,lower,upper}` | trusted (the captures call these forwarders; the Kani codec harnesses call the same functions) |
+
+The order law of finding 1 below (`OrderedCodeDomain`: code order is value
+order on present values) is proved with them for `StringDictionary`. The GPU
+code domains (`DictionaryDomain`, `KeyDomain`, `Domain` in `experiments/gpu`)
+are not covered: they build only with the CUDA crates. `DictionaryDomain` and
+the `Sorted` test domain run the algorithm of the Verus proof.
 
 The order laws are needed only for `lower`/`upper` captures (the compiler
 emits them for ordered comparisons with a closed operand); `exact_law` alone
@@ -1469,6 +1475,32 @@ or compile bug to classify on these runs.
    declared `in (D)` is stored with the dictionary that `D` evaluates to in
    the captures is the `stored` premise, and that the same spelling of `D`
    names one dictionary within a program is part of it.
+
+### Runtime laws proved (`runtime/verify.sh`)
+
+`runtime/verify.sh` runs the Verus proofs in `runtime/verify/verus`, a
+transcription check (the Verus `merge_path` is the production text), and the
+Kani harnesses in `runtime/verify/kani` (a separate crate over the public
+API). Kani stubs that add to the trusted base: std's slice sorts (replaced by
+insertion sort), aHash's seed source and its `folded_multiply` mixing step
+(every seed; any deterministic hash satisfies the laws checked). Bounds are
+the input lengths CBMC finishes within the per-harness limit.
+
+| Law | Tool | Status |
+|---|---|---|
+| codec laws and code order (above) | Verus, Kani (1 value) | proved (std search contracts trusted) |
+| IX-OrderKey for every in-repo `OrderKey` (15 key types, `StringCode`), `KeyCodec` policies | Kani, whole domains | proved |
+| BE-CanonSort / PL-Distinct: `dedup::sort`/`par_sort` return a strictly increasing stream with the input's support (used by `Sequence.v` `canon`) | Verus `canon_sort.rs` | proved (std `sort_unstable_by`/`dedup_by` contracts trusted) |
+| `SortedRun` provider law: run invariant and `range(slot(k))` = exactly k's positions in input order; offset width never overflows | Verus `sorted_run.rs`; Kani 1 pair | proved (std `binary_search`, stable sort trusted) |
+| `RunRows::merge` (radix maintenance merge): `merge_path` co-rank unique, tiles stitch into one stable merge | Verus `merge_path.rs` | proved |
+| RT-Translate and block pruning (point, window, membership; all widths, bases) | Kani, all 64-bit values | proved |
+| routing range `route_index(k, P) < P`; disjoint key count overflow | Kani, all values | proved |
+| membership law of `DenseMembership`/`AdaptiveMembership` (budget 2^24) and `HashSet` | Kani, 1 key | bounded |
+| BE-Code for `sequence::Dense` | Kani, up to 4 values | bounded |
+| `Packed` canon (PL-PackedCanon), prefix-ordered canon (BE-CanonOrdered), `merge` co-iteration, `HashIndex` lookup and batched probe, `BTreeMap` provider, rank directory, `RadixRun` lookup/merge (f64 spline), `AdaptiveKeySet`, `AttachedDenseMembership`, sharded routed lookup | Kani | **not established**: at 1-2 input rows CBMC (Kani 0.68) exceeded 9 GB or 20-30 min, so these harnesses are not in the default set |
+| RT-ScanCodec, Rayon task joins, hashbrown for arbitrary hashes, the loader (`db_sets`, `stored`) | – | trusted |
+
+No law checked turned out false.
 
 ## Structures and Sequence (`theories/Sequence.v`, `SequenceValidate.v`, `parser/SequenceTokens.v`)
 

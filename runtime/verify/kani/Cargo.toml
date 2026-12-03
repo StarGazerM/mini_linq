@@ -1,0 +1,24 @@
+[package]
+name = "cq-storage-kani"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Kani harnesses over the public cq-storage (and cq-load dictionary) API.
+# A separate workspace: nothing here is linked into the compiler or into
+# generated programs. Run through runtime/verify.sh.
+[workspace]
+
+[dependencies]
+cq-storage = { path = "../../cq-storage" }
+cq-load = { path = "../../../io/cq-load", default-features = false }
+# Named only to stub its seed source (getrandom) in harnesses.
+ahash = "=0.8.12"
+# Named only to stub `rayon_core::join` (see src/dedup.rs).
+rayon-core = "1"
+
+[package.metadata.kani.unstable]
+stubbing = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
