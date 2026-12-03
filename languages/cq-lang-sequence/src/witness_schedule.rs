@@ -110,6 +110,7 @@ fn parent_positions(
     for definition in &program.sequence.definitions {
         witness_compacts(&definition.term, &bounds, witnesses, &mut found);
     }
+    let mut site = 0;
     found
         .into_iter()
         .map(|(name, reads)| {
@@ -117,8 +118,17 @@ fn parent_positions(
             let parents = match reads.iter().find(|read| read.is_err()) {
                 Some(blocked) => blocked.clone(),
                 None if reads.iter().all(|read| *read == first) => first,
-                None => Err("its compacts read different parent positions".to_owned()),
+                // Every compact reads one fused chain: a minted ordinal identifies each.
+                None => Ok(WitnessParents::Dynamic { site: 0 }),
             };
+            // Dense checker-assigned sites, in witness name order.
+            let parents = parents.map(|parents| match parents {
+                WitnessParents::Dynamic { .. } => {
+                    site += 1;
+                    WitnessParents::Dynamic { site: site - 1 }
+                }
+                other => other,
+            });
             (name, parents)
         })
         .collect()
@@ -211,7 +221,7 @@ pub(crate) fn check_materialized(
     fail(&ident, &format!("cooperative witness `{name}` on a GPU needs a parent cut: {reason}"))
 }
 
-/// Formal rule BE-WitnessCut: a cooperative witness's parent store is a dedicated cut iff it is a fresh flat bag store (no Canon, one row level) whose only reader, by reference, length guard, statistic or output, is that witness's parent slot; its capacity is RootBound when its term reaches host rows through filters, non-expanding maps and length-preserving tiles only, else its declared capacity hint, else Device. Host rows and shared stores are aliases without an entry.
+/// Formal rule BE-WitnessCut: a cooperative witness's parent store is a dedicated cut iff it is a fresh flat bag store (no Canon, one row level) whose only reader, by reference, length guard, statistic or output, is that witness's parent slot, and whose producer reads no Dynamic witness in its own dispatch; its capacity is RootBound when its term reaches host rows through filters, non-expanding maps and length-preserving tiles only, else its declared capacity hint, else Device. Host rows and shared stores are aliases without an entry.
 pub(crate) fn cut_publications(
     program: &Program,
     physical: &crate::structures::physical::Program,
@@ -241,7 +251,10 @@ pub(crate) fn cut_publications(
         .filter_map(|parents| {
             let Term::Store { capacity, inner } = definitions.get(parents)? else { return None };
             let flat = analysis.shapes.get(parents).is_some_and(|shape| shape.len() == 1);
-            (readers.get(parents) == Some(&1) && flat && !matches!(inner.as_ref(), Term::Canon(_))).then(|| {
+            // A producer minting Dynamic ordinals owns its own retry at its
+            // dispatch boundary: it is an ordinary publication, never a cut.
+            let mints = holds_dynamic(inner, &definitions, &analysis.witness_schedules);
+            (readers.get(parents) == Some(&1) && flat && !mints && !matches!(inner.as_ref(), Term::Canon(_))).then(|| {
                 let capacity = match (bounds.root(inner), capacity) {
                     (Some(root), _) => crate::WitnessCutCapacity::RootBound { root },
                     (None, Some(capacity)) => crate::WitnessCutCapacity::Capacity(*capacity),
@@ -251,6 +264,37 @@ pub(crate) fn cut_publications(
             })
         })
         .collect()
+}
+
+/// The producer of a store reads a Dynamic witness in its own dispatch:
+/// through pipe references, never into another stored definition.
+fn holds_dynamic(term: &Term, definitions: &BTreeMap<String, &Term>, schedules: &BTreeMap<String, WitnessSchedule>) -> bool {
+    let recurse = |term: &Term| holds_dynamic(term, definitions, schedules);
+    match term {
+        Term::Rows(_) => false,
+        Term::Ref(name) => match definitions.get(&symbol_name(name)) {
+            Some(Term::Store { .. }) | None => false,
+            Some(term) => recurse(term),
+        },
+        Term::Compact(name, inner) if matches!(inner.as_ref(), Term::Lookup { .. }) => {
+            matches!(
+                schedules.get(&symbol_name(name)),
+                Some(WitnessSchedule::Cooperative { parents: Some(WitnessParents::Dynamic { .. }) })
+            ) || recurse(inner)
+        }
+        Term::Map(_, inner)
+        | Term::Compact(_, inner)
+        | Term::Flatten(inner)
+        | Term::Fold(_, inner)
+        | Term::Group(_, inner)
+        | Term::Canon(inner)
+        | Term::Tile { inner, .. }
+        | Term::PartitionK { inner, .. }
+        | Term::Lookup { inner, .. }
+        | Term::Store { inner, .. } => recurse(inner),
+        Term::Choose(arms) => arms.iter().any(|(_, arm)| recurse(arm)),
+        Term::Union(arms) => arms.iter().any(recurse),
+    }
 }
 
 /// Every read of a definition: references, length guards and statistics.
@@ -313,13 +357,48 @@ struct Bounds<'a> {
 
 impl Bounds<'_> {
     /// A stored cut read through tiles only; else the root whose rows are
-    /// each exactly one parent row; else the first step that renumbers or
-    /// repeats parents.
+    /// each exactly one parent row; else, over one fused chain from its root,
+    /// an ordinal minted at the witness; else the first step that hides the
+    /// parents. Sites are numbered by the caller.
     fn parents(&self, term: &Term) -> Result<WitnessParents, String> {
         if let Some(cut) = stored(term, self.definitions) {
             return Ok(WitnessParents::Stored(cut));
         }
-        self.direct(term).map(|root| WitnessParents::Direct { root })
+        match self.direct(term) {
+            Ok(root) => Ok(WitnessParents::Direct { root }),
+            Err(_) => self.fused(term).map(|()| WitnessParents::Dynamic { site: 0 }),
+        }
+    }
+
+    /// `term` streams rows of one dispatch root through per-row steps and
+    /// expansions only: every parent row is visited once by one fused chain.
+    fn fused(&self, term: &Term) -> Result<(), String> {
+        match term {
+            Term::Rows(_) => Ok(()),
+            Term::Ref(name) => {
+                let key = symbol_name(name);
+                match self.definitions.get(&key) {
+                    Some(Term::Store { .. } | Term::Rows(_)) => Ok(()),
+                    Some(term) => self.fused(term),
+                    None => Err(format!("`{key}` has no Sequence definition")),
+                }
+            }
+            // A membership, semi/anti or witness compact keeps each of its
+            // parents at most once; its lookup is a test, not a nesting.
+            Term::Compact(_, inner) if let Term::Lookup { inner, .. } = inner.as_ref() => self.fused(inner),
+            Term::Tile { inner, .. } | Term::Map(_, inner) | Term::Compact(_, inner) => self.fused(inner),
+            Term::Flatten(inner) => match inner.as_ref() {
+                Term::Tile { inner, .. } | Term::Lookup { inner, .. } => self.fused(inner),
+                _ => Err("a flatten of nested rows has no fused parent rows".to_owned()),
+            },
+            Term::Lookup { provider, .. } => Err(format!("unflattened `lookup {provider}` nests its parents")),
+            Term::Union(_) => Err("a union repeats parent rows across its arms".to_owned()),
+            Term::Choose(_) => Err("a choose has no single fused chain".to_owned()),
+            Term::Fold(..) | Term::Group(..) | Term::Canon(_) | Term::PartitionK { .. } => {
+                Err("a fold, group, canon or partition reorders or merges its rows".to_owned())
+            }
+            Term::Store { .. } => Err("an inline store is its own root".to_owned()),
+        }
     }
 
     /// The chain root of `term` when every row of `term` is one distinct

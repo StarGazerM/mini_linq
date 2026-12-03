@@ -203,6 +203,13 @@ pub enum WitnessParents {
     /// membership compacts, tiles, and lookups that match at most one provider
     /// row (a covered BE-PrefixBound key), so no cut is needed.
     Direct { root: String },
+    /// Neither: the parents are rows of one fused chain from its dispatch
+    /// root (per-row steps and expansions, no union, choose, fold, group,
+    /// canon, partition or inline store). The witness mints one ordinal per
+    /// parent row at entry, per attempt; `site` is the checker's dense id of
+    /// this witness's ordinal domain. GPU chains holding it are never split
+    /// below the root and never publish through GPU-HeadCursor.
+    Dynamic { site: usize },
 }
 
 /// BE-WitnessCut: the sizing proof of a dedicated cooperative witness parent

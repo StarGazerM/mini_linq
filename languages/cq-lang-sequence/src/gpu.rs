@@ -289,6 +289,9 @@ pub(crate) fn derive(
                 }
             };
             let chains = linear(inner, &definitions, &sources, analysis);
+            // BE-WitnessSchedule: a Dynamic witness's ordinals are minted once
+            // per parent row, so its chain's root loop is never sliced.
+            let dynamic_chain = holds_dynamic(inner, &definitions, &sources, analysis);
             if chains.iter().any(|steps| tile_fold_over_witness(steps)) {
                 return Err(syn::Error::new(
                     proc_macro2::Span::call_site(),
@@ -378,7 +381,7 @@ pub(crate) fn derive(
                 && underfilled_expansion(&execution, &chains, analysis, width)
             {
                 execution.partition = Partition::Fanout { rows: width };
-                for (steps, chain) in chains.iter().zip(&mut execution.chains) {
+                for (steps, chain) in chains.iter().zip(&mut execution.chains).filter(|_| !dynamic_chain) {
                     if chain.strips.len() > 1 && root_estimate(steps, analysis).is_none_or(|n| n <= width as u128) {
                         let children = root_loop_children(steps, chain);
                         chain.split_child = (children != 0).then_some(children);
@@ -728,13 +731,15 @@ fn resident_raw_terminal<'a>(
 /// a raw terminal append only when no subsequent Sequence operation needs
 /// its length, offsets, or partial folds. Intermediate stores stay private.
 /// A witness cut without a host bound may overflow on the device and replay
-/// the original terminal, which a mutated head cursor cannot (BE-WitnessCut).
+/// the original terminal, which a mutated head cursor cannot (BE-WitnessCut);
+/// so may a Dynamic witness's ordinal domain (BE-WitnessSchedule).
 fn admits_head_cursor(program: &Program, analysis: &Analysis, dispatch: &crate::Dispatch) -> bool {
     use publication::{Granularity, PackedKeys, PublicationStorage};
     analysis
         .witness_cut_publications
         .values()
         .all(|capacity| matches!(capacity, crate::WitnessCutCapacity::RootBound { .. }))
+        && !analysis.witness_schedules.values().any(dynamic)
         && resident_raw_terminal(program, analysis, dispatch).is_some_and(|record| {
             matches!(&record.storage,
                 PublicationStorage::PackedKeys(PackedKeys { granularity: Granularity::Rows, .. }))
@@ -961,9 +966,13 @@ pub fn check(program: &Program, analysis: &Analysis) -> syn::Result<()> {
                 return Err(error("GPU-FanoutLegal: fanout requires a materialized root-loop child"));
             }
         }
+        let dynamic_chain = holds_dynamic(inner, &definitions, &sources, analysis);
         for (steps, record) in chains.iter().zip(&execution.chains) {
             if record.split_child.is_some_and(|i| !fanout || i == 0 || i > root_loop_children(steps, record)) {
                 return Err(error("GPU-ChildSlice: split must name a materialized root-loop child of a fanout partition"));
+            }
+            if record.split_child.is_some() && dynamic_chain {
+                return Err(error("GPU-ChildSlice: a Dynamic witness's chain is never split below its root"));
             }
             let levels = levels(steps, deferred);
             if levels.len() != record.strips.len() {
@@ -1010,6 +1019,38 @@ enum Step {
     Fold(Monoid),
     Other,
 }
+fn dynamic(schedule: &crate::WitnessSchedule) -> bool {
+    matches!(schedule, crate::WitnessSchedule::Cooperative { parents: Some(crate::WitnessParents::Dynamic { .. }) })
+}
+
+/// The publication's own term (through unpublished references) reads a
+/// Dynamic witness.
+fn holds_dynamic(term: &Term, defs: &BTreeMap<String, &Term>, published: &BTreeSet<String>, analysis: &Analysis) -> bool {
+    let recurse = |term: &Term| holds_dynamic(term, defs, published, analysis);
+    match term {
+        Term::Rows(_) => false,
+        Term::Ref(name) => {
+            let name = symbol_name(name);
+            !published.contains(&name) && defs.get(&name).is_some_and(|term| recurse(term))
+        }
+        Term::Compact(name, inner) if matches!(inner.as_ref(), Term::Lookup { .. }) => {
+            analysis.witness_schedules.get(&symbol_name(name)).is_some_and(dynamic) || recurse(inner)
+        }
+        Term::Map(_, inner)
+        | Term::Compact(_, inner)
+        | Term::Flatten(inner)
+        | Term::Fold(_, inner)
+        | Term::Group(_, inner)
+        | Term::Canon(inner)
+        | Term::Tile { inner, .. }
+        | Term::PartitionK { inner, .. }
+        | Term::Lookup { inner, .. }
+        | Term::Store { inner, .. } => recurse(inner),
+        Term::Choose(arms) => arms.iter().any(|(_, arm)| recurse(arm)),
+        Term::Union(arms) => arms.iter().any(recurse),
+    }
+}
+
 fn linear(
     term: &Term,
     defs: &BTreeMap<String, &Term>,

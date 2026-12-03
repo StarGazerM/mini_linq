@@ -888,9 +888,19 @@ mod witness_tests {
         });
         assert!(advice(&direct, false).is_empty());
         assert!(advice(&direct, true).is_empty());
-        // `r` rows sharing `a` repeat `l` positions: a GPU plan cuts them.
-        let uncut = planned(true, quote! {
+        // `r` rows sharing `a` repeat `l` positions, but one fused chain
+        // mints Dynamic ordinals at the witness: no cut either.
+        let fanout = planned(true, quote! {
             sequence { l = rows l; w = compact w lookup s [a] flatten lookup r [a] l; result = store canon map answer w; }
+        });
+        assert!(advice(&fanout, true).is_empty());
+        // A choose has no fused chain: a GPU plan cuts it.
+        let uncut = planned(true, quote! {
+            sequence {
+                l = rows l;
+                w = compact w lookup s [a] choose [len l < 4 => flatten lookup r [a] l, else => flatten lookup r [a] l];
+                result = store canon map answer w;
+            }
         });
         assert!(advice(&uncut, false).is_empty());
         let cut = advice(&uncut, true);

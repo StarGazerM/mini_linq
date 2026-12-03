@@ -401,8 +401,15 @@ fn a_direct_witness_carries_the_root_ordinal_through_its_unique_expansion() {
     let chain = &shape(&analysis, "result").chains[0];
     assert!(matches!(chain[0], ResourceAllocation::OrdinalPayload { .. }), "{chain:?}");
     assert!(matches!(chain[1], ResourceAllocation::WitnessPayload { .. }), "{chain:?}");
-    // The fanout of `witness_program` keeps a plain payload and no Direct parents.
+    // The fanout of `witness_program` mints its ordinal at the witness: the
+    // expansion stays a plain payload.
     let analysis = common::check_grading(&witness_program(quote!(), quote!()), &machine()).unwrap();
-    assert_eq!(analysis.witness_schedules["w"], cq_lang_sequence::WitnessSchedule::Cooperative { parents: None });
+    assert_eq!(
+        analysis.witness_schedules["w"],
+        cq_lang_sequence::WitnessSchedule::Cooperative {
+            parents: Some(cq_lang_sequence::WitnessParents::Dynamic { site: 0 })
+        },
+    );
     assert!(matches!(shape(&analysis, "result").chains[0][0], ResourceAllocation::Payload { .. }));
+    assert!(matches!(shape(&analysis, "result").chains[0][1], ResourceAllocation::WitnessPayload { .. }));
 }

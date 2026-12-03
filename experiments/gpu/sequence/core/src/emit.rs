@@ -38,7 +38,8 @@ fn parameter_uses(parameters: &[(syn::Ident, syn::Type)]) -> BTreeSet<String> {
 }
 
 // GPU-ResidentMeta word layout of the arena's resident words: the last block
-// copies the first `RESIDENT_RESULT` dispatch words (count, -, failure, -) to
+// copies the first `RESIDENT_RESULT` dispatch words (count, -, failure,
+// ticket demand) to
 // the header, `RESIDENT_FINISHED` counts finished blocks, and the dispatch's
 // own metadata words start after `RESIDENT_HEADER` header words.
 // `RESIDENT_POISON` is the hole's poison word: a counted intermediate store
@@ -2475,11 +2476,21 @@ impl Kernel<'_, '_> {
                 // Unlike a user key, this ordinal distinguishes equal-valued
                 // bag parents. Publish it with the rest of the parent tile so
                 // every resumed window elects against the very same bit.
+                // A shared prefix can be revisited by another CTA or by a
+                // later frontier pass. Only its original owner mints tickets;
+                // visitors restore the published per-lane ids below.
+                let dynamic = witness.as_ref().is_some_and(|w| matches!(
+                    self.compiler.analysis.witness_schedules.get(w),
+                    Some(cq_lang_sequence::WitnessSchedule::Cooperative {
+                        parents: Some(cq_lang_sequence::WitnessParents::Dynamic { .. })
+                    })));
                 let ordinal = if carry_ordinal {
                     let at = self.shared.parent(8)?;
                     let id = format_ident!("__parent_ordinal_{at}");
                     pointers.extend(quote!(let #id = __shared.add(#at).cast::<u64>();));
-                    let position = row.0.get(&usize::MAX).ok_or_else(|| error("GPU witness lost its root position"))?;
+                    let position = if dynamic { quote!(__cq_parent_ticket as u64) } else {
+                        row.0.get(&usize::MAX).cloned().ok_or_else(|| error("GPU witness lost its root position"))?
+                    };
                     stores.extend(quote!(*#id.add(__tid) = #position;));
                     parent_ids.push((id.clone(), quote!(u64)));
                     child.0.insert(usize::MAX, quote!(*#id.add(#owner)));
@@ -2579,7 +2590,11 @@ impl Kernel<'_, '_> {
                     }
                 });
                 // The block's own lookup and range scan of this level.
+                let ticket_live = dynamic.then(|| quote!(__live &= __cq_parent_ticket < __cq_ticket_capacity;));
                 let scan = quote! {
+                    // Ticket demand is counted even if the reservation is
+                    // short. Never read/write election bits beyond capacity.
+                    #ticket_live
                     #lookup
                     #stores
                     *#begins.add(__tid) = __begin;
@@ -2806,6 +2821,17 @@ impl Kernel<'_, '_> {
                         None,
                     ),
                 };
+                let ticket = dynamic.then(|| {
+                    let own = if shared_site.is_some() { quote!(__resume == u32::MAX) } else { quote!(true) };
+                    // The current site and its descendants are restored from
+                    // their share descriptors. Ancestors have consumed their
+                    // resume token; fresh descendant tiles are distinct.
+                    quote! {
+                        let __cq_parent_ticket = if #own {
+                            ::cq_gpu_sequence_runtime::device::parent_ticket(__live, __meta.add(3), __meta.add(2))
+                        } else { 0u32 };
+                    }
+                });
                 if let Some(run) = &run {
                     let view = match (&cursor, &range) {
                         (Some(cursor), _) => cursor.runs.as_ref().expect("run cursor").1.clone(),
@@ -2830,9 +2856,9 @@ impl Kernel<'_, '_> {
                         },
                         None => quote!(0..#view.keys.run_count),
                     };
-                    Ok(quote! { for #run in #range { #expansion } })
+                    Ok(quote! { #ticket for #run in #range { #expansion } })
                 } else {
-                    Ok(expansion)
+                    Ok(quote! { #ticket #expansion })
                 }
             }
             Operation::Fold(_) => Err(error("scalar row template cannot cross a reduction scope")),
@@ -4345,6 +4371,7 @@ pub(crate) fn translate_with_metadata(
         let mut bodies = Vec::new();
         let mut host_domains = Vec::new();
         let mut witness_regions = Vec::new();
+        let mut ticket_slot = None;
         let mut combine_bodies = Vec::new();
         let mut dispatch_share: Option<ShareSites> = None;
         // GPU-RootSelect: the select kernel's per-row test, its chain domain,
@@ -4363,6 +4390,21 @@ pub(crate) fn translate_with_metadata(
             }) {
                 let ptr = format_ident!("__cq_witness_flags_{chain_index}_{name}");
                 let offset = format_ident!("__cq_witness_offset_{chain_index}_{name}");
+                let extent = if matches!(analysis.witness_schedules.get(name),
+                    Some(cq_lang_sequence::WitnessSchedule::Cooperative {
+                        parents: Some(cq_lang_sequence::WitnessParents::Dynamic { .. })
+                    })) {
+                    if ticket_slot.is_none() {
+                        ticket_slot = Some(reservation_seeds.len());
+                        // A hint only; every attempt reports its exact
+                        // demand at the existing result synchronization.
+                        reservation_seeds.push(capacity.unwrap_or(1024).clamp(1, u32::MAX as usize));
+                        let cap = format_ident!("__cq_ticket_capacity");
+                        parameters.push(abi_parameter(cap.clone(), syn::parse_quote!(u32)));
+                        arguments.push(abi_argument(cap, quote!(__cq_ticket_capacity as u32)));
+                    }
+                    quote!(if #domain == 0 { 0 } else { __cq_ticket_capacity })
+                } else { quote!(#domain as usize) };
                 if witness_regions.is_empty() {
                     let epoch = format_ident!("__cq_witness_epoch");
                     parameters.push(abi_parameter(epoch.clone(), syn::parse_quote!(u32)));
@@ -4372,7 +4414,7 @@ pub(crate) fn translate_with_metadata(
                 arguments.push(abi_argument(ptr.clone(), quote!(__cq_witness_buffer.wrapping_add(#offset))));
                 witness_regions.push(quote! {
                     let #offset = __cq_witness_words;
-                    let __cq_witness_words = #offset + if #enabled { (#domain as usize).div_ceil(32) } else { 0 };
+                    let __cq_witness_words = #offset + if #enabled { (#extent).div_ceil(32) } else { 0 };
                 });
                 let local = format_ident!("__cq_flags_{name}");
                 witness_flags.extend(quote!(let #local = #ptr;));
@@ -4987,12 +5029,21 @@ pub(crate) fn translate_with_metadata(
                 // Result word 1 reports the hole's poison word (a counted
                 // intermediate store missed its capacity), then clears it.
                 let poison = RESIDENT_HEADER - RESIDENT_POISON;
+                let ticket_failure = ticket_slot.map(|_| quote! {
+                    if __tid == 2 && *__meta.add(3) > __cq_ticket_capacity {
+                        // Bit 1 distinguishes an incomplete election from a
+                        // genuine count/fold overflow. It also prevents
+                        // admission kernels from reading partial output.
+                        *__meta_result.add(2) |= 2;
+                    }
+                });
                 quote! {
                     if __tid<#result_words {
                         let __word = if __tid == 1 { __meta.wrapping_sub(#poison) } else { __meta.add(__tid) };
                         *__meta_result.add(__tid)=::cuda_device::atomic::DeviceAtomicU32::from_ptr(__word)
                             .fetch_add(0,::cuda_device::atomic::AtomicOrdering::Relaxed);
                     }
+                    #ticket_failure
                     ::cuda_device::thread::sync_threads();
                     if __tid == 1 {
                         ::cuda_device::atomic::DeviceAtomicU32::from_ptr(__meta.wrapping_sub(#poison))
@@ -5710,6 +5761,17 @@ pub(crate) fn translate_with_metadata(
             let (__cq_witness_buffer, __cq_witness_epoch) =
                 ::cq_gpu_sequence_runtime::share::witness_flags(&__cq_pool, __cq_witness_words)?;
         });
+        let ticket_setup = ticket_slot.map(|slot| {
+            let hint = (arena.is_some() && final_output).then(|| quote!(.max(__cq_arena.ticket_hint())));
+            quote!(let mut __cq_ticket_capacity = __cq_reservations[#slot] #hint;)
+        });
+        let ticket_retry = |counts: TokenStream| ticket_slot.map(|slot| quote! {
+            if #counts[3] as usize > __cq_ticket_capacity {
+                __cq_ticket_capacity = #counts[3] as usize;
+                __cq_reservations[#slot] = __cq_ticket_capacity;
+                continue;
+            }
+        });
         // An ordinary attempt and each bounded retry must finish the same
         // pass sequence before the count readback or reuse of either pool.
         let launch_passes = |dispatch_call: TokenStream| {
@@ -5744,17 +5806,19 @@ pub(crate) fn translate_with_metadata(
             let call = launch_passes(call);
             let domains = (0..chains.len()).map(|i| format_ident!("__cq_domain_{i}"));
             let done = if private { quote!(Some(batch)) } else { quote!(batch) };
+            let retry = ticket_retry(quote!(completed));
             Some(quote! {
                 let __cq_chunk_prepared = #prepare?;
                 let (lease, rows) = unsafe { __cq_collect(__cq_arena, &__cq_arena_packing, 0u32 #(.max(#domains))*,
-                    &mut |__cq_range, #output_keys| {
+                    &mut |__cq_range, #output_keys| loop {
                         let __cq_capacity = #output_keys.capacity();
                         #meta_allocation
                         #reset_witnesses
                         #call
                         let completed = #count_readback;
                         #record_readback
-                        Ok((completed[0], completed[2] != 0))
+                        #retry
+                        break Ok((completed[0], completed[2] != 0));
                     })? };
                 __cq_arena.record_count(rows);
                 let batch = unsafe { lease.finish(rows, __cq_run_owners)? };
@@ -5822,6 +5886,7 @@ pub(crate) fn translate_with_metadata(
         let poison_check = ((resident || has_parent_checks) && !head).then(|| quote! {
             if __cq_counts[1] != 0 { __cq_frame_poison }
         });
+        let retry_tickets = ticket_retry(quote!(__cq_counts));
         let publication_launch = if head { attempt.clone() } else { quote! {
             let mut __cq_capacity=#initial;
             let mut __cq_failed = false;
@@ -5836,6 +5901,7 @@ pub(crate) fn translate_with_metadata(
                 let __cq_counts = #count_readback;
                 #record_readback
                 #poison_check
+                #retry_tickets
                 #retry_failure
                 if __cq_counts[2]!=0 {return Err("Sequence device count or fold overflow".into());}
                 let __cq_required=__cq_counts[0] as usize;
@@ -5856,6 +5922,7 @@ pub(crate) fn translate_with_metadata(
         launches.push(quote! {
             #packing_setup
             #(#host_domains)*
+            #ticket_setup
             #head_target
             #select_launch
             #launch_setup
@@ -5879,7 +5946,7 @@ pub(crate) fn translate_with_metadata(
         // providers, sized by a dispatch reservation and validated by no
         // other host step. Whether any later step reads its host length is
         // decided once the hole is emitted (`replay_frame`).
-        let counted_body = (!final_output && !head && !canonical && !resident && !expansion_counters
+        let counted_body = (!final_output && !head && !canonical && !resident && !expansion_counters && ticket_slot.is_none()
             && arena.is_some() && dispatch_provider.is_some() && virtual_range.is_none() && chunk_call.is_none()
             && matches!(record.storage, PublicationStorage::FlatRows(_))
             && matches!(execution.offsets, cq_lang_sequence::gpu::OffsetScan::None))

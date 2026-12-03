@@ -2284,9 +2284,11 @@ cq_lang_sequence::WitnessCutCapacity::Capacity::0	{"struct_field":{"primitive":"
 cq_lang_sequence::WitnessCutCapacity::Device	{"variant":{"discriminant":null,"kind":"plain"}}
 cq_lang_sequence::WitnessCutCapacity::RootBound	{"variant":{"discriminant":null,"kind":{"struct":{"fields":["cq_lang_sequence::WitnessCutCapacity::RootBound::root"],"has_stripped_fields":false}}}}
 cq_lang_sequence::WitnessCutCapacity::RootBound::root	{"struct_field":{"resolved_path":{"args":null,"id":"alloc::string::String","path":"String"}}}
-cq_lang_sequence::WitnessParents	{"enum":{"generics":{"params":[],"where_predicates":[]},"has_stripped_variants":false,"variants":["cq_lang_sequence::WitnessParents::Stored","cq_lang_sequence::WitnessParents::Direct"]}}
+cq_lang_sequence::WitnessParents	{"enum":{"generics":{"params":[],"where_predicates":[]},"has_stripped_variants":false,"variants":["cq_lang_sequence::WitnessParents::Stored","cq_lang_sequence::WitnessParents::Direct","cq_lang_sequence::WitnessParents::Dynamic"]}}
 cq_lang_sequence::WitnessParents::Direct	{"variant":{"discriminant":null,"kind":{"struct":{"fields":["cq_lang_sequence::WitnessParents::Direct::root"],"has_stripped_fields":false}}}}
 cq_lang_sequence::WitnessParents::Direct::root	{"struct_field":{"resolved_path":{"args":null,"id":"alloc::string::String","path":"String"}}}
+cq_lang_sequence::WitnessParents::Dynamic	{"variant":{"discriminant":null,"kind":{"struct":{"fields":["cq_lang_sequence::WitnessParents::Dynamic::site"],"has_stripped_fields":false}}}}
+cq_lang_sequence::WitnessParents::Dynamic::site	{"struct_field":{"primitive":"usize"}}
 cq_lang_sequence::WitnessParents::Stored	{"variant":{"discriminant":null,"kind":{"tuple":["cq_lang_sequence::WitnessParents::Stored::0"]}}}
 cq_lang_sequence::WitnessParents::Stored::0	{"struct_field":{"resolved_path":{"args":null,"id":"alloc::string::String","path":"String"}}}
 cq_lang_sequence::WitnessSchedule	{"enum":{"generics":{"params":[],"where_predicates":[]},"has_stripped_variants":false,"variants":["cq_lang_sequence::WitnessSchedule::Cooperative","cq_lang_sequence::WitnessSchedule::Serial"]}}

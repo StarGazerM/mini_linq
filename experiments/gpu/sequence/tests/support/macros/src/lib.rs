@@ -7,11 +7,43 @@ include!("../../stack.rs");
 /// Authored fixtures skip the `stage` pass, so bind target Structures here.
 #[proc_macro]
 pub fn sequence(input: TokenStream) -> TokenStream {
-    let Stack { physical, structures, program } = syn::parse_macro_input!(input as Stack);
+    authored(input, false)
+}
+
+/// Exercise a private epoch writer over the same authored fixture, with
+/// wide windows offered in one launch and resumed by other CTAs in the next.
+#[proc_macro]
+pub fn frontier_private(input: TokenStream) -> TokenStream {
+    authored(input, true)
+}
+
+fn authored(input: TokenStream, frontier: bool) -> TokenStream {
+    use syn::parse::Parser;
+    let parse = |tokens: syn::parse::ParseStream<'_>| {
+        let arena = if frontier {
+            let arg;
+            syn::parenthesized!(arg in tokens);
+            Some(arg.parse::<syn::Expr>()?)
+        } else { None };
+        Ok((arena, tokens.parse::<Stack>()?))
+    };
+    let (arena, Stack { physical, structures, program }) = match parse.parse(input) {
+        Ok(parsed) => parsed,
+        Err(error) => return error.into_compile_error().into(),
+    };
     let result = cq_gpu_sequence_core::bind_structures(&physical, &structures)
         .and_then(|structures| {
-            let program = cq_gpu_sequence_core::runs::record_representation(&physical, &structures, &program)?;
-            let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &cq_gpu_sequence::machine())?;
+            let mut program = cq_gpu_sequence_core::runs::record_representation(&physical, &structures, &program)?;
+            if frontier {
+                program.sequence.output = Some(cq_lang_sequence::OutputProtocol::ReservePrevious);
+                program.sequence.roots = cq_lang_sequence::Roots::Spread;
+            }
+            let mut analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &cq_gpu_sequence::machine())?;
+            if let Some(arena) = arena {
+                cq_lang_sequence::gpu::request_frontier(&program, &mut analysis, 3)?;
+                return cq_gpu_sequence_core::translate_arena_private(
+                    &physical, &structures, &program, &analysis, &arena);
+            }
             cq_gpu_sequence::translate(&physical, &structures, &program, &analysis)
         });
     match result {

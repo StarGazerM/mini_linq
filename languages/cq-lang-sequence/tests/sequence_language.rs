@@ -1222,6 +1222,31 @@ fn head_cursor_refines_only_the_checked_raw_terminal() {
         }));
 }
 
+/// BE-WitnessSchedule: a Dynamic witness's ordinal domain may overflow and
+/// replay its attempt, which a binding-owned head cursor cannot; a Direct
+/// witness leaves the same terminal eligible.
+#[test]
+fn head_cursor_is_refused_while_any_dynamic_witness_exists() {
+    let (p, before) = gpu_arena_fixture();
+    let with = |parents| {
+        let mut analysis = before.clone();
+        analysis.witness_schedules.insert("w".into(), WitnessSchedule::Cooperative { parents: Some(parents) });
+        analysis
+    };
+    let mut direct = with(WitnessParents::Direct { root: "l".into() });
+    assert!(gpu::request_head_cursor(&p, &mut direct));
+    gpu::check(&p, &direct).unwrap();
+    let mut dynamic = with(WitnessParents::Dynamic { site: 0 });
+    assert!(!gpu::request_head_cursor(&p, &mut dynamic));
+    assert_eq!(dynamic.dispatches[0].gpu.as_ref().unwrap().synchronization, [gpu::Synchronization::CountAndFailure]);
+    // A forged head cursor beside a Dynamic witness is rejected by the checker.
+    let mut forged = direct.clone();
+    forged.witness_schedules.insert("w".into(), WitnessSchedule::Cooperative {
+        parents: Some(WitnessParents::Dynamic { site: 0 }),
+    });
+    reject_gpu_launch(&p, &forged);
+}
+
 #[test]
 fn frontier_refines_only_the_checked_expanding_arena_terminal() {
     let (mut p, mut analysis) = gpu_arena_fixture();

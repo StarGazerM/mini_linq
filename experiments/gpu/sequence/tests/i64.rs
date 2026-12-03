@@ -162,6 +162,15 @@ fn membership_case(span: i64) -> cq_gpu_sequence_runtime::Result<()> {
 
 #[test]
 fn bounded_witness_filters_a_bag_before_its_continuation() -> cq_gpu_sequence_runtime::Result<()> {
+    bounded_bag(false)
+}
+
+#[test]
+fn dynamic_witness_tickets_preserve_fanout_across_tiles_and_retry() -> cq_gpu_sequence_runtime::Result<()> {
+    bounded_bag(true)
+}
+
+fn bounded_bag(dynamic: bool) -> cq_gpu_sequence_runtime::Result<()> {
     use cq_gpu_runtime::{Codec, DeviceColumns, Dictionary, Pool};
     let pool = Pool::new(0, 0, 0)?;
     // One parent has no common witness, two equal-valued parent positions
@@ -173,17 +182,22 @@ fn bounded_witness_filters_a_bag_before_its_continuation() -> cq_gpu_sequence_ru
     rows[96 * 256] = (3,3);
     let candidates = DeviceColumns::from_rows(pool.clone(), &rows,
         &mut Dictionary::default(), &[Codec::For, Codec::For])?;
-    let populated = [(1i32,), (2,), (2,), (3,)];
-    let expected = [(2,12), (2,12), (3,13)];
-    for (input, wanted) in [
+    // Each parent has TWO indistinguishable product occurrences after the
+    // filter. Reusing a root position here would silently halve the bag.
+    let populated = [(1i32,), (1,), (2,), (2,), (3,)];
+    let expected = [(2,12), (2,12), (2,12), (2,12), (3,13), (3,13)];
+    for (iteration, (input, wanted)) in [
         (&populated[..], &expected[..]),
-        (&populated[1..], &[][..]), // nonempty root, empty device prefix
+        (&populated[2..], &[][..]), // nonempty root, empty device prefix
         (&populated[..0], &[][..]), // host-known empty root
         (&populated[..], &expected[..]),
-    ] {
+    ].into_iter().enumerate() {
+        use cq_gpu_sequence_test_macros::{frontier_private, sequence};
         let parents = DeviceColumns::from_rows(pool.clone(), input,
             &mut Dictionary::default(), &[Codec::For])?;
-        let output = cq_gpu_sequence_test_macros::sequence! {
+        macro_rules! execute {
+            ($backend:ident $([$arena:expr])?, $reservation:literal, ($($cut:tt)*), ($($parents:tt)*), ($($grade:tt)*)) => { $backend! {
+        $(($arena))?
         physical {
             relation Parents(p:i32) = (&parents);
             relation Candidates(v:i32, tag:i32) = (&candidates);
@@ -215,18 +229,51 @@ fn bounded_witness_filters_a_bag_before_its_continuation() -> cq_gpu_sequence_ru
         }
         sequence {
             parents = store rows l; candidates = rows r;
-            // The fanout parent count lives only on device. Four product
-            // rows fit the filter, so its one-row reservation must replay.
-            cut = store capacity 1 map projected map chosen flatten lookup copies [] flatten tile 256 parents;
-            accepted = compact yes lookup r [] flatten tile 256 cut;
-            // Both witnesses use the same parent ordinals, but their election
-            // flags must be independent. No second parent cut is needed.
+            $($cut)*
+            accepted = compact yes lookup r [] $($parents)*;
             twice = compact again lookup r [] accepted;
-            // Three surviving bag parents force a retry of the first attempt.
-            output_rows = store capacity 1 map decorated twice; output count;
+            // Surviving bag rows force terminal replay as well.
+            output_rows = store capacity $reservation map decorated twice; output count;
         }
-        graded gpu { parents at host; candidates at host; cut at host.device;
+        graded gpu { parents at host; candidates at host; $($grade)*
             accepted at host.device.block; twice at host.device.block; output_rows at host.device; }
+            } };
+        }
+        let output = if dynamic {
+            // Neither compact has a positional root. Both mint tickets
+            // inside this dispatch, with separate election bits; no cut.
+            let mut arena_owner = gpu_datalog_runtime::CandidateArena::new(pool.clone());
+            let epoch = gpu_datalog_runtime::EpochCut::new(pool.clone(), &[gpu_datalog_runtime::EpochMember::Private])?;
+            let run = |arena: &mut gpu_datalog_runtime::CandidateArena| {
+                // 10 first-site + 6 second-site tickets: the first attempt
+                // has partial output AND misses its election reservation.
+                // ReservePrevious starts the output itself with zero slots.
+                execute!(frontier_private[*arena], 15, (), (map projected map chosen flatten lookup copies [] flatten tile 256 parents), ())
+            };
+            arena_owner.begin_private(&epoch, 0)?;
+            let batch = match run(&mut arena_owner) {
+                Some(batch) => batch,
+                None => {
+                    let record = epoch.private_record(&epoch.read()?, 0);
+                    if iteration == 0 {
+                        assert!(record.tickets > 15 && record.rows > 0,
+                            "expected both ticket and output shortfall, got {record:?}");
+                    }
+                    let validated = unsafe { arena_owner.finish_private(record)? };
+                    validated.unwrap_or_else(|| run(&mut arena_owner).expect("immediate replay"))
+                }
+            };
+            let mut values = batch.buffer().to_host_prefix(batch.len())?.into_iter()
+                .map(|word| batch.packing().unpack(word).map(|fields| (fields[0] as i32, fields[1] as i32)))
+                .collect::<Result<Vec<_>,_>>()?;
+            values.sort_unstable();
+            assert_eq!(values, wanted);
+            // Exercise the fresh/nonresident result header on the same bag.
+            execute!(sequence, 1, (), (map projected map chosen flatten lookup copies [] flatten tile 256 parents), ())
+        } else {
+            execute!(sequence, 1, (
+                cut = store capacity 1 map projected map chosen flatten lookup copies [] flatten tile 256 parents;
+            ), (flatten tile 256 cut), (cut at host.device;))
         };
         let mut rows: Vec<(i32,i32)> = output.to_host()?;
         rows.sort_unstable();

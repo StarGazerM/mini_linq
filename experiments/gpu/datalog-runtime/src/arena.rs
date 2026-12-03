@@ -23,6 +23,7 @@ pub(crate) struct HoleCounts {
     last: usize,
     high: usize,
     chunk_replay: bool,
+    tickets: usize,
 }
 impl HoleCounts {
     pub(crate) fn hint(&self, row_bytes: usize) -> usize {
@@ -253,7 +254,8 @@ impl EpochCut {
         PrivateRecord {
             rows: words[slot.start] as usize,
             poisoned: words[slot.start + 1] != 0,
-            failure: words[slot.start + 2] != 0,
+            failure: words[slot.start + 2] & 1 != 0,
+            tickets: if words[slot.start + 2] & 2 != 0 { words[slot.start + 3] as usize } else { 0 },
         }
     }
 }
@@ -266,6 +268,8 @@ pub struct PrivateRecord {
     pub rows: usize,
     pub failure: bool,
     pub poisoned: bool,
+    /// Additional parent-election space required; the row count is partial.
+    pub tickets: usize,
 }
 
 /// Private writers from one arena finish in the same order they launched.
@@ -401,9 +405,14 @@ impl CandidateArena {
     pub unsafe fn finish_private(&mut self, record: PrivateRecord) -> Result<Option<CandidateBatch>> {
         let PrivateAttempt { hole, lease, owners, set_output, resume } =
             self.private_attempts.pop_front().ok_or("no parked private writer")?;
-        let PrivateRecord { rows, failure, poisoned } = record;
+        let PrivateRecord { rows, failure, poisoned, tickets } = record;
         if poisoned {
             self.replay = resume.map(|resume| (hole, resume, true));
+            return Ok(None);
+        }
+        if tickets != 0 {
+            self.hole(hole).previous_counts[hole].tickets = tickets;
+            self.replay = resume.map(|resume| (hole, resume, false));
             return Ok(None);
         }
         if failure {
@@ -571,6 +580,10 @@ impl CandidateArena {
     /// The selected hole's last validated count (zero before its first run).
     pub fn previous_count(&self) -> usize {
         self.previous_counts.get(self.hole).map_or(0, |counts| counts.last)
+    }
+    /// Ticket demand discovered by a parked writer at the shared epoch cut.
+    pub fn ticket_hint(&self) -> usize {
+        self.previous_counts.get(self.hole).map_or(0, |counts| counts.tickets)
     }
     /// Reserve for growth beyond the high-water mark only within a bounded
     /// byte budget, and for growth beyond the last count by at most half of it
