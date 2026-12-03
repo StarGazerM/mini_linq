@@ -1554,6 +1554,9 @@ raw-candidate programs; checking accepts any legal recorded alternative.
  q=\lfloor n/g\rfloor,\ r=n\bmod g,\ p_b=bq+\min(b,r)}
  {\text{block }b\text{ visits }[p_b,p_{b+1})\text{ and all of its descendants};
   \ \biguplus_{b<g}[p_b,p_{b+1})=[0,n)}
+\Rule{GPU-ElectionSlice}{e_c=\text{the root-loop index of the first cooperative PH-Witness lookup of }c,\text{ if any}}
+ {j_c\le e_c\text{: derivation records }\min(m_c,e_c)\text{ and the checker rejects a deeper }j_c\text{; blocks then elect disjoint parents,}\\
+ \text{whereas a slice below }e_c\text{ would repeat the election in every block and split only one block's elected subset}}
 \Rule{DR-ScheduleOverlay}{A\text{ authored schedule}\quad P\text{ planner schedule}\quad
  \mathsf{target}(p)\notin\mathsf{targets}(A)}
  {p\in P\Rightarrow p\text{ is retained; authored geometry overrides only its own targets}}

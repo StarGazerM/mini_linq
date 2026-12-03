@@ -283,6 +283,69 @@ fn a_dynamic_witness_dispatch_is_never_split_below_its_root() {
     assert!(error.contains("a Dynamic witness's chain is never split"), "{error}");
 }
 
+/// GPU-ChildSlice below an election: each `l` row is expanded by `r` (one
+/// match, Direct parents), elected by the witness `w`, then expanded by `t`.
+/// Slicing at `w` lets each CTA elect its own parents; slicing the later `t`
+/// would repeat the election in every CTA and split only its elected subset.
+fn elected_then_expanded() -> Stack {
+    syn::parse2(quote! {
+        physical {
+            relation L(a:u32,x:i64); relation R(a:u32); relation S(a:u32,y:i64); relation T(a:u32,z:i64);
+            l = pipe rename L {a -> a,x -> x};
+            r = let rename R {a -> a};
+            s = let rename S {a -> a,y -> y};
+            t = let rename T {a -> a,z -> z};
+            j = pipe probe first [a] l,r;
+            jx = pipe select j if (x > 0);
+            w = pipe @w_idx bounded [jx] with s as [wj] key [a] ordered y identity [0 < x exact] membership where [0 discharged as [wt] select (y < x)];
+            k = pipe probe first [a] w,t;
+            answer = let canon project k keep {a,z};
+            return answer as answer(a,z);
+        } structures { providers { reader = Reader { reads [exact, range, membership], build inferred }; provider = Provider { reads [exact, range, membership], build inferred }; sort = ::cq_storage::dedup::Sort { reads [distinct, comparator_rows], build inferred, shared }; }
+            l host scan = @reader as Reader [];
+            r host scan = @reader as Reader [];
+            s host scan = @reader as Reader [];
+            t host scan = @reader as Reader [];
+            r = @provider as Provider [a];
+            s = @provider as Provider [a];
+            t = @provider as Provider [a];
+            answer rows = @sort as ::cq_storage::dedup::Sort; answer canon = rows;
+        } sequence {
+            result = store map answer flatten lookup t [a] compact w lookup s [a] map jx flatten lookup r [a] rows l;
+        }
+        evidence from authored("election split fixture") { count L = 4; }
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_child_slice_never_lies_below_the_first_witness_election() {
+    let mut stack = elected_then_expanded();
+    stack.program.graded = Some(syn::parse_quote!(graded target { result at device; }));
+    let stopped = common::check_grading(&stack, &gpu_target()).unwrap_err().to_string();
+    assert!(stopped.contains("executions captured"), "{stopped}");
+    let analysis = DERIVED.with(|derived| derived.borrow_mut().take()).unwrap();
+    assert!(matches!(
+        analysis.witness_schedules["w"],
+        WitnessSchedule::Cooperative { parents: Some(WitnessParents::Direct { .. }) }
+    ));
+    // Root-loop children: `r` (1), the election `w` (2), `t` (3).
+    let execution = analysis.dispatches.iter().find_map(|dispatch| dispatch.gpu.as_ref()).unwrap();
+    assert!(matches!(execution.partition, cq_lang_sequence::gpu::Partition::Fanout { .. }));
+    assert_eq!(execution.chains[0].split_child, Some(2), "the first election is the latest split");
+    // A split at or above the election is accepted; one below it is not.
+    let with_split = |split| {
+        let mut forged = analysis.clone();
+        let execution = forged.dispatches.iter_mut().find_map(|dispatch| dispatch.gpu.as_mut()).unwrap();
+        execution.chains[0].split_child = Some(split);
+        cq_lang_sequence::gpu::check(&stack, &forged)
+    };
+    with_split(1).unwrap();
+    with_split(2).unwrap();
+    let error = with_split(3).unwrap_err().to_string();
+    assert!(error.contains("below the first cooperative witness election"), "{error}");
+}
+
 #[test]
 fn serial_witness_requires_evidence_bounding_its_candidate_extent() {
     for window in [8u128, 9] {

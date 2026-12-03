@@ -383,7 +383,10 @@ pub(crate) fn derive(
                 execution.partition = Partition::Fanout { rows: width };
                 for (steps, chain) in chains.iter().zip(&mut execution.chains).filter(|_| !dynamic_chain) {
                     if chain.strips.len() > 1 && root_estimate(steps, analysis).is_none_or(|n| n <= width as u128) {
+                        // A slice below a cooperative election would split the
+                        // elected subset again: the first witness is the latest.
                         let children = root_loop_children(steps, chain);
+                        let children = first_election(steps).map_or(children, |election| children.min(election));
                         chain.split_child = (children != 0).then_some(children);
                     }
                 }
@@ -448,6 +451,19 @@ fn root_loop_children(steps: &[Step], chain: &ChainExecution) -> usize {
     steps.iter().take_while(|s| !matches!(s, Step::Fold(_)))
         .filter(|s| matches!(s, Step::Lookup(..)))
         .take(chain.strips.len().saturating_sub(1)).count()
+}
+
+/// The root-loop child (1-based, as `split_child`) of the first cooperative
+/// witness: its candidates are elected per parent, so every CTA must reach
+/// it with the same parents and no slice may lie deeper (GPU-ChildSlice).
+/// Formal rule GPU-ElectionSlice: a child slice lies at or above the first cooperative witness lookup of its root loop; derivation records min(children, first election) and the checker rejects a deeper slice, so blocks elect disjoint parents.
+fn first_election(steps: &[Step]) -> Option<usize> {
+    steps
+        .iter()
+        .take_while(|s| !matches!(s, Step::Fold(_)))
+        .filter(|s| matches!(s, Step::Lookup(..)))
+        .position(|s| matches!(s, Step::Lookup(_, _, true)))
+        .map(|at| at + 1)
 }
 
 // Formal rule GPU-OnePart: the evidence for every source must fit a block,
@@ -973,6 +989,9 @@ pub fn check(program: &Program, analysis: &Analysis) -> syn::Result<()> {
             }
             if record.split_child.is_some() && dynamic_chain {
                 return Err(error("GPU-ChildSlice: a Dynamic witness's chain is never split below its root"));
+            }
+            if record.split_child.zip(first_election(steps)).is_some_and(|(split, election)| split > election) {
+                return Err(error("GPU-ChildSlice: a split may not lie below the first cooperative witness election"));
             }
             let levels = levels(steps, deferred);
             if levels.len() != record.strips.len() {
