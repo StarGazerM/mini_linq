@@ -82,6 +82,12 @@ fn check_report(input: &PlannerInput, report: &AdviceReport) -> Result<()> {
         {
             return Err(error("advice hole identity, coverage or selected candidate is invalid"));
         }
+        // Only a rule variant's or a CQ's order is advice. Fork records no
+        // Incremental planning for a key hole or a view hole (DL-ViewHole):
+        // its single scan has no directive that could adopt another order.
+        if choice.decision == Decision::Changed && matches!(choice.origin, Origin::NegativeKey { .. } | Origin::View { .. }) {
+            return Err(error(format!("hole {} {:?} has a fixed plan and cannot change", choice.hole, choice.origin)));
+        }
     }
     Ok(())
 }
@@ -155,7 +161,7 @@ pub fn check_admission_constraints(input: &PlannerInput, report: &AdviceReport) 
     input.check()?;
     check_report(input, report)?;
     match &input.checked_ir {
-        CheckedIr::Datalog { round } => check_constraints(&syn::parse_str(round)?, report),
+        CheckedIr::Datalog { round, .. } => check_constraints(&syn::parse_str(round)?, report),
         CheckedIr::Cq {} if report.holes.iter().all(|hole| hole.admission.is_none()) => Ok(()),
         CheckedIr::Cq {} => Err(error("CQ advice cannot invent a Datalog admission owner")),
     }
@@ -214,7 +220,7 @@ fn variant_plan(program: &round::Program, index: usize, replacement: Option<(&Ca
 
 /// The recorded Round program of a Datalog input.
 pub(crate) fn recorded(input: &PlannerInput) -> Result<round::Program> {
-    let CheckedIr::Datalog { round: recorded } = &input.checked_ir else { return Err(error("Datalog advice needs a recorded Round")); };
+    let CheckedIr::Datalog { round: recorded, .. } = &input.checked_ir else { return Err(error("Datalog advice needs a recorded Round")); };
     Ok(syn::parse_str(recorded)?)
 }
 
@@ -308,20 +314,29 @@ pub(crate) fn provisioned(program: &round::Program, hole: &export::Hole, plan: &
     })
 }
 
-/// Compile advice before Storage, using the recorded logical driver and shared
-/// production checkers. This receipt does not claim GPU/custom physical pipeline
-/// realization; those front ends consume the same directives on adoption.
+/// Compile advice as production does, using the recorded logical driver and
+/// shared production checkers. This receipt does not claim GPU/custom physical
+/// pipeline realization; those front ends consume the same directives on adoption.
 pub fn compile_datalog_advice(input: &PlannerInput, plans: &[RulePlan]) -> Result<round::Program> {
     input.check()?;
     compile_datalog_advice_checked(&recorded(input)?, plans)
 }
 
+/// The default `datalog!` pipeline with `plans` as the incremental `plan(..)`
+/// arguments, run by `compile_round` from the authored program: the recorded
+/// source with its views and hoisted invariants erased (CK-DL-Specialize),
+/// under the recorded driver, hoisting again where the recorded source did.
 fn compile_datalog_advice_checked(original: &round::Program, plans: &[RulePlan]) -> Result<round::Program> {
-    let incremental = cq_datalog_incremental::compile_with_advice(
-        &original.storage.incremental.strata, original.storage.incremental.driver, plans,
-    )?;
-    let storage = cq_datalog_storage::compile(&incremental)?;
-    let planned = cq_datalog_fork::compile(&storage)?;
+    use round::incremental::source;
+    let recorded = &original.storage.incremental.strata.source;
+    let authored = source::invariants::erase(&source::views::erase(recorded)?)?;
+    let mut datalog = cq_datalog_configuration::DatalogConfiguration::default();
+    datalog.incremental = Some(cq_stage::Invocation {
+        path: syn::parse_quote!(::cq_datalog::passes::incremental),
+        arguments: cq_datalog_configuration::passes::incremental_packet(original.storage.incremental.driver, plans),
+    });
+    let pipeline = datalog.resolve_entry(!recorded.invariants.is_empty())?;
+    let planned = cq_datalog_configuration::compile_round(&pipeline, authored.to_token_stream())?;
     for hole in &planned.holes {
         let pipeline = hole.invocation_pipeline()?;
         let at = hole.plan.ok_or_else(|| error("advised hole lacks its planning invocation"))?;

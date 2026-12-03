@@ -264,6 +264,18 @@ actually runs. Datalog compilation takes the target's incremental driver:
 so advice changes only the variants it names and leaves the rest to the
 automatic order.
 
+The compiling route is the production `datalog!` route: it resolves the same
+pass list as the macro and runs each default pass by the body its macro calls
+(`cq_datalog_configuration::compile_round`), so DL-Specialize views and,
+when configured, hoisted invariants are in the exported Round. A pipeline
+naming any other pass is rejected; export its Round as a consumed record. A
+Datalog record states its `source_form`: `authored` (the Round's recorded
+source with its views and hoisted invariants erased, the production input) or
+`recorded` (the recorded source exactly, for a re-entered Round whose evidence
+binds its views). Both name one program: `program_hash` hashes the authored
+form. View holes and view loads are exported with `origin.kind = "view"`;
+their single scan has no order advice.
+
 The library accepts a separate normalized CQ and checked VO, or Round plus
 every checked hole's `(CQ, VO)` pair; the CLI can consume those records or
 invoke the production compiler once. For consumed records, each `--cq`

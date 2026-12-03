@@ -103,7 +103,7 @@ struct Structural { rows: BigInt, columns: Vec<(Option<BigInt>, Option<BigInt>)>
 struct Analysis { inferred: Inferred, facts: InputFacts, bound: BTreeSet<String> }
 impl Analysis {
     fn new(input: &PlannerInput, evidence: &DatasetEvidence) -> export::Result<Self> {
-        let CheckedIr::Datalog { round: recorded } = &input.checked_ir else { return Err(error("derived-relation estimates need a recorded Datalog Round")); };
+        let CheckedIr::Datalog { round: recorded, .. } = &input.checked_ir else { return Err(error("derived-relation estimates need a recorded Datalog Round")); };
         let program: round::Program = syn::parse_str(recorded)?;
         let source = &program.storage.incremental.strata.source;
         let bound = source.declared_evidence.iter().flat_map(|attachment| &attachment.bindings)

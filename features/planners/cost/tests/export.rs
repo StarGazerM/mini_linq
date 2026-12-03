@@ -1,4 +1,5 @@
-use cq_cost::export::{self, CheckedIr, Configuration, DatasetIdentity, Origin, PlannerInput, Target, Version};
+use cq_cost::cost::{IndexDemand, IndexVersion};
+use cq_cost::export::{self, CheckedIr, Configuration, DatasetIdentity, Origin, PlannerInput, SourceForm, Target, Version, ViewScan};
 use cq_lang_datalog_round as round;
 use quote::ToTokens;
 
@@ -179,12 +180,21 @@ fn nested_scopes_keep_full_candidate_interfaces_and_step_paths() {
 }
 
 #[test]
+fn checked_export_preserves_a_parenthesized_literal_atom_column() {
+    let source = "struct Get; relation R(x:u32, tag:u32) = (r); Get(x) :- R(x,(1u32));";
+    let record = export::compile_cq(source, &Default::default(), config()).unwrap();
+    let restored = export::parse_json(&record.canonical_json().unwrap()).unwrap();
+    assert_eq!(restored, record);
+    assert_eq!(restored.holes[0].occurrences.len(), 1);
+}
+
+#[test]
 fn datalog_consumes_recorded_variants_and_layouts_without_rescheduling() {
     let program = compile_round(DL);
     let plans = hole_plans(&program);
     let record = export::export_datalog(DL, &program, &plans, config()).unwrap();
     assert_eq!(record.holes.len(), program.holes.len());
-    let CheckedIr::Datalog { round: ir } = &record.checked_ir else { panic!("Datalog record"); };
+    let CheckedIr::Datalog { round: ir, .. } = &record.checked_ir else { panic!("Datalog record"); };
     let parsed: round::Program = syn::parse_str(ir).unwrap();
     assert_eq!(program, parsed);
     assert_eq!(export::parse_json(&record.canonical_json().unwrap()).unwrap(), record);
@@ -440,17 +450,16 @@ fn parallel_target_without_eligible_scans_does_not_invent_work() {
 
 /// DL-ViewGuard: fork removes a zero-column view occurrence from the hole's
 /// CQ body, so a hole occurrence maps to the variant position it keeps.
+/// Specialize makes the all-constant atom `Format(1_i32)` such a view.
 #[test]
 fn guarded_holes_map_occurrences_past_removed_guards() {
     let source = r#"
         struct Guarded;
         relation Format(f:i32) = (formats);
         relation Edge(x:i32,y:i32) = (edges);
-        relation Elf();
         relation Out(x:i32,y:i32);
         output Out;
-        Keep: Out(*x,*y) :- Elf(), Edge(x,y);
-        view Elf = Format((1_i32));
+        Keep: Out(*x,*y) :- Format(1_i32), Edge(x,y);
     "#;
     let record = export::compile_datalog(source, config()).unwrap();
     let rule = record.holes.iter().find(|h| matches!(h.origin, Origin::Rule { .. })).unwrap();
@@ -460,4 +469,112 @@ fn guarded_holes_map_occurrences_past_removed_guards() {
     assert_eq!(occurrence.logical_relation, "Edge");
     assert_eq!(occurrence.demand.as_ref().unwrap().kind, "full");
     assert_eq!(export::parse_json(&record.canonical_json().unwrap()).unwrap(), record);
+    let candidates = cq_cost::cost::enumerate::enumerate(&record, rule).unwrap();
+    assert_eq!(candidates.iter().find(|plan| plan.current).unwrap().order, [1]);
+}
+
+/// A Round re-entered with its recorded, specialized source may bind
+/// evidence to a view; the record says which source form it was given.
+#[test]
+fn a_filtered_input_view_exports_its_frozen_evidence() {
+    let mut facts: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/planner-evidence.json")).unwrap();
+    facts["relations"]["R"]["scope"] = "frozen".into();
+    let json = serde_json::to_string(&facts).unwrap();
+    let src = quote::quote! {
+        struct Filtered;
+        relation Base(x:i32, y:i32, tag:i32) = (base);
+        relation V(x:i32, y:i32);
+        relation Out(x:i32);
+        declared_evidence #json { V = "R" full [x = "a", y = "b"]; }
+        output Out;
+        Keep: Out(*x) :- V(x, y);
+        view V = Base(x, y, (1_i32));
+    }.to_string();
+    // Production Specialize runs once, on unspecialized strata.
+    assert!(export::compile_datalog(&src, config()).is_err());
+    let program = compile_round(&src);
+    let record = export::export_datalog(&src, &program, &hole_plans(&program), config()).unwrap();
+    assert!(matches!(record.checked_ir, CheckedIr::Datalog { source_form: SourceForm::Recorded, .. }));
+    assert!(record.holes.iter().filter_map(|hole| hole.evidence.as_ref()).any(|evidence|
+        evidence.bindings.iter().any(|binding| binding.dataset_relation == "R")));
+}
+
+/// DL-ViewHole: Specialize hoists a recursive rule's `where` into predicate
+/// views. Fork maintains R's view by a view hole on R's delta and loads every
+/// view from its base's canonical layout. Each is exported exactly once with
+/// its scan's relation, version and columns, and has one fixed valuation.
+#[test]
+fn hoisted_predicate_views_export_their_view_holes_and_loads() {
+    let source = r#"
+        struct Hoisted;
+        relation E(x:i32,y:i32) = (e);
+        relation R(x:i32,y:i32);
+        output R;
+        R(*x,*y) :- E(x,y), where x > 0;
+        R(*x,*z) :- R(x,y), E(y,z), where y != 3;
+    "#;
+    let record = export::compile_datalog_with_driver(source, config(), cq_datalog_incremental::DriverPolicy::DeltaFirst).unwrap();
+    let CheckedIr::Datalog { round, source_form } = &record.checked_ir else { panic!("a Datalog record") };
+    assert_eq!(*source_form, SourceForm::Authored);
+    let round: round::Program = syn::parse_str(round).unwrap();
+    assert_eq!(round.storage.incremental.strata.source.views.len(), 2, "the production route specializes");
+    // The same Round re-entered with its recorded source is the same program.
+    let recorded = round.storage.incremental.strata.source.to_token_stream().to_string();
+    let plans: Vec<_> = record.holes.iter().map(recorded_plan).collect();
+    let reentered = export::export_datalog(&recorded, &round, &plans, config()).unwrap();
+    assert!(matches!(reentered.checked_ir, CheckedIr::Datalog { source_form: SourceForm::Recorded, .. }));
+    assert_eq!(reentered.identity.program_hash, record.identity.program_hash);
+    assert_eq!(reentered.holes, record.holes);
+    // Any other spelling names another program.
+    assert!(export::export_datalog(&source.replace("y != 3", "y != 4"), &round, &plans, config()).is_err());
+    let context = &round.context;
+    let name = |relation: usize| context.relations[relation].declaration.name.to_string();
+    let views: Vec<_> = record.holes.iter().filter_map(|hole| match hole.origin {
+        Origin::View { view, base, scan } => Some((hole, view, base, scan)),
+        _ => None,
+    }).collect();
+    // R's view has a hole on R's delta; both views have a load.
+    assert_eq!(views.iter().filter(|(.., scan)| matches!(scan, ViewScan::Delta { .. })).count(), 1);
+    assert_eq!(views.iter().filter(|(.., scan)| matches!(scan, ViewScan::Load { .. })).count(), 2);
+    for &(hole, view, base, scan) in &views {
+        assert_eq!(context.owner(view), base);
+        assert_ne!(view, base);
+        let [occurrence] = &hole.occurrences[..] else { panic!("a view hole has one scan occurrence") };
+        assert_eq!(occurrence.logical_relation, name(base));
+        assert_eq!(occurrence.demand, None);
+        let candidates = cq_cost::cost::enumerate::enumerate(&record, hole).unwrap();
+        let [plan] = &candidates[..] else { panic!("a view hole has one fixed valuation") };
+        assert!(plan.current);
+        match scan {
+            ViewScan::Delta { stratum } => {
+                assert!(context.strata[stratum].members.contains(&base));
+                assert_eq!(occurrence.version, Version::Delta);
+                assert!(plan.demands.is_empty(), "a delta scan demands no index");
+            }
+            ViewScan::Load { layout } => {
+                let canonical = &context.layouts[layout];
+                assert_eq!(layout, context.relations[base].providers.canonical_layout());
+                assert_eq!(occurrence.version, Version::Full);
+                assert_eq!(occurrence.columns, canonical.columns);
+                let mut key = canonical.columns[..canonical.key].to_vec();
+                key.sort_unstable();
+                assert_eq!(plan.demands, std::collections::BTreeSet::from([IndexDemand { logical_relation: name(base), version: IndexVersion::Full, key }]));
+            }
+        }
+    }
+    assert_eq!(export::parse_json(&record.canonical_json().unwrap()).unwrap(), record);
+    // The view origin is a checked projection of the Round, not a free label.
+    let at = record.holes.iter().position(|hole| matches!(hole.origin, Origin::View { scan: ViewScan::Delta { .. }, .. })).unwrap();
+    let Origin::View { view, base, .. } = record.holes[at].origin else { unreachable!() };
+    let layout = context.relations[base].providers.canonical_layout();
+    for origin in [
+        Origin::View { view, base, scan: ViewScan::Load { layout } },
+        Origin::View { view: base, base, scan: ViewScan::Delta { stratum: 0 } },
+        Origin::NegativeKey { stratum: 0, key: 0, relation: base },
+    ] {
+        let mut wrong = record.clone();
+        wrong.holes[at].origin = origin;
+        assert!(wrong.check().is_err());
+    }
 }

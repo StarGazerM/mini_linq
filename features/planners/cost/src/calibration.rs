@@ -202,7 +202,7 @@ pub fn try_measure<T>(
     baseline.check().map_err(evidence_error)?;
     require(!run_id.trim().is_empty(), "calibration needs an explicit run identity")?;
     require(input.configuration.target != Target::Gpu, "calibration passes over host relations; a device collector is not built")?;
-    let CheckedIr::Datalog { round: text } = &input.checked_ir else {
+    let CheckedIr::Datalog { round: text, .. } = &input.checked_ir else {
         return Err(invalid("calibration requires a recorded Datalog program"));
     };
     let program: round::Program = syn::parse_str(text)?;

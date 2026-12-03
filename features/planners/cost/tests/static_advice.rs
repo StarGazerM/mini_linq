@@ -176,6 +176,38 @@ fn filtered_negative_key_scans_keep_their_canonical_provider_demand() {
     assert!(!selected.cost.preprocessing.is_empty(), "the recorded single-read restriction has a sourced input-work bound");
 }
 
+/// DL-ViewHole: Specialize makes the constant atom `R(x, 0_i64)` a filtered
+/// view of the input R, loaded once by a fixed scan of R's canonical layout.
+/// Its plan demands that layout, never an index on the column the view's
+/// slot fixes, and is never advised to change.
+#[test]
+fn view_loads_keep_their_fixed_canonical_scan() {
+    let files = Fixture::new(); let evidence = evidence(&files);
+    let json = evidence.canonical_json().unwrap();
+    let source = quote! {
+        struct Viewed;
+        relation R(c0:i64,c1:i64) = (r);
+        relation S(c0:i64,c1:i64) = (s);
+        relation Out(c0:i64,c1:i64);
+        declared_evidence #json {
+            R = "R" full [c0="c0",c1="c1"];
+            S = "S" full [c0="c0",c1="c1"];
+        }
+        output Out;
+        Seed: Out(*x,*z) :- R(x, 0_i64), S(x,z);
+    }.to_string();
+    let input = export::compile_datalog(&source, config()).unwrap();
+    let report = cost::analyze(&input, &evidence, "cpu").unwrap();
+    let load = report.holes.iter().find(|hole| matches!(hole.origin, export::Origin::View { .. })).unwrap();
+    let export::Origin::View { scan: export::ViewScan::Load { layout }, .. } = load.origin else { panic!("an input's view is only loaded") };
+    assert_ne!(load.decision, Decision::Changed);
+    let canonical = input.layouts.iter().find(|recorded| recorded.version == export::Version::Full && recorded.index == layout).unwrap();
+    assert_eq!(canonical.logical_relation, "R");
+    let mut key = canonical.columns[..canonical.key].to_vec(); key.sort_unstable();
+    let demands: Vec<_> = load.candidates[load.selected].plan.demands.iter().map(|demand| (demand.logical_relation.as_str(), demand.key.clone())).collect();
+    assert_eq!(demands, [("R", key)]);
+}
+
 #[test]
 fn persistent_input_indexes_are_charged_once_across_strata() {
     let files = Fixture::new(); let evidence = evidence(&files); let input = program(&evidence);
