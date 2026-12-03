@@ -23,6 +23,20 @@ macro_rules! fixture_quote {
 }
 
 #[test]
+fn dictionary_code_order_does_not_authorize_logical_bounds() {
+    use cq_syntax::OrderFamily;
+    use structures::provider::InputSchema;
+    let input: InputSchema = syn::parse_quote!(input { keys 3; columns [
+        NativeAlias => NativeAlias,
+        SymbolId => SymbolId codec EqualityOnly,
+        String => u32 codec Interned
+    ] });
+    assert_eq!(input.columns[0].scalar_order(), Some(OrderFamily::Identity));
+    assert_eq!(input.columns[1].scalar_order(), None);
+    assert_eq!(input.columns[2].scalar_order(), None);
+}
+
+#[test]
 fn codec_declarations_intern_once_and_preserve_explicit_identity() {
     use structures::provider::{CodecId, InputSchema, intern_codecs};
     let mut input: InputSchema = syn::parse_quote!(input {

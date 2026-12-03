@@ -256,6 +256,16 @@ pub struct InputColumn {
     pub codec_id: Option<CodecId>,
 }
 
+impl InputColumn {
+    /// Formal rule ORD-Family: bind the order of a native scalar declaration,
+    /// without recognizing Rust type names. Rust checks the IdentityOrder
+    /// witness on its carrier when the native schema is materialized.
+    pub fn scalar_order(&self) -> Option<cq_syntax::OrderFamily> {
+        (self.codec.is_none() && self.logical == self.storage)
+            .then_some(cq_syntax::OrderFamily::Identity)
+    }
+}
+
 /// Intern logical spellings at the input declaration table, preserving recorded ids.
 pub fn intern_logical_types<'a>(
     columns: impl IntoIterator<Item = &'a mut InputColumn>,

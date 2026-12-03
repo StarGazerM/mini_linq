@@ -1,7 +1,7 @@
 //! Catalog-backed GPU provider realization; printers only consume these facts.
 use cq_lang_sequence::gpu::bindings::{
     Bindings, DirectoryPolicy, NativeLookup, ProviderAbi, ProviderLayout, RadixParams, RadixRead,
-    RadixRealization, RadixRelationRead, RadixWordCapture,
+    RadixRealization, RadixRelationRead, RadixScalar, RadixWordCapture,
 };
 use cq_lang_sequence::{Analysis, Program};
 use cq_lang_structures::provider::NativeAbi;
@@ -25,12 +25,12 @@ fn fixed_width(provider: &cq_lang_structures::Provider) -> usize {
     provider.input.as_ref().map_or(0, |input| input.fixed.len())
 }
 
-/// Physical key storage of a radix input: its fixed fields, then its columns.
-fn physical_types(input: &cq_lang_structures::provider::InputSchema) -> Vec<syn::Type> {
+/// Declarations in physical order: fixed prefix followed by visible fields.
+fn physical_columns(input: &cq_lang_structures::provider::InputSchema)
+    -> impl Iterator<Item = &cq_lang_structures::provider::InputColumn>
+{
     input.fixed.iter().map(|field| &field.column)
         .chain(&input.columns)
-        .map(|column| column.storage.clone())
-        .collect()
 }
 
 fn relation_read(provider: &cq_lang_structures::Provider, host: &str) -> syn::Result<RadixRelationRead> {
@@ -42,7 +42,10 @@ fn relation_read(provider: &cq_lang_structures::Provider, host: &str) -> syn::Re
     let fixed = input.fixed.len();
     Ok(RadixRelationRead {
         provider: provider.clone(),
-        key_types: physical_types(input),
+        scalars: physical_columns(input).map(|col| RadixScalar {
+            storage: col.storage.clone(),
+            order: col.scalar_order(),
+        }).collect(),
         word: advice.word.clone(),
         word_capture: RadixWordCapture::InputView { host: host.to_owned() },
         offset: advice.offset.clone(),
@@ -546,7 +549,8 @@ pub(crate) fn check(
         let fixed = input.fixed.len();
         if read.provider != keyed.provider
             || input.key_count != input.columns.len()
-            || read.key_types != physical_types(input)
+            || !read.scalars.iter().map(|s| (&s.storage, s.order))
+                .eq(physical_columns(input).map(|c| (&c.storage, c.scalar_order())))
             || read.fields != (fixed..fixed + input.columns.len()).collect::<Vec<_>>()
             || read.word != advice.word || read.offset != advice.offset
             || !matches!(&read.word_capture, RadixWordCapture::InputView { host: source } if source == host)
@@ -707,12 +711,12 @@ pub(crate) fn check(
             .ok_or_else(|| error("GPU-RadixRelation: lookup has no retained input"))?;
         // GPU-FixedPrefix: logical column `i` is physical field `fixed + i`.
         let fixed = fixed_width(&source.provider);
-        if lookup.radix.provider != source.provider || lookup.radix.key_types != source.key_types
+        if lookup.radix.provider != source.provider || lookup.radix.scalars != source.scalars
             || lookup.radix.word != source.word || lookup.radix.offset != source.offset
             || lookup.radix.word_capture != source.word_capture
             || lookup.radix.params != source.params
             || lookup.radix.fields != (fixed..fixed + lookup.source.len()).collect::<Vec<_>>()
-            || lookup.source.len() + fixed != source.key_types.len()
+            || lookup.source.len() + fixed != source.scalars.len()
         {
             return Err(error("GPU-RadixRelation: stale key-field read mapping"));
         }

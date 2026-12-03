@@ -1276,7 +1276,7 @@ impl<'a> Compiler<'a> {
         }
         let mut cuts = TokenStream::new();
         let mut existence = false;
-        let Some((field, scalar, view, extent)) = self.rows.ordered_source(source) else { return Ok(None) };
+        let Some((field, view, extent)) = self.rows.ordered_source(source) else { return Ok(None) };
         for probe in records.iter().filter(|p| &p.provider == source &&
             predicates.contains(&p.start_predicate) && predicates.contains(&p.end_predicate)) {
             let point = self.slot(&probe.point)?;
@@ -1332,7 +1332,7 @@ impl<'a> Compiler<'a> {
                 let (mut __begin, mut __end) = (0u32, 0u32);
                 if __live #unmatched {
                     let (mut lo, mut hi) = #extent;
-                    if <#scalar as ::gpu_datalog_runtime::Scalar>::ORDERED { #cuts }
+                    #cuts
                     #residual
                     if hi > u32::MAX as u64 {
                         ::cq_gpu_sequence_runtime::device::flag_overflow(__meta.add(2));
@@ -1378,7 +1378,7 @@ impl<'a> Compiler<'a> {
             }
         }
         if bounds.is_empty() { return Ok(None); }
-        let Some((field, scalar, view, extent)) = self.rows.ordered_source(source) else { return Ok(None) };
+        let Some((field, view, extent)) = self.rows.ordered_source(source) else { return Ok(None) };
         let searches = bounds.iter().map(|&(lower, other, after_equal)| {
             let edge = if lower { quote!(lo) } else { quote!(hi) };
             quote!(#edge = ::gpu_datalog_runtime::radix_run::device::partition_field(
@@ -1391,7 +1391,7 @@ impl<'a> Compiler<'a> {
                 let (mut __begin, mut __end) = (0u32, 0u32);
                 if __live {
                     let (mut lo, mut hi) = #extent;
-                    if <#scalar as ::gpu_datalog_runtime::Scalar>::ORDERED { #(#searches)* }
+                    #(#searches)*
                     if hi > u32::MAX as u64 {
                         ::cq_gpu_sequence_runtime::device::flag_overflow(__meta.add(2));
                     } else {
@@ -1445,7 +1445,7 @@ impl<'a> Compiler<'a> {
                 // GPU-FixedPrefix: the fixed values complete the physical key.
                 self.analysis.gpu_bindings.native.get(provider).is_some_and(|p| {
                     let fixed = p.radix.provider.input.as_ref().map_or(0, |input| input.fixed.len());
-                    p.radix.key_types.len() == fixed + keys.len()
+                    p.radix.scalars.len() == fixed + keys.len()
                 })
             };
             if exact {

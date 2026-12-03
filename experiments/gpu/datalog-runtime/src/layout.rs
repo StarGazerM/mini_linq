@@ -26,15 +26,18 @@ pub trait Scalar: sealed::Scalar + 'static {
     // DECODE ?: Scalar inverse lacks a caller-level opaque-read/publication requirement.
     fn decode(value: i128) -> Self::Logical;
     const COLUMN: Column;
-    /// Numeric order of the packed field agrees with `Ord` on logical
-    /// values. Equality-only symbol assignments do not satisfy this law.
-    const ORDERED: bool = false;
     const MIN: i128 = if Self::COLUMN.is_signed() {
         -(1i128 << (Self::COLUMN.bits() - 1))
     } else {
         0
     };
     const MAX: i128 = (1i128 << Self::COLUMN.bits()) - 1 + Self::MIN;
+}
+
+/// The packed field's signed/unsigned numeric order is logical `Ord`.
+/// Implemented only by identity scalar domains, never by a symbol dictionary.
+pub trait IdentityOrder: Scalar<Logical = Self> + Ord {
+    const ORDER_COLUMN: Column = Self::COLUMN;
 }
 /// Encode an identity-domain scalar without naming its Rust type in generated code.
 pub fn encode_scalar<T: Scalar<Logical = T>>(value: &T) -> i64 {
@@ -44,9 +47,9 @@ pub fn encode_scalar<T: Scalar<Logical = T>>(value: &T) -> i64 {
 macro_rules! scalars {
     ($($ty:ty => $column:ident),* $(,)?) => {$(
         impl sealed::Scalar for $ty {}
+        impl IdentityOrder for $ty {}
         impl Scalar for $ty {
             type Logical = Self;
-            const ORDERED: bool = true;
             const COLUMN: Column = Column::$column;
             fn encode(value: &Self) -> i64 { *value as i64 }
             // DECODE ?: numeric Scalar inverse has no local logical-consumer evidence.
@@ -61,9 +64,9 @@ scalars!(usize => U32, isize => I32);
 #[cfg(target_pointer_width = "64")]
 scalars!(usize => U64, isize => I64);
 impl sealed::Scalar for bool {}
+impl IdentityOrder for bool {}
 impl Scalar for bool {
     type Logical = bool;
-    const ORDERED: bool = true;
     fn encode(value: &bool) -> i64 {
         *value as i64
     }
@@ -90,9 +93,9 @@ impl<T: 'static, C: crate::SymbolCodec<T> + 'static> Scalar for crate::Symbol<T,
 // These domains retain their authored Rust type and methods in device expressions.
 // Encoding is an identity representation: coefficients and epoch days, respectively.
 impl<const SCALE: u32> sealed::Scalar for cq_load::Decimal<SCALE> {}
+impl<const SCALE: u32> IdentityOrder for cq_load::Decimal<SCALE> {}
 impl<const SCALE: u32> Scalar for cq_load::Decimal<SCALE> {
     type Logical = Self;
-    const ORDERED: bool = true;
     const COLUMN: Column = {
         assert!(SCALE <= 18, "Decimal scale must be at most 18");
         Column::I64
@@ -111,9 +114,9 @@ impl<const SCALE: u32> Scalar for cq_load::Decimal<SCALE> {
     }
 }
 impl sealed::Scalar for cq_load::Date {}
+impl IdentityOrder for cq_load::Date {}
 impl Scalar for cq_load::Date {
     type Logical = Self;
-    const ORDERED: bool = true;
     const COLUMN: Column = Column::I32;
     fn encode(value: &Self) -> i64 {
         value.days_since_epoch() as i64
@@ -195,6 +198,25 @@ mod tests {
         assert_eq!(encode_scalar(&i64::MIN), i64::MIN);
         assert_eq!(encode_scalar(&true), 1);
         assert_eq!(encode_scalar(&false), 0);
+    }
+
+    #[test]
+    fn identity_order_matches_packed_ordinals() {
+        fn law<T: IdentityOrder>(values: &[T]) {
+            let ordinal = |value: &T| <(T,)>::pack_row::<u64>((value,));
+            for x in values {
+                for y in values {
+                    assert_eq!(x.cmp(y), ordinal(x).cmp(&ordinal(y)));
+                }
+            }
+        }
+        macro_rules! edges {
+            ($($ty:ty),*) => { $(law(&[<$ty>::MIN, 0, 1, <$ty>::MAX]);)* };
+        }
+        edges!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+        law(&[false, true]);
+        law(&[i32::MIN, -1, 0, i32::MAX].map(cq_load::Date::from_days));
+        law(&[i64::MIN, -1, 0, i64::MAX].map(|v| cq_load::Decimal::<2>::from_scaled(v).unwrap()));
     }
 
     #[test]

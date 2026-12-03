@@ -27,7 +27,7 @@ pub mod union_project;
 pub mod word;
 pub use arena::{concatenate_batches, CandidateArena, CandidateBatch, CandidateLease, EpochCut, EpochMember, Lanes, PrivateRecord};
 pub use gpu_device_columns::{Buffer, Pool};
-pub use layout::{encode_scalar, PackedField, Scalar, ScalarTuple};
+pub use layout::{encode_scalar, IdentityOrder, PackedField, Scalar, ScalarTuple};
 pub use pack::{Column, PackedRow, Packing, Word};
 pub use publish::OutputStaging;
 pub use radix_run::{

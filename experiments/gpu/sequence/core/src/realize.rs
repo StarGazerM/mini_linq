@@ -201,7 +201,8 @@ fn eligible_cuts(
     let Some(leading) = facts.structure_analysis.host_layouts.get(host).and_then(|layout| layout.first()) else { return };
     let Some((field, _)) = source.columns.iter().find(|(_, original)| *original == leading) else { return };
     let identity = &facts.analysis.representation.identity;
-    if !identity.contains(field) || facts.codecs.column(field).is_some() { return; }
+    let read = &facts.analysis.gpu_bindings.relation_inputs[host];
+    if !identity.contains(field) || read.scalar(0).order.is_none() { return; }
     let lhs = &facts.structure_analysis.physical.headings[&symbol_name(&keyed.left)];
     for c in &select.condition.constraints {
         c.column_bounds(&mut |lo, hi, inclusive| {
@@ -263,20 +264,19 @@ fn stab_witnesses(facts: &Facts, sources: &BTreeMap<String, SourceRealization>) 
         let Some(source) = sources.get(&provider) else { continue };
         let SourceOrigin::RadixRelation { host, .. } = &source.origin else { continue };
         let layout = &facts.structure_analysis.host_layouts[host];
-        let Some(schema) = facts.analysis.gpu_bindings.relation_inputs[host].provider.input.as_ref() else { continue };
+        let read = &facts.analysis.gpu_bindings.relation_inputs[host];
         let lhs = &facts.structure_analysis.physical.headings[&symbol_name(&join.left)];
         let identity = &facts.analysis.representation.identity;
         for condition in &select.condition.constraints {
             condition.column_bounds(&mut |lo, hi, inclusive| {
                 let (lo, hi) = (symbol_name(lo), symbol_name(hi));
                 for (point, endpoint, start) in [(&hi, &lo, true), (&lo, &hi, false)] {
-                    if !lhs.contains(point) || !identity.contains(point) || !identity.contains(endpoint)
-                        || facts.codecs.column(endpoint).is_some() { continue; }
+                    if !lhs.contains(point) || !identity.contains(point) || !identity.contains(endpoint) { continue; }
                     let Some(original) = source.columns.get(endpoint) else { continue };
                     let Some(field) = layout.iter().position(|c| c == original) else { continue };
-                    let col = &schema.columns[field];
-                    if start != (field == 0) || col.codec.is_some() || col.logical != col.storage
-                        || col.storage != schema.columns[0].storage { continue; }
+                    let scalar = read.scalar(field);
+                    if start != (field == 0) || scalar.order.is_none()
+                        || scalar != read.scalar(0) { continue; }
                     let (starts, ends) = ends.entry((input.clone(), provider.clone(), point.clone())).or_default();
                     if start { starts.push((name.clone(), inclusive)); }
                     else { ends.push((name.clone(), field, inclusive)); }
@@ -2890,6 +2890,10 @@ mod tests {
     use cq_lang_sequence::gpu::realization::{Capture, IntervalBound};
 
     fn correlated_orders() -> (Stack, Analysis) {
+        correlated_storage(syn::parse_quote!(i32))
+    }
+
+    fn correlated_storage(storage: syn::Type) -> (Stack, Analysis) {
         graded(syn::parse_quote! {
             physical {
                 relation L(lo:i32,hi:i32) = (&windows);
@@ -2908,9 +2912,9 @@ mod tests {
                 l host scan = @radix_relation input { keys 2; columns [i32 => i32,i32 => i32] }
                     radix { word u64; offset u64; ratio 4; radix_bits 0; merge_tile 32 }
                     as ::gpu_datalog_runtime::RadixLayout<(i32,i32),(),u64,u64,()> [];
-                r host scan = @radix_relation input { keys 2; columns [i32 => i32,i32 => i32] }
+                r host scan = @radix_relation input { keys 2; columns [i32 => #storage,i32 => i32] }
                     radix { word u64; offset u64; ratio 4; radix_bits 0; merge_tile 32 }
-                    as ::gpu_datalog_runtime::RadixLayout<(i32,i32),(),u64,u64,()> [];
+                    as ::gpu_datalog_runtime::RadixLayout<(#storage,i32),(),u64,u64,()> [];
             }
             sequence {
                 l = store rows l; r = rows r; j = flatten lookup r [] flatten tile 256 l;
@@ -2919,6 +2923,15 @@ mod tests {
             graded gpu { l at host; r at host; j at host.device.block;
                 a at host.device.block; b at host.device.block; c at host.device.block; out at host.device; }
         })
+    }
+
+    #[test]
+    fn unproven_scalar_order_keeps_correlated_predicates_residual() {
+        let (_, analysis) = correlated_storage(syn::parse_quote!(OtherCarrier));
+        let records = &analysis.gpu_bindings.realization;
+        assert!(records.rejection.is_none());
+        assert!(records.range_probes.is_empty());
+        assert!(records.stab_probes.is_empty());
     }
 
     #[test]

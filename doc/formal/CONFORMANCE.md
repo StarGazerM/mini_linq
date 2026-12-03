@@ -19,7 +19,7 @@ anchor | premises | code behaviour | status | invariant):
 
 - [front.md](conformance/front.md): CQ → VO → RA → IX → Physical → Structures.
 - [sequence.md](conformance/sequence.md): Sequence language, planner, grading.
-- [printers.md](conformance/printers.md): pull, Rayon, CUDA translations, including correlated radix range reads (GPU-RangeProbe) and point-in-interval reads (GPU-IntervalStab).
+- [printers.md](conformance/printers.md): pull, Rayon, CUDA translations, including native scalar order (ORD-Family), correlated radix range reads (GPU-RangeProbe) and point-in-interval reads (GPU-IntervalStab).
 - [datalog.md](conformance/datalog.md): Datalog languages, passes, printers, GPU.
 - [drivers.md](conformance/drivers.md): cq-stage, facade registry, GPU TPC-H drivers.
 

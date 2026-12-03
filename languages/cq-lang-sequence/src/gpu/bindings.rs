@@ -80,17 +80,31 @@ pub struct NativeLookup {
 }
 
 
+/// Carrier and certified comparison family of one packed scalar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RadixScalar {
+    pub storage: syn::Type,
+    pub order: Option<cq_syntax::OrderFamily>,
+}
+
 /// Native full-key set read, independent of the occurrence radix ABI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RadixRelationRead {
     pub provider: cq_lang_structures::Provider,
-    pub key_types: Vec<syn::Type>,
+    pub scalars: Vec<RadixScalar>,
     pub word: syn::Type,
     pub word_capture: RadixWordCapture,
     pub offset: syn::Type,
     pub params: RadixParams,
     /// The lookup decodes columns at these physical key positions.
     pub fields: Vec<usize>,
+}
+
+impl RadixRelationRead {
+    /// Field of the visible layout; physical key ordinals include fixed fields.
+    pub fn scalar(&self, column: usize) -> &RadixScalar {
+        &self.scalars[self.fields[column]]
+    }
 }
 
 /// Kernel word types are inferred from a retained host view, not spelled in
