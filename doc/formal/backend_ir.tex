@@ -1691,6 +1691,37 @@ Each run-local half-open interval feeds the ordinary segmented expansion,
 including shared child work. Residual predicates still execute; opaque
 guards, disjunctions and codecs without an order witness imply no bound.
 
+\paragraph{Point inside an interval.}
+Let $s_i,e_i$ be the start and end at slot $i$ of a full-key run.
+Within the current fixed-prefix extent $[a,b)$, $s$ is nondecreasing;
+$e$ need not be. For block width $B$, store
+$M_k=\max_{0\le i<\min((k+1)B,n)} e_i$. For a bound point $p$, let
+$h$ be the first start failing the start predicate (or $b$).
+Let $\ell$ be the start of the first block in $[a,h)$ whose $M_k$
+satisfies the end predicate, clamped to $[a,h]$, or $h$ if none.
+\begin{mathpar}
+\Rule{GPU-IntervalStab}{C(p,i)=(s_i\mathrel{\triangleleft}p)
+ \land(p\mathrel{\triangleleft'}e_i)\quad
+ \triangleleft,\triangleleft'\in\{<,\le\}\quad
+ [a,b)\text{ in the matching scalar order}}
+ {\{i\in[a,b):C(p,i)\}=\{i\in[\ell,h):C(p,i)\}}
+\end{mathpar}
+Every discarded prefix block has all ends too small. Overlap, nesting
+and unsorted ends in the retained window require residual checks.
+Intersect windows for multiple points; never intersect logical occurrences
+across runs. Where W31B endpoint columns are static, the generator can
+add inclusive necessary bounds at the decoded point's static insertion
+rank: window words map directly, exceptional words use lower bound in the
+sorted static band. An absent word and its successor may share a rank, so
+the original decoded comparisons (including strictness) still execute.
+Dynamic endpoint columns give no such certificate.
+If the entire continuation consists of pure filters and projections, its
+terminal returns only parent columns, and its consumer canonicalizes the
+answer, then $\delta\pi_p\sigma_C(p\times R)$ returns $p$ iff there is
+a witness. Evaluate every residual in order until the first such witness
+in any run, publish once, and skip the remaining runs for that parent.
+Without the complete continuation or set witness retain bag expansion.
+
 \paragraph{Filtered views.} A view whose pattern has a repeat or a
 predicate is not a subtree of any base order; the GPU realizes it as a
 filtered view layout, \code{ViewLayout \{ base: None \}}, whose rows come

@@ -10,6 +10,7 @@ use cq_lang_sequence::gpu::realization::{
     HostUnion, Interval, Phase, ProviderBuild, RangeCut, Realization, Side, SmallestRealization,
     SmallestSide, SourceAccess, SourceOrigin, SourceRealization, Step, TerminalGroup, Ties,
     Transfer, TransferSource, UnionArm, Launch, TileRead, TileScan, TileTest,
+    StabProbe,
 };
 use cq_lang_sequence::gpu::{Grid, Publication};
 use cq_lang_sequence::{Analysis, Program, Term};
@@ -137,6 +138,7 @@ pub(crate) fn select(
                 range_probes.entry(name.clone()).or_insert_with(Vec::new).push(cut);
             });
         }
+        let stab_probes = stab_witnesses(&facts, &sources);
         Ok(Realization {
             rejection: None,
             sources,
@@ -149,6 +151,7 @@ pub(crate) fn select(
             captures,
             smallest,
             range_probes,
+            stab_probes,
             auxiliary: Some(auxiliary()),
             launches,
         })
@@ -210,6 +213,92 @@ fn eligible_cuts(
             }
         });
     }
+}
+
+/// Witness elimination is not a bag law. The result must be canonical and
+/// parent-only, reached through nothing but pure filters and projections.
+fn existence_suffix(facts: &Facts, probe: &str) -> Option<BTreeSet<String>> {
+    let body = &facts.physical.program;
+    if body.consumer_canonical.is_none() && !body.head_dedup() { return None; }
+    let Operator::Probe(_, join) = &facts.definitions[probe].operator else { return None };
+    let headings = &facts.structure_analysis.physical.headings;
+    let mut name = symbol_name(&body.returned);
+    let parent = &headings[&symbol_name(&join.left)];
+    if !headings[&name].iter().all(|c| parent.contains(c)) { return None; }
+    let mut suffix = BTreeSet::new();
+    while name != probe {
+        suffix.insert(name.clone());
+        match &facts.definitions.get(&name)?.operator {
+            Operator::Select(s) | Operator::Point(_, s) | Operator::Range(_, s) => name = symbol_name(&s.input),
+            Operator::Guard(g) => name = symbol_name(&g.input),
+            Operator::Project(p) => name = symbol_name(&p.input),
+            _ => return None,
+        }
+    }
+    Some(suffix)
+}
+
+/// Pair comparisons at the very same Physical probe. A selection is a
+/// witness only on a row-preserving continuation, and printing still needs
+/// both witnesses on the actual (not just a possible) consumer path.
+fn stab_witnesses(facts: &Facts, sources: &BTreeMap<String, SourceRealization>) -> Vec<StabProbe> {
+    let mut ends = BTreeMap::<_, (Vec<_>, Vec<_>)>::new();
+    for (name, definition) in &facts.definitions {
+        let select = match &definition.operator {
+            Operator::Select(s) | Operator::Point(_, s) | Operator::Range(_, s) => s,
+            _ => continue,
+        };
+        let mut input = symbol_name(&select.input);
+        let Some(join) = (loop {
+            match facts.definitions.get(&input).map(|d| &d.operator) {
+                Some(Operator::Probe(_, j)) if j.columns.is_empty() => break Some(j),
+                Some(Operator::Select(s) | Operator::Point(_, s) | Operator::Range(_, s)) =>
+                    input = symbol_name(&s.input),
+                Some(Operator::Guard(g)) => input = symbol_name(&g.input),
+                Some(Operator::Project(p)) => input = symbol_name(&p.input),
+                _ => break None,
+            }
+        }) else { continue };
+        let provider = symbol_name(&join.right);
+        let Some(source) = sources.get(&provider) else { continue };
+        let SourceOrigin::RadixRelation { host, .. } = &source.origin else { continue };
+        let layout = &facts.structure_analysis.host_layouts[host];
+        let Some(schema) = facts.analysis.gpu_bindings.relation_inputs[host].provider.input.as_ref() else { continue };
+        let lhs = &facts.structure_analysis.physical.headings[&symbol_name(&join.left)];
+        let identity = &facts.analysis.representation.identity;
+        for condition in &select.condition.constraints {
+            condition.column_bounds(&mut |lo, hi, inclusive| {
+                let (lo, hi) = (symbol_name(lo), symbol_name(hi));
+                for (point, endpoint, start) in [(&hi, &lo, true), (&lo, &hi, false)] {
+                    if !lhs.contains(point) || !identity.contains(point) || !identity.contains(endpoint)
+                        || facts.codecs.column(endpoint).is_some() { continue; }
+                    let Some(original) = source.columns.get(endpoint) else { continue };
+                    let Some(field) = layout.iter().position(|c| c == original) else { continue };
+                    let col = &schema.columns[field];
+                    if start != (field == 0) || col.codec.is_some() || col.logical != col.storage
+                        || col.storage != schema.columns[0].storage { continue; }
+                    let (starts, ends) = ends.entry((input.clone(), provider.clone(), point.clone())).or_default();
+                    if start { starts.push((name.clone(), inclusive)); }
+                    else { ends.push((name.clone(), field, inclusive)); }
+                }
+            });
+        }
+    }
+    let mut probes = Vec::new();
+    for ((probe, provider, point), (starts, ends)) in ends {
+        let existence = existence_suffix(facts, &probe);
+        for (start_predicate, start_inclusive) in starts {
+            for (end_predicate, end_field, end_inclusive) in &ends {
+                probes.push(StabProbe {
+                    provider: provider.clone(), point: point.clone(),
+                    start_predicate: start_predicate.clone(), start_inclusive,
+                    end_predicate: end_predicate.clone(), end_field: *end_field, end_inclusive: *end_inclusive,
+                    existence: existence.clone(),
+                });
+            }
+        }
+    }
+    probes
 }
 
 /// The radix layout of `side` read as `[prefix][column]`, with its recorded
@@ -1870,6 +1959,12 @@ pub(crate) fn check(
             if !valid { return Err(error("range cut lacks a matching ordered column comparison")); }
         }
     }
+    if !records.stab_probes.is_empty() {
+        let witnesses = stab_witnesses(&facts, &records.sources);
+        if records.stab_probes.iter().any(|probe| !witnesses.contains(probe)) {
+            return Err(error("GPU-IntervalStab: missing paired parent/endpoint order witness"));
+        }
+    }
     let host_bound = host_bound(&facts.definitions, &records.captures);
     // Element templates (union decode/pack, host-output pack) are compiled
     // for blocks of the collective width.
@@ -2794,9 +2889,8 @@ mod tests {
     use super::*;
     use cq_lang_sequence::gpu::realization::{Capture, IntervalBound};
 
-    #[test]
-    fn correlated_range_rejects_endpoint_and_layout_mutations() {
-        let stack = graded(syn::parse_quote! {
+    fn correlated_orders() -> (Stack, Analysis) {
+        graded(syn::parse_quote! {
             physical {
                 relation L(lo:i32,hi:i32) = (&windows);
                 relation R(x:i32,id:i32) = (&hits);
@@ -2805,7 +2899,8 @@ mod tests {
                 j = pipe probe first [] l,r;
                 a = pipe select j if (x >= lo);
                 b = pipe select a if (hi > x);
-                return b as answer(lo,hi,x,id);
+                c = pipe select b if (hi <= id);
+                return c as answer(lo,hi,x,id);
             }
             structures {
                 providers { radix_relation = ::gpu_datalog_runtime::RadixLayout<_, (), _, u64, ()>
@@ -2819,12 +2914,27 @@ mod tests {
             }
             sequence {
                 l = store rows l; r = rows r; j = flatten lookup r [] flatten tile 256 l;
-                a = compact a j; b = compact b a; out = store b;
+                a = compact a j; b = compact b a; c = compact c b; out = store c;
             }
             graded gpu { l at host; r at host; j at host.device.block;
-                a at host.device.block; b at host.device.block; out at host.device; }
-        });
-        rejects(stack, &[
+                a at host.device.block; b at host.device.block; c at host.device.block; out at host.device; }
+        })
+    }
+
+    #[test]
+    fn interval_stab_rejects_wrong_endpoint() {
+        rejects(correlated_orders(), &[
+            &|r| r.stab_probes[0].end_field = 0,
+            &|r| r.stab_probes[0].point = "lo".into(),
+            &|r| r.stab_probes[0].end_inclusive = false,
+            &|r| r.stab_probes[0].start_predicate = "a".into(),
+            &|r| r.stab_probes[0].existence = Some(BTreeSet::new()),
+        ]);
+    }
+
+    #[test]
+    fn correlated_range_rejects_endpoint_and_layout_mutations() {
+        rejects(correlated_orders(), &[
             &|r| r.range_probes.get_mut("a").unwrap()[0].side = Side::Upper,
             &|r| r.range_probes.get_mut("b").unwrap()[0].inclusive = true,
             &|r| r.range_probes.get_mut("a").unwrap()[0].field = "id".into(),

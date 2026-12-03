@@ -859,6 +859,14 @@ impl Rows {
                         (slot, fixed.len() + index)
                     })
                     .collect();
+                let end_fields: BTreeSet<_> = analysis.gpu_bindings.realization.stab_probes.iter()
+                    .filter(|probe| &probe.provider == name).map(|probe| probe.end_field).collect();
+                for end_field in end_fields {
+                    let field = (fixed.len() + end_field) as u32;
+                    let id = Self::stab_parameter(name, end_field);
+                    parameters.push((id, syn::parse_quote!(*const i64),
+                        quote!(#host.stab_index(&__cq_pool, #field)?)));
+                }
                 run_sources.insert(
                     name.clone(),
                     RunSource {
@@ -1448,6 +1456,10 @@ impl Rows {
     /// every field of its supplied layout; `None` for any other source.
     pub(crate) fn run_source_fields(&self, name: &str) -> Option<&[(usize, usize)]> {
         self.run_sources.get(name).map(|source| source.reads.as_slice())
+    }
+
+    pub(crate) fn stab_parameter(source: &str, end_field: usize) -> Ident {
+        format_ident!("__cq_stab_{source}_{end_field}")
     }
 
     /// `source` is a full-key set of lexicographically sorted radix runs.

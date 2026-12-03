@@ -46,6 +46,7 @@ use std::{
 use std::sync::OnceLock;
 
 const SIDE: u64 = 1 << 63;
+const STAB_ROWS: u64 = 16;
 
 mod sealed {
     pub trait Offset {}
@@ -2235,6 +2236,9 @@ pub struct RadixPublication<W: Word, O: OffsetWord, C> {
     // Constant per packing: a republished layout shares its predecessor's.
     fields: Arc<Buffer<PackedField>>,
     packing: Packing,
+    // Per end field and execution stream: consumers on a fork need no
+    // additional readiness barrier. The publication owns all device pointers.
+    stab_indexes: Mutex<Vec<(u32, Buffer<i64>)>>,
 }
 
 /// Storage selected by the recorded key carrier, independently of its schema.
@@ -2785,6 +2789,7 @@ impl<K: ScalarTuple, V: ScalarTuple, W: Word + 'static, O: OffsetWord, C: Device
             publication: Arc::new(RadixPublication {
                 snapshot: run.snapshot()?,
                 fields: Arc::new(Buffer::from_host_async(run.pool().clone(), &fields)?),
+                stab_indexes: Mutex::default(),
                 packing,
             }),
             marker: PhantomData,
@@ -2806,6 +2811,7 @@ impl<K: ScalarTuple, V: ScalarTuple, W: Word + 'static, O: OffsetWord, C: Device
             publication: Arc::new(RadixPublication {
                 snapshot,
                 fields: self.publication.fields.clone(),
+                stab_indexes: Mutex::default(),
                 packing: self.publication.packing.clone(),
             }),
             marker: PhantomData,
@@ -2966,6 +2972,40 @@ impl<K: ScalarTuple, W: Word + 'static, O: OffsetWord> RadixLayout<K, (), W, O, 
 }
 
 impl<K, W: Word + 'static, O: OffsetWord> RadixLayout<K, (), W, O, ()> {
+    /// Prefix maxima in disjoint run-local blocks of `STAB_ROWS` ends.
+    /// The first run_count words index the subsequent per-run summaries.
+    pub fn stab_index(&self, pool: &Arc<Pool>, field: u32) -> Result<*const i64> {
+        let view = self.view_on(pool)?;
+        self.require_full_key_set()?;
+        if field >= view.field_count || self.packing().packed_fields().nth(field as usize)
+            .is_none_or(|f| f.bits > 32) {
+            return Err("interval endpoint requires a narrow ordered field".into());
+        }
+        // In this case the sole candidate block starts at zero in every run.
+        if self.len() <= STAB_ROWS as usize { return Ok(std::ptr::null()); }
+        let mut indexes = self.publication.stab_indexes.lock().unwrap();
+        if let Some((_, buffer)) = indexes.iter().find(|(f, b)| *f == field && Arc::ptr_eq(pool, b.pool())) {
+            return Ok(buffer.ptr());
+        }
+        let snapshot = self.snapshot();
+        let runs = self.run_count();
+        let blocks = self.len().div_ceil(STAB_ROWS as usize) + runs;
+        // Each run rounds up separately. Only initialized run prefixes are read.
+        let buffer = unsafe { Buffer::<i64>::uninitialized(pool.clone(), runs + blocks)? };
+        let module = &snapshot.module;
+        let initial = module.prepare_stab_blocks::<W, O>(snapshot.shape())?;
+        for (prefix, work) in [(false, blocks), (true, runs)] {
+            let config = snapshot.config(initial.function(), work)?;
+            module.stab_blocks::<W, O>(
+                pool.stream(), &module.prepare_stab_blocks::<W, O>(config)?,
+                view, field, u32::from(prefix), buffer.ptr(),
+            )?;
+        }
+        let ptr = buffer.ptr();
+        indexes.push((field, buffer));
+        Ok(ptr)
+    }
+
     pub fn validate(&self, columns: &[Column]) -> Result<()> {
         self.require_full_key_set()?;
         if columns.len() == self.packing().len()
@@ -3025,6 +3065,7 @@ impl<K, W: Word + 'static, O: OffsetWord> RadixLayout<K, (), W, O, ()> {
             publication: Arc::new(RadixPublication {
                 snapshot: state.snapshot()?,
                 fields: self.publication.fields.clone(),
+                stab_indexes: Mutex::default(),
                 packing: self.publication.packing.clone(),
             }),
             marker: PhantomData,
@@ -3347,6 +3388,27 @@ pub mod device {
         } else {
             encoded as i64
         }
+    }
+
+    /// Formal rule GPU-IntervalStab: discard only whole blocks whose prefix
+    /// maximum cannot satisfy the end bound. Maxima preceding a fixed prefix
+    /// can widen the scan, never shrink it. The exact end check stays residual.
+    /// # Safety
+    /// `summary` is null (one block), or the matching live layout/end index.
+    #[inline(always)]
+    pub unsafe fn stab_begin(summary: *const i64, run: u32, begin: u64, end: u64,
+        point: i64, inclusive: bool) -> u64 {
+        if summary.is_null() || begin == end { return begin; }
+        let maxima = unsafe { summary.add(*summary.add(run as usize) as usize) };
+        let mut lo = begin / super::STAB_ROWS;
+        let mut hi = end.div_ceil(super::STAB_ROWS);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let max = unsafe { *maxima.add(mid as usize) };
+            if max < point || (!inclusive && max == point) { lo = mid + 1; }
+            else { hi = mid; }
+        }
+        (lo * super::STAB_ROWS).clamp(begin, end)
     }
 
     /// Formal rule GPU-RangeProbe: partition a run-local interval on its
@@ -3887,7 +3949,7 @@ mod radix_kernels {
         layout::PackedField,
         radix_run::{
             device, IntervalProbe, ItemLane, KeyProbe, OffsetWord, RadixItemColumn, RadixKeysView,
-            RadixMatch, RadixRunView, SourceLane, SIDE,
+            RadixLayoutView, RadixMatch, RadixRunView, SourceLane, SIDE, STAB_ROWS,
         },
         Word,
     };
@@ -4149,6 +4211,49 @@ mod radix_kernels {
                 };
             }
             row += stride;
+        }
+    }
+
+    #[kernel]
+    #[launch_bounds(256)]
+    #[launch_contract(domain = 1, block = (256, 1, 1))]
+    pub fn stab_blocks<W: Word, O: OffsetWord>(view: RadixLayoutView<W, O>, field: u32,
+        prefix: u32, out: *mut i64) {
+        let tid = thread::index_1d().get() as u64;
+        let stride = thread::gridDim_x() as u64 * thread::blockDim_x() as u64;
+        let mut base = view.keys.run_count as u64;
+        let mut index = 0;
+        while index < view.keys.run_count {
+            let rows = unsafe { device::run(view.keys, index) }.keys_len;
+            let blocks = rows.div_ceil(STAB_ROWS);
+            if prefix == 0 {
+                if tid == 0 { unsafe { *out.add(index as usize) = base as i64; } }
+                let mut block = tid;
+                while block < blocks {
+                    let mut max = i64::MIN;
+                    let mut row = block * STAB_ROWS;
+                    let stop = (row + STAB_ROWS).min(rows);
+                    while row < stop {
+                        max = max.max(unsafe { device::decode_key(view, index, row, field) });
+                        row += 1;
+                    }
+                    unsafe { *out.add((base + block) as usize) = max; }
+                    block += stride;
+                }
+            } else if u64::from(index) % stride == tid {
+                let mut max = i64::MIN;
+                let mut block = 0;
+                while block < blocks {
+                    unsafe {
+                        let slot = out.add((base + block) as usize);
+                        max = max.max(*slot);
+                        *slot = max;
+                    }
+                    block += 1;
+                }
+            }
+            base += blocks;
+            index += 1;
         }
     }
 
@@ -4753,6 +4858,39 @@ mod set_representation_tests {
 mod fixed_prefix_tests {
     use super::{device, RadixKeysView, RadixLayoutView, RadixRunView};
     use crate::{Column, Packing};
+
+    #[test]
+    fn interval_stab_preserves_overlapping_bags() {
+        // Repeated starts, duplicate rows, inverted intervals, long-lived
+        // early ends, block boundaries and a non-block-aligned fixed extent.
+        let rows: Vec<_> = (0..83).map(|i| {
+            let start = i / 2 - 17;
+            (start, if i == 21 { 19 } else { start + i / 2 % 5 - 1 })
+        }).collect();
+        let mut summary = vec![1i64];
+        let mut max = i64::MIN;
+        for block in rows.chunks(super::STAB_ROWS as usize) {
+            max = max.max(block.iter().map(|&(_, e)| e).max().unwrap());
+            summary.push(max);
+        }
+        for (a, b) in [(0, rows.len()), (7, 68), (16, 32), (17, 17)] {
+            for p in -21..32 {
+                for start_closed in [false, true] {
+                    for end_closed in [false, true] {
+                        let left = |s| s < p || start_closed && s == p;
+                        let right = |e| p < e || end_closed && p == e;
+                        let hi = a + rows[a..b].partition_point(|&(s, _)| left(s));
+                        let lo = unsafe { device::stab_begin(summary.as_ptr(), 0,
+                            a as u64, hi as u64, p, end_closed) } as usize;
+                        let actual: Vec<_> = rows[lo..hi].iter().filter(|&&(_, e)| right(e)).collect();
+                        let expected: Vec<_> = rows[a..b].iter().filter(|&&(s,e)| left(s) && right(e)).collect();
+                        assert_eq!(actual, expected);
+                        if a == 0 && p == 23 { assert!(lo >= 64); }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn correlated_range_matches_a_bag_filter_at_signed_and_unsigned_edges() {

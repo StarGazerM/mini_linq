@@ -149,6 +149,29 @@ fn slow_decode<S: Slots + ?Sized>(slots: &S, code: u32) -> u64 {
     }
 }
 
+/// Insertion position in a side's sorted static prefix. Dynamic slots are
+/// deliberately not searched: their slot order is not word order.
+#[inline(always)]
+fn static_position<S: Slots + ?Sized>(slots: &S, side: Side, word: u64, statics: u32) -> u32 {
+    let (mut low, mut high) = (0, statics);
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if slots.word(side, middle) < word { low = middle + 1; } else { high = middle; }
+    }
+    low
+}
+
+/// Monotone ceiling surrogate against static endpoints, in either the
+/// signed or unsigned code order. A gap and its right neighbour can share
+/// a rank: inclusive cuts are necessary; exact predicates stay residual.
+#[inline(always)]
+pub fn static_rank<S: Slots + ?Sized>(slots: &S, word: u64) -> u32 {
+    let width = slots.band_width();
+    if let Some(code) = window(width, word) { return code; }
+    let side = side_of(word);
+    base(width, side) + static_position(slots, side, word, slots.statics(side))
+}
+
 /// The code of `word` if it has one, without inserting or counting.
 pub fn find<S: Slots + ?Sized>(slots: &S, word: u64, insert: bool) -> Option<u32> {
     let width = slots.band_width();
@@ -157,15 +180,7 @@ pub fn find<S: Slots + ?Sized>(slots: &S, word: u64, insert: bool) -> Option<u32
     }
     let side = side_of(word);
     let statics = slots.statics(side);
-    let (mut low, mut high) = (0u32, statics);
-    while low < high {
-        let middle = low + (high - low) / 2;
-        if slots.word(side, middle) < word {
-            low = middle + 1;
-        } else {
-            high = middle;
-        }
-    }
+    let low = static_position(slots, side, word, statics);
     if low < statics && slots.word(side, low) == word {
         return Some(base(width, side) + low);
     }
@@ -253,6 +268,14 @@ macro_rules! __typed_words {
         #[inline(always)]
         pub fn dec_n(&self, code: i32) -> i64 {
             $crate::decode(self, code as u32) as i64
+        }
+        #[inline(always)]
+        pub fn rank_u(&self, word: u64) -> u32 {
+            $crate::static_rank(self, word)
+        }
+        #[inline(always)]
+        pub fn rank_n(&self, word: i64) -> i32 {
+            $crate::static_rank(self, word as u64) as i32
         }
         #[inline(always)]
         pub fn lookup_u(&self, word: u64) -> u32 {
@@ -471,6 +494,27 @@ mod tests {
         [0, 1, -1, LIMIT - 1, -LIMIT, LIMIT, LIMIT + 5, i64::MAX, -LIMIT - 1, i64::MIN, -LIMIT - 9]
             .map(|w| w as u64)
             .to_vec()
+    }
+
+    #[test]
+    fn static_rank_conservatively_orders_word_points() {
+        for words in [vec![0, -1], vec![LIMIT + 3, LIMIT + 7, -LIMIT - 3, -LIMIT - 7, 0, -1]] {
+            let input: Vec<_> = words.iter().map(|&x| x as u64).collect();
+            let dict = dictionary(&input);
+            for p in [i64::MIN, -LIMIT - 8, -LIMIT - 7, -LIMIT - 4, -LIMIT - 1,
+                -LIMIT, -1, 0, LIMIT - 1, LIMIT, LIMIT + 3, LIMIT + 5, LIMIT + 8, i64::MAX] {
+                // Intern first: a dynamic code need not be a static order rank.
+                let word = dict.dec_n(dict.intern_n(p));
+                let rank = dict.rank_u(word as u64);
+                for &x in &input {
+                    let code = dict.code(x).unwrap();
+                    assert!(x > word as u64 || code <= rank);
+                    assert!(x < word as u64 || code >= rank);
+                    assert!((x as i64) > word || (code as i32) <= dict.rank_n(word));
+                    assert!((x as i64) < word || (code as i32) >= dict.rank_n(word));
+                }
+            }
+        }
     }
 
     #[test]
