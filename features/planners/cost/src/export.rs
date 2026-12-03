@@ -791,12 +791,11 @@ pub fn compile_datalog(source: &str, configuration: Configuration) -> Result<Pla
 /// The production route with `incremental(driver(..))`, so the costed
 /// incumbent is the order the target runs.
 pub fn compile_datalog_with_driver(source: &str, configuration: Configuration, driver: cq_datalog_incremental::DriverPolicy) -> Result<PlannerInput> {
-    let driver = match driver {
-        cq_datalog_incremental::DriverPolicy::WrittenOrder => quote::quote!(written_order),
-        cq_datalog_incremental::DriverPolicy::DeltaFirst => quote::quote!(delta_first),
-    };
     let mut datalog = cq_datalog_configuration::DatalogConfiguration::default();
-    datalog.incremental = Some(syn::parse_quote!(::cq_datalog::passes::incremental(driver(#driver);)));
+    datalog.incremental = Some(cq_stage::Invocation {
+        path: syn::parse_quote!(::cq_datalog::passes::incremental),
+        arguments: cq_datalog_configuration::passes::incremental_packet(driver, &[]),
+    });
     compile_datalog_with(source, configuration, datalog)
 }
 /// The Round `datalog!` compiles from the authored `source` under `datalog`,

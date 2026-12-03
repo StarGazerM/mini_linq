@@ -117,6 +117,15 @@ pub fn incremental_arguments(input: ParseStream<'_>) -> syn::Result<IncrementalA
     })
 }
 
+/// The `driver(..); plan(..);…` incremental packet that [`incremental_arguments`] reads back.
+pub fn incremental_packet(driver: cq_datalog_incremental::DriverPolicy, plans: &[cq_datalog_incremental::RulePlan]) -> TokenStream {
+    let driver = match driver {
+        cq_datalog_incremental::DriverPolicy::WrittenOrder => quote::quote!(written_order),
+        cq_datalog_incremental::DriverPolicy::DeltaFirst => quote::quote!(delta_first),
+    };
+    quote::quote!(driver(#driver); #(plan(#plans);)*)
+}
+
 /// Surface tokens → Source tokens, expanding refutable bindings explicitly.
 pub fn surface_if_let(source: &TokenStream, arguments: TokenStream) -> syn::Result<TokenStream> {
     no_arguments(arguments)?;

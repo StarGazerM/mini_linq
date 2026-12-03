@@ -329,6 +329,7 @@ dependencies = [
  "cq-planners",
  "cq-planning",
  "cq-sequence-lowering",
+ "cq-stage",
  "cq-storage",
  "cq-structure-selection",
  "cq-syntax",
@@ -484,6 +485,7 @@ dependencies = [
 name = "cq-datalog-macros"
 version = "0.0.0"
 dependencies = [
+ "cq-cost",
  "cq-datalog-configuration",
  "cq-datalog-fork",
  "cq-datalog-incremental",

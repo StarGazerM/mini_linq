@@ -402,3 +402,56 @@ fn in_process_rounds_run_only_default_passes() {
     let error = cq_datalog_configuration::compile_round(&pipeline, source()).unwrap_err();
     assert!(error.to_string().contains(":: custom :: rewrite"), "{error}");
 }
+
+/// cq-cost's advised compile is the macro path's Round under the same
+/// `plan(..)` advice (`driver(delta_first)`, the bridge's driver here).
+fn same_advised_round(source: proc_macro2::TokenStream, advice: proc_macro2::TokenStream) {
+    use cq_cost::export;
+    let configuration = export::Configuration {
+        compiler_hash: export::sha256("macro-path advice identity"),
+        target: export::Target::Cpu,
+        invocation: "advised compile against the macro path".into(),
+    };
+    let input = export::compile_datalog_with_driver(
+        &source.to_string(), configuration, cq_datalog_incremental::DriverPolicy::DeltaFirst,
+    ).unwrap();
+    let plans: cq_cost::cost::advice::AdviceList = syn::parse2(advice.clone()).unwrap();
+    assert!(!plans.0.is_empty());
+    let bridged = cq_cost::cost::advice::compile_datalog_advice(&input, &plans.0).unwrap();
+    let by_macro = macro_round(quote! {
+        pipeline { incremental = ::cq_datalog::passes::incremental(driver(delta_first); #advice); }
+        #source
+    });
+    assert_eq!(bridged.to_token_stream().to_string(), by_macro.to_token_stream().to_string());
+    assert!(bridged == by_macro);
+    // The advice took effect: the unadvised Round differs.
+    let unadvised = macro_round(quote! {
+        pipeline { incremental = ::cq_datalog::passes::incremental(driver(delta_first);); }
+        #source
+    });
+    assert!(unadvised != by_macro);
+}
+
+#[test]
+fn advised_rounds_are_the_macro_rounds_of_a_hoisted_predicate_view() {
+    same_advised_round(
+        quote! {
+            struct Hoisted;
+            relation E(x:i32,y:i32) = (e);
+            relation R(x:i32,y:i32);
+            output R;
+            Seed: R(*x,*y) :- E(x,y), where x > 0;
+            Step: R(*x,*z) :- R(x,y), E(y,z), where y != 3;
+        },
+        quote!(plan(Step, delta(R@0), order(E@1, R@0));),
+    );
+}
+
+/// The measured full-ddisasm directive of `5c0404dd` (L1387's relocation load).
+#[test]
+fn advised_rounds_are_the_macro_rounds_of_full_ddisasm() {
+    same_advised_round(
+        datalog_body(include_str!("../../../ddisasm-full/src/generated.rs")),
+        quote!(plan(L1387_value_reg, delta(r_def_used_for_address), order(r_symbolic_expr_from_relocation, r_defined_symbol, r_simple_data_access_pattern, r_arch_memory_access, r_def_used_for_address));),
+    );
+}
