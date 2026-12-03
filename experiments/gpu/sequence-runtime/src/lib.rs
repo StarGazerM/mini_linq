@@ -913,13 +913,13 @@ pub struct RangeView {
 }
 
 /// Kernel ABI of a provider built over a completed publication. Only the
-/// device knows whether `index` holds dense offsets or exact sparse keys.
+/// device knows whether `index` holds dense offsets or exact sparse keys, and
+/// how many rows are live (header word 3, see `device::publication_len`).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PublicationView {
     pub index: *const u32,
     pub payload: *const device::RangePayloadView,
-    pub len: u32,
 }
 
 pub struct PublishedRange(Option<RangeProvider>);
@@ -930,14 +930,73 @@ impl PublishedRange {
     /// Keep this owner alive on its build stream for every user of the view.
     pub unsafe fn view(&self) -> PublicationView {
         let Some(provider) = &self.0 else {
-            return PublicationView { index: std::ptr::null(), payload: std::ptr::null(), len: 0 };
+            return PublicationView { index: std::ptr::null(), payload: std::ptr::null() };
         };
-        PublicationView {
-            index: provider.offsets.ptr(),
-            payload: provider.payload_views.ptr(),
-            len: provider.len,
+        PublicationView { index: provider.offsets.ptr(), payload: provider.payload_views.ptr() }
+    }
+}
+
+/// The live prefix of a counted publication (R11Counted §3): the producing
+/// dispatch's metadata (`meta[0]` demand, `meta[2]` sticky failure), the
+/// capacity its rows were allocated for, and the hole's poison word, which a
+/// short or failed attempt sets for its final dispatch to report.
+#[derive(Clone, Copy)]
+pub struct Counted {
+    pub meta: *const u32,
+    pub capacity: usize,
+    pub poison: *mut u32,
+}
+
+/// Smallest counted capacity: one single-tile sort (`tight_single_tile`).
+pub const COUNTED_MIN_ROWS: usize = 256 * kernels::TIGHT_SINGLE_ITEMS;
+
+/// Capacity of a counted store after a miss with `demand` rows: half again
+/// (R11Counted3 capacity simulation, `capacity-sim.txt`), within u32 rows.
+pub fn counted_capacity(demand: usize) -> usize {
+    demand.saturating_add(demand / 2).clamp(COUNTED_MIN_ROWS, u32::MAX as usize)
+}
+
+/// One counted intermediate store of a hole, retained so that a replay can
+/// resume after it: its metadata (read only to locate a miss) and providers.
+pub struct CountedStore {
+    meta: Buffer<u32>,
+    capacity: usize,
+    providers: Vec<PublishedRange>,
+}
+impl CountedStore {
+    pub fn new(meta: Buffer<u32>, capacity: usize, providers: Vec<PublishedRange>) -> Self {
+        Self { meta, capacity, providers }
+    }
+    pub fn provider(&self, index: usize) -> &PublishedRange {
+        &self.providers[index]
+    }
+}
+
+/// Device state of a parked hole that a replay at its epoch cut resumes from
+/// instead of re-running the hole: the counted stores and the final
+/// dispatch's root selection. Inputs are the same snapshots (the cut validates
+/// before any publication), so retained state is still exact.
+pub struct Resume {
+    pub stores: Vec<Option<CountedStore>>,
+    pub select: Option<(Buffer<u32>, Buffer<u32>)>,
+}
+
+/// Locate the first counted store whose attempt missed its capacity, with its
+/// exact demand; `None` when every store fit. Only a replay path (a poisoned
+/// terminal, or a cold chunk retry) reads the stores' metadata. Earlier
+/// stores fit, so a sticky failure in the first invalid store is genuine.
+pub fn short_store<'a>(stores: impl IntoIterator<Item = &'a CountedStore>) -> Result<Option<(usize, usize)>> {
+    for (index, store) in stores.into_iter().enumerate() {
+        let meta = store.meta.to_host_prefix(3)?;
+        gpu_datalog_runtime::record_readback();
+        if meta[2] != 0 {
+            return Err("Sequence device count or fold overflow".into());
+        }
+        if meta[0] as usize > store.capacity {
+            return Ok(Some((index, meta[0] as usize)));
         }
     }
+    Ok(None)
 }
 
 /// Device-sorted publication keys: `keys` and `values` (source rows) each
@@ -1209,8 +1268,16 @@ impl RangeWorkspace {
         Self::for_shape(pool, rows, descriptor.payload.len(), entries)
     }
     fn for_shape(pool: Arc<Pool>, rows: usize, columns: usize, entries: usize) -> Result<Self> {
+        let row_count = Arc::new(Buffer::from_host(pool.clone(), &[rows as u64])?);
+        Self::with_count(pool, row_count, rows, columns, entries)
+    }
+    /// `row_count` is the payload snapshots' device count: written from the
+    /// host for exact rows, or by the build itself for a counted extent.
+    fn with_count(pool: Arc<Pool>, row_count: Arc<Buffer<u64>>, rows: usize, columns: usize, entries: usize)
+        -> Result<Self>
+    {
         Ok(Self {
-            row_count: Arc::new(Buffer::from_host(pool.clone(), &[rows as u64])?),
+            row_count,
             payload_views: Arc::new(unsafe {
                 Buffer::uninitialized(pool, columns)?
             }),
@@ -1266,6 +1333,29 @@ impl<'pool> RangeBuilder<'pool> {
     /// exact span of the leading key (its sorted first and last occurrence)
     /// fits the reservation, so no extrema cross to the host.
     pub fn build_publication(&self, keys: &[ColumnDescriptor], payload: &[PayloadDescriptor]) -> Result<PublishedRange> {
+        self.publish(keys, payload, None)
+    }
+
+    /// Index a counted publication (R11Counted §3): the descriptors' rows are
+    /// the store's capacity, and only the device knows its live prefix. Every
+    /// allocation, grid and library call is sized by the capacity; every
+    /// kernel processes only the live rows. A short or failed attempt
+    /// publishes no rows and poisons the hole (see `live_rows`).
+    ///
+    /// # Safety
+    /// `counted.meta` is the producing dispatch's metadata, complete on this
+    /// pool's stream before the build and unchanged during it; its live prefix
+    /// of the descriptors' storage is initialized. `counted.poison` is a
+    /// writable device word that outlives the build's stream work.
+    pub unsafe fn build_counted(&self, keys: &[ColumnDescriptor], payload: &[PayloadDescriptor], counted: Counted)
+        -> Result<PublishedRange>
+    {
+        self.publish(keys, payload, Some(counted))
+    }
+
+    fn publish(&self, keys: &[ColumnDescriptor], payload: &[PayloadDescriptor], counted: Option<Counted>)
+        -> Result<PublishedRange>
+    {
         let rows = keys.first().or_else(|| payload.first().map(|p| &p.column))
             .ok_or("range publication has no source column")?.rows;
         u32::try_from(rows)?;
@@ -1275,9 +1365,23 @@ impl<'pool> RangeBuilder<'pool> {
                 return Err("range publication columns must share a pool and live prefix".into());
             }
         }
-        if rows == 0 { return Ok(PublishedRange::EMPTY); }
+        let (count, poison) = match counted {
+            None if rows == 0 => return Ok(PublishedRange::EMPTY),
+            None => (std::ptr::null(), std::ptr::null_mut()),
+            Some(counted) if counted.capacity == rows && rows != 0 && !counted.meta.is_null() =>
+                (counted.meta, counted.poison),
+            Some(_) => return Err("counted publication extent differs from its capacity".into()),
+        };
         validate_payload(payload, rows)?;
-        let mut workspace = RangeWorkspace::for_shape(self.pool.clone(), rows, payload.len(), 0)?;
+        // The payload snapshots' logical count: exact on the host, or written
+        // by the directory kernel from the device count.
+        let row_count = Arc::new(if count.is_null() {
+            Buffer::from_host(self.pool.clone(), &[rows as u64])?
+        } else {
+            unsafe { Buffer::uninitialized(self.pool.clone(), 1)? }
+        });
+        let rows_out = if count.is_null() { std::ptr::null_mut() } else { row_count.ptr() };
+        let mut workspace = RangeWorkspace::with_count(self.pool.clone(), row_count, rows, payload.len(), 0)?;
         let stream = self.pool.stream();
         let (offsets, order) = match keys.first() {
             Some(first) => {
@@ -1287,7 +1391,7 @@ impl<'pool> RangeBuilder<'pool> {
                     _ => None,
                 };
                 if let (Some((min, span)), true) = (u32_span(first), keys.iter().all(|key| u32_span(key).is_some())) {
-                    let sorted = self.tight_order(keys, rows)?;
+                    let sorted = self.tight_order(keys, rows, count, poison)?;
                     let capacity = publication_capacity(rows, span)?;
                     let offsets = unsafe { Buffer::uninitialized(self.pool.clone(),
                         capacity as usize + device::PUBLICATION_HEADER_WORDS)? };
@@ -1301,14 +1405,15 @@ impl<'pool> RangeBuilder<'pool> {
                     self.module.budget_directory(stream,
                         &self.module.prepare_budget_directory(self.range.config(blocks))?,
                         keys_a, keys_b, values_a, values_b, sorted.lead(), sorted.single as u32,
-                        rows as u32, min, capacity, offsets.ptr())?;
+                        rows as u32, count, poison, min, capacity, offsets.ptr(), rows_out)?;
                     release(stream, sorted.keys)?;
                     release(stream, sorted.control)?;
                     (offsets, Some(sorted.values))
                 } else {
                     // A key wider than u32 relative to its enclosure: exact i64
-                    // keys through the order, two words per row.
-                    let (sorted, order) = self.sorted_order(keys.iter(), rows, None)?;
+                    // keys through the order, two words per row. Padding rows
+                    // of a counted extent sort last (`sequence_decode_column`).
+                    let (sorted, order) = self.sorted_order(keys.iter(), rows, None, count, poison)?;
                     if let Some(sorted) = sorted { release(stream, sorted)?; }
                     let words = rows.checked_mul(2).ok_or("publication index size overflow")?;
                     let offsets = unsafe { Buffer::uninitialized(self.pool.clone(),
@@ -1317,13 +1422,26 @@ impl<'pool> RangeBuilder<'pool> {
                     let blocks = self.range.grid(shape.function(), rows)?;
                     self.module.adaptive_directory(stream,
                         &self.module.prepare_adaptive_directory(self.range.config(blocks))?,
-                        first.view(), pointer(&order), rows as u32, words as u64, offsets.ptr())?;
+                        first.view(), pointer(&order), rows as u32, count, poison, words as u64, offsets.ptr(), rows_out)?;
                     (offsets, Some(order))
                 }
             }
-            None => (Buffer::zeroed(self.pool.clone(), 0)?, None),
+            None => {
+                // Payload only: a header carrying the live length.
+                let header = if count.is_null() {
+                    Buffer::from_host(self.pool.clone(), &[0, 0, 0, rows as u32])?
+                } else {
+                    let header = unsafe { Buffer::uninitialized(self.pool.clone(), device::PUBLICATION_HEADER_WORDS)? };
+                    self.module.publication_header(stream,
+                        &self.module.prepare_publication_header(self.range.config(1))?,
+                        rows as u32, count, poison, header.ptr(), rows_out)?;
+                    header
+                };
+                (header, None)
+            }
         };
-        let payload = range_payloads(self.pool, payload, order, rows, workspace.row_count.clone())?;
+        let payload = range_payloads(self.pool, &self.module, self.range, payload, order, rows,
+            workspace.row_count.clone(), count)?;
         finish(offsets, payload, 0, 0, rows, &mut workspace).map(|owner| PublishedRange(Some(owner)))
     }
     pub fn build(&self, descriptor: &RangeDescriptor) -> Result<RangeProvider> {
@@ -1403,14 +1521,14 @@ impl<'pool> RangeBuilder<'pool> {
         }
         let row_count = workspace.row_count.clone();
         if descriptor.key.is_empty() {
-            let payload = range_payloads(pool, &descriptor.payload, selected, rows, row_count)?;
+            let payload = range_payloads(pool, module, self.range, &descriptor.payload, selected, rows, row_count, std::ptr::null())?;
             let offsets = self.directory(None, workspace.entries)?;
             return finish(offsets, payload, 0, 0, rows, workspace);
         }
         let first = &descriptor.key[0];
         if rows == 0 {
             let offsets = self.directory(None, 0)?;
-            let payload = range_payloads(pool, &descriptor.payload, None, 0, row_count)?;
+            let payload = range_payloads(pool, module, self.range, &descriptor.payload, None, 0, row_count, std::ptr::null())?;
             if let Some(selected) = selected {
                 release(stream, selected)?;
             }
@@ -1423,28 +1541,34 @@ impl<'pool> RangeBuilder<'pool> {
                 workspace,
             );
         }
-        let (sorted, order) = self.sorted_order(descriptor.key.iter().map(|k| &k.column), rows, selected.as_ref())?;
+        let (sorted, order) = self.sorted_order(descriptor.key.iter().map(|k| &k.column), rows, selected.as_ref(),
+            std::ptr::null(), std::ptr::null_mut())?;
         let keys = if let Some(keys) = sorted { keys } else {
             let keys = temporary::<u32>(pool, rows)?;
             let shape = module.prepare_sequence_decode_column(self.range.config(1))?;
             let blocks = self.range.grid(shape.function(), rows)?;
             module.sequence_decode_column(stream, &module.prepare_sequence_decode_column(self.range.config(blocks))?,
-                first.column.view(), key_base(first.column.bounds()), pointer(&order), rows as u32, pointer(&keys), std::ptr::null_mut())?;
+                first.column.view(), key_base(first.column.bounds()), pointer(&order), rows as u32,
+                std::ptr::null(), std::ptr::null_mut(), pointer(&keys), std::ptr::null_mut())?;
             keys
         };
         let offsets = self.directory(Some(&keys), workspace.entries)?;
-        let payload = range_payloads(pool, &descriptor.payload, Some(order), rows, row_count)?;
+        let payload = range_payloads(pool, module, self.range, &descriptor.payload, Some(order), rows, row_count, std::ptr::null())?;
         for buffer in std::iter::once(keys).chain(selected) { release(stream, buffer)?; }
         finish(offsets, payload, first.domain_size, key_base(first.column.bounds()), rows, workspace)
     }
 
-    /// Stable lexicographic order of a nonempty publication whose key fields
-    /// each fit u32 relative to their enclosure minimum. Least significant
-    /// field first, each lane is gathered by its first consumer, which also
-    /// reduces the lane's exact extrema on the device; the radix passes then
-    /// cover exactly those significant bits (passes beyond return at entry).
-    /// No width, extremum or pass count crosses to the host.
-    fn tight_order(&self, fields: &[ColumnDescriptor], rows: usize) -> Result<TightOrder> {
+    /// Stable lexicographic order of a publication whose key fields each fit
+    /// u32 relative to their enclosure minimum. Least significant field
+    /// first, each lane is gathered by its first consumer, which also reduces
+    /// the lane's exact extrema on the device; the radix passes then cover
+    /// exactly those significant bits (passes beyond return at entry). Buffers
+    /// and grids follow the extent `rows`; with a device `count` every kernel
+    /// sorts only the live prefix. No count, width, extremum or pass count
+    /// crosses to the host.
+    fn tight_order(&self, fields: &[ColumnDescriptor], rows: usize, count: *const u32, poison: *mut u32)
+        -> Result<TightOrder>
+    {
         use cuda_core::simt::memory::memset_d8_async;
         let pool = self.pool;
         let stream = pool.stream();
@@ -1481,10 +1605,10 @@ impl<'pool> RangeBuilder<'pool> {
             };
             let previous = if lane + 1 < lanes { extrema(lane + 1) as *const u32 } else { std::ptr::null() };
             module.tight_lane(stream, &lane_launch, field.view(), min, values_a, values_b, previous,
-                single as u32, rows as u32, single as u32, keys_a, values_a, extrema(lane))?;
+                single as u32, rows as u32, count, poison, single as u32, keys_a, values_a, extrema(lane))?;
             if single {
                 module.tight_single_tile(stream, &module.prepare_tight_single_tile(LaunchConfig1D::new(1, 256, 0))?,
-                    keys_b, values_b, keys_a, values_a, rows as u32, extrema(lane))?;
+                    keys_b, values_b, keys_a, values_a, rows as u32, count, extrema(lane))?;
                 continue;
             }
             // SAFETY: lane control words follow the extrema of every lane.
@@ -1495,7 +1619,7 @@ impl<'pool> RangeBuilder<'pool> {
             let histogram = module.prepare_tight_histogram(LaunchConfig1D::new(1, 128, 0))?;
             let resident = cq_gpu_runtime::launch_grid_for_kernel(histogram.function(), usize::MAX, 128, 0)?;
             module.tight_histogram(stream, &module.prepare_tight_histogram(LaunchConfig1D::new(resident, 128, 0))?,
-                keys_a, rows as u32, extrema(lane), bins)?;
+                keys_a, rows as u32, count, extrema(lane), bins)?;
             module.tight_exclusive_sum(stream,
                 &module.prepare_tight_exclusive_sum(LaunchConfig1D::new(kernels::TIGHT_PASSES as u32, 256, 0))?, bins)?;
             let lookback = lookback.as_ref().ok_or("radix lookback missing")?;
@@ -1508,7 +1632,7 @@ impl<'pool> RangeBuilder<'pool> {
                     (keys_b, values_b, keys_a, values_a)
                 };
                 module.tight_onesweep(stream, &onesweep, pointer(lookback).cast::<i32>(), counters, bins,
-                    keys_in, values_in, keys_out, values_out, rows as u32, pass as u32, extrema(lane))?;
+                    keys_in, values_in, keys_out, values_out, rows as u32, count, pass as u32, extrema(lane))?;
             }
         }
         if let Some(lookback) = lookback { release(stream, lookback)?; }
@@ -1517,8 +1641,12 @@ impl<'pool> RangeBuilder<'pool> {
 
     /// Sort the exact mathematical tuple, preserving duplicate occurrences.
     /// A wide coordinate uses two u32 lanes for (value - enclosing minimum).
+    /// With a device `count`, the padding rows beyond the live prefix sort
+    /// after every live row (multi-lane path only, which publications take).
     fn sorted_order<'a>(&self, fields: impl ExactSizeIterator<Item = &'a ColumnDescriptor> + Clone,
-        rows: usize, selected: Option<&DeviceBuffer<u32>>) -> Result<(Option<DeviceBuffer<u32>>, DeviceBuffer<u32>)> {
+        rows: usize, selected: Option<&DeviceBuffer<u32>>, count: *const u32, poison: *mut u32)
+        -> Result<(Option<DeviceBuffer<u32>>, DeviceBuffer<u32>)>
+    {
         let pool = self.pool;
         let stream = pool.stream();
         let module = &self.module;
@@ -1544,7 +1672,7 @@ impl<'pool> RangeBuilder<'pool> {
                 let lo = temporary::<u32>(pool, rows)?;
                 let hi = (bits > 32).then(|| temporary::<u32>(pool, rows)).transpose()?;
                 module.sequence_decode_column(stream, &decode_prepared, column.view(),
-                    key_base(column.bounds()), source, rows as u32, pointer(&lo),
+                    key_base(column.bounds()), source, rows as u32, count, poison, pointer(&lo),
                     hi.as_ref().map_or(std::ptr::null_mut(), pointer))?;
                 if let Some(hi) = hi { plain.push(hi); widths.push(bits - 32); }
                 plain.push(lo);
@@ -1592,6 +1720,9 @@ impl<'pool> RangeBuilder<'pool> {
             for buffer in plain { release(stream, buffer)?; }
             Ok((None, base_order))
         } else {
+            if !count.is_null() {
+                return Err("a counted publication sorts on the padded multi-lane path".into());
+            }
             let mut keys = temporary::<u32>(pool, rows)?;
             let mut order = temporary::<u32>(pool, rows)?;
             let shape = module.prepare_keys_and_rows(self.range.config(1))?;
@@ -1735,10 +1866,14 @@ fn finish(
 }
 
 // Formal rule GPU-RangePayload: source ownership determines the only lawful
-// representation; build-time borrows must become immutable snapshots.
+// representation; build-time borrows must become immutable snapshots. A
+// counted publication (`live` non-null) snapshots only its live prefix; its
+// logical `count` is the device word the directory kernel wrote.
+#[allow(clippy::too_many_arguments)]
 fn range_payloads(
-    pool: &Arc<Pool>, descriptors: &[PayloadDescriptor], order: Option<DeviceBuffer<u32>>,
-    rows: usize, count: Arc<Buffer<u64>>,
+    pool: &Arc<Pool>, module: &kernels::build::LoadedModule, range: Geometry,
+    descriptors: &[PayloadDescriptor], order: Option<DeviceBuffer<u32>>,
+    rows: usize, count: Arc<Buffer<u64>>, live: *const u32,
 ) -> Result<Vec<RangePayload>> {
     if descriptors.is_empty() {
         if let Some(order) = order { release(pool.stream(), order)?; }
@@ -1753,8 +1888,15 @@ fn range_payloads(
             },
             ColumnOwner::Rows(_) | ColumnOwner::Packed(_) => {
                 let positions = order.as_ref().map_or(std::ptr::null(), |order| pointer(&order.rows));
-                let values = unsafe {
-                    EncodedColumn::gather_plain(pool.clone(), payload.column.view(), positions, rows)?
+                let values = if live.is_null() {
+                    unsafe { EncodedColumn::gather_plain(pool.clone(), payload.column.view(), positions, rows)? }
+                } else {
+                    let values = unsafe { Buffer::<i64>::uninitialized(pool.clone(), rows)? };
+                    let shape = module.prepare_counted_gather(range.config(1))?;
+                    let blocks = range.grid(shape.function(), rows)?;
+                    module.counted_gather(pool.stream(), &module.prepare_counted_gather(range.config(blocks))?,
+                        payload.column.view(), positions, rows as u32, live, values.ptr())?;
+                    values
                 };
                 PayloadStorage::Snapshot(EncodedColumn::from_plain_buffer(values, count.clone(), 0, bounds)?)
             }

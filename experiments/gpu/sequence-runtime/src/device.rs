@@ -82,14 +82,27 @@ pub unsafe fn range(offsets: *const u32, key: u32) -> (u32, u32) {
 
 pub(crate) const PUBLICATION_HEADER_WORDS: usize = 4;
 
+/// Live occurrences of a publication: header word 3, written on the device by
+/// the build (a counted build may publish fewer rows than its extent). A null
+/// index is the empty publication.
+///
+/// # Safety
+/// A non-null `index` is a completed publication index on this stream.
+#[device]
+#[inline(always)]
+pub unsafe fn publication_len(index: *const u32) -> u32 {
+    if index.is_null() { 0 } else { unsafe { *index.add(3) } }
+}
+
 /// Return the half-open occurrence interval for an exact signed key.
 ///
 /// # Safety
-/// If `len` is nonzero, `offsets` is an i64-aligned adaptive directory for
-/// that many occurrences, and publication is complete before the lookup.
+/// A non-null `offsets` is an i64-aligned adaptive directory whose header
+/// carries its live length, and publication is complete before the lookup.
 #[device]
 #[inline(always)]
-pub unsafe fn publication_range(offsets: *const u32, len: u32, key: i64) -> (u32, u32) {
+pub unsafe fn publication_range(offsets: *const u32, key: i64) -> (u32, u32) {
+    let len = unsafe { publication_len(offsets) };
     if len == 0 {
         return (0, 0);
     }

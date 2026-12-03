@@ -84,6 +84,16 @@ struct RunSource {
     /// GPU-FixedPrefix kernel scalars of the input's fixed leading fields.
     fixed: Vec<Ident>,
 }
+/// Host code realizing a store's recorded range providers (`publish_provider`).
+#[derive(Default)]
+pub struct ProviderPublication {
+    /// Build after the store's count was validated on the host.
+    pub exact: TokenStream,
+    /// Build over the store's capacity from its device count (flat rows).
+    pub counted: TokenStream,
+    /// The provider owners both forms bind, in layout order.
+    pub owners: Vec<Ident>,
+}
 struct Provider {
     view: Ident,
     payload: Vec<String>,
@@ -1613,9 +1623,13 @@ impl Rows {
     pub fn is_capture_output(&self, column: &str) -> bool {
         self.capture_types.contains_key(column)
     }
-    /// Realize the recorded provider only after its device store has published
-    /// its live count. Descriptors borrow the stored layout without transposing
-    /// or copying it before the ordinary radix/lower-bound range build.
+    /// Realize the recorded provider over a device store. Descriptors borrow
+    /// the stored layout without transposing or copying it before the range
+    /// build. `exact` builds after the store published its live count;
+    /// `counted` (flat rows only) builds over the store's capacity
+    /// `__cq_capacity` from its device count `__cq_store_meta_{index}` without
+    /// a readback, poisoning `__cq_poison` on a miss (R11Counted §3). Both
+    /// bind the same provider owners, listed in `owners`.
     pub fn publish_provider(
         &mut self,
         structure_analysis: &cq_lang_structures::Analysis,
@@ -1625,18 +1639,20 @@ impl Rows {
         index: usize,
         packed: Option<&[String]>,
         build: Option<&ProviderBuild>,
-    ) -> syn::Result<TokenStream> {
+    ) -> syn::Result<ProviderPublication> {
+        let mut published = ProviderPublication::default();
         let Some(build) = build else {
-            return Ok(TokenStream::new());
+            return Ok(published);
         };
         let layouts =
             structure_analysis.built.get(result).ok_or_else(|| {
                 error("GPU-Realization: provider publication lacks built layouts")
             })?;
         let rows = format_ident!("__cq_store_rows_{index}");
-        let mut output = TokenStream::new();
+        let meta = format_ident!("__cq_store_meta_{index}");
         if packed.is_none() {
-            output.extend(quote! { let #rows = ::std::sync::Arc::new(#rows); });
+            published.exact.extend(quote! { let #rows = ::std::sync::Arc::new(#rows); });
+            published.counted.extend(quote! { let #rows = ::std::sync::Arc::new(#rows); });
         }
         for &layout_index in &build.layouts {
             let layout = self.provider_layouts[result][layout_index].clone();
@@ -1651,7 +1667,6 @@ impl Rows {
             let keys = layout.keys;
             let payload = layout.payload;
             let length = format_ident!("__cq_store_length_{index}");
-            let rows = format_ident!("__cq_store_rows_{index}");
             let canonical = format_ident!("__cq_canonical_{index}");
             let fields = format_ident!("__cq_fields_{index}");
             let mut sorted_keys = keys.clone();
@@ -1663,7 +1678,7 @@ impl Rows {
             };
             let owner = format_ident!("__cq_sequence_provider_{provider_name}");
             let view = format_ident!("__cq_sequence_provider_view_{provider_name}");
-            let column = |column: &str| -> syn::Result<TokenStream> {
+            let column = |column: &str, count: &TokenStream| -> syn::Result<TokenStream> {
                 let fixed = |host: &str| analysis.gpu_bindings.relation_inputs.get(host)
                     .and_then(|read| read.provider.input.as_ref())
                     .map_or(0, |input| input.fixed.len());
@@ -1679,7 +1694,7 @@ impl Rows {
                         })?;
                     quote! {
                         unsafe { ::cq_gpu_sequence_runtime::ColumnDescriptor::from_packed(
-                            #canonical.keys().clone(), #length, #canonical.lanes(), #fields[#field], #bounds)? }
+                            #canonical.keys().clone(), #count, #canonical.lanes(), #fields[#field], #bounds)? }
                     }
                 } else {
                     let cq_lang_sequence::gpu::publication::PublicationStorage::FlatRows(layout) =
@@ -1691,19 +1706,46 @@ impl Rows {
                         .expect("checked provider column belongs to its publication");
                     quote! {
                         unsafe { ::cq_gpu_sequence_runtime::ColumnDescriptor::from_rows(
-                            #rows.clone(), #length, #width, #slot, #bounds)? }
+                            #rows.clone(), #count, #width, #slot, #bounds)? }
                     }
                 })
             };
-            let key_descriptors = keys.iter().map(|key| column(key)).collect::<syn::Result<Vec<_>>>()?;
-            let mut payload_descriptors = Vec::new();
-            for name in &payload {
-                let source = column(name)?;
-                let kind = payload_kind(&self.physical_rows[result].types[name])?;
-                payload_descriptors.push(quote! {
-                    ::cq_gpu_sequence_runtime::PayloadDescriptor { column: #source, kind: #kind }
+            let descriptors = |count: TokenStream| -> syn::Result<(Vec<TokenStream>, Vec<TokenStream>)> {
+                let key_descriptors = keys.iter().map(|key| column(key, &count)).collect::<syn::Result<Vec<_>>>()?;
+                let mut payload_descriptors = Vec::new();
+                for name in &payload {
+                    let source = column(name, &count)?;
+                    let kind = payload_kind(&self.physical_rows[result].types[name])?;
+                    payload_descriptors.push(quote! {
+                        ::cq_gpu_sequence_runtime::PayloadDescriptor { column: #source, kind: #kind }
+                    });
+                }
+                Ok((key_descriptors, payload_descriptors))
+            };
+            let (key_descriptors, payload_descriptors) = descriptors(quote!(#length))?;
+            published.exact.extend(quote! {
+                let #owner = if #length == 0 {
+                    ::cq_gpu_sequence_runtime::PublishedRange::EMPTY
+                } else {
+                    __cq_range_builder.build_publication(
+                        &[#(#key_descriptors),*], &[#(#payload_descriptors),*])?
+                };
+            });
+            if packed.is_none() {
+                let (key_descriptors, payload_descriptors) = descriptors(quote!(__cq_capacity))?;
+                published.counted.extend(quote! {
+                    // SAFETY: the dispatch's metadata and rows are complete on
+                    // this stream; the hole's poison word outlives the build.
+                    let #owner = unsafe {
+                        __cq_range_builder.build_counted(
+                            &[#(#key_descriptors),*], &[#(#payload_descriptors),*],
+                            ::cq_gpu_sequence_runtime::Counted {
+                                meta: #meta.ptr(), capacity: __cq_capacity, poison: __cq_poison,
+                            })?
+                    };
                 });
             }
+            published.owners.push(owner.clone());
             self.parameters.push((
                 view.clone(),
                 syn::parse_quote!(::cq_gpu_sequence_runtime::PublicationView),
@@ -1727,16 +1769,8 @@ impl Rows {
                     },
                 );
             }
-            output.extend(quote! {
-                let #owner = if #length == 0 {
-                    ::cq_gpu_sequence_runtime::PublishedRange::EMPTY
-                } else {
-                    __cq_range_builder.build_publication(
-                        &[#(#key_descriptors),*], &[#(#payload_descriptors),*])?
-                };
-            });
         }
-        Ok(output)
+        Ok(published)
     }
     pub(crate) fn map_definitions(&self, name: &str, input_result: &str) -> syn::Result<Vec<&Definition>> {
         let mut chain = Vec::new();

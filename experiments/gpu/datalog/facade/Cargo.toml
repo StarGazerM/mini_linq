@@ -23,6 +23,7 @@ gpu-datalog-runtime = { path = "../../datalog-runtime" }
 gpu-compress = { path = "../../compress" }
 gpu-compress-host = { path = "../../compress-host" }
 cq-word = { path = "../../../../runtime/cq-word" }
+cq-datalog-canonical = { path = "../../../../features/datalog/passes/canonical" }
 cuda-device.workspace = true
 cuda-core.workspace = true
 cuda-host.workspace = true

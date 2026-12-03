@@ -41,8 +41,12 @@ fn parameter_uses(parameters: &[(syn::Ident, syn::Type)]) -> BTreeSet<String> {
 // copies the first `RESIDENT_RESULT` dispatch words (count, -, failure, -) to
 // the header, `RESIDENT_FINISHED` counts finished blocks, and the dispatch's
 // own metadata words start after `RESIDENT_HEADER` header words.
+// `RESIDENT_POISON` is the hole's poison word: a counted intermediate store
+// that missed its capacity sets it; the final dispatch's last block reports
+// it as result word 1 and clears it (R11Counted §3).
 const RESIDENT_RESULT: usize = 4;
 const RESIDENT_FINISHED: usize = 4;
+const RESIDENT_POISON: usize = 5;
 const RESIDENT_HEADER: usize = 8;
 
 fn publication_record<'a>(
@@ -1436,8 +1440,14 @@ impl<'a> Compiler<'a> {
             });
         }
         if order.is_empty() && keys.is_empty() {
+            // A publication's live length is a device header word.
+            let len = if self.rows.published_range(provider) {
+                quote!(::cq_gpu_sequence_runtime::device::publication_len(#view.index))
+            } else {
+                quote!(#view.len)
+            };
             return Ok(quote! {
-                let (mut __begin, mut __end) = (0u32, #view.len);
+                let (mut __begin, mut __end) = (0u32, #len);
                 let __member_found = __begin < __end;
             });
         }
@@ -1509,7 +1519,7 @@ impl<'a> Compiler<'a> {
         }
         let directory = if self.rows.published_range(provider) {
             quote!(::cq_gpu_sequence_runtime::device::publication_range(
-                #view.index, #view.len, __row[#slot] as i64))
+                #view.index, __row[#slot] as i64))
         } else {
             quote!({
                 let key = __row[#slot] as i64;
@@ -3055,6 +3065,8 @@ pub(crate) fn translate_with_metadata(
     let mut launches = Vec::new();
     let mut program_preparations = Vec::new();
     let mut reservation_seeds = Vec::new();
+    let mut counted: Vec<CountedCandidate> = Vec::new();
+    let mut frame_final: Option<FrameFinal> = None;
     let mut output = None;
     let mut head_terminal = false;
     let final_name = analysis
@@ -3719,7 +3731,7 @@ pub(crate) fn translate_with_metadata(
                         index,
                         packed_columns.as_deref(),
                         union.provider.as_ref(),
-                    )?);
+                    )?.exact);
                 }
                 compiler.stored.push(Stored {
                     name: publication,
@@ -4604,10 +4616,19 @@ pub(crate) fn translate_with_metadata(
                     }
                 }
             } else {
+                // Result word 1 reports the hole's poison word (a counted
+                // intermediate store missed its capacity), then clears it.
+                let poison = RESIDENT_HEADER - RESIDENT_POISON;
                 quote! {
                     if __tid<#result_words {
-                        *__meta_result.add(__tid)=::cuda_device::atomic::DeviceAtomicU32::from_ptr(__meta.add(__tid))
+                        let __word = if __tid == 1 { __meta.wrapping_sub(#poison) } else { __meta.add(__tid) };
+                        *__meta_result.add(__tid)=::cuda_device::atomic::DeviceAtomicU32::from_ptr(__word)
                             .fetch_add(0,::cuda_device::atomic::AtomicOrdering::Relaxed);
+                    }
+                    ::cuda_device::thread::sync_threads();
+                    if __tid == 1 {
+                        ::cuda_device::atomic::DeviceAtomicU32::from_ptr(__meta.wrapping_sub(#poison))
+                            .store(0,::cuda_device::atomic::AtomicOrdering::Relaxed);
                     }
                 }
             };
@@ -4890,7 +4911,7 @@ pub(crate) fn translate_with_metadata(
                 }
             };
             let call = abi.call(quote!(__cq_pool.stream()), quote!(&__cq_select_prepared), quote!(__cq_select_grid), call_arguments)?;
-            quote! {
+            let select = quote! {
                 let __cq_select_rows = if #enabled { #domain as usize } else { 0 };
                 let __cq_select = unsafe { ::cq_gpu_runtime::Buffer::<u32>::uninitialized(__cq_pool.clone(), __cq_select_rows)? };
                 let __cq_select_count = ::cq_gpu_runtime::Buffer::<u32>::zeroed(__cq_pool.clone(), 1)?;
@@ -4898,6 +4919,18 @@ pub(crate) fn translate_with_metadata(
                     #preparation
                     #call?;
                 }
+            };
+            if final_output {
+                // A replay of the final dispatch keeps its root selection
+                // (the replay frame substitutes the retained pair, if any).
+                quote! {
+                    let (__cq_select, __cq_select_count) = match __cq_frame_select {
+                        ::core::option::Option::Some(select) => select,
+                        ::core::option::Option::None => { #select (__cq_select, __cq_select_count) }
+                    };
+                }
+            } else {
+                select
             }
         } else {
             quote!()
@@ -5010,7 +5043,7 @@ pub(crate) fn translate_with_metadata(
             quote!(+ #words)
         });
         use cq_lang_sequence::gpu::{InitialCapacity, ReservationSeed};
-        let (initial, validated_count) = match &execution.capacity {
+        let (initial, validated_count, reservation_slot) = match &execution.capacity {
             InitialCapacity::NoStore => return Err(error("GPU publication lacks a capacity")),
             InitialCapacity::DispatchCount(seed) => {
                 let first = match seed {
@@ -5026,6 +5059,7 @@ pub(crate) fn translate_with_metadata(
                 (
                     quote!(__cq_reservations[#slot]),
                     Some(quote!(__cq_reservations[#slot] = __cq_required;)),
+                    Some(slot),
                 )
             }
             // Formal rule GPU-ReservePrevious: the per-hole capacity hint (the
@@ -5033,7 +5067,7 @@ pub(crate) fn translate_with_metadata(
             // mark within a small byte cap) is not a bound. Validate and
             // replay against unchanged inputs on a miss.
             InitialCapacity::PreviousCount if arena.is_some() && final_output => {
-                (quote!(__cq_arena.capacity_hint(&__cq_arena_packing)), None)
+                (quote!(__cq_arena.capacity_hint(&__cq_arena_packing)), None, None)
             }
             InitialCapacity::PreviousCount => {
                 return Err(error(
@@ -5365,16 +5399,21 @@ pub(crate) fn translate_with_metadata(
                 if __cq_capacity > u32::MAX as usize { return Err("Sequence output exceeds u32 positions".into()); }
             }
         });
+        // The replay frame (`replay_frame`) substitutes its placeholders:
+        // `__cq_frame_resume` is the retained state a cut replay resumes from,
+        // `__cq_frame_poison` replays from the first short counted store,
+        // `__cq_frame_chunk` validates the counted stores before a chunk retry.
         let defer_result = defer_private.then(|| quote! {
             if __cq_private_result.is_some() {
                 // The private cut validates this terminal's result header and
                 // owns the lease and inputs until that validation completes.
-                unsafe { __cq_arena.park_private(#output_keys, __cq_run_owners)?; }
+                unsafe { __cq_arena.park_private(#output_keys, __cq_run_owners, __cq_frame_resume)?; }
                 return Ok(::core::option::Option::None);
             }
         });
         let chunk_retry = chunk_call.as_ref().map(|chunk| quote! {
             if let Some(__cq_collect) = __cq_arena.chunk_collector(&__cq_arena_packing, __cq_capacity, __cq_failed) {
+                __cq_frame_chunk
                 #chunk
             }
             if __cq_failed { return Err("Sequence device count or fold overflow".into()); }
@@ -5385,7 +5424,11 @@ pub(crate) fn translate_with_metadata(
                 continue;
             }
         });
-        let publication_launch = if head { attempt } else { quote! {
+        // GPU-ResidentMeta: result word 1 is the hole's poison word.
+        let poison_check = (resident && !head).then(|| quote! {
+            if __cq_counts[1] != 0 { __cq_frame_poison }
+        });
+        let publication_launch = if head { attempt.clone() } else { quote! {
             let mut __cq_capacity=#initial;
             let mut __cq_failed = false;
             let (#stores #output_keys,#store_meta,#store_length)=loop {
@@ -5398,6 +5441,7 @@ pub(crate) fn translate_with_metadata(
                 #defer_result
                 let __cq_counts = #count_readback;
                 #record_readback
+                #poison_check
                 #retry_failure
                 if __cq_counts[2]!=0 {return Err("Sequence device count or fold overflow".into());}
                 let __cq_required=__cq_counts[0] as usize;
@@ -5414,6 +5458,7 @@ pub(crate) fn translate_with_metadata(
             #remember_count
             #record_flat
         } };
+        let launch_index = launches.len();
         launches.push(quote! {
             #packing_setup
             #(#host_domains)*
@@ -5425,6 +5470,42 @@ pub(crate) fn translate_with_metadata(
             #publication_launch
             #release_select
         });
+        // GPU-CountedStore (R11Counted §3): a resident arena terminal reports
+        // its hole's poison word, so the hole may publish counted stores.
+        if final_output && resident && !head && arena.is_some() {
+            frame_final = Some(FrameFinal {
+                launch: launch_index,
+                words: quote!(#RESIDENT_HEADER + #meta_words #share_words),
+                select: root_select.is_some(),
+                private: defer_private,
+            });
+        }
+        // A store that may publish counted: flat rows built only into range
+        // providers, sized by a dispatch reservation and validated by no
+        // other host step. Whether any later step reads its host length is
+        // decided once the hole is emitted (`replay_frame`).
+        let counted_body = (!final_output && !head && !canonical && !resident && !expansion_counters
+            && arena.is_some() && dispatch_provider.is_some() && virtual_range.is_none() && chunk_call.is_none()
+            && matches!(record.storage, PublicationStorage::FlatRows(_))
+            && matches!(execution.offsets, cq_lang_sequence::gpu::OffsetScan::None))
+            .then_some(reservation_slot).flatten()
+            .map(|slot| (slot, quote! {
+                #packing_setup
+                #(#host_domains)*
+                #select_launch
+                #launch_setup
+                #partials_setup
+                #meta_setup
+                let __cq_capacity = __cq_reservations[#slot].max(::cq_gpu_sequence_runtime::COUNTED_MIN_ROWS);
+                if __cq_capacity > u32::MAX as usize { return Err("Sequence output exceeds u32 positions".into()); }
+                #allocations
+                #key_allocation
+                #meta_allocation
+                #attempt
+                #release_select
+                #record_flat
+                drop((#store_begin, #store_offsets, #output_keys));
+            }));
         if final_output {
             output = Some(if head {
                 quote! {
@@ -5464,13 +5545,30 @@ pub(crate) fn translate_with_metadata(
             });
         }
         if !final_output {
-            launches.push(compiler.rows.publish_provider(structure_analysis, analysis,
+            let published = compiler.rows.publish_provider(structure_analysis, analysis,
                 dispatch_result,
                 &publication,
                 index,
                 packed_columns.as_deref(),
                 dispatch_provider.as_ref(),
-            )?);
+            )?;
+            if let Some((slot, body)) = counted_body.filter(|_| !published.owners.is_empty()) {
+                let (counted_publish, published_owners) = (&published.counted, &published.owners);
+                counted.push(CountedCandidate {
+                    store: index,
+                    slot,
+                    launch: launch_index,
+                    publish: launches.len(),
+                    body: quote! {
+                        #body
+                        #counted_publish
+                        ::cq_gpu_sequence_runtime::CountedStore::new(#store_meta, __cq_capacity,
+                            ::std::vec![#(#published_owners),*])
+                    },
+                    owners: published.owners.clone(),
+                });
+            }
+            launches.push(published.exact);
         }
         compiler.stored.push(Stored {
             name: publication.clone(),
@@ -5620,6 +5718,15 @@ pub(crate) fn translate_with_metadata(
     );
     let program_helpers = &program_preparations;
     let output = launches.pop().expect("output launch");
+    let timing_expanded = quote! {
+        let __cq_timing_expanded = if __cq_timing_enabled {
+            Some(__cq_pool.stream().record_event(
+                Some(::cuda_core::sys::CUevent_flags_enum_CU_EVENT_DEFAULT))?)
+        } else { None };
+    };
+    // GPU-CountedStore / GPU-PartialReplay: counted stores and the replay frame.
+    let (launches, output) = replay_frame(launches, output, timing_expanded, &kernels, &program_preparations,
+        counted, frame_final)?;
     let setup = &compiler.rows.setup;
     let build = &compiler.rows.build;
     let arena_setup = arena
@@ -5723,10 +5830,6 @@ pub(crate) fn translate_with_metadata(
             } else { None };
             #build
             #(#launches)*
-            let __cq_timing_expanded = if __cq_timing_enabled {
-                Some(__cq_pool.stream().record_event(
-                    Some(::cuda_core::sys::CUevent_flags_enum_CU_EVENT_DEFAULT))?)
-            } else { None };
             #output
             if let (Some(wall), Some(start), Some(built), Some(expanded)) =
                 (__cq_timing_wall, __cq_timing_start, __cq_timing_built, __cq_timing_expanded)
@@ -5759,6 +5862,226 @@ fn identifiers(tokens: TokenStream, names: &mut BTreeSet<String>) {
             _ => {}
         }
     }
+}
+
+/// A non-final dispatch whose store may publish counted (R11Counted §3): no
+/// count readback, its range providers built over its capacity from its
+/// device count. `body` evaluates to its `CountedStore`.
+struct CountedCandidate {
+    store: usize,
+    slot: usize,
+    launch: usize,
+    publish: usize,
+    body: TokenStream,
+    owners: Vec<syn::Ident>,
+}
+
+/// The resident arena terminal of a hole: its launch, resident words, root
+/// selection and whether it parks at the epoch cut.
+struct FrameFinal {
+    launch: usize,
+    words: TokenStream,
+    select: bool,
+    private: bool,
+}
+
+/// Replace every `name` identifier by `with`.
+fn substitute(tokens: TokenStream, name: &str, with: &proc_macro2::Group) -> TokenStream {
+    tokens.into_iter().map(|token| match token {
+        proc_macro2::TokenTree::Ident(ident) if ident == name => proc_macro2::TokenTree::Group(with.clone()),
+        proc_macro2::TokenTree::Group(group) => {
+            let mut inner = proc_macro2::Group::new(group.delimiter(), substitute(group.stream(), name, with));
+            inner.set_span(group.span());
+            proc_macro2::TokenTree::Group(inner)
+        }
+        token => token,
+    }).collect()
+}
+
+/// Formal rules GPU-CountedStore and GPU-PartialReplay (R11Counted §3).
+///
+/// A candidate store publishes counted when the hole ends in a resident arena
+/// terminal (whose result word 1 reports the hole's poison word) and no other
+/// host step or kernel names its host length or storage. Its dispatch then
+/// runs once at a capacity reserved from earlier misses, without a readback,
+/// and its range providers are built over that capacity from its device count.
+///
+/// The hole's steps from the first counted store (or the terminal) run in a
+/// replay frame. A poisoned terminal reads the counted stores' metadata (only
+/// then), grows the first short store's reservation to its exact demand plus
+/// slack, and replays from that store with the earlier stores retained. A
+/// parked terminal hands its counted stores and root selection to the cut,
+/// whose replay resumes at the terminal (a shortfall) or at the first short
+/// store (poison) instead of re-running the hole.
+#[allow(clippy::too_many_arguments)]
+fn replay_frame(
+    mut launches: Vec<TokenStream>,
+    output: TokenStream,
+    timing_expanded: TokenStream,
+    kernels: &[TokenStream],
+    helpers: &[TokenStream],
+    candidates: Vec<CountedCandidate>,
+    terminal: Option<FrameFinal>,
+) -> syn::Result<(Vec<TokenStream>, TokenStream)> {
+    use proc_macro2::{Delimiter, Group};
+    let mut counted = Vec::new();
+    if terminal.is_some() {
+        for candidate in candidates {
+            let names: BTreeSet<String> = ["length", "rows", "meta", "keys", "begin", "offsets"].iter()
+                .map(|kind| format!("__cq_store_{kind}_{}", candidate.store))
+                .chain([format!("__cq_canonical_{}", candidate.store), format!("__cq_fields_{}", candidate.store)])
+                .collect();
+            let mut used = BTreeSet::new();
+            for (index, launch) in launches.iter().enumerate() {
+                if index != candidate.launch && index != candidate.publish {
+                    identifiers(launch.clone(), &mut used);
+                }
+            }
+            identifiers(quote!(#output #(#kernels)* #(#helpers)*), &mut used);
+            if used.is_disjoint(&names) {
+                counted.push(candidate);
+            }
+        }
+    }
+    let stores = counted.len();
+    let frame = terminal.as_ref().filter(|terminal| stores != 0 || terminal.private);
+    let brace = |tokens: TokenStream| Group::new(Delimiter::Brace, tokens);
+    let paren = |tokens: TokenStream| Group::new(Delimiter::Parenthesis, tokens);
+    let select_none = quote!(::core::option::Option::<(::cq_gpu_runtime::Buffer<u32>, ::cq_gpu_runtime::Buffer<u32>)>::None);
+    let Some(terminal) = frame else {
+        let substituted = |tokens: TokenStream| {
+            let tokens = substitute(tokens, "__cq_frame_select", &paren(select_none.clone()));
+            let tokens = substitute(tokens, "__cq_frame_resume", &paren(quote!(::core::option::Option::None)));
+            let tokens = substitute(tokens, "__cq_frame_chunk", &brace(quote!()));
+            substitute(tokens, "__cq_frame_poison",
+                &brace(quote!(return Err("Sequence result reports poison without a counted store".into());)))
+        };
+        let launches = launches.into_iter().map(substituted).collect();
+        return Ok((launches, quote!(#timing_expanded #output)));
+    };
+    // Counted stores: the dispatch and publish entries become one retained step.
+    let slots: Vec<_> = counted.iter().map(|candidate| candidate.slot).collect();
+    let ordinals: Vec<_> = (0..stores).map(|ordinal| format_ident!("__cq_counted_{ordinal}")).collect();
+    for (ordinal, candidate) in counted.iter().enumerate() {
+        let store = &ordinals[ordinal];
+        let body = &candidate.body;
+        let owners = candidate.owners.iter().enumerate().map(|(index, owner)| {
+            quote!(let #owner = #store.provider(#index);)
+        });
+        launches[candidate.launch] = quote! {
+            let #store = if __cq_from > #ordinal {
+                __cq_retained[#ordinal].take().ok_or("Sequence replay lost a retained counted store")?
+            } else { #body };
+            #(#owners)*
+        };
+        launches[candidate.publish] = TokenStream::new();
+    }
+    // Locate the first short store (its metadata is read only here), grow its
+    // reservation, and replay from it with the earlier stores retained.
+    let replay_from = quote! {
+        __cq_reservations[[#(#slots),*][__cq_short]] = ::cq_gpu_sequence_runtime::counted_capacity(__cq_demand);
+        __cq_retained = ::std::vec![#(::core::option::Option::Some(#ordinals)),*];
+        __cq_retained.iter_mut().skip(__cq_short).for_each(|__cq_store| *__cq_store = ::core::option::Option::None);
+        __cq_from = __cq_short;
+        continue '__cq_replay;
+    };
+    let (poison, chunk) = if stores == 0 {
+        (quote!(return Err("Sequence result reports poison without a counted store".into());), quote!())
+    } else {
+        (quote! {
+            let (__cq_short, __cq_demand) = ::cq_gpu_sequence_runtime::short_store([#(&#ordinals),*])?
+                .ok_or("Sequence hole poisoned without a short counted store")?;
+            #replay_from
+        }, quote! {
+            if let ::core::option::Option::Some((__cq_short, __cq_demand)) =
+                ::cq_gpu_sequence_runtime::short_store([#(&#ordinals),*])?
+            {
+                #replay_from
+            }
+        })
+    };
+    let select = if terminal.select {
+        quote!(::core::option::Option::Some((__cq_select, __cq_select_count)))
+    } else {
+        select_none.clone()
+    };
+    let resume = quote! {
+        ::core::option::Option::Some(::std::boxed::Box::new(::cq_gpu_sequence_runtime::Resume {
+            stores: ::std::vec![#(::core::option::Option::Some(#ordinals)),*],
+            select: #select,
+        }) as ::std::boxed::Box<dyn ::std::any::Any>)
+    };
+    let start = counted.first().map_or(terminal.launch, |candidate| candidate.launch.min(terminal.launch));
+    let framed = launches.split_off(start).into_iter().map(|tokens| {
+        let tokens = substitute(tokens, "__cq_frame_select", &paren(quote!(__cq_select_retained.take())));
+        let tokens = substitute(tokens, "__cq_frame_resume", &paren(resume.clone()));
+        let tokens = substitute(tokens, "__cq_frame_chunk", &brace(chunk.clone()));
+        substitute(tokens, "__cq_frame_poison", &brace(poison.clone()))
+    });
+    let words = &terminal.words;
+    let poison_word = RESIDENT_POISON;
+    let select_type = quote!(::core::option::Option<(::cq_gpu_runtime::Buffer<u32>, ::cq_gpu_runtime::Buffer<u32>)>);
+    let resumed = quote! {
+        let __cq_resumed = match __cq_arena.take_resume() {
+            ::core::option::Option::Some((__cq_state, __cq_poisoned)) => ::core::option::Option::Some((
+                *__cq_state.downcast::<::cq_gpu_sequence_runtime::Resume>()
+                    .map_err(|_| "Sequence replay resumes a foreign hole state")?,
+                __cq_poisoned,
+            )),
+            ::core::option::Option::None => ::core::option::Option::None,
+        };
+    };
+    if stores == 0 {
+        // A parked terminal without counted stores: a cut replay resumes at
+        // the terminal with its root selection.
+        let select = terminal.select.then(|| quote! {
+            let mut __cq_select_retained: #select_type = __cq_resumed.and_then(|(resume, _)| resume.select);
+        });
+        launches.push(quote! {
+            #resumed
+            if __cq_resumed.as_ref().is_some_and(|(_, poisoned)| *poisoned) {
+                return Err("Sequence result reports poison without a counted store".into());
+            }
+            #select
+            #(#framed)*
+            #timing_expanded
+            #output
+        });
+        return Ok((launches, TokenStream::new()));
+    }
+    let select_pattern = if terminal.select { quote!(mut __cq_select_retained) } else { quote!(_) };
+    launches.push(quote! {
+        // The hole's poison word: the terminal's resident words, which it
+        // reports and clears (allocated before any counted store sets it).
+        let __cq_resident = __cq_arena.resident_words(#words)?;
+        let __cq_poison = __cq_resident.ptr().wrapping_add(#poison_word);
+        #resumed
+        let (mut __cq_retained, #select_pattern, mut __cq_from): (
+            ::std::vec::Vec<::core::option::Option<::cq_gpu_sequence_runtime::CountedStore>>,
+            #select_type,
+            usize,
+        ) = match __cq_resumed {
+            ::core::option::Option::Some((::cq_gpu_sequence_runtime::Resume { stores: __cq_stores, select: __cq_select },
+                __cq_poisoned)) => if __cq_poisoned {
+                let (__cq_short, __cq_demand) = ::cq_gpu_sequence_runtime::short_store(__cq_stores.iter().flatten())?
+                    .ok_or("Sequence hole poisoned without a short counted store")?;
+                __cq_reservations[[#(#slots),*][__cq_short]] = ::cq_gpu_sequence_runtime::counted_capacity(__cq_demand);
+                (__cq_stores, ::core::option::Option::None, __cq_short)
+            } else {
+                // A terminal shortfall: resume at the terminal.
+                (__cq_stores, __cq_select, #stores)
+            },
+            ::core::option::Option::None => ((0..#stores).map(|_| ::core::option::Option::None).collect(),
+                ::core::option::Option::None, 0),
+        };
+        let (__cq_result, __cq_timing_expanded) = '__cq_replay: loop {
+            #(#framed)*
+            #timing_expanded
+            #output
+            break '__cq_replay (__cq_result, __cq_timing_expanded);
+        };
+    });
+    Ok((launches, TokenStream::new()))
 }
 
 #[cfg(test)]

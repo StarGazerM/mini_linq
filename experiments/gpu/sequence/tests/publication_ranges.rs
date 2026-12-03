@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use cq_gpu_sequence_runtime::{
-    Auxiliary, Bounds, Buffer, ColumnDescriptor, Geometry, PayloadDescriptor, PayloadKind, Pool,
+    Auxiliary, Bounds, Buffer, ColumnDescriptor, Counted, Geometry, PayloadDescriptor, PayloadKind, Pool,
     RangeBuilder, Result,
 };
 
@@ -32,30 +32,46 @@ mod publication_probe {
     pub unsafe fn probe(view: PublicationView, keys: *const i64, count: u32, out: *mut u32) {
         let i = thread::threadIdx_x() as usize;
         if i < count as usize {
-            let (lo, hi) = unsafe { device::publication_range(view.index, view.len, *keys.add(i)) };
+            let (lo, hi) = unsafe { device::publication_range(view.index, *keys.add(i)) };
             unsafe {
                 *out.add(2 * i) = lo;
                 *out.add(2 * i + 1) = hi;
             }
         }
+        let len = unsafe { device::publication_len(view.index) };
+        if i == 0 {
+            unsafe { *out.add(2 * count as usize) = len };
+        }
         let mut row = i;
-        while row < view.len as usize {
-            unsafe { *out.add(2 * count as usize + row) = device::range_payload(*view.payload, row as u64) as u32 };
+        while row < len as usize {
+            unsafe { *out.add(2 * count as usize + 1 + row) = device::range_payload(*view.payload, row as u64) as u32 };
             row += 256;
         }
     }
 }
 
 /// Build over `keys` leading columns of `rows` (the last column is the
-/// payload) and compare every probe interval and the payload order.
+/// payload) and compare every probe interval and the payload order: exactly,
+/// and as counted publications whose capacity exceeds the live rows (the
+/// padding rows hold values no live row has).
 fn check(pool: &Arc<Pool>, builder: &RangeBuilder, rows: &[Vec<i64>], keys: usize, bounds: Bounds, probes: &[i64]) -> Result<()> {
+    check_extent(pool, builder, rows, keys, bounds, probes, None)?;
+    for pad in [1, 5000] {
+        check_extent(pool, builder, rows, keys, bounds, probes, Some(rows.len() + pad))?;
+    }
+    Ok(())
+}
+
+fn check_extent(pool: &Arc<Pool>, builder: &RangeBuilder, rows: &[Vec<i64>], keys: usize, bounds: Bounds, probes: &[i64],
+    capacity: Option<usize>) -> Result<()> {
     // SAFETY: this package's test binary embeds exactly this probe bundle.
     let module = unsafe { publication_probe::load(pool.context())? };
     let prepared = module.prepare_probe(cuda_core::LaunchConfig1D::new(1, 256, 0))?;
     let width = keys + 1;
     let n = rows.len();
+    let extent = capacity.unwrap_or(n);
     let mut flat: Vec<i64> = rows.iter().flatten().copied().collect();
-    flat.extend(std::iter::repeat_n(12345, width)); // capacity padding
+    flat.extend(std::iter::repeat_n(12345, width * (extent - n + 1))); // capacity padding
     let mut expected = rows.iter().collect::<Vec<_>>();
     expected.sort_by(|a, b| a[..keys].cmp(&b[..keys]));
     let mut oracle = Vec::new();
@@ -63,27 +79,34 @@ fn check(pool: &Arc<Pool>, builder: &RangeBuilder, rows: &[Vec<i64>], keys: usiz
         oracle.push(expected.partition_point(|r| r[0] < key) as u32);
         oracle.push(expected.partition_point(|r| r[0] <= key) as u32);
     }
+    oracle.push(n as u32);
     let storage = Arc::new(Buffer::from_host(pool.clone(), &flat)?);
     let columns = (0..width)
         .map(|slot| unsafe {
             let column_bounds = if slot < keys { bounds } else { Bounds::Inclusive { min: i64::MIN, max: i64::MAX } };
-            ColumnDescriptor::from_rows(storage.clone(), n, width, slot, column_bounds)
+            ColumnDescriptor::from_rows(storage.clone(), extent, width, slot, column_bounds)
         })
         .collect::<Result<Vec<_>>>()?;
-    let owner = builder.build_publication(&columns[..keys], &[PayloadDescriptor {
-        column: columns[keys].clone(),
-        kind: PayloadKind::I64,
-    }])?;
+    let payload = [PayloadDescriptor { column: columns[keys].clone(), kind: PayloadKind::I64 }];
+    let meta = Buffer::from_host(pool.clone(), &[n as u32, 0, 0, 0])?;
+    let poison = Buffer::<u32>::zeroed(pool.clone(), 1)?;
+    let owner = match capacity {
+        None => builder.build_publication(&columns[..keys], &payload)?,
+        Some(capacity) => unsafe {
+            builder.build_counted(&columns[..keys], &payload, Counted { meta: meta.ptr(), capacity, poison: poison.ptr() })?
+        },
+    };
     let queries = Buffer::from_host(pool.clone(), probes)?;
-    let output = Buffer::<u32>::zeroed(pool.clone(), 2 * probes.len() + n)?;
+    let output = Buffer::<u32>::zeroed(pool.clone(), 2 * probes.len() + 1 + n)?;
     unsafe {
-        if n == 0 {
+        if n == 0 && capacity.is_none() {
             assert!(owner.view().index.is_null() && owner.view().payload.is_null());
         }
         module.probe(pool.stream(), &prepared, owner.view(), queries.ptr(), probes.len() as u32, output.ptr())?;
     }
     let output = output.to_host()?;
-    assert_eq!(output[..oracle.len()], oracle[..], "probe intervals");
+    assert_eq!(output[..oracle.len()], oracle[..], "probe intervals and live length");
+    assert_eq!(poison.to_host()?, [0], "a fitting counted attempt does not poison its hole");
     // Tuples equal on every key may appear in any order; compare as sorted groups.
     let mut got = output[oracle.len()..].iter().map(|&p| rows[p as usize].clone()).collect::<Vec<_>>();
     let mut want = expected.iter().map(|r| (*r).clone()).collect::<Vec<_>>();
@@ -92,6 +115,41 @@ fn check(pool: &Arc<Pool>, builder: &RangeBuilder, rows: &[Vec<i64>], keys: usiz
         w.sort();
     }
     assert_eq!(got, want, "payload order");
+    Ok(())
+}
+
+/// A counted attempt that missed its capacity, or failed, publishes no rows
+/// (no probe can observe its partial rows) and sets the hole's poison word.
+#[test]
+fn short_or_failed_counted_attempt_publishes_nothing_and_poisons() -> Result<()> {
+    let pool = Pool::new(0, 1 << 20, 128 << 20)?;
+    let builder = RangeBuilder::new(&pool, &AUX)?;
+    let module = unsafe { publication_probe::load(pool.context())? };
+    let prepared = module.prepare_probe(cuda_core::LaunchConfig1D::new(1, 256, 0))?;
+    let capacity = 6000usize;
+    let flat = (0..capacity as i64).flat_map(|i| [i % 7, i]).collect::<Vec<_>>();
+    let storage = Arc::new(Buffer::from_host(pool.clone(), &flat)?);
+    for (keys, bounds) in [(1, Bounds::Inclusive { min: 0, max: 6 }), (1, Bounds::Inclusive { min: i64::MIN, max: i64::MAX }),
+        (0, Bounds::Inclusive { min: 0, max: 6 })] {
+        for meta in [[capacity as u32 + 1, 0, 0, 0], [3, 0, 1, 0]] {
+            let columns = (0..2).map(|slot| unsafe {
+                ColumnDescriptor::from_rows(storage.clone(), capacity, 2, slot,
+                    if slot == 0 { bounds } else { Bounds::Inclusive { min: 0, max: capacity as i64 } })
+            }).collect::<Result<Vec<_>>>()?;
+            let meta = Buffer::from_host(pool.clone(), &meta)?;
+            let poison = Buffer::<u32>::zeroed(pool.clone(), 1)?;
+            let owner = unsafe {
+                builder.build_counted(&columns[..keys], &[PayloadDescriptor { column: columns[1].clone(), kind: PayloadKind::I64 }],
+                    Counted { meta: meta.ptr(), capacity, poison: poison.ptr() })?
+            };
+            let probes = [0i64, 3, 6];
+            let queries = Buffer::from_host(pool.clone(), &probes)?;
+            let output = Buffer::<u32>::zeroed(pool.clone(), 2 * probes.len() + 1)?;
+            unsafe { module.probe(pool.stream(), &prepared, owner.view(), queries.ptr(), probes.len() as u32, output.ptr())? };
+            assert_eq!(output.to_host()?, [0; 7], "no probe observes a short or failed attempt");
+            assert_eq!(poison.to_host()?, [1], "the hole is poisoned");
+        }
+    }
     Ok(())
 }
 
