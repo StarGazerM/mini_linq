@@ -204,27 +204,13 @@ fn retail_h07_selections_belong_to_atoms_with_and_without_blocks() {
                         constants += selection.bindings.len();
                     }
                 }
-                let ra::Operator::Select(select) = &definition.operator else {
-                    continue;
-                };
-                let input = target
-                    .plan
-                    .definitions
-                    .iter()
-                    .find(|d| d.result == select.input)
-                    .unwrap();
-                if select
-                    .condition
-                    .constraints
-                    .iter()
-                    .any(|c| c.variables().any(|v| v == "ship_date"))
-                {
-                    assert!(
-                        matches!(&input.operator, ra::Operator::Rename(r) if r.relation == "Lineitem"),
-                        "blocks={blocks} {planner:?}: {}",
-                        target.to_token_stream()
-                    );
-                    ranges += select.condition.constraints.len();
+                if let ra::Operator::Bounded(read) = &definition.operator {
+                    assert!(read.left.is_none() && !read.membership, "blocks={blocks} {planner:?}");
+                    assert_eq!(read.search, syn::parse_quote!(ship_date identity [2 >= 10 exact, 2 <= 20 exact]));
+                    assert!(target.plan.definitions.iter().any(|d| d.result == read.right &&
+                        matches!(&d.operator, ra::Operator::Rename(r) if r.relation == "Lineitem")),
+                        "blocks={blocks} {planner:?}: {}", target.to_token_stream());
+                    ranges += 1;
                 }
             }
             assert_eq!(ranges, 1, "blocks={blocks} {planner:?}");
@@ -838,13 +824,10 @@ fn hypergraph_reduces_trees_and_keeps_rust_opaque() {
         4
     );
     let target = compile(&source, Planner::Hypergraph).unwrap();
-    assert!(
-        target
-            .plan
-            .definitions
-            .iter()
-            .any(|d| matches!(d.operator, ra::Operator::Select(_)))
-    );
+    assert!(target.plan.definitions.iter().any(|d| {
+        matches!(&d.operator, ra::Operator::Bounded(read) if read.left.is_none() && !read.membership
+            && read.search == syn::parse_quote!(x identity [3 > 1 exact]))
+    }));
     assert!(target.plan.definitions.iter().any(|definition| {
         matches!(&definition.operator, ra::Operator::Guard(guard)
             if guard.condition.to_token_stream().to_string() == "keep (x)")
