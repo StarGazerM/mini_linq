@@ -37,6 +37,15 @@ pub fn attach(cq: &cq::Program, plan: &mut vo::Program) -> syn::Result<()> {
     Ok(())
 }
 fn scope(steps: &mut [Step], facts: &Analysis, inputs: &access::Inputs<'_>) {
+    let mut groups = vo::unary::groups(steps, facts);
+    for (k, step) in steps.iter_mut().enumerate() {
+        let Step::Restrict(r, _) = step else { break };
+        r.ordered = groups.remove(&k).and_then(|search| {
+            let decl = inputs.schema[&symbol_name(&r.relation)];
+            (inputs.ordered(decl, search.column) && inputs.admitted(decl, &[], search.column))
+                .then(|| Box::new(vo::unary::Ordered { ordered_token: Default::default(), search }))
+        });
+    }
     for k in 0..steps.len() {
         match &steps[k] {
             Step::Atom(atom, _) => {

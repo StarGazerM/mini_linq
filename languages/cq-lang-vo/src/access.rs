@@ -136,9 +136,19 @@ pub fn reverse(op: Comparison) -> Comparison {
 /// A restriction instead carries its exact occurrence identity explicitly.
 pub fn placed<'a>(steps: &'a [Step], facts: &'a Analysis, k: usize) -> impl Iterator<Item = (usize, usize, Option<&'a Constraint>)> {
     let Step::Atom(atom, _) = &steps[k] else { unreachable!() };
+    let unary: BTreeSet<_> = steps[..k].iter().map_while(|s| match s { Step::Restrict(r,_) => Some(r), _ => None })
+        .filter(|r| r.clause == atom.clause)
+        .filter_map(|r| r.ordered.as_ref().and_then(|u| facts.atoms[&atom.clause()].args.get(u.search.column))
+            .and_then(cq_syntax::rust::variable)).collect();
     let restrictions = steps[..k].iter().enumerate().filter_map(move |(j, step)| {
         if let Step::Restrict(r, _) = step {
             if r.clause == atom.clause {
+                if !unary.is_empty() && r.predicate.equality().is_none() {
+                    let mut vars = r.predicate.variables();
+                    if vars.next().is_some_and(|v| unary.contains(v) && vars.all(|other| other == v)) {
+                        return None; // already enforced on the occurrence, before projection
+                    }
+                }
                 return facts.predicate_source.get(&j).map(|&source| (j, source, Some(&r.predicate)));
             }
         }
@@ -186,6 +196,7 @@ impl<'a> Inputs<'a> {
 }
 pub(crate) fn check_scope(cq: &crate::cq::Program, program: &crate::Program, facts: &Analysis) -> syn::Result<()> {
     fn visit(inputs: &Inputs<'_>, steps: &[Step], facts: &Analysis) -> syn::Result<()> {
+        crate::unary::check(steps, facts, inputs)?;
         for (k, step) in steps.iter().enumerate() {
             match step {
                 Step::Atom(atom, _) => if let Some(a) = &atom.access {

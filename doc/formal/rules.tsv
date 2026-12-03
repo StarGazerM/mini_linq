@@ -40,6 +40,7 @@ WF-Capture	implementation	languages/cq-syntax/src/capture.rs	/// Formal rule WF-
 WF-VO	implementation	languages/cq-lang-vo/src/lib.rs	/// Formal rule WF-VO:	Check NF, local coverage, free-variable dependencies, reductions and explicit block placement.
 VO-OrderingInputs	implementation	languages/cq-lang-vo/src/ordering.rs	/// Formal rule VO-OrderingInputs:	Recorded ordering inputs: the permutation is a bijection on its positions, seed iff no delta, and a delta indexes the permutation.
 VO-Access	implementation	languages/cq-lang-vo/src/access.rs	/// Formal rule VO-Access:	Bound terms, quality, complete residual coverage and live output agree with the named read and its placed source predicates.
+VO-UnaryAccess	implementation	languages/cq-lang-vo/src/unary.rs	/// Formal rule VO-UnaryAccess:	A closed restriction group names every cut on its declared occurrence column before projection.
 VO-BoundConnected	implementation	languages/cq-lang-vo/src/order.rs	/// Formal rule VO-BoundConnected:	A ready atom with a prefix key or an applicable recorded bound is connected.
 WF-Restrict	implementation	languages/cq-lang-vo/src/restrict.rs	/// Formal rule WF-Restrict:	A restriction names a positive atom of its scope, carries a written non-identity predicate or one of its implied domains over that atom's columns, and precedes every other step of its scope.
 WF-VO-Rust	implementation	languages/cq-lang-vo/src/lib.rs	/// Formal rule WF-VO-Rust:	Every unchanged Rust expression appears exactly once with its free variables bound.

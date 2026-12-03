@@ -22,6 +22,8 @@ pub struct Restrict {
     pub relation: Ident,
     pub at: Token![@],
     pub clause: Occurrence,
+    #[syn(optional, peek = super::unary::kw::ordered)]
+    pub ordered: Option<Box<super::unary::Ordered>>,
     pub where_token: Token![where],
     pub predicate: cq::Constraint,
 }
@@ -70,7 +72,7 @@ pub(super) fn check(
     restrict: &Restrict,
     expected_path: &Occurrence,
     started: bool,
-) -> syn::Result<BTreeSet<usize>> {
+) -> syn::Result<(BTreeSet<usize>, Option<usize>)> {
     let fail = |message: &str| super::error(restrict, message);
     let clause = restrict.clause();
     if restrict.clause != *expected_path {
@@ -97,18 +99,20 @@ pub(super) fn check(
         return fail("a variable identity is a prefix step, not a restriction");
     }
     let mut placed = BTreeSet::new();
-    let mut implied = false;
+    let mut implied = None;
     for (position, item) in body.iter().enumerate() {
         if states(item, &restrict.predicate) {
             placed.insert(position);
         } else if let cq::BodyItem::Constraint(constraint) = item {
-            implied |= constraint.implied_domains().contains(&restrict.predicate);
+            if implied.is_none() && constraint.implied_domains().contains(&restrict.predicate) {
+                implied = Some(position);
+            }
         }
     }
-    if placed.is_empty() && !implied {
+    if placed.is_empty() && implied.is_none() {
         return fail(
             "a restriction carries a written relational predicate or one of its implied domains",
         );
     }
-    Ok(placed)
+    Ok((placed, implied))
 }

@@ -34,6 +34,7 @@ use syn::{Ident, Token, token};
 
 pub use cq_syntax::{CommaList, Occurrence, symbol_name};
 pub mod access;
+pub mod unary;
 pub mod dump;
 pub mod blocks;
 pub use blocks::Placement;
@@ -204,6 +205,8 @@ impl Subatom {
 pub struct Analysis {
     /// NF clause numbers of placed constraints and guards, stable across VO rewrites.
     pub predicate_source: BTreeMap<usize, usize>,
+    /// Source of an implied occurrence restriction, not discharged by a stream access.
+    pub implied_source: BTreeMap<usize, usize>,
     pub output: BTreeSet<String>,
     pub branches: BTreeMap<usize, Vec<Analysis>>,
     /// Binding-only facts for independent ordering checks, indexed by step.
@@ -413,9 +416,17 @@ fn analyze_steps(
                 Some((path, branch)) => path.child(*branch, restriction.clause()),
                 None => Occurrence::new(restriction.clause()),
             };
-            let sources = restrict::check(body, restriction, &expected_path, started)?;
-            if let Some(&source) = sources.first() {
+            let (sources, implied) = restrict::check(body, restriction, &expected_path, started)?;
+            let source = if sources.len() < 2 { sources.first().copied() } else {
+                sources.iter().copied().find(|id| !analysis.predicate_source.iter().any(|(&j,s)| {
+                    s == id && matches!(&steps[j], Step::Restrict(r,_)
+                        if r.clause == restriction.clause && r.predicate == restriction.predicate)
+                })).or_else(|| sources.first().copied())
+            };
+            if let Some(source) = source {
                 analysis.predicate_source.insert(step_number, source);
+            } else if let Some(source) = implied {
+                analysis.implied_source.insert(step_number, source);
             }
             restricted.extend(sources);
             analysis.introduces.push(Vec::new());

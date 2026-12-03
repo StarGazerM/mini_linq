@@ -15,7 +15,7 @@ Step ::= R@path(x, _, ...) [Access]; | !R(Arg, ...); | x = y; | where Constraint
        | if Expr; | let Pat [: Type] = Expr;
        | for Pat [: Type] in Expr;
        | reduce R@path with S@path(...);
-       | restrict R@path where Constraint;
+       | restrict R@path [ordered Field] where Constraint;
        | block @path(columns) Placement { Step* } (| { Step* })+;
        | block @path(columns) Placement { Step* } (else { Step* })+;
 Placement ::= hoisted | correlated
@@ -274,6 +274,14 @@ Every step extends $P$ by its provided columns.
  P\in\mathsf{written}\cup\bigcup_{C\in\mathsf{written}}\mathsf{impliedDomains}(C)\\
  \text{no non-restriction step precedes it in its scope}}
  {\mathsf{Restriction}(t,i,P)\Downarrow\ok}
+
+\Rule{VO-UnaryAccess}{
+  G=\mathsf{restrictions}(R@i,c)\quad k=\mathsf{first}(G)\quad
+  c\text{ in the full occurrence heading}\\
+  \mathsf{ordered}(R,c)\quad\mathsf{admitted}(R,\varnothing,c)\quad
+  B=\mathop{\mathrm{concat}}_{(s,C)\in G}\mathsf{closedCuts}(s,C,c)\\
+  B\ne\emptyset\quad\text{all group predicates wholly represented}}
+  {\mathsf{orderedRestriction}(k;c,B)\Downarrow\ok}
 
 \Rule{VO-Access}{
  K=\{i\mid R_i\in P_k\}\quad c\notin K\quad

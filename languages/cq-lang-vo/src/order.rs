@@ -50,14 +50,16 @@ pub fn check(program: &Program, analysis: &Analysis) -> syn::Result<()> {
 
 /// Formal rule VO-BoundConnected: a ready read is connected to a prefix
 /// by its equality key or by a recorded window whose probe is already bound.
-fn connected(step: &Step, facts: &StepFacts, bound: &BTreeSet<String>) -> bool {
+fn connected(step: &Step, facts: &StepFacts, bound: &BTreeSet<String>, unary: &BTreeSet<usize>) -> bool {
     facts.connected(bound) || matches!(step, Step::Atom(atom, _) if !bound.is_empty() &&
-        atom.access.as_ref().is_some_and(|a| !a.refused && a.search.bounds.iter().any(|b| match &b.term {
+        (unary.contains(&atom.clause()) || atom.access.as_ref().is_some_and(|a| !a.refused && a.search.bounds.iter().any(|b| match &b.term {
             cq_syntax::constraint::Term::Variable(v) => bound.contains(&crate::symbol_name(v)),
             _ => true,
-        })))
+        }))))
 }
 fn check_steps(steps: &[Step], analysis: &Analysis) -> syn::Result<()> {
+    let unary = steps.iter().map_while(|s| match s { Step::Restrict(r,_) => Some(r), _ => None })
+        .filter_map(|r| r.ordered.as_ref().map(|_| r.clause())).collect();
     for (index, (step, facts)) in steps.iter().zip(&analysis.order).enumerate() {
         let bound = &analysis.provided_before[index];
         // Formal rule VO-EmptyCheck: a later introduction of the same
@@ -90,7 +92,7 @@ fn check_steps(steps: &[Step], analysis: &Analysis) -> syn::Result<()> {
                     );
                 }
                 // Formal rule VO-Order-I3: connected ready atoms precede disconnected atoms.
-                if facts.atom && !connected(step, facts, bound) && connected(&steps[later], candidate, bound) {
+                if facts.atom && !connected(step, facts, bound, &unary) && connected(&steps[later], candidate, bound, &unary) {
                     return crate::error(
                         step,
                         format!("VO-Order I3: disconnected atom precedes ready connected atom at step {later}"),
