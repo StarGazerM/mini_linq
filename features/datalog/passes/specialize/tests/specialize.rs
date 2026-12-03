@@ -274,9 +274,13 @@ fn checker_rejects_a_view_head_or_negated_view() {
 
 /// R is recursive; S is not. Rule 0 has seed variants only (it reads no
 /// member of R's component) and keeps its predicate. Rule 1's `y > 3u32`
-/// targets both its atoms and its `z <= z` is reflexive; rule 2's irreflexive
-/// `x < x` stays a predicate; rule 3 only drops a reflexive clause; rule 4
-/// (non-recursive S) is untouched; rule 5's `x > 3u32` reuses rule 1's views.
+/// targets both changing R atoms (each read by the other's step version) and
+/// its `z <= z` is reflexive; rule 2's irreflexive `x < x` stays a predicate;
+/// rule 3 only drops a reflexive clause; rule 4 (non-recursive S) is
+/// untouched; rule 5's `z > 3u32` targets only the non-changing E; rule 6's
+/// `x > 3u32` reuses rule 1's views; rule 7's `z != x` targets only its sole
+/// changing occurrence (always the delta scan) and stays, while its
+/// reflexive `y <= y` is still dropped.
 fn hoisting() -> Source {
     syn::parse_quote! {
         struct Hoist;
@@ -286,11 +290,13 @@ fn hoisting() -> Source {
         relation S(x:u32);
         output R, S;
         R(*x, *y) :- E(x, y), where x > 3u32;
-        R(*x, *z) :- R(x, y), E(y, z), where y > 3u32, where z <= z;
-        R(*x, *y) :- R(x, y), F(x, y), where x < x;
+        R(*x, *z) :- R(x, y), R(y, z), where y > 3u32, where z <= z;
+        R(*x, *y) :- R(x, y), R(y, z), F(x, y), where x < x;
         R(*x, *y) :- R(y, x), where x >= x;
         S(*x) :- E(x, y), where y != 0u32;
-        R(*x, *y) :- E(x, y), R(y, x), where x > 3u32;
+        R(*x, *z) :- R(x, y), E(y, z), where z > 3u32;
+        R(*x, *z) :- R(w, x), R(x, z), where x > 3u32;
+        R(*x, *y) :- R(x, z), E(z, y), where z != x, where y <= y;
     }
 }
 
@@ -303,14 +309,16 @@ fn recursive_rules_hoist_their_local_predicates_into_shared_views() {
     let before = stratify::compile(&hoisting()).unwrap();
     let after = specialize::compile(&before).unwrap();
     let views = &after.source.views;
-    // Rule 1's predicate is renamed to each target's column names (on E(y, z)
-    // it constrains E's first column); rule 5's targets share those views.
+    // Rule 1's predicate is renamed to each target's column names (on R(y, z)
+    // it constrains R's first column); rule 6's targets share those views.
     assert_eq!(views[0], view(quote::quote!(view __cq_view_R_0 = R(x, y) where y > 3u32;)));
-    assert_eq!(views[1], view(quote::quote!(view __cq_view_E_0 = E(x, y) where x > 3u32;)));
+    assert_eq!(views[1], view(quote::quote!(view __cq_view_R_1 = R(x, y) where x > 3u32;)));
     // The irreflexive predicate is kept, hoisted into each target's view.
-    assert_eq!(views[2], view(quote::quote!(view __cq_view_R_1 = R(x, y) where x < x;)));
+    assert_eq!(views[2], view(quote::quote!(view __cq_view_R_2 = R(x, y) where x < x;)));
     assert_eq!(views[3], view(quote::quote!(view __cq_view_F_0 = F(x, y) where x < x;)));
-    assert_eq!(views.len(), 4);
+    // Rule 5's only target is the non-changing E.
+    assert_eq!(views[4], view(quote::quote!(view __cq_view_E_0 = E(x, y) where y > 3u32;)));
+    assert_eq!(views.len(), 5);
     assert!(views.iter().all(|view| view.filters() && view.slots().iter().all(|slot| *slot == Slot::Column)));
     let rules = &after.source.rules;
     let relations = |rule: usize| -> Vec<String> {
@@ -326,16 +334,20 @@ fn recursive_rules_hoist_their_local_predicates_into_shared_views() {
     // Every hoisted `where` and every reflexive clause left its rule; the
     // seed-only rule 0 is unchanged.
     assert_eq!(rules[0], before.source.rules[0]);
-    assert_eq!(relations(1), ["__cq_view_R_0", "__cq_view_E_0"]);
+    assert_eq!(relations(1), ["__cq_view_R_0", "__cq_view_R_1"]);
     assert_eq!(atom(&after, 1, 1).args, syn::parse_quote!(y, z));
-    assert_eq!(relations(2), ["__cq_view_R_1", "__cq_view_F_0"]);
+    assert_eq!(relations(2), ["__cq_view_R_2", "R", "__cq_view_F_0"]);
     assert_eq!(relations(3), ["R"]);
     // The non-recursive rule keeps its predicate and its base atom.
     assert_eq!(rules[4], before.source.rules[4]);
-    assert_eq!(relations(5), ["__cq_view_E_0", "__cq_view_R_0"]);
+    assert_eq!(relations(5), ["R", "__cq_view_E_0"]);
+    assert_eq!(relations(6), ["__cq_view_R_0", "__cq_view_R_1"]);
+    // A predicate on the sole changing occurrence stays a per-row test on the
+    // delta scan; only the reflexive clause leaves.
+    assert_eq!(relations(7), ["R", "E", "where z != x"]);
     // Each changed rule records its source, in rule order.
     let recorded: Vec<_> = after.source.specializations.iter().map(|entry| entry.rule).collect();
-    assert_eq!(recorded, [1, 2, 3, 5]);
+    assert_eq!(recorded, [1, 2, 3, 5, 6, 7]);
     for entry in &after.source.specializations {
         assert_eq!(entry.source, before.source.rules[entry.rule]);
     }
@@ -371,6 +383,10 @@ fn checker_rejects_inexact_hoisting_and_specialization_records() {
         Box::new(|p| p.source.rules[1].body.push(syn::parse_quote!(where y > 3u32))),
         // A reflexive clause kept.
         Box::new(|p| p.source.rules[3].body.push(syn::parse_quote!(where x >= x))),
+        // A delta-only predicate hoisted out of its rule.
+        Box::new(|p| {
+            p.source.rules[7].body.pop();
+        }),
         // A view missing, or carrying another, predicate.
         Box::new(|p| p.source.views[1].predicates.clear()),
         Box::new(|p| {

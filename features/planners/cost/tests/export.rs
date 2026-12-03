@@ -512,7 +512,7 @@ fn hoisted_predicate_views_export_their_view_holes_and_loads() {
         relation R(x:i32,y:i32);
         output R;
         R(*x,*y) :- E(x,y), where x > 0;
-        R(*x,*z) :- R(x,y), E(y,z), where y != 3;
+        R(*x,*z) :- R(x,y), R(y,w), E(w,z), where x != 3, where z != 3;
     "#;
     let record = export::compile_datalog_with_driver(source, config(), cq_datalog_incremental::DriverPolicy::DeltaFirst).unwrap();
     let CheckedIr::Datalog { round, source_form } = &record.checked_ir else { panic!("a Datalog record") };
@@ -527,7 +527,7 @@ fn hoisted_predicate_views_export_their_view_holes_and_loads() {
     assert_eq!(reentered.identity.program_hash, record.identity.program_hash);
     assert_eq!(reentered.holes, record.holes);
     // Any other spelling names another program.
-    assert!(export::export_datalog(&source.replace("y != 3", "y != 4"), &round, &plans, config()).is_err());
+    assert!(export::export_datalog(&source.replace("z != 3", "z != 4"), &round, &plans, config()).is_err());
     let context = &round.context;
     let name = |relation: usize| context.relations[relation].declaration.name.to_string();
     let views: Vec<_> = record.holes.iter().filter_map(|hole| match hole.origin {
