@@ -472,7 +472,7 @@ fn cost_checked(input: &PlannerInput, hole: &Hole, candidate: &Candidate,
     let preprocessing = preprocessing(hole, candidate, evidence, derived, h)?;
     unknown.extend(preprocessing.unknown.iter().cloned());
     for step in &preprocessing.steps { citations.extend(step.bound.citations.iter().cloned()); }
-    let steady = matches!(hole.origin, Origin::Rule { seed: false, .. });
+    let steady = hole.origin.changing();
     let delta_read = candidate.steps.iter().filter_map(|s| s.read.as_ref()).find(|r| r.version == Version::Delta);
     // A lookup or bind and its expansion read the same changing occurrence.
     if candidate.steps.iter().filter_map(|s| s.read.as_ref()).filter(|r| r.version == Version::Delta)
@@ -659,12 +659,17 @@ fn cost_checked(input: &PlannerInput, hole: &Hole, candidate: &Candidate,
                     if let Some(id) = partition { citations.insert(id.clone()); }
                     citations.insert(recursive.final_rows.id.clone());
                     citations.insert(recursive.rounds.id.clone());
-                    let mut cost = LinearCost { constant: rational(&total.c), terms: BTreeMap::new() };
+                    // DL-FilterView: a view hole also runs in the seed's and the
+                    // terminal empty round's publication of its base: N + 2 calls.
+                    let view = matches!(hole.origin, Origin::View { .. });
+                    let calls = if view { &total.c + &total.b * q(2) } else { total.c.clone() };
+                    let mut cost = LinearCost { constant: rational(&calls), terms: BTreeMap::new() };
                     add_term(&mut cost, format!("final_rows:{}", rel.name), &total.a)?;
                     add_term(&mut cost, format!("rounds:{}", recursive.stratum), &total.b)?;
                     whole = Some(cost);
                     let premise = if partition.is_some() { "sum consumed delta = F under cited complete delta_partition" } else { "sum consumed delta <= F under recorded completed insert-only-set admission; delta_subset is not a partition" };
-                    for step in &mut steps { step.inequality.push_str(&format!("; whole-run: {premise}; constants charged once per executed steady round, excluding seed/terminal-empty")); }
+                    let calls = if view { "constants charged once per publication of its base: each executed steady round, the seed and the terminal-empty round" } else { "constants charged once per executed steady round, excluding seed/terminal-empty" };
+                    for step in &mut steps { step.inequality.push_str(&format!("; whole-run: {premise}; {calls}")); }
                 } else { unknown.push(format!("{} consumed delta sum/insert-only-set admission", rel.name)); }
             } else { unknown.push(format!("{} recursive final rows and rounds/run scope", rel.name)); }
         } else { unknown.push("steady variant changing-occurrence explicit binding and work certificate".into()); }
@@ -673,6 +678,9 @@ fn cost_checked(input: &PlannerInput, hole: &Hole, candidate: &Candidate,
         // constructs key sets once before the component's seeds/steady loop.
         citations.insert("compiler:DL-Round:key_scope=component".into());
         for step in &mut steps { step.inequality.push_str("; recorded component key construction executes once"); }
+    } else if matches!(hole.origin, Origin::View { .. }) {
+        // A view load (DL-FilterView): the printer runs it once the inputs load.
+        for step in &mut steps { step.inequality.push_str("; view load executes once, where its base's full state is loaded"); }
     } else {
         for step in &mut steps { step.inequality.push_str("; seed/CQ executes once (not multiplied by steady rounds)"); }
     }
@@ -746,7 +754,7 @@ fn maintenance(input: &PlannerInput, hole: &Hole, read: &Read, delta: Option<&Re
     if rel.facts.scope != RelationScope::RecursiveFinal {
         let Some(rows) = rel.rows() else { return Ok(false); };
         citations.extend(rows.citations);
-        if policy == Some("replace_each_run") && matches!(hole.origin, Origin::Rule { seed: false, .. }) {
+        if policy == Some("replace_each_run") && hole.origin.changing() {
             let Some(delta) = delta else { return Ok(false); };
             let Some(delta) = relation(hole, delta, evidence, derived)? else { return Ok(false); };
             let Some(recursive) = &delta.facts.recursive else { return Ok(false); };
@@ -937,7 +945,7 @@ fn preprocessing(hole: &Hole, candidate: &Candidate, evidence: &DatasetEvidence,
     let source_rows = |clause: usize| -> Result<Option<Bound>> {
         let read = candidate.steps.iter().filter_map(|step| step.read.as_ref()).find(|read| read.normalized_clause == clause);
         Ok(match read {
-            Some(read) if read.version == Version::Delta && matches!(hole.origin, Origin::Rule { seed: false, .. }) => Some(Bound::delta()),
+            Some(read) if read.version == Version::Delta && hole.origin.changing() => Some(Bound::delta()),
             Some(read) => relation(hole, read, evidence, derived)?.as_ref().and_then(Relation::rows),
             None => None,
         })

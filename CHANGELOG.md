@@ -13,6 +13,14 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
 
 ## Unreleased
 
+- `cq-cost export` compiles Datalog by the production `datalog!` pass list,
+  including DL-Specialize (and invariant hoisting when configured), so the
+  exported Round is the one the macro builds; pipelines with non-default
+  passes must export their consumed Round. Records state their
+  `source_form` (`authored` or `recorded`); `program_hash` hashes the
+  authored program in both. Filtered-view holes and loads export as
+  `origin.kind = "view"` and keep their fixed scan.
+
 - GPU Datalog now probes sorted runs for correlated interval comparisons
   instead of enumerating every pair. Strict or inclusive bounds on either
   side are supported; comparisons with no compatible order remain filters.

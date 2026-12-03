@@ -326,9 +326,13 @@ fn encoded(value: num_rational::BigRational) -> Rational {
     Rational { numerator: value.numer().to_string(), denominator: value.denom().to_string() }
 }
 fn stratum(hole: &crate::export::Hole) -> usize {
+    use crate::export::{Origin, ViewScan};
     match hole.origin {
-        crate::export::Origin::Rule { stratum, .. } | crate::export::Origin::NegativeKey { stratum, .. } => stratum,
-        crate::export::Origin::Cq {} => 0,
+        Origin::Rule { stratum, .. } | Origin::NegativeKey { stratum, .. }
+            | Origin::View { scan: ViewScan::Delta { stratum }, .. } => stratum,
+        // A view load runs once the inputs are loaded, before every stratum:
+        // what it demands is owed from the first stratum on.
+        Origin::View { scan: ViewScan::Load { .. }, .. } | Origin::Cq {} => 0,
     }
 }
 /// Rank each hole's valuations by their estimated work, found by a search

@@ -14,7 +14,7 @@ use cq_lang_vo as vo;
 use cq_syntax::symbol_name;
 
 use super::{Candidate, CostStep, IndexDemand, IndexVersion, PartialReads, Read, ReadColumn, Space};
-use crate::export::{self, ClauseKind, ExportError, Hole, Origin, PlannerInput, Version};
+use crate::export::{self, ClauseKind, ExportError, Hole, Origin, PlannerInput, Version, ViewScan};
 
 /// Enumerate the complete source-prefix problem in a checked compiler record
 /// over the default [`Space`]. Production VO-Order remains the final check
@@ -104,8 +104,9 @@ pub(crate) fn prepare(input: &PlannerInput, hole: &Hole, space: Space) -> export
     if hole.candidate_reference.steps.iter().any(|step| !step.branches.is_empty()) {
         unbounded.push("nested scope work is not finitely costed; retain the checked nested interfaces and incumbent".into());
     }
-    // A single-read key comprehension has no lookup or bind to place.
-    let space = (!matches!(hole.origin, Origin::NegativeKey { .. })).then_some(space);
+    // A single-read key comprehension has no lookup or bind to place, nor
+    // has a view hole's fixed scan of its base (DL-ViewHole).
+    let space = (!matches!(hole.origin, Origin::NegativeKey { .. } | Origin::View { .. })).then_some(space);
     // A variable of one clause only joins nothing: binding it ahead of its
     // expansion adds frames and enables no other read.
     let mut occurrences = BTreeMap::<&String, usize>::new();
@@ -140,26 +141,45 @@ pub(crate) fn prepare(input: &PlannerInput, hole: &Hole, space: Space) -> export
             }
         }
     }
-    let recorded = if matches!(hole.origin, Origin::NegativeKey { .. }) {
-        // Auxiliary projections scan their recorded canonical provider and
-        // apply filters afterwards. They cannot demand a new constant-key
-        // index merely because a logical output bound fixes that column.
-        let mut recorded = BTreeSet::new();
-        for occurrence in &hole.occurrences {
-            let layout = input.layouts.iter().find(|layout| layout.input_relation == occurrence.input_relation)
-                .ok_or_else(|| ExportError("negative-key source lacks its recorded canonical layout".into()))?;
-            let mut key = layout.columns[..layout.key].to_vec();
-            key.sort_unstable();
-            recorded.insert(IndexDemand {
-                logical_relation: occurrence.logical_relation.clone(),
-                version: if layout.version == Version::Full { IndexVersion::Full } else { IndexVersion::Delta },
-                key,
-            });
+    let recorded = match &hole.origin {
+        Origin::NegativeKey { .. } => {
+            // Auxiliary projections scan their recorded canonical provider and
+            // apply filters afterwards. They cannot demand a new constant-key
+            // index merely because a logical output bound fixes that column.
+            let mut recorded = BTreeSet::new();
+            for occurrence in &hole.occurrences {
+                let layout = input.layouts.iter().find(|layout| layout.input_relation == occurrence.input_relation)
+                    .ok_or_else(|| ExportError("negative-key source lacks its recorded canonical layout".into()))?;
+                recorded.insert(layout_demand(occurrence.logical_relation.clone(), layout));
+            }
+            Some(recorded)
         }
-        incumbent.demands = recorded.clone();
-        Some(recorded)
-    } else { None };
+        // DL-ViewHole: a view hole scans its base's delta, which needs no
+        // index; a view load the base's canonical full layout. Neither
+        // demands a key its slots or predicates fix.
+        Origin::View { scan, .. } => Some(match scan {
+            ViewScan::Delta { .. } => BTreeSet::new(),
+            ViewScan::Load { layout } => {
+                let scanned = input.layouts.iter().find(|recorded| recorded.version == Version::Full && recorded.index == *layout)
+                    .ok_or_else(|| ExportError("view load lacks its recorded canonical layout".into()))?;
+                BTreeSet::from([layout_demand(scanned.logical_relation.clone(), scanned)])
+            }
+        }),
+        Origin::Cq {} | Origin::Rule { .. } => None,
+    };
+    if let Some(recorded) = &recorded { incumbent.demands = recorded.clone(); }
     Ok(Prepared { problem, incumbent, generated, recorded })
+}
+
+/// The index of a recorded layout: its leading key columns, sorted.
+fn layout_demand(logical_relation: String, layout: &export::Layout) -> IndexDemand {
+    let mut key = layout.columns[..layout.key].to_vec();
+    key.sort_unstable();
+    IndexDemand {
+        logical_relation,
+        version: if layout.version == Version::Full { IndexVersion::Full } else { IndexVersion::Delta },
+        key,
+    }
 }
 
 /// The clauses of a valuation's introducing steps, in order.
@@ -300,7 +320,7 @@ fn source_prefix(input: &PlannerInput, hole: &Hole, source: &cq::Program) -> exp
             .map(|(index, _)| index).collect()
     }
     if let Origin::Rule { source_rule, permutation, .. } = &hole.origin {
-        let original: cq_lang_datalog_round::incremental::source::Program = syn::parse_str(&input.source)?;
+        let original = input.recorded_source()?;
         let rule = original.rules.get(*source_rule)
             .ok_or_else(|| ExportError("hole has no original source rule".into()))?;
         let result = prefix(&rule.body);

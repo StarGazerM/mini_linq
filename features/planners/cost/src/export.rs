@@ -81,7 +81,19 @@ pub struct Identity {
 pub enum CheckedIr {
     Cq {},
     /// Complete Round includes Source, Strata, Incremental and Storage records.
-    Datalog { round: String },
+    Datalog { round: String, source_form: SourceForm },
+}
+/// Which spelling of a Round's source program a Datalog record was given.
+/// Both name one program: identity hashes the authored program either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceForm {
+    /// The program the production pipeline starts from: the Round's recorded
+    /// source with its DL-Specialize views and hoisted invariants erased.
+    Authored,
+    /// The Round's recorded source exactly: a re-entered checked Round, e.g.
+    /// one whose evidence binds its views.
+    Recorded,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -146,6 +158,29 @@ pub enum Origin {
         fanout: Vec<String>,
     },
     NegativeKey { stratum: usize, key: usize, relation: usize },
+    /// DL-ViewHole: the compiled hole maintaining filtered view `view` from
+    /// its base `base` (Round relation indices) by one fixed scan. It owns no
+    /// admission, wave or planning invocation, so it has no order advice.
+    View { view: usize, base: usize, scan: ViewScan },
+}
+/// What a view hole scans (DL-ViewHole, CK-DL-ViewHole).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ViewScan {
+    /// `Stratum.view_holes`: the base member's delta, in each publication
+    /// transaction of the base in stratum `stratum`.
+    Delta { stratum: usize },
+    /// `RoundContext.view_loads`: the base's canonical full layout `layout`,
+    /// once, where the base's full state is loaded.
+    Load { layout: usize },
+}
+impl Origin {
+    /// Whether the hole runs in every round on the delta of its changing
+    /// occurrence: a steady rule variant, or a view hole on its base's delta
+    /// (DL-FilterView: |δR_t| rows per step, |R_T| in total).
+    pub fn changing(&self) -> bool {
+        matches!(self, Self::Rule { seed: false, .. } | Self::View { scan: ViewScan::Delta { .. }, .. })
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -259,6 +294,11 @@ thread_local! {
     // A program repeats one evidence document in every hole: the last
     // document checked and serialized on this thread is kept.
     static CANONICAL: std::cell::RefCell<Option<(std::sync::Arc<cq_evidence::DatasetEvidence>, String)>> = const { std::cell::RefCell::new(None) };
+}
+thread_local! {
+    // Consumers of one record ask for its recorded source per hole: the last
+    // one parsed on this thread is kept, keyed by the record's input hash.
+    static RECORDED: std::cell::RefCell<Option<(String, std::rc::Rc<round::incremental::source::Program>)>> = const { std::cell::RefCell::new(None) };
 }
 fn canonical(document: &std::sync::Arc<cq_evidence::DatasetEvidence>) -> Result<String> {
     if let Some(json) = CANONICAL.with(|last| last.borrow().as_ref().filter(|(held, _)| std::sync::Arc::ptr_eq(held, document)).map(|(_, json)| json.clone())) {
@@ -552,9 +592,19 @@ pub fn export_datalog(source: &str, program: &round::Program, plans: &[(cq::Prog
     require(plans.len() == program.holes.len(), "export requires exactly one checked VO per Round hole")?;
     let mut parsed: round::incremental::source::Program = syn::parse_str(source)?;
     let original = &program.storage.incremental.strata.source;
-    require(&parsed == original, "Round embeds a different source program")?;
+    // CK-DL-Specialize: erasing the views (WF-DL-Specialization), then the
+    // hoisted invariants (DL-InvariantProjection) recovers the authored source exactly.
+    let mut authored = round::incremental::source::invariants::erase(&round::incremental::source::views::erase(original)?)?;
+    let source_form = if parsed == authored {
+        SourceForm::Authored
+    } else if &parsed == original {
+        SourceForm::Recorded
+    } else {
+        return Err(ExportError("Round embeds a different source program: neither its recorded source nor that source with its views and hoisted invariants erased (CK-DL-Specialize)".into()));
+    };
     let declared = parsed.declared_evidence.take();
-    let identity = identity(source, &parsed, &configuration, dataset(declared.as_ref())?)?;
+    authored.declared_evidence = None;
+    let identity = identity(source, &authored, &configuration, dataset(declared.as_ref())?)?;
     let mut origins = vec![None; plans.len()];
     // DL-ViewGuard: per rule hole, the number of guard occurrences fork removed.
     let mut guards = vec![0; plans.len()];
@@ -578,6 +628,21 @@ pub fn export_datalog(source: &str, program: &round::Program, plans: &[(cq::Prog
             require(origins[owner.hole].is_none(), "a key hole has multiple owners")?;
             origins[owner.hole] = Some(Origin::NegativeKey { stratum, key, relation: owner.relation });
         }
+        // DL-ViewHole: a stratum's view holes scan their base member's delta.
+        for entry in &component.view_holes {
+            let base = program.context.owner(entry.view);
+            require(entry.scan.source == round::InputSource::Delta(base), "a view hole scans its base's delta")?;
+            require(origins[entry.hole].is_none(), "a view hole has multiple owners")?;
+            origins[entry.hole] = Some(Origin::View { view: entry.view, base, scan: ViewScan::Delta { stratum } });
+        }
+    }
+    // DL-ViewHole: a view load scans its base's canonical full layout.
+    for entry in &program.context.view_loads {
+        let base = program.context.owner(entry.view);
+        let layout = program.context.relations[base].providers.canonical_layout();
+        require(entry.scan.source == round::InputSource::Layout(layout), "a view load scans its base's canonical layout")?;
+        require(origins[entry.hole].is_none(), "a view load has multiple owners")?;
+        origins[entry.hole] = Some(Origin::View { view: entry.view, base, scan: ViewScan::Load { layout } });
     }
     let mut holes = Vec::with_capacity(plans.len());
     for (id, ((input, (normal, plan)), origin)) in program.holes.iter().zip(plans).zip(origins).enumerate() {
@@ -621,6 +686,17 @@ pub fn export_datalog(source: &str, program: &round::Program, plans: &[(cq::Prog
                 // a negated relation is never a view, so it has one.
                 occurrence.columns = program.context.layouts[program.context.relations[relation].providers.canonical_layout()].columns.clone();
             }
+        } else if let Origin::View { base, scan, .. } = record.origin {
+            // DL-ViewHole: the hole's one occurrence is Fork's whole scan of
+            // the base, not a Storage read; it has no demand.
+            require(record.occurrences.len() == 1, "a view hole has exactly one scan occurrence")?;
+            let occurrence = &mut record.occurrences[0];
+            occurrence.logical_relation = symbol_name(&original.declarations[base].name);
+            match scan {
+                ViewScan::Delta { .. } => occurrence.version = Version::Delta,
+                // The scan declares the layout's columns in its order.
+                ViewScan::Load { layout } => occurrence.columns = program.context.layouts[layout].columns.clone(),
+            }
         }
         holes.push(record);
     }
@@ -636,7 +712,7 @@ pub fn export_datalog(source: &str, program: &round::Program, plans: &[(cq::Prog
         }
     }
     seal(PlannerInput { schema: SCHEMA.into(), identity, configuration, source: source.into(),
-        checked_ir: CheckedIr::Datalog { round: text(program) }, holes, layouts, input_hash: String::new() })
+        checked_ir: CheckedIr::Datalog { round: text(program), source_form }, holes, layouts, input_hash: String::new() })
 }
 
 impl PlannerInput {
@@ -655,7 +731,7 @@ impl PlannerInput {
                 require(plans.len() == 1, "CQ requires exactly one complete checked VO")?;
                 export_cq(&self.source, &plans[0].0, &plans[0].1, self.configuration.clone())?
             }
-            CheckedIr::Datalog { round } => {
+            CheckedIr::Datalog { round, .. } => {
                 let round: round::Program = syn::parse_str(round)?;
                 export_datalog(&self.source, &round, &plans, self.configuration.clone())?
             }
@@ -672,6 +748,26 @@ impl PlannerInput {
         self.check()?;
         Ok(serde_json::to_string(self)?)
     }
+    /// The Round's recorded source program, which a rule origin's
+    /// `source_rule`/`permutation` and Datalog occurrence `source_path`s
+    /// index: `source` itself in the recorded form, the Round's specialized
+    /// source in the authored form.
+    pub fn recorded_source(&self) -> Result<std::rc::Rc<round::incremental::source::Program>> {
+        let CheckedIr::Datalog { round, source_form } = &self.checked_ir else {
+            return Err(ExportError("a CQ record has no Round source".into()));
+        };
+        RECORDED.with(|cached| {
+            if let Some((hash, program)) = &*cached.borrow() && *hash == self.input_hash {
+                return Ok(program.clone());
+            }
+            let program = std::rc::Rc::new(match source_form {
+                SourceForm::Recorded => syn::parse_str(&self.source)?,
+                SourceForm::Authored => syn::parse_str::<round::Program>(round)?.storage.incremental.strata.source,
+            });
+            *cached.borrow_mut() = Some((self.input_hash.clone(), program.clone()));
+            Ok(program)
+        })
+    }
 }
 pub fn parse_json(input: &str) -> Result<PlannerInput> {
     let record: PlannerInput = serde_json::from_str(input)?;
@@ -686,21 +782,30 @@ pub fn compile_cq(source: &str, options: &cq_planning::PlanOptions, configuratio
     let (normal, plan) = cq_planning::prefix_valuation(&parsed, options)?;
     export_cq(source, &normal, &plan, configuration)
 }
-/// Compile the common CPU DL-Source route exactly once, in written order.
+/// Compile the production `datalog!` route with the default pipeline.
 /// Custom pass queues should supply their actual Round and VOs to
 /// `export_datalog` instead.
 pub fn compile_datalog(source: &str, configuration: Configuration) -> Result<PlannerInput> {
-    compile_datalog_with_driver(source, configuration, cq_datalog_incremental::DriverPolicy::WrittenOrder)
+    compile_datalog_with(source, configuration, cq_datalog_configuration::DatalogConfiguration::default())
 }
-/// The same route under the target's incremental driver, so the costed
+/// The production route with `incremental(driver(..))`, so the costed
 /// incumbent is the order the target runs.
 pub fn compile_datalog_with_driver(source: &str, configuration: Configuration, driver: cq_datalog_incremental::DriverPolicy) -> Result<PlannerInput> {
+    let driver = match driver {
+        cq_datalog_incremental::DriverPolicy::WrittenOrder => quote::quote!(written_order),
+        cq_datalog_incremental::DriverPolicy::DeltaFirst => quote::quote!(delta_first),
+    };
+    let mut datalog = cq_datalog_configuration::DatalogConfiguration::default();
+    datalog.incremental = Some(syn::parse_quote!(::cq_datalog::passes::incremental(driver(#driver);)));
+    compile_datalog_with(source, configuration, datalog)
+}
+/// The Round `datalog!` compiles from the authored `source` under `datalog`,
+/// by the same resolved pass list and pass bodies (`compile_round`); a
+/// configuration naming any non-default pass is rejected.
+pub fn compile_datalog_with(source: &str, configuration: Configuration, datalog: cq_datalog_configuration::DatalogConfiguration) -> Result<PlannerInput> {
     require(configuration.target == Target::Cpu, "compile_datalog constructs only the CPU route; supply consumed target Round/VO records")?;
-    let parsed: round::incremental::source::Program = syn::parse_str(source)?;
-    let strata = cq_datalog_stratify::compile(&parsed)?;
-    let incremental = cq_datalog_incremental::compile_with_driver(&strata, driver)?;
-    let storage = cq_datalog_storage::compile(&incremental)?;
-    let round = cq_datalog_fork::compile(&storage)?;
+    let pipeline = datalog.resolve_entry(false)?;
+    let round = cq_datalog_configuration::compile_round(&pipeline, syn::parse_str(source)?)?;
     let mut plans = Vec::with_capacity(round.holes.len());
     for hole in &round.holes {
         let pipeline = hole.invocation_pipeline()?;

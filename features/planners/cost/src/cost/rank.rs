@@ -202,7 +202,7 @@ impl<'a> Estimator<'a> {
     /// relation no final rows and rounds: the hole is unestimated.
     pub(crate) fn new(model: &'a BoundModel<'a>, hole: &'a Hole, reads: impl Iterator<Item = &'a Read>,
         shared: &'a BTreeSet<IndexDemand>, forbidden: &'a BTreeSet<IndexDemand>) -> export::Result<Option<Self>> {
-        let steady = matches!(hole.origin, Origin::Rule { seed: false, .. });
+        let steady = hole.origin.changing();
         let mut facts = BTreeMap::new();
         let mut delta = None;
         let (mut f, mut n) = (1.0, 1.0);
@@ -210,7 +210,9 @@ impl<'a> Estimator<'a> {
             let Some(occurrence) = model.occurrence_facts(hole, read)? else { return Ok(None); };
             if steady && read.version == Version::Delta {
                 let Some((rows, rounds)) = occurrence.recursive else { return Ok(None); };
-                (f, n) = (rows, rounds);
+                // DL-FilterView: a view hole runs in N + 2 publications of its base.
+                let calls = if matches!(hole.origin, Origin::View { .. }) { rounds + 2.0 } else { rounds };
+                (f, n) = (rows, calls);
                 delta = Some((read.normalized_clause, read.clone()));
             }
             facts.insert(read.normalized_clause, (read.clone(), occurrence));

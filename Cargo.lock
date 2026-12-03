@@ -313,6 +313,7 @@ dependencies = [
 name = "cq-cost"
 version = "0.1.0"
 dependencies = [
+ "cq-datalog-configuration",
  "cq-datalog-fork",
  "cq-datalog-incremental",
  "cq-datalog-partition",
@@ -403,7 +404,16 @@ name = "cq-datalog-configuration"
 version = "0.0.0"
 dependencies = [
  "cq-datalog-fork",
+ "cq-datalog-incremental",
+ "cq-datalog-specialize",
+ "cq-datalog-storage",
+ "cq-datalog-stratify",
+ "cq-datalog-surface-if-let",
+ "cq-lang-datalog-incremental",
  "cq-lang-datalog-round",
+ "cq-lang-datalog-source",
+ "cq-lang-datalog-storage",
+ "cq-lang-datalog-strata",
  "cq-stage",
  "proc-macro2",
  "quote",
@@ -481,7 +491,6 @@ dependencies = [
  "cq-datalog-specialize",
  "cq-datalog-storage",
  "cq-datalog-stratify",
- "cq-datalog-surface-if-let",
  "cq-lang-datalog-incremental",
  "cq-lang-datalog-round",
  "cq-lang-datalog-source",

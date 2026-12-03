@@ -82,6 +82,12 @@ fn check_report(input: &PlannerInput, report: &AdviceReport) -> Result<()> {
         {
             return Err(error("advice hole identity, coverage or selected candidate is invalid"));
         }
+        // Only a rule variant's or a CQ's order is advice. Fork records no
+        // Incremental planning for a key hole or a view hole (DL-ViewHole):
+        // its single scan has no directive that could adopt another order.
+        if choice.decision == Decision::Changed && matches!(choice.origin, Origin::NegativeKey { .. } | Origin::View { .. }) {
+            return Err(error(format!("hole {} {:?} has a fixed plan and cannot change", choice.hole, choice.origin)));
+        }
     }
     Ok(())
 }
@@ -155,7 +161,7 @@ pub fn check_admission_constraints(input: &PlannerInput, report: &AdviceReport) 
     input.check()?;
     check_report(input, report)?;
     match &input.checked_ir {
-        CheckedIr::Datalog { round } => check_constraints(&syn::parse_str(round)?, report),
+        CheckedIr::Datalog { round, .. } => check_constraints(&syn::parse_str(round)?, report),
         CheckedIr::Cq {} if report.holes.iter().all(|hole| hole.admission.is_none()) => Ok(()),
         CheckedIr::Cq {} => Err(error("CQ advice cannot invent a Datalog admission owner")),
     }
@@ -214,7 +220,7 @@ fn variant_plan(program: &round::Program, index: usize, replacement: Option<(&Ca
 
 /// The recorded Round program of a Datalog input.
 pub(crate) fn recorded(input: &PlannerInput) -> Result<round::Program> {
-    let CheckedIr::Datalog { round: recorded } = &input.checked_ir else { return Err(error("Datalog advice needs a recorded Round")); };
+    let CheckedIr::Datalog { round: recorded, .. } = &input.checked_ir else { return Err(error("Datalog advice needs a recorded Round")); };
     Ok(syn::parse_str(recorded)?)
 }
 

@@ -16,6 +16,7 @@ cq-lang-cq.workspace = true
 cq-lang-vo.workspace = true
 cq-planning.workspace = true
 cq-lang-datalog-round.workspace = true
+cq-datalog-configuration.workspace = true
 cq-datalog-stratify.workspace = true
 cq-datalog-incremental.workspace = true
 cq-datalog-storage.workspace = true

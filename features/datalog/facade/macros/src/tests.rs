@@ -1,5 +1,6 @@
 use super::*;
-use quote::quote;
+use cq_datalog_configuration::passes::{hoist_invariants, incremental_arguments, invariant_arguments, no_arguments};
+use quote::{ToTokens, quote};
 
 fn source() -> proc_macro2::TokenStream {
     quote! {
@@ -293,4 +294,111 @@ fn specialization_runs_after_stratify_and_after_hoisting() {
     assert_eq!(hoisted, expected);
     assert_eq!(hoisted.source.invariants.len(), 1);
     assert_eq!(hoist_invariants(&strata).unwrap(), cq_datalog_stratify::invariants::compile(&strata).unwrap());
+}
+
+/// Expand a `datalog!` invocation as rustc does, one default pass macro at a
+/// time, and return the Round the printer receives.
+fn macro_round(entry: proc_macro2::TokenStream) -> cq_lang_datalog_round::Program {
+    let mut expansion = expand(entry).unwrap();
+    loop {
+        let invocation: syn::Macro = syn::parse2(expansion.clone())
+            .unwrap_or_else(|error| panic!("{error}: {}", expansion.to_string().chars().take(2000).collect::<String>()));
+        let path = invocation.path.to_token_stream().to_string();
+        let packet = invocation.tokens;
+        expansion = match path.as_str() {
+            ":: cq_datalog :: passes :: surface_if_let" => surface_if_let_tokens(packet),
+            ":: cq_datalog :: passes :: stratify" => stratify_tokens(packet),
+            ":: cq_datalog :: passes :: specialize" => specialize_tokens(packet),
+            ":: cq_datalog :: passes :: incremental" => incremental_tokens(packet),
+            ":: cq_datalog :: passes :: storage" => storage_tokens(packet),
+            ":: cq_datalog :: passes :: fork" => fork_tokens(packet),
+            ":: cq_datalog :: passes :: print_rounds" => {
+                let printer = |input: ParseStream<'_>| -> syn::Result<cq_lang_datalog_round::Program> {
+                    for keyword in ["arguments", "context"] {
+                        if input.fork().parse::<syn::Ident>().is_ok_and(|ident| ident == keyword) {
+                            input.parse::<syn::Ident>()?;
+                            input.parse::<proc_macro2::Group>()?;
+                            input.parse::<Token![;]>()?;
+                        }
+                    }
+                    input.parse::<cq_stage::Pipeline>()?;
+                    input.parse::<Token![;]>()?;
+                    input.parse()
+                };
+                return syn::parse::Parser::parse2(printer, packet).unwrap();
+            }
+            other => panic!("unexpected pass macro {other}"),
+        };
+    }
+}
+
+/// The in-process Round of `compile_round` is the macro path's Round.
+fn same_round(configuration: proc_macro2::TokenStream, source: proc_macro2::TokenStream) {
+    let by_macro = macro_round(quote!(#configuration #source));
+    let entry: DatalogConfiguration = if configuration.is_empty() { DatalogConfiguration::default() } else { syn::parse2(configuration).unwrap() };
+    let pipeline = entry.resolve_entry(false).unwrap();
+    let in_process = cq_datalog_configuration::compile_round(&pipeline, source).unwrap();
+    assert_eq!(in_process.to_token_stream().to_string(), by_macro.to_token_stream().to_string());
+    assert!(in_process == by_macro);
+}
+
+/// The body of the `datalog!` invocation in `file`, without its pipeline slot
+/// (`pipeline { $($pipeline)* }` of an engine macro).
+fn datalog_body(file: &str) -> proc_macro2::TokenStream {
+    use proc_macro2::TokenTree;
+    fn find(tokens: proc_macro2::TokenStream) -> Option<proc_macro2::TokenStream> {
+        let tokens: Vec<_> = tokens.into_iter().collect();
+        for (at, token) in tokens.iter().enumerate() {
+            if let (TokenTree::Ident(name), Some(TokenTree::Punct(bang)), Some(TokenTree::Group(body))) = (token, tokens.get(at + 1), tokens.get(at + 2))
+                && name == "datalog" && bang.as_char() == '!' {
+                return Some(body.stream());
+            }
+            if let TokenTree::Group(group) = token && let Some(found) = find(group.stream()) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    let body: Vec<_> = find(file.parse().unwrap()).expect("a datalog! invocation").into_iter().collect();
+    assert!(matches!(&body[0], TokenTree::Ident(pipeline) if pipeline == "pipeline"));
+    body.into_iter().skip(2).collect()
+}
+
+#[test]
+fn in_process_round_is_the_macro_round_of_a_hoisted_predicate_view() {
+    let source = quote! {
+        struct Hoisted;
+        relation E(x:i32,y:i32) = (e);
+        relation R(x:i32,y:i32);
+        output R;
+        R(*x,*y) :- E(x,y), where x > 0;
+        R(*x,*z) :- R(x,y), E(y,z), where y != 3;
+    };
+    same_round(quote!(), source.clone());
+    same_round(quote!(pipeline { incremental = ::cq_datalog::passes::incremental(driver(delta_first);); }), source);
+}
+
+#[test]
+fn in_process_round_is_the_macro_round_of_doop() {
+    // doop/engines/mini: `doop_engine!(run, pipeline {})`, the default pipeline.
+    same_round(quote!(), datalog_body(include_str!("../../../doop/shared/src/mini_engine.rs")));
+}
+
+/// Full ddisasm's sequential engine (`ddisasm-full/src/lib.rs`, feature `seq`).
+#[test]
+fn in_process_round_is_the_macro_round_of_full_ddisasm() {
+    same_round(
+        quote!(pipeline { incremental = ::cq_datalog::passes::incremental(driver(delta_first);); }),
+        datalog_body(include_str!("../../../ddisasm-full/src/generated.rs")),
+    );
+}
+
+#[test]
+fn in_process_rounds_run_only_default_passes() {
+    let configuration: DatalogConfiguration = syn::parse_quote!(pipeline {
+        storage_rewrites = [::custom::rewrite(argument)];
+    });
+    let pipeline = configuration.resolve_entry(false).unwrap();
+    let error = cq_datalog_configuration::compile_round(&pipeline, source()).unwrap_err();
+    assert!(error.to_string().contains(":: custom :: rewrite"), "{error}");
 }

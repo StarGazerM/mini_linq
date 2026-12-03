@@ -513,7 +513,7 @@ pub struct InferredReport {
 pub fn analyze(input: &PlannerInput, evidence: &DatasetEvidence) -> export::Result<InferredReport> {
     input.check()?;
     bounds::validate_dataset(input, evidence)?;
-    let CheckedIr::Datalog { round: recorded } = &input.checked_ir else { return Err(error("structural bounds need a recorded Datalog Round")); };
+    let CheckedIr::Datalog { round: recorded, .. } = &input.checked_ir else { return Err(error("structural bounds need a recorded Datalog Round")); };
     let program: round::Program = syn::parse_str(recorded)?;
     let source = &program.storage.incremental.strata.source;
     let facts = InputFacts::bound(source, evidence)?;
