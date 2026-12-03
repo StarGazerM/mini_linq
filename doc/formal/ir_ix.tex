@@ -5,13 +5,21 @@
 demands $D(i)=(r,C,supply)$ over exact results.
 \begin{lstlisting}
 IX  ::= RAProgram indexes { Def* }
-Def ::= i = @r[C] (stream | const | range);
+Def ::= i = @r[C] (stream | const | ordered c [summary d (min|max|minmax)]);
 \end{lstlisting}
 $C$ is a strictly increasing list of column ordinals in the logical heading
 $H(r)=\ord(\Delta(r).V)$; $C=[\,]$ is the unit-keyed demand of a Cartesian product.
 A \code{stream} demand is the right operand of a join, semijoin or antijoin
-(on the antijoin's explicit key $F$); \code{const} is a point conjunction and
-\code{range} a constant/parameter order window on one column of a select input.
+(on the antijoin's explicit key $F$); \code{const} is a point conjunction.
+For a bounded join or semijoin, \code{ordered} names the searched column $c$
+after its equality prefix $C$. A summary names a further column $d$ and the
+extrema its bounds need (maximum for lower bounds, minimum for upper bounds).
+All column ordinals refer to the same right heading, including for closed bounds.
+For example, with $H(r)=[date,k,qty]$, a read with equality on $k$ and a
+window on $date$ demands \code{@r[1] ordered 0}. A closed $date$ window
+on that same input demands \code{@r[] ordered 0}. A second closed window
+on $qty$ over the first result $s$ names \code{@s[] ordered 2}, not another
+order on $r$. A plain selection with the same comparison requests no order.
 
 \paragraph{Contract.}
 \[
@@ -22,8 +30,9 @@ A \code{stream} demand is the right operand of a join, semijoin or antijoin
 \]
 where $D(a)$ is the set of descriptors locally legal for reads in $a$.
 A recorded \code{const} supply requires a subset of the selection's
-point columns; a recorded \code{range} supply requires bounds on its one
-recorded column. A \code{stream} supply requires the join's exact key.
+point columns. A recorded ordered demand must match the bounded read's key,
+searched column and optional summary. A stream supply requires an ordinary
+join's exact key; an unbounded filter alone cannot request an order.
 The checker checks these supply premises, not the producer's classification.
 Local validity permits partial coverage and arbitrary names; complete coverage
 and first-use names \code{i0}, \code{i1}, \ldots{} remain index-pass

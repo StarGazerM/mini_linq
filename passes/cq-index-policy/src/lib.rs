@@ -1,11 +1,11 @@
-//! RA prime → IX: name exact stream and const demands over result versions.
+//! RA prime → IX: name exact stream, point and ordered demands over result versions.
 //!
 //! This analysis preserves the relational plan and makes no representation,
 //! physical algorithm, or continuation choice. [`check`] verifies
 //! the ordered first-use demands and their rule-mandated names; fixtures
 //! separately pin the expansion.
 //! Opaque, total Rust expressions are preserved exactly and create no demands.
-//! Only explicit relational constraints supply point, range or membership keys.
+//! A bounded read declares its required order; plain filters do not.
 
 //! Demand derivation preserves union and occurrence paths and derives exact anti membership keys independently of the constructor.
 //!

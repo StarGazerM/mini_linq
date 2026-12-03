@@ -22,6 +22,7 @@ enum Named<'a> {
 struct Scope<'a> {
     position: Vec<usize>,
     steps: &'a [vo::Step],
+    analysis: &'a vo::Analysis,
     body: &'a cq::CommaList<cq::BodyItem>,
     hypergraph: cq::hypergraph::Analysis,
 }
@@ -47,6 +48,7 @@ impl Scope<'_> {
 fn scopes<'a>(
     position: Vec<usize>,
     steps: &'a [vo::Step],
+    analysis: &'a vo::Analysis,
     body: &'a cq::CommaList<cq::BodyItem>,
     context: BTreeSet<String>,
     hypergraph: cq::hypergraph::Analysis,
@@ -74,6 +76,7 @@ fn scopes<'a>(
             scopes(
                 arm_position,
                 &arm.steps,
+                &analysis.branches[&clause][j],
                 &branch.body,
                 if hoisted { free.clone() } else { prefix.clone() },
                 cq::hypergraph::Analysis::of_body(&branch.body, &free),
@@ -84,6 +87,7 @@ fn scopes<'a>(
     result.push(Scope {
         position,
         steps,
+        analysis,
         body,
         hypergraph,
     });
@@ -92,6 +96,7 @@ fn scopes<'a>(
 pub(super) fn check(
     cq: &cq::Program,
     source: &vo::Program,
+    analysis: &vo::Analysis,
     target: &ra::Program,
     table: &Steps,
 ) -> syn::Result<()> {
@@ -105,16 +110,22 @@ pub(super) fn check(
     scopes(
         Vec::new(),
         &source.valuation.steps,
+        analysis,
         &cq.query.body,
         BTreeSet::new(),
         cq::hypergraph::Analysis::of(cq),
         &mut all,
     );
     let mut expected = BTreeMap::new();
+    let mut bounded = BTreeMap::new();
     for scope in &all {
         let mut read = BTreeSet::new();
         let mut blocks = BTreeSet::new();
         for (index, step) in scope.steps.iter().enumerate() {
+            if matches!(step, vo::Step::Atom(read,_) if read.access.as_ref().is_some_and(|a| !a.refused))
+                || matches!(step,vo::Step::Restrict(r,_) if r.ordered.is_some()) {
+                bounded.insert(scope.at(index), (scope,index));
+            }
             let named = match step {
                 vo::Step::Atom(subatom, _) if read.insert(subatom.clause()) => {
                     match scope.body.iter().nth(subatom.clause()) {
@@ -138,9 +149,20 @@ pub(super) fn check(
         .iter()
         .map(|definition| (symbol_name(&definition.result), &definition.operator))
         .collect();
-    // Formal rule RL-Seam: The side table is a bijection between the renames and block unions of the RA and the first reads, negations and blocks of the VO, kind for kind.
+    // Formal rule RL-Seam: Check first-read renames and block unions, and separately pair each Bounded result with its one recorded VO access.
     let mut names = BTreeMap::new();
+    let mut bounded_rights = Vec::new();
     for (name, position) in &table.0 {
+        if let Some(ra::Operator::Bounded(join)) = definitions.get(name) {
+            if !bounded.remove(position).is_some_and(|(scope,index)| {
+                let clause = match &scope.steps[index] { vo::Step::Atom(r,_)=>r.clause(), vo::Step::Restrict(r,_)=>r.clause(), _=>unreachable!() };
+                bounded_rights.push((scope.named(clause).unwrap(), &join.right));
+                super::bounded::check(scope.steps, scope.analysis, index, join, name)
+            }) {
+                return fail(format!("RL-Bounded: `{name}` does not implement the VO access at {position:?}"));
+            }
+            continue;
+        }
         if names.insert(position, name).is_some() {
             return fail(format!("VO step {position:?} names two RA results"));
         }
@@ -159,12 +181,15 @@ pub(super) fn check(
             return fail(format!("`{name}` is not the RA result kind of VO step {position:?}"));
         }
     }
+    if let Some(position) = bounded.keys().next() {
+        return fail(format!("RL-Bounded: no RA bound for VO access at {position:?}"));
+    }
     if let Some(position) = expected.keys().find(|position| !names.contains_key(position)) {
         return fail(format!("VO step {position:?} has no RA result in the side table"));
     }
     if let Some(name) = definitions.iter().find_map(|(name, operator)| {
         let named = match operator {
-            ra::Operator::Rename(_) => true,
+            ra::Operator::Rename(_) | ra::Operator::Bounded(_) => true,
             ra::Operator::Union(union) => union.origin.is_some(),
             _ => false,
         };
@@ -250,6 +275,7 @@ pub(super) fn check(
             Some(ra::Operator::Anti(a)) => vec![&a.left, &a.right],
             Some(ra::Operator::NaturalJoin(j)) => vec![&j.left, &j.right],
             Some(ra::Operator::Semijoin(j)) => vec![&j.left, &j.right],
+            Some(ra::Operator::Bounded(j)) => j.left.iter().chain([&j.right]).collect(),
             Some(ra::Operator::Group(g)) => vec![&g.input],
             Some(ra::Operator::Project(p)) => vec![&p.input],
             Some(ra::Operator::Select(s)) => vec![&s.input],
@@ -272,6 +298,22 @@ pub(super) fn check(
         }
         false
     };
+    for (read, right) in bounded_rights {
+        let expected = names[&read].as_str();
+        let mut cursor = symbol_name(right);
+        // The occurrence supplies the rows. Reaching its rename through a
+        // reduction's support is not evidence of ownership of this read.
+        while cursor != expected {
+            cursor = symbol_name(match definitions.get(&cursor) {
+                Some(ra::Operator::Select(s)) => &s.input,
+                Some(ra::Operator::Project(s)) => &s.input,
+                Some(ra::Operator::Semijoin(s)) => &s.left,
+                Some(ra::Operator::NaturalJoin(s)) => &s.left,
+                Some(ra::Operator::Bounded(s)) if s.left.is_none() && !s.membership => &s.right,
+                _ => return fail(format!("RL-Bounded: `{right}` does not preserve the occurrence read at {read:?}")),
+            });
+        }
+    }
     for scope in &all {
         for step in scope.steps {
             match step {
@@ -288,21 +330,21 @@ pub(super) fn check(
                         ));
                     };
                     let mut applied = ra::Theta::default();
-                    while let Some((result, select)) =
-                        target.plan.definitions.iter().find_map(|d| match &d.operator {
-                            ra::Operator::Select(select) if symbol_name(&select.input) == current => {
-                                Some((symbol_name(&d.result), select))
+                    for d in &target.plan.definitions {
+                        let mut add = |t: &ra::Theta| {
+                            applied.equalities.extend(t.equalities.iter().cloned());
+                            applied.constraints.extend(t.constraints.iter().cloned());
+                        };
+                        match &d.operator {
+                            ra::Operator::Select(s) if symbol_name(&s.input)==current => add(&s.condition),
+                            ra::Operator::Bounded(b) if b.left.is_none() && !b.membership && symbol_name(&b.right)==current => {
+                                for p in &b.predicates {
+                                    if let ra::ReadTest::Select(t)=&p.test { add(t); }
+                                }
                             }
-                            _ => None,
-                        })
-                    {
-                        applied
-                            .equalities
-                            .extend(select.condition.equalities.iter().cloned());
-                        applied
-                            .constraints
-                            .extend(select.condition.constraints.iter().cloned());
-                        current = result;
+                            _=>continue
+                        }
+                        current=symbol_name(&d.result);
                     }
                     let mut expected = ra::Theta::default();
                     expected.push_constraint(restrict.predicate.clone());

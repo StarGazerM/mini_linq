@@ -39,8 +39,8 @@ use syn::Ident;
 
 /// Seam side table of one lowering, not part of either program: RA result
 /// name -> VO step position. A rename maps to its occurrence's first read
-/// step (a negation's rename to its negation step); a block union maps to its
-/// block step. A position is the top-level step index followed, inside each
+/// (or negation), a bounded join to the read it implements, and a block
+/// union to its block. A position is the top-level step index followed, inside each
 /// enclosing block step, by the branch index and the step index in that branch.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Steps(pub BTreeMap<String, Vec<usize>>);
@@ -121,6 +121,7 @@ pub fn lower(checked: &Checked<'_>) -> (ra::Program, Steps) {
 }
 
 mod block_contract;
+mod bounded;
 mod negation;
 mod seam;
 mod structural;
@@ -132,7 +133,7 @@ mod structural;
 pub fn check(cq: &valuation::cq::Program, source: &valuation::Program, target: &ra::Program, steps: &Steps) -> syn::Result<()> {
     let analysis = valuation::contract::check(cq, source)?;
     check_reference(cq, &source.valuation.steps, &analysis, target)?;
-    seam::check(cq, source, target, steps)
+    seam::check(cq, source, &analysis, target, steps)
 }
 
 /// Check the structural reference of `steps`, which need not be an
@@ -206,8 +207,15 @@ struct State<'a> {
     relations: BTreeMap<usize, Ident>,
     prefix: Option<Ident>,
     heading: BTreeSet<String>,
-    /// The current scope's recorded restrictions `(clause, predicate)`, in VO order.
-    restrictions: Vec<(usize, cq::Constraint)>,
+    /// Each recorded restriction, including the exact Select result that implements it.
+    restrictions: Vec<Restriction>,
+}
+
+struct Restriction {
+    step: usize,
+    clause: usize,
+    predicate: cq::Constraint,
+    result: Option<Ident>,
 }
 
 impl<'a> State<'a> {
@@ -217,17 +225,20 @@ impl<'a> State<'a> {
         self.restrictions = self
             .steps
             .iter()
-            .filter_map(|step| match step {
-                valuation::Step::Restrict(restrict, _) => {
-                    Some((restrict.clause(), restrict.predicate.clone()))
-                }
+            .enumerate()
+            .filter_map(|(index, step)| match step {
+                valuation::Step::Restrict(r, _) => Some(Restriction {
+                    step: index, clause: r.clause(), predicate: r.predicate.clone(), result: None,
+                }),
                 _ => None,
             })
             .collect();
     }
 
     fn run_steps(&mut self, steps: &[valuation::Step]) {
+        let mut skip = 0;
         for (index, (step, introduces)) in steps.iter().zip(&self.analysis.introduces).enumerate() {
+            if index < skip { continue; }
             self.step = self.scope.iter().copied().chain([index]).collect();
             match step {
                 valuation::Step::Block(block, _) => {
@@ -245,6 +256,14 @@ impl<'a> State<'a> {
                     self.read_clauses.insert(clause);
                 }
                 valuation::Step::Atom(subatom, _) => {
+                    if let Some(access) = subatom.access.as_deref().filter(|a| !a.refused) {
+                        skip = self.bounded_read(subatom, index, access);
+                        self.read_clauses.insert(subatom.clause());
+                        if !access.membership {
+                            self.heading.extend(introduces.iter().cloned());
+                        }
+                        continue;
+                    }
                     let check = subatom
                         .variables()
                         .all(|(_, variable)| self.heading.contains(&symbol_name(variable)));
@@ -548,26 +567,35 @@ impl<'a> State<'a> {
         let literals: Vec<_> = self
             .restrictions
             .iter()
-            .filter(|(target, _)| *target == clause)
-            .filter_map(|(_, predicate)| predicate.equality())
+            .filter(|r| r.clause == clause)
+            .filter_map(|r| r.predicate.equality())
             .collect();
         if !literals.is_empty() {
             result = self.select(result, literals);
+            for r in &mut self.restrictions {
+                if r.clause == clause && r.predicate.equality().is_some() {
+                    r.result = Some(result.clone());
+                }
+            }
         }
-        let mut groups: Vec<(BTreeSet<String>, Vec<cq::Constraint>)> = Vec::new();
-        for (target, predicate) in &self.restrictions {
-            if *target != clause || predicate.equality().is_some() {
+        let mut groups: Vec<(BTreeSet<String>, Vec<usize>)> = Vec::new();
+        for (i,r) in self.restrictions.iter().enumerate() {
+            let predicate = &r.predicate;
+            if r.clause != clause || predicate.equality().is_some() {
                 continue;
             }
             let columns: BTreeSet<_> = predicate.variables().map(symbol_name).collect();
             if let Some((_, constraints)) = groups.iter_mut().find(|(key, _)| *key == columns) {
-                constraints.push(predicate.clone());
+                constraints.push(i);
             } else {
-                groups.push((columns, vec![predicate.clone()]));
+                groups.push((columns, vec![i]));
             }
         }
-        for (_, constraints) in groups {
-            result = self.select_constraints(result, constraints);
+        for (_, members) in groups {
+            result = self.restricted_group(clause, result, &members);
+            for i in members {
+                self.restrictions[i].result = Some(result.clone());
+            }
         }
         self.relations.insert(clause, result.clone());
         result
@@ -913,15 +941,19 @@ impl<'a> State<'a> {
         unit
     }
 
-    /// Formal rule RL-Emit: Append the operator under a fresh rN in emission order.
-    fn emit(&mut self, operator: ra::Operator) -> Ident {
-        let result = loop {
+    fn next_name(&mut self) -> Ident {
+        loop {
             let name = format!("r{}", self.next_result);
             self.next_result += 1;
             if self.reserved.insert(name.clone()) {
                 break format_ident!("{name}");
             }
-        };
+        }
+    }
+
+    /// Formal rule RL-Emit: Append the operator under a fresh rN in emission order.
+    fn emit(&mut self, operator: ra::Operator) -> Ident {
+        let result = self.next_name();
         self.definitions.push(ra::Definition {
             result: result.clone(),
             eq_token: Default::default(),

@@ -8,11 +8,13 @@ use cq_lang_physical as physical;
 /// Formal rule CK-Physical: Check local contracts, RA erasure, IX demands and decision admissibility.
 pub fn check(source: &ix::Program, target: &physical::Program) -> syn::Result<()> {
     ix::contract::check(source)?;
-    physical::contract::check(target)?;
+    check_expansion(&super::expanded::Expansion::new(source)?, target)
+}
+
+pub(super) fn check_expansion(graph: &super::expanded::Expansion<'_>, target: &physical::Program) -> syn::Result<()> {
     let erased = super::erase(target);
-    if erased != source.ra {
-        let construct = source
-            .ra
+    if erased != *graph.ra {
+        let construct = graph.ra
             .plan
             .definitions
             .iter()
@@ -25,6 +27,6 @@ pub fn check(source: &ix::Program, target: &physical::Program) -> syn::Result<()
             format!("result `{construct}`: physical erasure differs from the source RA program"),
         ));
     }
-    super::check_demands(source, target)?;
+    super::check_demands(graph, target)?;
     Ok(())
 }

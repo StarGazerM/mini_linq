@@ -6,6 +6,8 @@
 RA ::= relational { Decl* (r = Op;)* output r as Head; }
 Op ::= unit | rename R {source -> variable, ...} [constants {source = Const, ...}]
      | natural_join l with r | semijoin l with r
+     | bounded [l?] with r as [joinResult?] key [columns]
+       ordered Field [summary Field] (rows | membership) where [ReadPredicate, ...]
      | project r keep {columns} | select r if (Theta)
      | guard r if (Expr) [Environment]
      | bind r with [for] Pat [: Type] = (Expr) [Environment]
@@ -13,6 +15,10 @@ Op ::= unit | rename R {source -> variable, ...} [constants {source = Const, ...
 Environment ::= scope[names]
 BlockOrigin ::= block free[F] interface[I]
                 [fallback] [over prefix] [domain input]
+Field ::= column identity [source OrderOp Term (exact | lossy), ...]
+ReadPredicate ::= source (residual | discharged) as [result?]
+                  (select (Theta) | restrict selection (Theta)
+                   | guard [capture] (Expr) [Environment])
 \end{lstlisting}
 A \code{rename} names a declared relation; its identity is its result name.
 Its mapping and constant bindings partition the declared columns. A binding's
@@ -46,6 +52,12 @@ The Environment syntax is unchanged. IX and Physical preserve this token.
 \Rule{RA-Semi}{\Delta(r).V=V\quad s\in\dom\Delta}
  {\Sigma;\Delta\vdash r\ltimes s:V}
 
+\Rule{RA-Bounded}{H(l)=V\quad H(r)=W\quad K=V\cap W\quad c\in W\setminus V\\
+  d=\bot\ \lor\ d\in W\setminus(V\cup\{c\})\quad
+  \mathsf{readTests}(l,r,c,B,d,A,\rho)}
+ {\Sigma;\Delta\vdash\mathsf{bounded}_{K,c,B,d,A,\rho,\pi}(l,r):
+  \begin{cases} V&\pi=\mathsf{membership}\\ V\cup W&\pi=\mathsf{rows}\end{cases}}
+
 \Rule{RA-Project}{\Delta(r).V=V\quad U\subseteq V}
  {\Sigma;\Delta\vdash\pi_Ur:U}
 
@@ -71,6 +83,20 @@ The Environment syntax is unchanged. IX and Physical preserve this token.
 
 \Rule{WF-RA}{\mathsf{RAHeading}(a,A)}{\mathsf{WF}_{RA}(a)\Downarrow A}
 \end{mathpar}
+An absent left operand denotes $\mathbf1$. In RA-Bounded, each recorded
+field has a nonempty list of order comparisons in its declared family. A probe
+is a parent column, literal or query-closed parameter. Each bound identifies
+an oriented conjunct of its source by number, including either endpoint of
+a between predicate. A discharged source is wholly covered by exact bounds;
+all summary bounds are lossy and require their source residual. A guard can
+only be residual and obeys the ordinary guard scope and capture checks.
+A \code{restrict} witness names a selection (possibly a unary bounded read)
+already enforcing the conjuncts in the right operand's occurrence lineage;
+it is not a new stream selection. After checking the sources, rows denote
+$\sigma_{B\wedge A\wedge\rho}(l\bowtie r)$ and membership projects these rows
+to $V$ \emph{after} all tests. Expanded join and stream-test names are
+preferred names, not DAG references: expansion may freshen them. Adjacent
+selections with one result name form one conjunction.
 For the following clauses, write $a.defs=(r_i=o_i)_{i=1}^n$,
 $H(r)=A(r).V$, and $\operatorname{reach}(r)$ for operand-graph reachability,
 including $r$ itself. $\operatorname{names}$ extracts names from a sequence;

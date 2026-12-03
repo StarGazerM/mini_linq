@@ -877,6 +877,12 @@ of $s$ that reads clause $i$ (an atom read, or the first block step of a block).
  E=\{P_k\text{ literal equalities}\}\quad G_1,\ldots,G_m=\text{the others grouped by }\vars}
  {\mathsf{relation}(i)=\sigma_{G_m}\cdots\sigma_{G_1}\sigma_E(\delta_{m_i}(R_i))}
 
+\Rule{RL-Bounded}{a=\mathsf{orderedRestrictGroup}(s,k)\ \lor\
+ a=\mathsf{acceptedAccess}(s,k)\qquad
+ (L,R)=\mathsf{operandsAt}(s,k)\\
+ (K,c,B,d,A,\rho,m)=\mathsf{nameColumnsAndPredicates}(s,k,a)}
+ {t(r)=\mathsf{bounded}(L,R,K,c,B,d,A,\rho,m)\quad T(r)=k}
+
 \Rule{CK-RelationalLoweringRestrict}{(\mathsf{restrict}\ i\ \mathsf{where}\ P)\text{ in a scope of }s\quad
  T(r)=\mathsf{first}_s(i)\\
  r=r_0,\ t(r_{k+1})=\sigma_{\theta_{k+1}}r_k\ (0\leq k<n),\ \text{no }\sigma\text{ reads }r_n\quad
@@ -923,10 +929,12 @@ conversion: a nested \code{Or} conjunct contributes no atomic domain.
  (O.over\ne\bot)\Leftrightarrow(b.placement=\mathsf{correlated})}
  {\mathsf{BlockPlaced}(s,t,T,b)}
 
-\Rule{RL-Seam}{T\text{ injective}\quad
- \dom T=\{r\mid t(r)=\mathsf{rename}\ldots\}\cup\{u\mid t(u)=\mathsf{union}\ldots\ \mathsf{block}\ O\}\\
- \operatorname{ran}T=\{\mathsf{first}_s(i)\mid i\text{ read in its scope}\}\cup\mathsf{Neg}(s)\\
- \forall r.\ t(r)=\mathsf{rename}\ldots\Leftrightarrow T(r)\notin\mathsf{Blocks}(s)}
+\Rule{RL-Seam}{T_0=T|_{\mathsf{renames}\cup\mathsf{blockUnions}}\quad
+ T_1=T|_{\mathsf{boundedReads}}\quad T=T_0\cup T_1\\
+ T_0:\mathsf{renames}\cup\mathsf{blockUnions}\ \overset{\sim}{\longrightarrow}\
+ \mathsf{firstReads}(s)\cup\mathsf{Neg}(s)\cup\mathsf{firstBlocks}(s)\text{, kind for kind}\\
+ T_1:\mathsf{boundedReads}\ \overset{\sim}{\longrightarrow}\
+ \mathsf{orderedRestrictGroups}(s)\cup\mathsf{acceptedSubatoms}(s)}
  {\mathsf{SeamTable}(s,t,T)}
 
 \Rule{RL-SeamRename}{T(r)=\mathsf{first}_s(i)\quad i=R_i(\bar a)\quad
@@ -953,8 +961,18 @@ subatom columns, the same wiring CK-RelationalLowering states. Lowering consumes
 recorded restriction selects its occurrence (RL-Restrict) and every other
 predicate is a prefix step (RL-Constraint). It computes no predicate targets,
 pushes nothing that VO does not record, and chooses no joins.
-CK-RelationalLoweringRestrict checks that each restriction selects its own occurrence.
-It never renames variables: aliases are solved in CQ$_{\rm NF}$.
+CK-RelationalLoweringRestrict checks each restriction on the selection chain
+of its occurrence after semantic erasure; RL-Seam and RL-Bounded also check
+the unerased access decision, which relational equivalence cannot establish.
+RL-Bounded maps ordinals through the occurrence to named right-hand columns.
+For an ordered restriction group, $k$ is its first VO position, $L$ is unit,
+and $R$ is the occurrence after any preceding restrictions, before projection.
+For a selected subatom the operands are the prefix (unit if absent) and its
+actual right result, including prior projections and reductions. The bounded
+result records every source test at its original placement, the exact/lossy
+marks, and the VO residual and protocol. RL-Seam's bijections are separate:
+a rename and a bounded read may both name the same first-subatom position.
+Lowering never renames variables: aliases are solved in CQ$_{\rm NF}$.
 Recorded hoisted blocks form a derived relation over $F\cup I$, using the
 current prefix projected to $F$ as the finite domain for missing generators
 (VO binds $F$ before the block and before every reduction reading it; there
@@ -982,6 +1000,7 @@ never database statistics or foreign-key assumptions.
 \[
 \Rule{CK-RelationalLowering}{\mathsf{WF}_{VO}(s)\quad
  \mathsf{StructuralFacts}(s,t)\quad\mathsf{SeamTable}(s,t,T)\quad\mathsf{SeamRenames}(s,t,T)\\
+ \forall r\in\mathsf{boundedReads}(t).\ \mathsf{RL\text{-}Bounded}(s,T(r),t(r))\\
  \forall(\mathsf{restrict}\ i\ \mathsf{where}\ P)\in s.\ \mathsf{restrictionPlaced}(s,t,T,P)\\
  \forall b\in\mathsf{Blocks}(s).\ \mathsf{BlockPlaced}(s,t,T,b)\quad
  \forall(\mathsf{reduce}\ i\ \mathsf{with}\ j)\in s.\ \mathsf{reductionNamed}(s,t,T,i,j)}
@@ -1071,13 +1090,14 @@ Traverse definitions in order from empty $D$:
  D\vdash(r,C,const)\Downarrow(i,D')}
  {D\vdash j=\sigma_\theta r\Downarrow D'}
 
-\Rule{IX-Range}{\theta\text{ conjunction of constant/parameter order bounds on }c\\
- C=[\operatorname{ordinal}_{H(r)}(c)]\quad
- D\vdash(r,C,range)\Downarrow(i,D')}
- {D\vdash j=\sigma_\theta r\Downarrow D'}
+\Rule{IX-Ordered}{j=\mathsf{bounded}(l,r;K;c,B;d,A;\rho,\pi)\\
+ C=\operatorname{ordinals}_{H(r)}(K)\quad
+ s=\mathsf{ordered}(\operatorname{ord}_{H(r)}c,[\operatorname{ord}_{H(r)}d,\mathsf{extrema}(A)])\\
+ D\vdash(r,C,s)\Downarrow(i,D')}
+ {D\vdash j\Downarrow D'}
 
 \Rule{IX-Other}{d\in\{\mathsf{Unit,Rename,Project,Guard,Bind,Union}\}\\
- \text{ or a select matching neither IX-Const nor IX-Range}}
+ \text{ or a select not matching IX-Const}}
  {D\vdash d\Downarrow D}
 
 \Rule{CK-Index}{\mathsf{WF}_{RA}(s)\quad\mathsf{WF}_{IX}(t)\quad t.ra=s\\
@@ -1090,7 +1110,7 @@ Antijoin uses IX-Join on its explicit key only. \emph{Refinement:} equality,
 since IX adds no meaning.
 Here $\mathsf{desc}$ is the recorded triple (relation, logical column ordinals,
 supply) of a descriptor, and of a read by the local premises of IX-Join, IX-Const
-and IX-Range; $\mathsf{firstUses}(s)$ lists the distinct read descriptors in
+and IX-Ordered; $\mathsf{firstUses}(s)$ lists the distinct read descriptors in
 definition order.
 It does not invoke the producer's demand traversal or reconstruct its ordered
 output list. The checked analysis associates each keyed read with the existing
@@ -1098,21 +1118,25 @@ recorded requirement; repeated reads may share that entry. Local WF-IX permits
 missing entries, while CK-Index requires complete coverage.
 
 \subsection{Physical lowering: IX $\to$ Physical}
-Lowering restates each RA result with one physical operator and the mode its
-reads allow; defaults are first probes, eager semis and anti, union defaults of
-Section~\ref{sec:physical}.
-For each selection, the checked IX read association supplies the recorded
-\code{const} or \code{range} operator class; an unkeyed selection stays a filter.
-Join keys are decoded from the associated requirement's logical ordinals, not
-recomputed by heading intersection. CK-Demands independently checks the resulting
-Physical reads against IX.
+Before choosing modes, expand bounded reads into the current Physical
+vocabulary ($E(s)$). A non-root read becomes its named natural join on the
+equality key of its checked IX ordered demand. A root read starts at its
+right operand. Replay its stream comparisons and guards in order, including
+exact sources; already enforced right restrictions are not repeated. Grouped
+closed source comparisons on the ordered search column become one range
+selection. Ordinary selections may request a point through IX-Const but never
+acquire a range from their syntax. The membership projection can be deferred
+to an existing projection only while the hidden columns remain unobserved:
+they cannot affect a join key, binding, Rust scope, grouping, block schema
+or returned tuple. Defaults are first probes, eager semis and anti, and the
+union defaults of Section~\ref{sec:physical}.
 An occurrence's literal bindings remain on its rename, not a select operator.
 Such a rename is retained (\code{let}, or \code{exists} for an empty heading):
 every chosen index is built over the filtered, projected occurrence, and a
 stream source retains filtered rows rather than filtering a reusable host scan.
 \begin{mathpar}
 \Rule{PH-Lower}{\mathsf{WF}_{IX}(s)\quad\mathsf{WF}_{Physical}(t)\\
- \mathsf{erase}(t)=s.ra\quad\mathsf{demands}(s,t)\Downarrow\ok\\
+ \mathsf{erase}(t)=E(s).ra\quad\mathsf{demands}(s,t)\Downarrow\ok\\
  t.host\_sets=A.host\_sets\quad
  t.consumer\_canonical=A.consumer\_canonical\quad
  \mathsf{check}_{physical}(s,t)\Downarrow\ok}
@@ -1122,18 +1146,18 @@ stream source retains filtered rows rather than filtering a reusable host scan.
  {\mathsf{reads}(range\ select\ r\ if\ (\theta))=(r,\{c\},range)}
 
 \Rule{CK-Demands}{\mathsf{WF}_{Physical}(t)\quad
- \forall(r,C,supply)\in\mathsf{keyedReads}(t)\text{ (excluding merge-left)}.\\
- (r,\operatorname{ordinals}_{H(r)}(C),supply)\in\operatorname{descs}(s)}
+ \forall(j,r,C,supply)\in\mathsf{keyedReads}(t)\text{ (excluding merge-left)}.\\
+ E(s).\mathsf{read}(j)=(r,C,supply)}
  {\mathsf{demands}(s,t)\Downarrow\ok}
 
 \Rule{CK-Physical}{\mathsf{WF}_{IX}(s)\quad\mathsf{WF}_{Physical}(t)\\
- \mathsf{erase}(t)=s.ra\quad\mathsf{demands}(s,t)\quad
+ \mathsf{erase}(t)=E(s).ra\quad\mathsf{demands}(s,t)\quad
  \mathsf{canonicalBoundaries}(t)\quad\textsc{CK-Return}(t,\Gamma)}
  {\mathsf{check}_{physical}(s,t)\Downarrow\ok}
 \end{mathpar}
 No missing demand is synthesized; merge has its own ordering premise; the check
-accepts any admissible recorded decisions. \emph{Refinement:} erasure equals the
-source RA, and modes only change evaluation.
+accepts any admissible recorded decisions. \emph{Refinement:} erasure equals
+the expansion of the source RA; the expansion preserves answers as sets.
 In PH-Lower, $A$ is the parsed fact packet passed to
 \code{cq_physical_lowering::compile_with}; fields of the Physical body are
 written directly on $t$. The relation constrains successful producer outputs,

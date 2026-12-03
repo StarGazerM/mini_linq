@@ -1,8 +1,8 @@
 //! IX records exact index demands over RA results.
 //!
 //! The complete relational plan is retained unchanged. Index descriptors use
-//! sorted logical headings of named RA results and explicitly record whether
-//! key values come from a stream or a closed host expression. Rust expressions
+//! sorted logical headings of named RA results and record point, stream and
+//! ordered demands; only a bounded RA read requests an order. Rust expressions
 //! are opaque and total; index analysis preserves their recorded placement
 //! without deriving relational demands from their syntax.
 //!
@@ -27,50 +27,50 @@ pub use cq_lang_ra as ra;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-pub use cq_syntax::{Column, CommaList, SemicolonList, SupplyKind, symbol_name};
+pub use cq_syntax::{Column, CommaList, SemicolonList, symbol_name};
+mod supply;
+pub use supply::{Ordered, Summary, SummaryKind, Supply, SupplyKind};
 use syn::{Ident, Token, token};
 
 pub mod kw {
     pub use cq_syntax::kw::indexes;
     syn::custom_keyword!(stream);
-    syn::custom_keyword!(range);
+    syn::custom_keyword!(ordered);
+    syn::custom_keyword!(summary);
+    syn::custom_keyword!(min);
+    syn::custom_keyword!(max);
+    syn::custom_keyword!(minmax);
 }
 
-/// Key/window supply: another result, fixed point values, or constant order bounds.
-#[derive(Clone, Debug, PartialEq, Eq, syn_derive::Parse, syn_derive::ToTokens)]
-pub enum Supply {
-    #[parse(peek = kw::stream)]
-    Stream(kw::stream),
-    #[parse(peek = Token![const])]
-    Const(Token![const]),
-    #[parse(peek = kw::range)]
-    Range(kw::range),
-}
-
-impl Supply {
-    pub fn kind(&self) -> SupplyKind {
-        match self {
-            Self::Stream(_) => SupplyKind::Stream,
-            Self::Const(_) => SupplyKind::Const,
-            Self::Range(_) => SupplyKind::Range,
-        }
-    }
-}
-
-impl From<SupplyKind> for Supply {
-    fn from(kind: SupplyKind) -> Self {
-        match kind {
-            SupplyKind::Stream => Self::Stream(Default::default()),
-            SupplyKind::Const => Self::Const(Default::default()),
-            SupplyKind::Range => Self::Range(Default::default()),
-        }
+/// IX-Ordered: copy the names of the RA read into the descriptor's ordinal
+/// space. No comparison outside this read can create or alter a demand.
+fn ordered_supply(join: &ra::BoundedJoin, heading: &BTreeSet<String>) -> SupplyKind {
+    let ordinal = |v: &Ident| {
+        let v = symbol_name(v);
+        heading.iter().position(|c| *c == v).expect("checked bounded field")
+    };
+    SupplyKind::Ordered {
+        column: ordinal(&join.search.column),
+        summary: join.summary.as_ref().map(|field| {
+            use cq_syntax::constraint::Comparison::*;
+            let lower = field.bounds.iter().any(|b| matches!(b.op, Gt(_) | Ge(_)));
+            let upper = field.bounds.iter().any(|b| matches!(b.op, Lt(_) | Le(_)));
+            let kind = match (lower, upper) {
+                (true, true) => SummaryKind::MinMax,
+                (true, false) => SummaryKind::Max,
+                (false, true) => SummaryKind::Min,
+                (false, false) => unreachable!("checked nonempty ordered summary"),
+            };
+            (ordinal(&field.column), kind)
+        }),
     }
 }
 
 /// An exact RA result version and its ordered logical column ordinals.
 ///
 /// ```text
-/// IndexRequirement ::= "@" Ident "[" [Column ("," Column)* [","]] "]" ("stream" | "const" | "range")
+/// IndexRequirement ::= "@" Ident "[" [Column ("," Column)* [","]] "]" Supply
+/// Supply ::= "stream" | "const" | "ordered" Column ["summary" Column ("min" | "max" | "minmax")]
 /// ```
 ///
 /// The empty list denotes indexing by the unit tuple, including a Cartesian
@@ -87,7 +87,7 @@ pub struct IndexRequirement {
     pub supply: Supply,
 }
 
-/// `i = @r[C] stream` or `i = @r[C] const`, followed by a semicolon.
+/// A named demand, followed by a semicolon.
 #[derive(Clone, Debug, PartialEq, Eq, syn_derive::Parse, syn_derive::ToTokens)]
 pub struct IndexDefinition {
     pub name: Ident,
@@ -98,67 +98,49 @@ pub struct IndexDefinition {
 /// Semantic identity of an index demand; index names form a separate namespace.
 pub type Signature = (String, Vec<usize>, SupplyKind);
 
-/// One first-use demand of a checked RA program, in definition order.
+/// The demand of one checked RA read.
 #[derive(Clone, Debug)]
 pub struct Demand<'a> {
     pub relation: &'a Ident,
     pub signature: Signature,
 }
 
-/// Derive exact demands from the analysis returned by the RA contract.
-/// Repeated descriptors share the first occurrence, including its source span.
+/// Read descriptor in the exact right result's logical coordinates.
+pub fn read_demand<'a>(op: &'a ra::Operator, info: &ra::Analysis) -> Option<Demand<'a>> {
+    use std::borrow::Cow;
+    let (right, keys, supply) = match op {
+        ra::Operator::Bounded(join) => (
+            &join.right, Cow::Owned(join.key.iter().map(symbol_name).collect()),
+            ordered_supply(join, &info[&symbol_name(&join.right)].heading),
+        ),
+        // IX-Join: increasing logical ordinals in the right heading.
+        ra::Operator::NaturalJoin(join) => (
+            &join.right, Cow::Borrowed(&info[&symbol_name(&join.left)].heading), SupplyKind::Stream,
+        ),
+        ra::Operator::Semijoin(join) => (
+            &join.right, Cow::Borrowed(&info[&symbol_name(&join.left)].heading), SupplyKind::Stream,
+        ),
+        ra::Operator::Anti(anti) => (
+            &anti.right, Cow::Owned(anti.columns.iter().map(symbol_name).collect()), SupplyKind::Stream,
+        ),
+        // IX-Const: column equalities and membership supply constant keys.
+        ra::Operator::Select(s) => (&s.input, Cow::Owned(s.condition.point_columns()?), SupplyKind::Const),
+        // IX-Other: no demand is introduced by other operators.
+        _ => return None,
+    };
+    let columns = info[&symbol_name(right)].heading.iter().enumerate()
+        .filter_map(|(i, c)| keys.contains(c).then_some(i)).collect();
+    Some(Demand { relation: right, signature: (symbol_name(right), columns, supply) })
+}
+
+/// Derive exact demands in first-use order from the checked RA program.
 pub fn demands<'a>(program: &'a ra::Program, info: &ra::Analysis) -> Vec<Demand<'a>> {
     let mut seen = BTreeSet::new();
-    let mut demands = Vec::new();
-    for definition in &program.plan.definitions {
-        let (right, keys, supply) = match &definition.operator {
-            // IX-Join: increasing logical ordinals in the right heading.
-            ra::Operator::NaturalJoin(join) => (
-                &join.right,
-                info[&symbol_name(&join.left)].heading.clone(),
-                SupplyKind::Stream,
-            ),
-            ra::Operator::Semijoin(join) => (
-                &join.right,
-                info[&symbol_name(&join.left)].heading.clone(),
-                SupplyKind::Stream,
-            ),
-            ra::Operator::Anti(anti) => (
-                &anti.right,
-                anti.columns.iter().map(symbol_name).collect(),
-                SupplyKind::Stream,
-            ),
-            ra::Operator::Select(selection) => {
-                // IX-Const: column equalities and membership supply constant keys.
-                let (keys, supply) = if let Some(keys) = selection.condition.point_columns() {
-                    (keys, SupplyKind::Const)
-                // IX-Range: one column with constant order bounds supplies a window.
-                } else if let Some((column, _)) = selection.condition.range_bounds() {
-                    (BTreeSet::from([column]), SupplyKind::Range)
-                } else {
-                    continue;
-                };
-                (&selection.input, keys, supply)
-            }
-            // IX-Other: no demand is introduced by other operators.
-            _ => continue,
-        };
-        let columns = info[&symbol_name(right)]
-            .heading
-            .iter()
-            .enumerate()
-            .filter_map(|(i, c)| keys.contains(c).then_some(i))
-            .collect();
-        let signature = (symbol_name(right), columns, supply);
-        // IX-Reuse: only the first occurrence contributes a demand.
-        if seen.insert(signature.clone()) {
-            demands.push(Demand {
-                relation: right,
-                signature,
-            });
-        }
-    }
-    demands
+    // IX-Reuse: only the first occurrence contributes a demand.
+    program.plan.definitions.iter()
+        .filter_map(|d| read_demand(&d.operator, info))
+        .filter(|d| seen.insert(d.signature.clone()))
+        .collect()
 }
 
 pub fn signature(index: &IndexRequirement) -> Signature {
@@ -184,6 +166,26 @@ pub fn read_requirements<'a>(
     check_read_requirements(program, info, true)
 }
 
+/// Check in the opposite direction to demand construction: the recorded
+/// ordinals must name the actual RA fields and their requested extrema.
+fn matches_order(order: &Ordered, read: &ra::BoundedJoin, heading: &BTreeSet<String>) -> bool {
+    use cq_syntax::constraint::Comparison::{Ge, Gt, Le, Lt};
+    let names = |ordinal: &Column, field: &Ident| {
+        heading.iter().nth(ordinal.index as usize).is_some_and(|name| *name == symbol_name(field))
+    };
+    names(&order.column, &read.search.column) && match (&order.summary, &read.summary) {
+        (None, None) => true,
+        (Some(s), Some(field)) => {
+            let min = matches!(s.kind, SummaryKind::Min | SummaryKind::MinMax);
+            let max = matches!(s.kind, SummaryKind::Max | SummaryKind::MinMax);
+            names(&s.column, &field.column)
+                && min == field.bounds.iter().any(|b| matches!(b.op, Lt(_) | Le(_)))
+                && max == field.bounds.iter().any(|b| matches!(b.op, Gt(_) | Ge(_)))
+        }
+        _ => false,
+    }
+}
+
 fn check_read_requirements<'a>(
     program: &'a Program,
     info: &ra::Analysis,
@@ -193,30 +195,36 @@ fn check_read_requirements<'a>(
     let mut reads = BTreeMap::new();
     let mut used = BTreeSet::new();
     for definition in &program.ra.plan.definitions {
-        let (relation, stream_keys, condition) = match &definition.operator {
+        let (relation, stream_keys, condition, bounded) = match &definition.operator {
+            ra::Operator::Bounded(join) => (
+                &join.right,
+                Some(Cow::Owned(join.key.iter().map(symbol_name).collect())),
+                None,
+                Some(join.as_ref()),
+            ),
             ra::Operator::NaturalJoin(join) => (
                 &join.right,
                 Some(Cow::Borrowed(&info[&symbol_name(&join.left)].heading)),
+                None,
                 None,
             ),
             ra::Operator::Semijoin(join) => (
                 &join.right,
                 Some(Cow::Borrowed(&info[&symbol_name(&join.left)].heading)),
                 None,
+                None,
             ),
             ra::Operator::Anti(anti) => (
                 &anti.right,
                 Some(Cow::Owned(anti.columns.iter().map(symbol_name).collect())),
                 None,
+                None,
             ),
-            ra::Operator::Select(selection) => (&selection.input, None, Some(&selection.condition)),
+            ra::Operator::Select(selection) => (&selection.input, None, Some(&selection.condition), None),
             _ => continue,
         };
         let point_columns = condition.and_then(|condition| condition.point_columns());
-        let range_column = condition
-            .and_then(|condition| condition.range_bounds())
-            .map(|(column, _)| column);
-        if stream_keys.is_none() && point_columns.is_none() && range_column.is_none() {
+        if stream_keys.is_none() && point_columns.is_none() {
             continue;
         }
         let heading = &info[&symbol_name(relation)].heading;
@@ -225,27 +233,22 @@ fn check_read_requirements<'a>(
             if requirement.relation != *relation {
                 return false;
             }
-            match requirement.supply.kind() {
-                SupplyKind::Stream => stream_keys.as_ref().is_some_and(|keys| {
-                    requirement
-                        .columns
-                        .iter()
-                        .map(|column| column.index as usize)
-                        .eq(heading.iter().enumerate().filter_map(|(ordinal, column)| {
-                            keys.contains(column).then_some(ordinal)
-                        }))
-                }),
-                SupplyKind::Const => point_columns.as_ref().is_some_and(|keys| {
+            let exact_key = || stream_keys.as_ref().is_some_and(|keys| {
+                requirement.columns.iter().map(|column| column.index as usize)
+                    .eq(heading.iter().enumerate().filter_map(|(ordinal, column)| {
+                        keys.contains(column).then_some(ordinal)
+                    }))
+            });
+            match &requirement.supply {
+                Supply::Stream(_) => bounded.is_none() && exact_key(),
+                Supply::Ordered(order) => exact_key() && bounded.is_some_and(|r| matches_order(order, r, heading)),
+                Supply::Const(_) => point_columns.as_ref().is_some_and(|keys| {
                     requirement.columns.iter().all(|column| {
                         heading
                             .iter()
                             .nth(column.index as usize)
                             .is_some_and(|name| keys.contains(name))
                     })
-                }),
-                SupplyKind::Range => range_column.as_ref().is_some_and(|column| {
-                    requirement.columns.len() == 1
-                        && heading.iter().nth(requirement.columns[0].index as usize) == Some(column)
                 }),
             }
         });
@@ -267,7 +270,7 @@ fn check_read_requirements<'a>(
             return Err(syn::Error::new_spanned(
                 &index.name,
                 format!(
-                    "index `{}` is demanded by no join or literal selection with this supply",
+                    "index `{}` is demanded by no read with this key and supply",
                     index.name
                 ),
             ));

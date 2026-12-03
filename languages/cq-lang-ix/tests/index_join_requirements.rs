@@ -132,7 +132,7 @@ fn literal_selections_are_const_reads_and_column_equalities_are_not() {
     let mut wrong_supply = source.clone();
     wrong_supply.indexes[0].requirement.supply = syn::parse_quote!(stream);
     assert!(ix::contract::check(&wrong_supply).is_err());
-    wrong_supply.indexes[0].requirement.supply = syn::parse_quote!(range);
+    wrong_supply.indexes[0].requirement.supply = syn::parse_quote!(ordered 0);
     assert!(ix::contract::check(&wrong_supply).is_err());
     let column_equality: ix::Program = syn::parse_quote! {
         relational {
