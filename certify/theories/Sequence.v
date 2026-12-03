@@ -38,7 +38,13 @@
       [t]'s result to [r] (backend_ir.tex "Map and compact" :141-218): the
       Kleisli composite of the row functions [rowfn], each realized by a
       list whose support is the row function's set, of length at most one for
-      every operator but a generator bind (BE-Alpha).
+      every operator but a generator bind (BE-Alpha).  A semi or anti step
+      on a path is a membership filter against the Physical result [b] of
+      its right operand, the provider read the checker records
+      (backend_ir.tex "Map and compact": the right operand "is closed over
+      through the provider read ..., not streamed"); a semi's realization
+      tests its key, which is the common heading (PH-H-Keys; the validator
+      checks it on every path step).
     - [compact r (lookup b [K] t)]: membership filtering by provider [b] on
       [K], polarity of the Physical semi/anti/membership probe [r].  A
       provider's build stream ([build_run]) is the stream of the earlier
@@ -159,11 +165,12 @@ Definition pop (r : string) : option (Physical.operator V Rust) := option_map Ph
 Definition pmode (r : string) : option Physical.mode := option_map Physical.d_mode (pdef r).
 
 (** The operators a [map]/[compact] row path may cross: one input row each
-    (select, point, range, guard, bind, project). *)
+    (select, point, range, guard, bind, project, and a semi or anti, whose
+    right operand is read through its provider, not streamed). *)
 Definition path_input (op : Physical.operator V Rust) : option string :=
   match op with
   | Physical.PSelect _ s _ _ | Physical.PGuard s _ _ | Physical.PBind s _ _ _ _
-  | Physical.PProject s _ => Some s
+  | Physical.PProject s _ | Physical.PSemi _ _ s _ | Physical.PAnti _ _ s _ => Some s
   | _ => None
   end.
 
@@ -310,7 +317,10 @@ Definition distinct (l : list row) : Prop := ForallOrdPairs (fun a b => ~ row_sa
 Definition dedup_of (l0 l : list row) : Prop :=
   (forall y, In y l -> In y l0) /\ (forall y, In y l0 -> exists y', In y' l /\ row_same y y') /\ distinct l.
 
-(** The row function of a single-input operator (backend_ir.tex:150-158). *)
+(** The row function of a single-input operator (backend_ir.tex:150-158).
+    A semi or anti step keeps its row when the Physical result [b] has
+    (lacks) a partner: RA-Semijoin's compatibility, RA-Anti's agreement on
+    its columns. *)
 Definition rowfn (op : RA.operator V Rust) (x y : row) : Prop :=
   match op with
   | RA.Select _ eqs cs => y = x /\ all_P (equality_den y) eqs /\ all_P (constraint_den H h y) cs
@@ -318,6 +328,8 @@ Definition rowfn (op : RA.operator V Rust) (x y : row) : Prop :=
   | RA.Bind _ false z e _ => exists v, rust_value H e (env h x) = Some v /\ y = update x z v
   | RA.Bind _ true z e _ => exists vs v, rust_iter H e (env h x) = Some vs /\ In v vs /\ y = update x z v
   | RA.Project _ keep => y = restrict x keep
+  | RA.Semijoin _ b => y = x /\ exists z, prel b z /\ RA.compatible_den x z
+  | RA.Anti cols _ b => y = x /\ ~ (exists z, prel b z /\ RA.agree_den cols x z)
   | _ => False
   end.
 

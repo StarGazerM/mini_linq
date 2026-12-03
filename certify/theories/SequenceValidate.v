@@ -324,7 +324,7 @@ Notation penv := (penv H db P h).
 Notation prel := (prel H db P h).
 Notation pdef := (pdef P).
 Notation pop := (pop P).
-Notation rowfn := (rowfn H h).
+Notation rowfn := (rowfn H db P h).
 
 Lemma pdefs_eq : RA.p_defs (Physical.erase P) =
   map (fun d => (Physical.d_name d, Physical.erase_op (Physical.d_op d))) (Physical.ph_defs P).
@@ -368,13 +368,15 @@ Lemma rowfn_den o s z :
   RA.den_op H db (Physical.ph_decls P) h penv (Physical.erase_op o) z <->
   exists x, prel s x /\ rowfn (Physical.erase_op o) x z.
 Proof.
-  destruct o as [| |c s' eqs cs|s' e sc|s' [|] y e sc|s' keep| | | | | |]; simpl; intros E; inversion E; subst;
+  destruct o as [| |c s' eqs cs|s' e sc|s' [|] y e sc|s' keep| | |c K s' b|c K s' b| |]; simpl; intros E; inversion E; subst;
     unfold Sequence.prel; cbn [RA.den_op].
   - split; [intros [Hz C]; exists z; auto|intros [x [Hx [-> C]]]; auto].
   - split; [intros [Hz C]; exists z; auto|intros [x [Hx [-> C]]]; auto].
   - split; [intros [x [vs [v [Hx R]]]]; exists x; split; [exact Hx|exists vs, v; exact R]|intros [x [Hx [vs [v R]]]]; exists x, vs, v; auto].
   - split; [intros [x [v [Hx R]]]; exists x; split; [exact Hx|exists v; exact R]|intros [x [Hx [v R]]]; exists x, v; auto].
   - split; [intros [x [Hx R]]; exists x; auto|intros [x [Hx R]]; exists x; auto].
+  - split; [intros [Hz C]; exists z; auto|intros [x [Hx [-> C]]]; auto].
+  - split; [intros [Hz C]; exists z; auto|intros [x [Hx [-> C]]]; auto].
 Qed.
 
 Lemma term_value_same (x x' : row) t : row_same x x' -> term_value H h x t = term_value H h x' t.
@@ -400,8 +402,10 @@ Proof. intros E. apply Hfvp. intros n _. unfold env. rewrite E. reflexivity. Qed
 Lemma rowfn_same op (x x' y : row) : row_same x x' -> rowfn op x y -> exists y', rowfn op x' y' /\ row_same y y'.
 Proof.
   intros E.
-  destruct op as [| | | | s keep|s eqs cs|s e sc|s [|] z e sc| | |]; simpl; try tauto;
+  destruct op as [| | |s b|s keep|s eqs cs|s e sc|s [|] z e sc| |cols s b|]; simpl; try tauto;
     try destruct (fvp_same x x' e E) as [Fv [Ft Fi]].
+  - intros [-> [w [Hw C]]]. exists x'. split; [|exact E]. split; [reflexivity|].
+    exists w. split; [exact Hw|exact (compatible_same x x' w w E (rs_refl w) C)].
   - intros ->. exists (restrict x' keep). split; auto. apply restrict_same. exact E.
   - intros [-> [Ae Ac]]. exists x'. split; [|exact E]. split; [reflexivity|].
     rewrite all_P_iff in Ae. rewrite all_P_iff in Ac. split; apply all_P_iff.
@@ -412,6 +416,8 @@ Proof.
     exists vs, v. rewrite <- Fi. auto.
   - intros [v [Ev ->]]. exists (update x' z v). split; [|apply update_same; exact E].
     exists v. rewrite <- Fv. auto.
+  - intros [-> N]. exists x'. split; [|exact E]. split; [reflexivity|].
+    intros [w [Hw A]]. apply N. exists w. split; [exact Hw|exact (agree_same cols x' x w w (rs_sym _ _ E) (rs_refl w) A)].
 Qed.
 
 (** *** Dead columns
@@ -546,7 +552,9 @@ Qed.
 (** What a single-input operator reads or writes: the columns of a
     selection's equalities and constraints, the conservative free variables
     of a Rust payload ([rust_fv], free-variable preservation), a bind's
-    target.  [avoids X op]: none of them is dead. *)
+    target; a semi step compares every column its row shares with the
+    provider's result, an anti step its columns.  [avoids X op]: none of
+    them is dead. *)
 Definition avoids (X : list string) (op : RA.operator V Rust) : bool :=
   match op with
   | RA.Select _ eqs cs =>
@@ -556,6 +564,8 @@ Definition avoids (X : list string) (op : RA.operator V Rust) : bool :=
   | RA.Guard _ e _ => disjoint (rust_fv H e) X
   | RA.Bind _ _ z e _ => negb (mem z X) && disjoint (rust_fv H e) X
   | RA.Project _ _ => true
+  | RA.Semijoin _ b => match assoc Hs b with Some hb => disjoint X hb | None => false end
+  | RA.Anti cols _ _ => disjoint cols X
   | _ => false
   end.
 
@@ -596,6 +606,28 @@ Lemma env_agree (x x' : row) e : (forall k, In k (rust_fv H e) -> lookup x k = l
   rust_iter H e (env h x) = rust_iter H e (env h x').
 Proof. intros A. apply Hfvp. intros n Hn. unfold env. rewrite (A n Hn). reflexivity. Qed.
 
+Lemma compat_drop X (z u : row) hb : PhysicalKeys.has_heading hb u -> disjoint X hb = true ->
+  RA.compatible_den (drop X z) u <-> RA.compatible_den z u.
+Proof.
+  intros Hh D. unfold RA.compatible_den. split; intros C k v w Hk Ev Ew.
+  - destruct (mem k X) eqn:M.
+    + exfalso. assert (Hu : In k (dom u)) by (apply PhysicalKeys.lookup_dom; eauto).
+      apply Hh, mem_In in Hu. apply mem_In in M. rewrite (disjoint_spec _ _ k D M) in Hu. discriminate.
+    + assert (Ed : lookup (drop X z) k = Some v) by (rewrite lookup_drop, M; exact Ev).
+      apply (C k v w); [apply PhysicalKeys.lookup_dom; eauto|exact Ed|exact Ew].
+  - rewrite lookup_drop in Ev. destruct (mem k X); [discriminate|].
+    apply (C k v w); [apply PhysicalKeys.lookup_dom; eauto|exact Ev|exact Ew].
+Qed.
+
+Lemma agree_drop X (z u : row) cols : disjoint cols X = true ->
+  RA.agree_den cols (drop X z) u <-> RA.agree_den cols z u.
+Proof.
+  intros D. unfold RA.agree_den.
+  assert (L : forall k, In k cols -> lookup (drop X z) k = lookup z k)
+    by (intros k Hk; rewrite lookup_drop, (disjoint_spec _ _ k D Hk); reflexivity).
+  split; intros A k Hk; specialize (A k Hk); rewrite (L k Hk) in *; exact A.
+Qed.
+
 (** Liveness: an operator that avoids the dead columns commutes with
     dropping them, in both directions. *)
 Lemma rowfn_drop op X (z : row) : avoids X op = true ->
@@ -607,7 +639,16 @@ Proof.
     by (intros k Hk; rewrite lookup_drop, Hk; reflexivity).
   assert (Lfv : forall e, disjoint (rust_fv H e) X = true -> forall k, In k (rust_fv H e) -> lookup (drop X z) k = lookup z k)
     by (intros e D k Hk; apply L; exact (disjoint_spec _ _ k D Hk)).
-  destruct op as [| | | | s keep|s eqs cs|s e sc|s g y0 e sc| | |]; cbn [avoids Sequence.rowfn] in Av |- *; try discriminate.
+  destruct op as [| | |s b|s keep|s eqs cs|s e sc|s g y0 e sc| |cols s b|]; cbn [avoids Sequence.rowfn] in Av |- *; try discriminate.
+  - (* semi *)
+    destruct (assoc Hs b) as [hb|] eqn:Eb; [|discriminate].
+    assert (Cm : forall u, prel b u -> RA.compatible_den (drop X z) u <-> RA.compatible_den z u)
+      by (intros u Hu; exact (compat_drop X z u hb (prel_hd b hb u Eb Hu) Av)).
+    split.
+    + intros w [-> [u [Hu C]]]. exists (drop X z).
+      split; [split; [reflexivity|exists u; split; [exact Hu|exact (proj2 (Cm u Hu) C)]]|apply rs_refl].
+    + intros y [-> [u [Hu C]]]. exists z.
+      split; [split; [reflexivity|exists u; split; [exact Hu|exact (proj1 (Cm u Hu) C)]]|apply rs_refl].
   - (* project *)
     assert (C : row_same (restrict (drop X z) keep) (drop X (restrict z keep))).
     { intros k. rewrite lookup_restrict, !lookup_drop, lookup_restrict. destruct (mem k keep), (mem k X); reflexivity. }
@@ -647,6 +688,13 @@ Proof.
     + intros y [vs [v [Ev [Hv ->]]]]. exists (update z y0 v). split; [exists vs, v; rewrite <- Fi; auto|apply U].
     + intros w [v [Ev ->]]. exists (update (drop X z) y0 v). split; [exists v; rewrite Fv; auto|apply U].
     + intros y [v [Ev ->]]. exists (update z y0 v). split; [exists v; rewrite <- Fv; auto|apply U].
+  - (* anti *)
+    pose proof (fun u => agree_drop X z u cols Av) as Ag.
+    split.
+    + intros w [-> N]. exists (drop X z).
+      split; [split; [reflexivity|intros [u [Hu A]]; apply N; exists u; split; [exact Hu|exact (proj1 (Ag u) A)]]|apply rs_refl].
+    + intros y [-> N]. exists z.
+      split; [split; [reflexivity|intros [u [Hu A]]; apply N; exists u; split; [exact Hu|exact (proj2 (Ag u) A)]]|apply rs_refl].
 Qed.
 
 Lemma rowfn_view op X (x z y : row) : avoids X op = true -> row_same x (drop X z) -> rowfn op x y ->
@@ -662,7 +710,7 @@ Qed.
     input heading. *)
 Definition inj_op (X : list string) (op : RA.operator V Rust) : bool :=
   match op with
-  | RA.Select _ _ _ | RA.Guard _ _ _ => true
+  | RA.Select _ _ _ | RA.Guard _ _ _ | RA.Semijoin _ _ | RA.Anti _ _ _ => true
   | RA.Bind s false z _ _ => match assoc Hs s with Some hs => negb (mem z hs) | None => false end
   | RA.Project s keep => match assoc Hs s with Some hs => forallb (fun k => mem k keep || mem k X) hs | None => false end
   | _ => false
@@ -675,10 +723,8 @@ Lemma rowfn_inj o s X (x x' y y' : row) :
   path_input o = Some s -> inj_op X (Physical.erase_op o) = true -> view s X x -> view s X x' ->
   rowfn (Physical.erase_op o) x y -> rowfn (Physical.erase_op o) x' y' -> row_same y y' -> row_same x x'.
 Proof.
-  destruct o as [| |c s' eqs cs|s' e sc|s' [|] z e sc|s' keep| | | | | |]; simpl; intros Ei Inj Hx Hx'; inversion Ei; subst;
-    try discriminate.
-  - intros [-> _] [-> _]. auto.
-  - intros [-> _] [-> _]. auto.
+  destruct o as [| |c s' eqs cs|s' e sc|s' [|] z e sc|s' keep| | |c K s' b|c K s' b| |]; simpl; intros Ei Inj Hx Hx'; inversion Ei; subst;
+    try discriminate; try (intros [-> _] [-> _]; auto; fail).
   - destruct (assoc Hs s) as [hs|] eqn:Ehs; [|discriminate]. apply negb_true_iff in Inj.
     intros [v [_ ->]] [v' [_ ->]] E. apply (same_on_view s hs X x x' Ehs Hx Hx').
     intros k Hk _. specialize (E k). rewrite !lookup_update in E.
@@ -739,7 +785,7 @@ Proof.
     + intros [x [Hx [y [Rx Py]]]]. exists y. split; auto. apply (prel_op r o y Eo), (rowfn_den o prev y Ei). eauto.
 Qed.
 
-Lemma path_run_in ops : forall x s, path_run H h ops x s -> forall z, In z s <-> path_rel ops x z.
+Lemma path_run_in ops : forall x s, path_run H db P h ops x s -> forall z, In z s <-> path_rel ops x z.
 Proof.
   induction ops as [|op ops' IH]; simpl; intros x s R z.
   - subst. simpl. split; [intros [<-|[]]; reflexivity|intros ->; auto].
@@ -758,7 +804,7 @@ Proof.
     destruct (IH y y' z Ey Py) as [z' [Pz' Ez]]. exists z'. split; auto. exists y'. auto.
 Qed.
 
-Lemma path_run_short ops : forall x s, forallb single_valued ops = true -> path_run H h ops x s -> List.length s <= 1.
+Lemma path_run_short ops : forall x s, forallb single_valued ops = true -> path_run H db P h ops x s -> List.length s <= 1.
 Proof.
   induction ops as [|op ops' IH]; simpl; intros x s Sv R; [subst; simpl; lia|].
   apply andb_true_iff in Sv as [S0 Sv]. destruct R as [s1 [ss [[_ L1] [Fr ->]]]].
@@ -808,7 +854,7 @@ Qed.
 (** A row path over a stream without the columns [X], none of which the
     path reads: the stream of the path's result without [X]. *)
 Lemma map_sound s0 r ops X l0 l :
-  path_ops P s0 r = Some ops -> forallb (avoids X) ops = true -> sup_eq l0 (view s0 X) -> map_run H h ops l0 l ->
+  path_ops P s0 r = Some ops -> forallb (avoids X) ops = true -> sup_eq l0 (view s0 X) -> map_run H db P h ops l0 l ->
   sup_eq l (view r X) /\ (distinct l0 -> forallb (inj_op X) ops = true -> distinct l).
 Proof.
   unfold path_ops. intros Ep Av S0 [ss [Fr ->]].
@@ -828,7 +874,7 @@ Proof.
     destruct (Forall2_in_l _ _ _ x' Fr Hx') as [t [Ht Rt]].
     exists y2. split; [apply in_concat; exists t; split; [exact Ht|apply (path_run_in ops x' t Rt); exact P2]|].
     exact (rs_trans _ _ _ Ew (rs_trans _ _ _ (rs_sym _ _ E1) E2)).
-  - intros D Inj. apply (distinct_concat l0 ss (path_run H h ops) Fr D).
+  - intros D Inj. apply (distinct_concat l0 ss (path_run H db P h ops) Fr D).
     + intros x t _ Rt. apply distinct_short. apply (path_run_short ops x t); [|exact Rt].
       rewrite forallb_forall in *. intros op Hop. apply (inj_single X). auto.
     + intros x x' t t' u u' Hx Hx' Rt Rt' Hu Hu' E.
@@ -1396,12 +1442,26 @@ Definition vres : Type := ((bool * list string) + string)%type.
 
 Definition vbind (r : vres) (k : bool * list string -> vres) : vres := match r with inl p => k p | inr m => inr m end.
 
+(** A semi step's realization tests its Physical key, its meaning
+    compatibility ([Sequence.rowfn]); they agree when the key is the common
+    heading (PH-H-Keys), required here for every semi step of a path. *)
+Definition path_keys (s0 r : string) : bool :=
+  match path_to P (List.length (Physical.ph_defs P)) s0 r with
+  | Some p => forallb (fun n => match pop n with
+                               | Some (Physical.PSemi _ K l b) => PhysicalKeys.key_is_common Hs K l b
+                               | _ => true
+                               end) p
+  | None => false
+  end.
+
 Definition path_check (D : list (string * sinfo)) (r : string) (t0 : sterm) (p0 : bool * list string) : vres :=
   match fst (stands P D t0) with
   | Some s0 =>
       match path_ops P s0 r with
       | Some ops =>
-          if forallb (avoids (snd p0)) ops then inl (fst p0 && forallb (inj_op (snd p0)) ops, trim r (snd p0))
+          if forallb (avoids (snd p0)) ops then
+            if path_keys s0 r then inl (fst p0 && forallb (inj_op (snd p0)) ops, trim r (snd p0))
+            else inr ("the row path from `" ++ s0 ++ "` to `" ++ r ++ "` has a semi step whose key is not the common heading")
           else inr ("the row path from `" ++ s0 ++ "` to `" ++ r ++ "` reads a column the stream has dropped")
       | None => inr ("`" ++ r ++ "` is not a row path of single-input operators from `" ++ s0 ++ "`")
       end
@@ -1580,14 +1640,15 @@ Lemma path_check_sound C D Sg r t0 p0 p :
   fst (stands P D t0) <> None /\
   forall l, (exists l0, run H db P F h Sg D t0 l0 /\
                match fst (stands P D t0) with
-               | Some s0 => match path_ops P s0 r with Some ops => map_run H h ops l0 l | None => False end
+               | Some s0 => match path_ops P s0 r with Some ops => map_run H db P h ops l0 l | None => False end
                | None => False
                end) -> sup_eq l (view r (snd p)) /\ (fst p = true -> distinct l).
 Proof.
   intros G E0 Ep. destruct (G p0 E0) as [s [Es Hs0]]. unfold path_check in Ep.
   destruct (fst (stands P D t0)) as [s0|] eqn:St; try discriminate. inversion Es; subst s0.
   destruct (path_ops P s r) as [ops|] eqn:Eo; [|discriminate].
-  destruct (forallb (avoids (snd p0)) ops) eqn:Av; [|discriminate]. inversion Ep; subst p. cbn [fst snd].
+  destruct (forallb (avoids (snd p0)) ops) eqn:Av; [|discriminate].
+  destruct (path_keys s r); [|discriminate]. inversion Ep; subst p. cbn [fst snd].
   split; [discriminate|]. intros l [l0 [R0 M]].
   destruct (Hs0 l0 R0) as [S0 D0].
   destruct (map_sound s r ops (snd p0) l0 l Eo Av S0 M) as [S1 D1]. split; [exact (sup_eq_trim l r _ S1)|].

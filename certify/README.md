@@ -1559,7 +1559,8 @@ sequence-meaning.md §3.4) and whether it is flat. `chk` checks every
 definition in order. It returns whether its stream is proved distinct, and
 the stream's dead columns: the columns of its result that the stream lacks.
 * `map`/`compact` must be a row path of single-input operators, none of which
-  reads a dead column.
+  reads a dead column. A semi or anti step may be on the path (section "Semi
+  and anti steps on a row path").
 * `compact (lookup ..)` must be the Physical membership read of `r`: the same
   input, provider and key set, with the key equal to the common heading. For
   a `probe`, the provider's columns outside the key become dead.
@@ -1584,12 +1585,13 @@ Distinctness is derived from the following:
 * `unit`;
 * an executed `canon`;
 * `group`;
-* injective path operators: select, point, range, guard, a scalar bind of a
-  new column, and a project that keeps every live column of its input;
+* injective path operators: select, point, range, guard, semi, anti, a scalar
+  bind of a new column, and a project that keeps every live column of its
+  input;
 * membership filters;
 * `flatten` of a distinct input with a distinct build stream.
 
-### Theorems (closed; `check.sh`: `114 of 114 results closed`)
+### Theorems (closed; `check.sh`: `117 of 117 results closed`)
 
 * `SequenceValidate.chk_sound`, `build_sound`, `seq_check_sound`: under the
   invariant that every earlier definition stands for its result, every run
@@ -1616,6 +1618,57 @@ Distinctness is derived from the following:
   has no duplicates unless Physical records `consumer canonical`:
   **surface CQ text, graded Sequence text accepted ⇒ printed answers =
   surface CQ answers, duplicate-free (D1)**.
+
+### Semi and anti steps on a row path
+
+backend_ir.tex "Map and compact" lets a `map`/`compact` row path cross every
+Physical operator that reads one row stream. A semi or anti step is one of
+them, because its right operand `b` "is closed over through the provider
+read the checker records, not streamed". Its row function keeps the row
+when `⟦b⟧` has a partner (semi) or lacks one (anti). GPU Sequence runs
+such paths as membership lookups (commit 7612878d), for example
+`map checked flatten tile 1024 items 4 Edges` with
+`checked = semi [a, c] l, s`. Before this, `seq_validate` rejected them:
+"`checked` is not a row path of single-input operators".
+
+* **Meaning** (`Sequence.v`, trusted). `path_input` admits `semi` and
+  `anti`, with the left operand as the input. `rowfn` keeps the row:
+  * `semi`: when some row of the Physical result `b` is compatible with it,
+    RA-Semijoin's test;
+  * `anti`: when no row of `b` agrees with it on the anti's columns,
+    RA-Anti's test.
+
+  The realization tests the semi's Physical key. That is the same test when
+  the key is the common heading (PH-H-Keys), so the validator requires this
+  for every semi step on a path (`path_keys`). An anti's columns are its key,
+  so the two tests are the same by definition.
+* **Validator.** A semi or anti step keeps its row, so it is injective
+  (`inj_op`). It reads a dead column when a semi's input has dropped a
+  column of `b`'s heading, or an anti's columns include a dropped column
+  (`avoids`).
+* **Proofs.** `rowfn_den` (each step's row function is the RA meaning of its
+  Physical result), `rowfn_same`, `rowfn_inj`, and `rowfn_drop` through
+  `compat_drop`/`agree_drop`. The statement of `seq_validate_sound` is
+  unchanged.
+
+**Results (run 2026-12-02).**
+* The four GPU fixtures (`membership_semi_map`, `membership_anti_map`,
+  `membership_semi_select`, `membership_anti_select`) are now accepted by
+  `gpucert check`. They were rejected before.
+* `membership_lowered`, `two_key_membership_3` and `group_counts` are still
+  accepted.
+* Mutations of each of the four fixtures' grade text
+  (`/data/tmp-targets/deadcols/gpu-mut`), all rejected, with the unmutated
+  control accepted:
+  * semi key `[a, c]` → `[a]`: "a semi step whose key is not the common
+    heading";
+  * anti key `[a, c]` → `[a]`, provider `s` → `l`, and semi ↔ anti: "the
+    printed answers differ from the Sequence meaning".
+* `cargo xtask certify --all` (default): 56 / 0 / 2. `--tpch` (authored
+  pipeline, 320 configurations): 272 accept, 0 reject, 48 out of fragment,
+  with the Sequence verdict equal to the Physical verdict on every
+  configuration (module `default`: 24 / 0 / 5). The fragment grew through
+  other work in the tree since the dead-column runs. No new rejection.
 
 ### Dead columns of a membership compact
 

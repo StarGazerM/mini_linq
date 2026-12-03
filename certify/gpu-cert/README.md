@@ -205,16 +205,14 @@ lanes; the chain line now records those columns and the checker restores
 `Option` before comparing (second run, reported here).
 
 **Sequence fixtures** (`tests/certificates.rs`, 5 tests passed on the
-device, 19 certified runs): 14 accepted (grouped counts/sums/extrema, keyed
+device, 19 certified runs): 18 accepted (grouped counts/sums/extrema, keyed
 group with filter, whole-input fold at 0/5/100 003 rows, two-key membership
-through capacity growth 1/1/2/5/1, lowered membership compact); 1 rejected
-for the set premise (`group_counts_repeated`, finding 3); 4 rejected at
-`sequence:` (`membership_semi_map`, `membership_anti_map`,
-`membership_semi_select`, `membership_anti_select`): a `map`/`compact` row
-path through a semi/anti step is not a row path for `seq_validate`
-("`checked` is not a row path of single-input operators") — validator
-incompleteness of certify's Sequence check, not a wrong answer (the fixture
-assertions pass).
+through capacity growth 1/1/2/5/1, lowered membership compact, and the
+`map`/`compact` row paths through semi/anti steps `membership_semi_map`,
+`membership_anti_map`, `membership_semi_select`, `membership_anti_select`,
+accepted since `seq_validate` admits semi/anti path steps; see the certify
+README "Semi and anti steps on a row path"); 1 rejected for the set premise
+(`group_counts_repeated`, finding 3).
 
 **Mutations** (each rejected; unmutated controls accepted):
 

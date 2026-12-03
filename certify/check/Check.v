@@ -142,3 +142,9 @@ Print Assumptions SequenceValidate.merge_drop.
 Print Assumptions SequenceValidate.view_trim.
 Print Assumptions SequenceValidate.group_den_sim.
 Print Assumptions SequenceValidate.conj_res_sound.
+
+(* Semi and anti steps on a map/compact row path (README "Semi and anti steps
+   on a row path"): membership filters against the provider's result. *)
+Print Assumptions SequenceValidate.rowfn_den.
+Print Assumptions SequenceValidate.compat_drop.
+Print Assumptions SequenceValidate.agree_drop.
