@@ -38,6 +38,42 @@ Drainage neither annotates moved reads nor reclassifies a following stationary
 read. An empty projected read before a later introduction of the same
 occurrence is redundant and forbidden.
 
+\paragraph{Bounded-read census and diagnostic format.}
+\code{doc/formal/range-access-census.tsv} freezes the expected access
+projection for full ddisasm. The key is the source rule and seed/delta
+version, not a generated kernel name. R counts 28 keyless range versions
+(30 searched bounds of 46 typed comparisons); S counts 19 stabbing versions
+(20 points, all first-witness). The 15 R+S rows describe one read each,
+not two probes. K counts eight keyed versions (ten searched bounds);
+the two V versions read maintained filtered views and require no bound.
+K describes the keyed-range branch, not an access supplied by the
+unkeyed integration base. A dash is absent data, not a wildcard operator.
+The protocol column freezes only observed first-witness decisions or the
+maintained-view exception. Bounds put the searched field on the left;
+comma-separated tests are conjunctive. Rank names refer to the baseline
+generator; the two decoded comparisons of L0654 and L0664 remain residual.
+
+The bounded-read dump is specified independently of its future VO producer:
+UTF-8 JSON Lines, LF terminated, one object per bounded read in
+$(\text{route},\text{version},\text{occurrence path},\text{read step})$
+order (paths and steps compared numerically). Object keys in order:
+\begin{lstlisting}
+route, version, occurrence, step, relation, key, search,
+summary, residual, protocol
+\end{lstlisting}
+\code{occurrence} is an array of NF path indices; \code{step} is the
+zero-based VO step in that scope. \code{key} lists column indices in
+ascending order. \code{search} and optional \code{summary} name
+\code{column}, \code{family} and \code{bounds}; absent summary is JSON
+\code{null}. A bound records, in order, \code{source} (constraint step),
+\code{op} (one of \code{< <= > >=}), \code{term} (the printed probe term)
+and \code{quality} (\code{exact} or \code{lossy}).
+Bounds and \code{residual} step indices follow source step order; a
+lossy bound retains its source in the residual. A summary test is always
+lossy. Protocol is \code{payload} or \code{membership}. Emit compact JSON,
+no optional whitespace. The census compares resolved field/operand names,
+not printer module hashes, physical slot numbers or dictionary ranks.
+
 \paragraph{Contract.}
 The six judgments below define $\mathsf{Schedule}$, scope by scope.
 All judgments are relative to the separate source program $q$.
