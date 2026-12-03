@@ -63,6 +63,22 @@ impl Parse for Advice {
                 }
             }
             "output" => Self::Output(arguments.parse()?),
+            "witness_serial" => {
+                let name = arguments.parse()?;
+                arguments.parse::<Token![,]>()?;
+                Self::WitnessSerial {
+                    name,
+                    window: arguments.parse::<LitInt>()?.base10_parse()?,
+                }
+            }
+            "witness_cut" => {
+                let name = arguments.parse()?;
+                arguments.parse::<Token![,]>()?;
+                Self::WitnessCut {
+                    name,
+                    producer: arguments.parse()?,
+                }
+            }
             "grade" => {
                 let machine = arguments.parse()?;
                 arguments.parse::<Token![,]>()?;
@@ -126,6 +142,11 @@ impl ToTokens for Advice {
                 quote!(#kind(#name, #n #items))
             }
             Self::Output(protocol) => quote!(output(#protocol)),
+            Self::WitnessSerial { name, window } => {
+                let window = LitInt::new(&window.to_string(), name.span());
+                quote!(witness_serial(#name, #window))
+            }
+            Self::WitnessCut { name, producer } => quote!(witness_cut(#name, #producer)),
             Self::Grade {
                 name,
                 level,
@@ -151,6 +172,8 @@ mod tests {
             "partition(result, 256, items 4)",
             "segment(result, 1024, items 4)",
             "output(reserve)",
+            "witness_serial(member, 8)",
+            "witness_cut(member, parents)",
             "grade(gpu, result at host.device)",
             "evidence from authored(\"advice parser fixture\") { count R = 42; }",
             "key_partition(grouped, published, [region, year], 8)",

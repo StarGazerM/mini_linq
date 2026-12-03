@@ -313,11 +313,8 @@ fn a_host_consumer_requires_expanded_rows_instead_of_virtual_ranges() {
     assert_eq!(parents(&chain[0]), ["a"]);
 }
 
-#[test]
-fn witness_tests_keep_their_parent_columns_live_across_an_earlier_payload() {
-    // `x` is read only by the PH-Witness test `y < x` of `w`; its parent
-    // slot must survive the earlier expansion of `j`.
-    let program: Program = syn::parse_quote! {
+fn witness_program(schedule: proc_macro2::TokenStream, evidence: proc_macro2::TokenStream) -> Program {
+    syn::parse2(quote! {
         physical {
             relation L(a:u32,x:i64); relation R(a:u32,b:u32); relation S(b:u32,y:i64);
             l = pipe rename L {a -> a,x -> x};
@@ -336,9 +333,33 @@ fn witness_tests_keep_their_parent_columns_live_across_an_earlier_payload() {
             projected rows = @sort as ::cq_storage::dedup::Sort; projected canon = rows;
         } sequence {
             result = store map projected compact w lookup s [b] flatten lookup r [a] rows l;
+            #schedule
         } graded target { result at engine; }
+        #evidence
+    })
+    .unwrap()
+}
+
+#[test]
+fn witness_tests_keep_their_parent_columns_live_across_an_earlier_payload() {
+    // `x` is read only by the PH-Witness test `y < x` of `w`; its parent
+    // slot must survive the earlier expansion of `j` under either schedule.
+    let analysis = common::check_grading(&witness_program(quote!(), quote!()), &machine()).unwrap();
+    let chain = &shape(&analysis, "result").chains[0];
+    assert_eq!(chain.len(), 2);
+    assert_eq!(parents(&chain[0]), ["x"]);
+    // Cooperative: the candidates are a payload level carrying the parent's
+    // continuation (`b`) and test (`x`) columns, never the provider's `y`.
+    let ResourceAllocation::WitnessPayload { parents: carried } = &chain[1] else {
+        panic!("expected a cooperative witness payload")
     };
-    let analysis = common::check_grading(&program, &machine()).unwrap();
+    assert_eq!(carried.iter().map(|column| column.name.as_str()).collect::<Vec<_>>(), ["b", "x"]);
+    // Serial under evidence: a membership search, with no candidate level.
+    let serial = witness_program(
+        quote!(witness w serial window 4;),
+        quote!(evidence from authored("witness resources fixture") { count S = 4; }),
+    );
+    let analysis = common::check_grading(&serial, &machine()).unwrap();
     let chain = &shape(&analysis, "result").chains[0];
     assert_eq!(chain.len(), 1);
     assert_eq!(parents(&chain[0]), ["x"]);

@@ -259,6 +259,7 @@ pub(crate) fn check_grading_in(
         });
     }
     if let Some(gpu) = &machine.gpu {
+        crate::witness_schedule::check_materialized(program, &analysis.witness_schedules)?;
         let executions = crate::gpu::derive(physical, structure_analysis, program, &analysis, gpu)?;
         for (dispatch, execution) in analysis.dispatches.iter_mut().zip(executions) {
             dispatch.gpu = Some(execution);

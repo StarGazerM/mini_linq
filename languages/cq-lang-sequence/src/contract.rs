@@ -357,6 +357,7 @@ fn analyze_in(
             collectives: Vec::new(),
             output: None,
             obligations: Vec::new(),
+            witness_schedules: BTreeMap::new(),
         },
         facts: BTreeMap::new(),
         stored_results: BTreeSet::new(),
@@ -366,6 +367,11 @@ fn analyze_in(
         support: &context.support,
     };
     crate::bounds::check(prefix.execution(), &prefix.analysis.bounded_witnesses, program, &checker.analysis.prefix_bounds)?;
+    checker.analysis.witness_schedules = crate::witness_schedule::check(
+        program,
+        &prefix.analysis.bounded_witnesses,
+        &checker.analysis.prefix_bounds,
+    )?;
     let mut publication_facts = BTreeMap::new();
     for definition in &program.sequence.definitions {
         let name = symbol_name(&definition.name);

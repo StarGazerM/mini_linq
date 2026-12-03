@@ -29,6 +29,9 @@ enum Operation {
         /// its later uses: every PH-Smallest side's bound prefix, which each
         /// candidate's membership tests re-read (GPU-Smallest).
         carried: Columns,
+        /// A cooperative PH-Witness: candidates expand as this level and each
+        /// parent position is yielded once (BE-WitnessSchedule).
+        witness: bool,
     },
     Flatten,
     Tile {
@@ -350,14 +353,25 @@ impl<'p> Builder<'p> {
                 else {
                     unreachable!()
                 };
-                let mut chains = self.lookup(provider, keys, inner, true)?;
+                // BE-WitnessSchedule: a cooperative witness expands its
+                // candidates as a payload level; a serial one is membership.
+                let witness = symbol_name(name);
+                let cooperative = matches!(
+                    self.analysis.witness_schedules.get(&witness),
+                    Some(crate::WitnessSchedule::Cooperative { .. })
+                );
+                let mut chains = self.lookup(provider, keys, inner, !cooperative)?;
                 // PH-Witness: each candidate's tests re-read parent columns.
-                let reads = self.witness_reads(&symbol_name(name));
+                let reads = self.witness_reads(&witness);
                 for chain in &mut chains {
-                    if let Some(Operation::Lookup { carried, .. }) = chain.operations.last_mut() {
+                    if let Some(Operation::Lookup { carried, witness, .. }) = chain.operations.last_mut() {
                         carried.extend(reads.iter().cloned());
+                        *witness = cooperative;
                     }
-                    chain.result = symbol_name(name);
+                    if cooperative {
+                        chain.operations.push(Operation::Flatten);
+                    }
+                    chain.result.clone_from(&witness);
                 }
                 Ok(chains)
             }
@@ -449,6 +463,7 @@ impl<'p> Builder<'p> {
                 payload: payload.clone(),
                 membership,
                 carried,
+                witness: false,
             });
         }
         Ok(chains)
@@ -639,6 +654,7 @@ impl<'p> Builder<'p> {
                     payload,
                     membership,
                     carried,
+                    ..
                 } => {
                     if !membership {
                         live.retain(|column| !payload.contains(column));
@@ -739,9 +755,10 @@ impl<'p> Builder<'p> {
                     payload,
                     membership: false,
                     carried,
+                    witness,
                     ..
                 } => {
-                    if virtual_range && terminal_range(rest) {
+                    if !witness && virtual_range && terminal_range(rest) {
                         return Ok(());
                     }
                     let mut live = self.live(rest, sink);
@@ -750,7 +767,11 @@ impl<'p> Builder<'p> {
                         .difference(payload)
                         .map(|name| self.column(name))
                         .collect::<syn::Result<_>>()?;
-                    demands.push(ResourceAllocation::Payload { parents });
+                    demands.push(if *witness {
+                        ResourceAllocation::WitnessPayload { parents }
+                    } else {
+                        ResourceAllocation::Payload { parents }
+                    });
                     return self.partition(rest, false, sink, virtual_range, demands);
                 }
                 Operation::Fold(_) => {

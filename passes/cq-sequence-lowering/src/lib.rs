@@ -127,6 +127,7 @@ pub fn compile(physical: &cq_lang_structures::physical::Program, source: &cq_lan
     let program = Program {
         sequence: Sequence {
             definitions,
+            witnesses: Vec::new(),
             roots: Default::default(),
             output: Some(OutputProtocol::Count),
         },

@@ -630,6 +630,15 @@ struct RangeProbe {
 
 }
 
+/// The candidate window and same-row predicate of a PH-Witness read. The
+/// schedule controls how the window is consumed, not which rows qualify.
+struct WitnessCursor {
+    bounds: TokenStream,
+    load: TokenStream,
+    checks: TokenStream,
+    runs: Option<(syn::Ident, syn::Ident)>,
+}
+
 /// Module symbols depend on the execution ABI, not the spelling of its IX
 /// provenance. Preserve the established fingerprint of unary window kernels.
 /// This is a hash input only; the diagnostic stack always prints source IR.
@@ -757,16 +766,19 @@ impl<'a> Compiler<'a> {
                 let negated = matches!(definition.operator, Operator::Anti(_, _));
                 let mut keys = keys.iter().map(symbol_name).collect::<Vec<_>>();
                 keys.sort();
+                let cooperative = matches!(self.analysis.witness_schedules.get(&result),
+                    Some(cq_lang_sequence::WitnessSchedule::Cooperative { parents: Some(_) }));
                 let mut chains = self.fold(inner)?;
                 for chain in &mut chains {
                     chain.operations.push(Operation::Lookup {
                         provider: self.rows.provider_name(&symbol_name(provider), &keys)?,
                         keys: keys.clone(),
-                        membership: true,
+                        membership: !cooperative,
                         negated,
                         witness: self.structure_analysis.bounded_witnesses.contains_key(&result).then(|| result.clone()),
                         smallest: None,
                     });
+                    if cooperative { chain.operations.push(Operation::Flatten); }
                     chain.result = result.clone();
                 }
                 Ok(chains)
@@ -1409,14 +1421,12 @@ impl<'a> Compiler<'a> {
 
     /// PH-Witness is a per-parent read, not a test on bucket cardinality:
     /// apply all of its local row functions to the same RHS candidate.
-    fn witness_lookup(&self, name: &str, provider: &str, keys: &[String], parent: &DeviceRow)
-        -> syn::Result<TokenStream>
+    fn witness_cursor(&self, name: &str, provider: &str, keys: &[String], parent: &DeviceRow)
+        -> syn::Result<WitnessCursor>
     {
         let w = &self.structure_analysis.bounded_witnesses[name];
-        let Some(last) = w.predicates.last() else {
-            return self.lookup(provider, keys, true).and_then(|t| parent.rewrite(t));
-        };
-        let tests = [Operation::Map(last.clone(), w.probe.clone())];
+        let tests: Vec<_> = w.predicates.last().map(|last|
+            Operation::Map(last.clone(), w.probe.clone())).into_iter().collect();
         let range = if keys.is_empty() {
             match self.stab_probe(provider, &tests, parent, true)? {
                 Some(probe) => Some(probe),
@@ -1450,24 +1460,35 @@ impl<'a> Compiler<'a> {
             }
             prior = predicate;
         }
-        let used = DeviceRow::uses(checks.clone())?;
+        Ok(WitnessCursor { bounds, load, checks, runs })
+    }
+
+    fn witness_candidate(&self, cursor: &WitnessCursor, parent: &DeviceRow) -> syn::Result<TokenStream> {
+        let used = DeviceRow::uses(cursor.checks.clone())?;
         let mut child = parent.clone();
         let mut locals = TokenStream::new();
-        let writes = DeviceRow::writes(load.clone())?;
+        let writes = DeviceRow::writes(cursor.load.clone())?;
         for slot in writes.intersection(&used) {
             let id = format_ident!("__witness_field_{slot}");
             locals.extend(quote!(let mut #id: i64 = 0;));
             child.0.insert(*slot, quote!(#id));
         }
         let dead = writes.difference(&used).copied().collect();
-        let load = child.rewrite_with_dead(load, &dead)?;
-        let checks = child.rewrite(checks)?;
+        let load = child.rewrite_with_dead(cursor.load.clone(), &dead)?;
+        let checks = child.rewrite(cursor.checks.clone())?;
+        Ok(quote!(#locals #load let mut __matches = true; #checks))
+    }
+
+    fn witness_lookup(&self, name: &str, provider: &str, keys: &[String], parent: &DeviceRow)
+        -> syn::Result<TokenStream>
+    {
+        let cursor = self.witness_cursor(name, provider, keys, parent)?;
+        let candidate = self.witness_candidate(&cursor, parent)?;
+        let WitnessCursor { bounds, runs, .. } = cursor;
         let scan = quote! {
             #bounds
             for __child_position in __begin..__end {
-                #locals #load
-                let mut __matches = true;
-                #checks
+                #candidate
                 if __matches { __witness_found = true; break; }
             }
         };
@@ -1933,7 +1954,7 @@ impl Kernel<'_, '_> {
                     witness,
                     ..
                 } => {
-                    if !membership {
+                    if !membership && witness.is_none() {
                         for column in self.compiler.lookup_columns(provider)? {
                             live.remove(&self.compiler.slot(&column)?);
                         }
@@ -1989,11 +2010,11 @@ impl Kernel<'_, '_> {
             && operations.iter().enumerate().all(|(at, operation)| {
                 if let Operation::Lookup {
                     provider,
-                    membership: false,
+                    membership: false, witness,
                     ..
                 } = operation
                 {
-                    self.virtual_range.as_deref() == Some(provider)
+                    witness.is_none() && self.virtual_range.as_deref() == Some(provider)
                         && operations[at + 1..]
                             .iter()
                             .all(|op| matches!(op, Operation::Flatten | Operation::Store))
@@ -2172,7 +2193,7 @@ impl Kernel<'_, '_> {
     /// The row planner records the test's parameter uses (the caller scopes them).
     fn root_select(&mut self, operations: &[Operation], source: &str) -> syn::Result<Option<TokenStream>> {
         // The root strip's own tile and flatten come first.
-        let Some(Operation::Lookup { provider, keys, membership: false, negated: false, smallest: None, .. }) =
+        let Some(Operation::Lookup { provider, keys, membership: false, negated: false, smallest: None, witness: None }) =
             operations.iter().find(|operation| !matches!(operation, Operation::Tile | Operation::Flatten))
         else {
             return Ok(None);
@@ -2226,7 +2247,8 @@ impl Kernel<'_, '_> {
         if !self.compiler.analysis.factor_roots || self.sink.is_some() || self.virtual_range.is_some() {
             return Ok(None);
         }
-        if operations.iter().any(|op| matches!(op, Operation::Store | Operation::Fold(_) | Operation::Canon)) {
+        if operations.iter().any(|op| matches!(op, Operation::Store | Operation::Fold(_) | Operation::Canon
+            | Operation::Lookup { witness: Some(_), membership: false, .. })) {
             return Ok(None);
         }
         let Some(fields) = self.compiler.rows.run_source_fields(source) else {
@@ -2362,23 +2384,28 @@ impl Kernel<'_, '_> {
                 smallest,
                 witness,
             } => {
-                if let Some(w) = witness {
+                if let Some(w) = witness && *membership {
                     let lookup = self.compiler.witness_lookup(w, provider, keys, row)?;
                     let rest = self.scalar_operations(rest, row)?;
                     return Ok(quote!(#lookup __live = __live && __member_found; #rest));
                 }
-                let range = if keys.is_empty() && !membership && smallest.is_none() {
+                let cursor = witness.as_ref().map(|w|
+                    self.compiler.witness_cursor(w, provider, keys, row)).transpose()?;
+                let range = if cursor.is_none() && keys.is_empty() && !membership && smallest.is_none() {
                     match self.compiler.stab_probe(provider, rest, row, false)? {
                         some @ Some(_) => some,
                         None => self.compiler.range_probe(provider, rest, row, false)?,
                     }
                 } else { None };
-                let lookup = match (smallest, &range) {
-                    (Some(probe), _) => self.compiler.smallest_lookup(probe)?,
-                    (_, Some(range)) => range.bounds.clone(),
-                    _ => self.compiler.lookup(provider, keys, *membership)?,
+                let lookup = if let Some(cursor) = &cursor {
+                    cursor.bounds.clone()
+                } else {
+                    row.rewrite(match (smallest, &range) {
+                        (Some(probe), _) => self.compiler.smallest_lookup(probe)?,
+                        (_, Some(range)) => range.bounds.clone(),
+                        _ => self.compiler.lookup(provider, keys, *membership)?,
+                    })?
                 };
-                let lookup = row.rewrite(lookup)?;
                 if *membership {
                     let rest = self.scalar_operations(rest, row)?;
                     // Formal rule RL-Neg: anti membership keeps precisely the rows
@@ -2387,7 +2414,7 @@ impl Kernel<'_, '_> {
                         quote!(#lookup __live = __live && (__member_found != #negated); #rest),
                     );
                 }
-                if smallest.is_none()
+                if cursor.is_none() && smallest.is_none()
                     && self.virtual_range.as_deref() == Some(provider)
                     && rest
                         .iter()
@@ -2444,6 +2471,17 @@ impl Kernel<'_, '_> {
                     child.0.insert(*slot, quote!(*#id.add(#owner)));
                     parent_ids.push((id, ty));
                 }
+                // Unlike a user key, this ordinal distinguishes equal-valued
+                // bag parents. Publish it with the rest of the parent tile so
+                // every resumed window elects against the very same bit.
+                let ordinal = if cursor.is_some() {
+                    let at = self.shared.parent(8)?;
+                    let id = format_ident!("__parent_ordinal_{at}");
+                    pointers.extend(quote!(let #id = __shared.add(#at).cast::<u64>();));
+                    stores.extend(quote!(*#id.add(__tid) = __position + __cq_witness_base;));
+                    parent_ids.push((id.clone(), quote!(u64)));
+                    Some(quote!(*#id.add(#owner)))
+                } else { None };
                 let strip = self.next_strip()?;
                 // GPU-ExpansionShare: every expansion is a site, numbered in
                 // pre-order, so a site's enclosing sites have smaller numbers.
@@ -2476,14 +2514,28 @@ impl Kernel<'_, '_> {
                 let tile = strip
                     .rows
                     .ok_or_else(|| error("GPU-Launch: expansion strip lacks its batch rows"))?;
-                let payload = match (smallest, &range) {
-                    (_, Some(range)) => range.payload.clone(),
-                    (Some(probe), _) => self
-                        .compiler
-                        .smallest_payload(probe, quote!(__child_position))?,
-                    _ => self
-                        .compiler
-                        .payload(provider, keys, quote!(__child_position))?,
+                let payload = match (&cursor, smallest, &range) {
+                    (Some(cursor), _, _) => {
+                        let candidate = self.compiler.witness_candidate(cursor, &child)?;
+                        let ordinal = ordinal.expect("cooperative ordinal");
+                        quote! {
+                            let __ordinal = #ordinal;
+                            let __bit = 1u32 << (__ordinal & 31);
+                            let __word = ::cuda_device::atomic::DeviceAtomicU32::from_ptr(
+                                __cq_witness_flags.add((__ordinal >> 5) as usize));
+                            let __relaxed = ::cuda_device::atomic::AtomicOrdering::Relaxed;
+                            __live = false;
+                            if __word.load(__relaxed) & __bit == 0 {
+                                #candidate
+                                // A passing lane elects exactly one continuation,
+                                // including across tiles, runs and frontier passes.
+                                __live = __matches && (__word.fetch_or(__bit, __relaxed) & __bit == 0);
+                            }
+                        }
+                    }
+                    (_, _, Some(range)) => range.payload.clone(),
+                    (_, Some(probe), _) => self.compiler.smallest_payload(probe, quote!(__child_position))?,
+                    _ => self.compiler.payload(provider, keys, quote!(__child_position))?,
                 };
                 let (_, partition, _, _) = self.partition_rows(rest, &strip, StripeInput {
                         items: strip.items,
@@ -2531,7 +2583,8 @@ impl Kernel<'_, '_> {
                     #count_children
                 };
                 // The run a run provider's expansion reads is part of its state.
-                let run = if range.is_some() { Some(format_ident!("__range_run")) } else {
+                let run = if let Some(cursor) = &cursor { cursor.runs.as_ref().map(|(id, _)| id.clone()) }
+                else if range.is_some() { Some(format_ident!("__range_run")) } else {
                     (smallest.is_none() && (self.compiler.rows.run_provider(provider)
                         || self.compiler.rows.radix_provider(provider).is_some()))
                         .then(|| format_ident!("__cq_run_{provider}"))
@@ -2737,9 +2790,10 @@ impl Kernel<'_, '_> {
                     ),
                 };
                 if let Some(run) = &run {
-                    let view = match &range {
-                        Some(range) => range.view.clone(),
-                        None => self.compiler.rows.provider(provider)?.0,
+                    let view = match (&cursor, &range) {
+                        (Some(cursor), _) => cursor.runs.as_ref().expect("run cursor").1.clone(),
+                        (_, Some(range)) => range.view.clone(),
+                        _ => self.compiler.rows.provider(provider)?.0,
                     };
                     // Run bounds are uniform descriptor metadata: every lane
                     // executes every run's existing segmented collective
@@ -4141,6 +4195,11 @@ pub(crate) fn translate_with_metadata(
             for operation in &chain.operations {
                 if let Operation::Map(name, input) = operation {
                     definitions.extend(compiler.rows.capture_definitions(name, input)?);
+                } else if let Operation::Lookup { witness: Some(w), .. } = operation {
+                    let read = &structure_analysis.bounded_witnesses[w];
+                    if let Some(last) = read.predicates.last() {
+                        definitions.extend(compiler.rows.capture_definitions(last, &read.probe)?);
+                    }
                 }
             }
             let domain = format_ident!("__cq_domain_{chain_index}");
@@ -4249,6 +4308,7 @@ pub(crate) fn translate_with_metadata(
         };
         let mut bodies = Vec::new();
         let mut host_domains = Vec::new();
+        let mut witness_regions = Vec::new();
         let mut combine_bodies = Vec::new();
         let mut dispatch_share: Option<ShareSites> = None;
         // GPU-RootSelect: the select kernel's per-row test, its chain domain,
@@ -4259,6 +4319,20 @@ pub(crate) fn translate_with_metadata(
             let domain = format_ident!("__cq_domain_{chain_index}");
             let enabled = format_ident!("__cq_enabled_{chain_index}");
             let condition = &chain.condition;
+            let cooperative = chain.operations.iter().any(|op|
+                matches!(op, Operation::Lookup { witness: Some(_), membership: false, .. }));
+            let witness_flags = cooperative.then(|| {
+                let ptr = format_ident!("__cq_witness_flags_{chain_index}");
+                let offset = format_ident!("__cq_witness_offset_{chain_index}");
+                parameters.push(abi_parameter(ptr.clone(), syn::parse_quote!(*mut u32)));
+                arguments.push(abi_argument(ptr.clone(), quote!(__cq_witness_buffer.wrapping_add(#offset))));
+                witness_regions.push(quote! {
+                    let #offset = __cq_witness_words;
+                    let __cq_witness_words = #offset + if #enabled { (#domain as usize).div_ceil(32) } else { 0 };
+                });
+                let base = if chunkable { quote!(__cq_chunk_first as u64) } else { quote!(0u64) };
+                quote!(let __cq_witness_flags = #ptr; let __cq_witness_base = #base;)
+            });
             let (source_length, count, fixed) = if let Some((prior, _)) = compiler
                 .stored
                 .iter()
@@ -4361,7 +4435,12 @@ pub(crate) fn translate_with_metadata(
             } else {
                 // GPU-FactorRoot: decided per chain before the select test,
                 // which then keeps only each group's first row.
-                generator.factor = if chains.len() == 1 {
+                // A witness cut assigns an ordinal to *each* bag parent;
+                // terminal set-only root factoring cannot erase equal ones.
+                let witness_cut = analysis.witness_schedules.values().any(|schedule|
+                    matches!(schedule, cq_lang_sequence::WitnessSchedule::Cooperative {
+                        parents: Some(parents) } if parents == &publication));
+                generator.factor = if chains.len() == 1 && !witness_cut {
                     generator.factor_root(&chain.operations, &chain.source)?
                 } else {
                     None
@@ -4458,7 +4537,8 @@ pub(crate) fn translate_with_metadata(
                 .into_iter()
                 .flatten()
                 .filter_map(|allocation| match allocation {
-                    cq_lang_sequence::ResourceAllocation::Payload { parents } => {
+                    cq_lang_sequence::ResourceAllocation::Payload { parents }
+                    | cq_lang_sequence::ResourceAllocation::WitnessPayload { parents } => {
                         Some(parents.iter().map(|column| column.name.clone()).collect())
                     }
                     cq_lang_sequence::ResourceAllocation::Fold => None,
@@ -4490,7 +4570,7 @@ pub(crate) fn translate_with_metadata(
             // without a pool of polling helpers. Compaction can concentrate
             // expensive ranges in a few tiles. Authored frontier relaunches
             // always need their descriptors, regardless of either condition.
-            let direct = !frontier && execution.chains[chain_index].strips.len() == 2
+            let direct = !cooperative && !frontier && execution.chains[chain_index].strips.len() == 2
                 && root_select.is_none();
             if let Share::Expansions { slots, min_chunks } | Share::Frontier { slots, min_chunks, .. } = execution.share
                 && !direct
@@ -4781,6 +4861,7 @@ pub(crate) fn translate_with_metadata(
             let factor_rows = generator.factor.take().map(|_| quote!(let __cq_factor_rows: u64 = #domain as u64;));
             bodies.push(quote! {
                 if #enabled {
+                    #witness_flags
                     #fixed_shadow
                     #factor_rows
                     #count_shadow
@@ -5536,6 +5617,13 @@ pub(crate) fn translate_with_metadata(
                 abi_argument(format_ident!("__partials"), partials_pointer),
                 abi_argument(format_ident!("__blocks"), quote!(__cq_grid)),
             ]].concat();
+        // A retry (or chunk) starts a new election; within an attempt all
+        // frontier launches share one bitmap on the same stream.
+        let reset_witnesses = (!witness_regions.is_empty()).then(|| quote! {
+            let __cq_witness_words = 0usize;
+            #(#witness_regions)*
+            let __cq_witness_buffer = ::cq_gpu_sequence_runtime::share::witness_flags(&__cq_pool, __cq_witness_words)?;
+        });
         // An ordinary attempt and each bounded retry must finish the same
         // pass sequence before the count readback or reuse of either pool.
         let launch_passes = |dispatch_call: TokenStream| {
@@ -5576,6 +5664,7 @@ pub(crate) fn translate_with_metadata(
                     &mut |__cq_range, #output_keys| {
                         let __cq_capacity = #output_keys.capacity();
                         #meta_allocation
+                        #reset_witnesses
                         #call
                         let completed = #count_readback;
                         #record_readback
@@ -5607,6 +5696,7 @@ pub(crate) fn translate_with_metadata(
         let dispatch_calls = launch_passes(dispatch_call);
         let attempt = quote! {
             #allocate_expansions
+            #reset_witnesses
             #dispatch_calls
             #combine_launch
         };

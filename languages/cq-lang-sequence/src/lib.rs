@@ -19,6 +19,10 @@
 //! and before `output`, records the root partition policy of every fold-free
 //! dispatch (EXT-SeqRoots, GPU-RootSpread): root tiles are sized at launch to
 //! fill the machine's resident blocks, never larger than the declared tile.
+//! Statements `witness w serial window N;`, after the definitions and before
+//! `roots`, schedule a PH-Witness membership `w` as a serial early-stop search
+//! whose candidate extent evidence bounds by `N` (BE-WitnessSchedule); every
+//! other witness is cooperative.
 //! Codec and provider premises are analysis obligations, not syntax.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -35,6 +39,8 @@ pub mod contract;
 mod evidence;
 pub mod gpu;
 mod grading;
+mod witness_schedule;
+pub use witness_schedule::witness_extent;
 mod resources;
 pub mod task_execution;
 
@@ -78,6 +84,9 @@ mod kw {
     syn::custom_keyword!(identity);
     syn::custom_keyword!(encoded);
     syn::custom_keyword!(blocks);
+    syn::custom_keyword!(witness);
+    syn::custom_keyword!(serial);
+    syn::custom_keyword!(window);
 }
 
 /// A sequence refinement of separately supplied Physical and Structures programs.
@@ -157,8 +166,30 @@ impl ToTokens for Representation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sequence {
     pub definitions: Vec<Definition>,
+    /// Serial PH-Witness schedules; every unnamed witness is cooperative.
+    pub witnesses: Vec<WitnessStatement>,
     pub roots: Roots,
     pub output: Option<OutputProtocol>,
+}
+
+/// `witness w serial window N;`: the recorded candidate extent bound of `w`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WitnessStatement {
+    pub name: Ident,
+    pub window: u128,
+}
+
+/// BE-WitnessSchedule: the checked execution of one PH-Witness read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WitnessSchedule {
+    /// Default: candidates of all parents are searched in parallel and each
+    /// parent position is accepted once if any candidate passes every test.
+    /// `parents` is the stored Sequence definition (or host rows) whose
+    /// positions the witness reads directly, through only tiles and flattens.
+    Cooperative { parents: Option<String> },
+    /// Each parent searches its at most `window` candidates in order and stops
+    /// at the first that passes every test.
+    Serial { window: u128 },
 }
 
 /// Root partition policy of the program's dispatches (EXT-SeqRoots).
@@ -339,6 +370,10 @@ pub struct ResourceColumn {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResourceAllocation {
     Payload { parents: Vec<ResourceColumn> },
+    /// A cooperative PH-Witness expansion (BE-WitnessSchedule): the parent
+    /// columns it carries for its continuation and tests. The parent's stable
+    /// position is implicit; the target layout adds its fixed-width slot.
+    WitnessPayload { parents: Vec<ResourceColumn> },
     Fold,
 }
 
@@ -589,6 +624,9 @@ pub struct Analysis {
     /// Source-preserving planning advice, never uniqueness premises.
     pub evidence: Evidence,
     pub representation: Representation,
+    /// BE-WitnessSchedule: every PH-Witness membership read by the program,
+    /// keyed by its membership projection.
+    pub witness_schedules: BTreeMap<String, WitnessSchedule>,
 }
 
 impl Analysis {
@@ -692,10 +730,25 @@ impl Parse for Sequence {
         let body;
         braced!(body in input);
         let mut definitions = Vec::new();
+        let mut witnesses = Vec::new();
         let mut roots = Roots::Declared;
         let mut output = None;
+        let statement = |body: ParseStream<'_>, keyword: bool| keyword && !body.peek2(Token![=]);
         while !body.is_empty() {
-            if body.peek(kw::roots) && !body.peek2(Token![=]) {
+            if statement(&body, body.peek(kw::witness)) {
+                body.parse::<kw::witness>()?;
+                let name = body.parse()?;
+                body.parse::<kw::serial>()?;
+                body.parse::<kw::window>()?;
+                let window = body.parse::<LitInt>()?.base10_parse()?;
+                body.parse::<Token![;]>()?;
+                witnesses.push(WitnessStatement { name, window });
+                if !(body.is_empty()
+                    || statement(&body, body.peek(kw::witness) || body.peek(kw::roots) || body.peek(kw::output)))
+                {
+                    return Err(body.error("witness schedules must follow every definition, before roots"));
+                }
+            } else if statement(&body, body.peek(kw::roots)) {
                 body.parse::<kw::roots>()?;
                 body.parse::<kw::spread>()?;
                 body.parse::<Token![;]>()?;
@@ -716,6 +769,7 @@ impl Parse for Sequence {
         }
         Ok(Self {
             definitions,
+            witnesses,
             roots,
             output,
         })
@@ -725,13 +779,17 @@ impl Parse for Sequence {
 impl ToTokens for Sequence {
     fn to_tokens(&self, tokens: &mut TokenStream) {
         let definitions = &self.definitions;
+        let witnesses = self.witnesses.iter().map(|WitnessStatement { name, window }| {
+            let window = proc_macro2::Literal::u128_unsuffixed(*window);
+            quote! { witness #name serial window #window; }
+        });
         let roots = (self.roots == Roots::Spread).then(|| quote! { roots spread; });
         let output = self
             .output
             .as_ref()
             .map(|protocol| quote! { output #protocol; });
         tokens.extend(quote! { sequence {
-            #(#definitions)* #roots #output
+            #(#definitions)* #(#witnesses)* #roots #output
         } });
     }
 }

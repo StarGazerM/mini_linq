@@ -297,6 +297,7 @@ pub unsafe fn frontier_owner(prefix: *const u64, mut slots: u32, work: u64) -> u
 
 thread_local! {
     static BODIES: RefCell<Vec<(Arc<Pool>, Buffer<u32>)>> = const { RefCell::new(Vec::new()) };
+    static WITNESSES: RefCell<Vec<(Arc<Pool>, Buffer<u32>)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Slot bodies of at least `words` words for kernels on `pool`'s stream. One
@@ -307,24 +308,40 @@ thread_local! {
 /// after its body is written.
 pub fn bodies(pool: &Arc<Pool>, words: usize) -> Result<*mut u32> {
     crate::register_query_cleanup(release_query_cache);
-    BODIES.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let index = cache.iter().position(|(owner, _)| Arc::ptr_eq(owner, pool));
-        if let Some(index) = index.filter(|&index| cache[index].1.len() >= words) {
-            return Ok(cache[index].1.ptr());
-        }
-        if let Some(index) = index {
-            drop(cache.remove(index));
-        } else if cache.len() >= crate::POOL_CACHE_ENTRIES {
-            drop(cache.remove(0));
-        }
-        let buffer = unsafe { Buffer::<u32>::uninitialized(pool.clone(), words.max(1))? };
-        cache.push((pool.clone(), buffer));
-        Ok(cache.last().expect("retained bodies").1.ptr())
-    })
+    BODIES.with(|cache| scratch(cache, pool, words))
+}
+
+/// Pool-local bitmap for a cooperative witness attempt. Stream ordering
+/// keeps resets after all readers of the previous attempt, including retries.
+pub fn witness_flags(pool: &Arc<Pool>, words: usize) -> Result<*mut u32> {
+    if words == 0 { return Ok(std::ptr::null_mut()); }
+    crate::register_query_cleanup(release_query_cache);
+    let ptr = WITNESSES.with(|cache| scratch(cache, pool, words))?;
+    unsafe {
+        cuda_core::simt::memory::memset_d8_async(ptr as u64, 0, words * 4, pool.stream().cu_stream())?;
+    }
+    Ok(ptr)
+}
+
+fn scratch(cache: &RefCell<Vec<(Arc<Pool>, Buffer<u32>)>>, pool: &Arc<Pool>, words: usize) -> Result<*mut u32> {
+    let mut cache = cache.borrow_mut();
+    let index = cache.iter().position(|(owner, _)| Arc::ptr_eq(owner, pool));
+    if let Some(index) = index.filter(|&index| cache[index].1.len() >= words) {
+        return Ok(cache[index].1.ptr());
+    }
+    if let Some(index) = index {
+        drop(cache.remove(index));
+    } else if cache.len() >= crate::POOL_CACHE_ENTRIES {
+        drop(cache.remove(0));
+    }
+    let buffer = unsafe { Buffer::<u32>::uninitialized(pool.clone(), words.max(1))? };
+    let ptr = buffer.ptr();
+    cache.push((pool.clone(), buffer));
+    Ok(ptr)
 }
 
 fn release_query_cache() {
     BODIES.with(|cache| cache.borrow_mut().clear());
+    WITNESSES.with(|cache| cache.borrow_mut().clear());
 }
 

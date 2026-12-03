@@ -1086,6 +1086,9 @@ construction-based support equality:
 \Rule{EXT-SeqRoots}{\text{every definition precedes }\mathsf{roots}}{\mathsf{roots}:=\mathsf{spread}\text{; the construction and its support are unchanged}}
 
 \Rule{EXT-SeqGrade}{\text{machine }M\text{ named}\quad\text{placements }d_i\ \mathsf{at}\ \ell_i}{\mathsf{graded}\ M\{\ldots\}\text{ extended; the construction is unchanged}}
+
+\Rule{EXT-SeqWitness}{w\text{ a PH-Witness compact of }d\quad d=\ldots\mathsf{compact}\ w\ \mathsf{lookup}\ R[\bar k]\ (\mathsf{flatten}\mid\mathsf{tile})^{*}\ t\ldots}
+ {\mathsf{witness}\ w\ \mathsf{serial}\ \mathsf{window}\ N\text{ recorded, or }p:=\mathsf{store}\ t\text{ with }t\text{ replaced by }p\text{; the construction and its support are unchanged}}
 \end{mathpar}
 \code{grade} records advice only: the facade's grading phase checks the
 machine and BE-Scope through BE-Abort.
@@ -1170,6 +1173,16 @@ remain available. Lazy demanded-initializer dispatch is outside the ordinary
  \bot&\text{otherwise}\end{cases}}\quad
  f(z)=\varepsilon(z)/\beta(z).rows\text{ when both are known and }\beta(z).rows>0\text{, else }1}
  {\varepsilon(p)\text{ is a nonsemantic row estimate; }\beta\text{ stays the upper bound}}
+
+\Rule{BE-WitnessSchedule}{w\text{ a PH-Witness compact with right result }R\text{ and probe key }\bar k\\
+ \kappa(w)={\begin{cases}1&\exists K\in\beta(R).keys.\ K\subseteq\bar k\\
+ \beta(R).rows&\text{otherwise}\end{cases}}\quad
+ \mathsf{witness}\ w\ \mathsf{serial}\ \mathsf{window}\ N\Rightarrow 0<N\wedge\kappa(w)\ne\bot\wedge\kappa(w)\le N}
+ {\sigma(w)=\mathsf{serial}(N)\text{ if so recorded, else }\mathsf{cooperative}(c)\text{, }c\text{ the stored non-canonical}\\
+ \text{definition or host rows }w\text{ reads through tiles and flattens only;}\ M.gpu\Rightarrow c\ne\bot}
+
+\Rule{PL-WitnessSchedule}{\sigma(w)=\mathsf{cooperative}(c)\quad\kappa(w)\ne\bot\wedge\kappa(w)\le 32}
+ {\mathsf{plan}\text{ records }\mathsf{witness\_serial}(w,\max(1,\kappa(w)))\text{; else }M.gpu\wedge c=\bot\Rightarrow\mathsf{witness\_cut}(w,p)}
 
 \Rule{GR-RetainPrefix}{M.gpu\quad \varepsilon(\mathsf{root}(d))<w_M\quad
  e_1,\ldots,e_n\text{ the expansions of }d\text{ from its root}\\

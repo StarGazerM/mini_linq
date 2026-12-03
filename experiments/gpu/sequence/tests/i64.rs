@@ -164,11 +164,16 @@ fn membership_case(span: i64) -> cq_gpu_sequence_runtime::Result<()> {
 fn bounded_witness_filters_a_bag_before_its_continuation() -> cq_gpu_sequence_runtime::Result<()> {
     use cq_gpu_runtime::{Codec, DeviceColumns, Dictionary, Pool};
     let pool = Pool::new(0, 0, 0)?;
-    let parents = DeviceColumns::from_rows(pool.clone(), &[(1i32,), (2,), (3,)],
+    let parents = DeviceColumns::from_rows(pool.clone(), &[(1i32,), (2,), (2,), (3,)],
         &mut Dictionary::default(), &[Codec::For])?;
-    // For p=1 different rows pass each conjunct, but none passes both.
-    // For p=3 two rows satisfy both; its bind must still run just once.
-    let candidates = DeviceColumns::from_rows(pool, &[(0i32,1i32), (2,2), (3,3)],
+    // One parent has no common witness, two equal-valued parent positions
+    // have witnesses in disjoint tiles, and the last has its only match
+    // in the final partial tile. Cross-tile OR must never merge the parents.
+    let mut rows = vec![(0i32,1i32); 96 * 256 + 1];
+    rows[256] = (2,2);
+    rows[64 * 256] = (2,2);
+    rows[96 * 256] = (3,3);
+    let candidates = DeviceColumns::from_rows(pool, &rows,
         &mut Dictionary::default(), &[Codec::For, Codec::For])?;
     let output = cq_gpu_sequence_test_macros::sequence! {
         physical {
@@ -179,7 +184,7 @@ fn bounded_witness_filters_a_bag_before_its_continuation() -> cq_gpu_sequence_ru
             r = pipe rename Candidates {v -> v, tag -> tag};
             yes = pipe @i0 bounded [l] with r as [j] key [] ordered v identity [0 <= p exact]
                 membership where [0 discharged as [limit] select (v <= p),
-                    1 residual as [valid] guard (*v == *tag)];
+                    1 residual as [valid] guard (*v == *tag && *tag >= *p)];
             decorated = pipe bind yes with n:i32 = (p.wrapping_add(10));
             return decorated as answer(p,n);
         }
@@ -194,13 +199,14 @@ fn bounded_witness_filters_a_bag_before_its_continuation() -> cq_gpu_sequence_ru
         sequence {
             parents = store rows l; candidates = rows r;
             accepted = compact yes lookup r [] flatten tile 256 parents;
-            output_rows = store map decorated accepted; output count;
+            // Three surviving bag parents force a retry of the first attempt.
+            output_rows = store capacity 1 map decorated accepted; output count;
         }
         graded gpu { parents at host; candidates at host;
             accepted at host.device.block; output_rows at host.device; }
     };
     let mut rows: Vec<(i32,i32)> = output.to_host()?;
     rows.sort_unstable();
-    assert_eq!(rows, [(2,12), (3,13)]);
+    assert_eq!(rows, [(2,12), (2,12), (3,13)]);
     Ok(())
 }
