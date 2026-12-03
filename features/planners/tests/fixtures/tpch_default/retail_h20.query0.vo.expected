@@ -12,7 +12,8 @@
 struct Shipments ; relation Lineitem (l_orderkey : i64 [0] , l_linenumber : i64 [0] , l_partkey : i64 [0] , l_suppkey : i64 [0] , l_quantity : Decimal [1] , l_shipdate : Date [2]) ; relation answer (part_key : i64 [0] , supplier_key : i64 [0] , quantity_units : i64 [0]) ; answer (part_key , supplier_key , __cq_4_2) : - Lineitem (order_key , line_number , part_key , supplier_key , quantity , shipdate) , where shipdate >= (start) , where shipdate < (end) , let quantity_units : i64 = quantity . scaled () group [line_number , order_key , part_key , quantity , quantity_units , shipdate , supplier_key] by [part_key , supplier_key] { __cq_4_2 : i64 = sum (quantity_units) ; } ;
 valuation {
     // O-Restrict/H-Local: restriction of clause 1 on Lineitem@0 heads the scope (H-Local order)
-    restrict Lineitem @ 0 where shipdate >= @ (start) ;
+    // VO-UnaryAccess: c1/c2 bound shipdate to a half-open window (column 5); filter rows before projection, not membership.
+    restrict Lineitem @ 0 ordered 5 identity [1 >= @ (start) exact , 2 < @ (end) exact] where shipdate >= @ (start) ;
     // O-Restrict/H-Local: restriction of clause 2 on Lineitem@0 heads the scope (H-Local order)
     restrict Lineitem @ 0 where shipdate < @ (end) ;
     // S-Connected: no connected ready atom (I3 vacuous)

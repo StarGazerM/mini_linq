@@ -17,5 +17,7 @@ valuation {
     R @ 0 (a , b) ;
     // block at its written position (Plan-Le keeps the written outer chain); arm0: S outer, lookup T(c,_), expand T
     // (d demanded by guard), guard; arm1: O-Restrict head, S outer, lookup T, expand T (scope exit)
-    block @ 1 (a , b , c , d) correlated { S @ 1.0 . 0 (b , c) ; T @ 1.0 . 1 (c , _) ; T @ 1.0 . 1 (c , d) ; if keep ! (d) ; } else { restrict T @ 1.1 . 1 where d > 0 ; S @ 1.1 . 0 (b , c) ; T @ 1.1 . 1 (c , _) ; T @ 1.1 . 1 (c , d) ; } ;
+    // VO-UnaryAccess: c2 gives the single cut d > 0 (column 1); filter rows before projection, not membership.
+    // Arm 0 has only an opaque guard; arm 1 filters full T rows before the c lookup.
+    block @ 1 (a , b , c , d) correlated { S @ 1.0 . 0 (b , c) ; T @ 1.0 . 1 (c , _) ; T @ 1.0 . 1 (c , d) ; if keep ! (d) ; } else { restrict T @ 1.1 . 1 ordered 1 identity [2 > 0 exact] where d > 0 ; S @ 1.1 . 0 (b , c) ; T @ 1.1 . 1 (c , _) ; T @ 1.1 . 1 (c , d) ; } ;
 }

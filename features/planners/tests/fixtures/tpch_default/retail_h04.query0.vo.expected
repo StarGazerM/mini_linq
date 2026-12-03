@@ -15,7 +15,9 @@
 struct Query ; relation Orders (o_orderkey : i64 [0] , o_orderdate : Date [1]) ; relation Lineitem (l_orderkey : i64 [0] , l_commitdate : Date [1] , l_receiptdate : Date [1]) ; answer (order_key) : - Orders (order_key , order_date) , where order_date >= (start) , where order_date < (end) , Lineitem (order_key , commit_date , receipt_date) , where commit_date < receipt_date ;
 valuation {
     // O-Restrict: c1 targets Orders@0 (H-Local, written predicate order)
-    restrict Orders @ 0 where order_date >= @ (start) ;
+    // VO-UnaryAccess: c1/c2 bound order_date to a half-open window (column 1); filter rows before projection, not membership.
+    // Lineitem compares two values from the same row, not a field to a closed bound.
+    restrict Orders @ 0 ordered 1 identity [1 >= @ (start) exact , 2 < @ (end) exact] where order_date >= @ (start) ;
     // O-Restrict: c2 targets Orders@0
     restrict Orders @ 0 where order_date < @ (end) ;
     // O-Restrict: c4 (relational predicate) targets Lineitem@3

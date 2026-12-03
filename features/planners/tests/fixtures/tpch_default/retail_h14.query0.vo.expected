@@ -12,7 +12,8 @@
 struct Query ; relation Lineitem (l_orderkey : i64 [0] , l_linenumber : i64 [0] , l_partkey : i64 [0] , l_extendedprice : Decimal [1] , l_discount : Decimal [1] , l_shipdate : Date [2]) ; relation Part (p_partkey : i64 [0] , p_type : StringCode [3]) ; relation answer (promo_revenue : i64 [0] , total_revenue : i64 [0]) ; answer (__cq_6_0 , __cq_6_1) : - Lineitem (order_key , line_number , part_key , price , discount , ship_date) , where ship_date >= (start) , where ship_date < (end) , Part (part_key , part_type) , let revenue_units : i64 = price . scaled () * (100 - discount . scaled ()) , let promo_units : i64 = if promo . contains (part_type) { * revenue_units } else { 0 } group [discount , line_number , order_key , part_key , part_type , price , promo_units , revenue_units , ship_date] by [] { __cq_6_0 : i64 = sum (promo_units) ; __cq_6_1 : i64 = sum (revenue_units) ; } ;
 valuation {
     // O-Restrict/H-Local: restriction of clause 1 on Lineitem@0 heads the scope (H-Local order)
-    restrict Lineitem @ 0 where ship_date >= @ (start) ;
+    // VO-UnaryAccess: c1/c2 bound ship_date to a half-open window (column 5); filter rows before projection, not membership.
+    restrict Lineitem @ 0 ordered 5 identity [1 >= @ (start) exact , 2 < @ (end) exact] where ship_date >= @ (start) ;
     // O-Restrict/H-Local: restriction of clause 2 on Lineitem@0 heads the scope (H-Local order)
     restrict Lineitem @ 0 where ship_date < @ (end) ;
     // S-Connected: no connected ready atom (I3 vacuous); tie with ['@3'] broken by written position (I4 last)

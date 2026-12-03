@@ -12,7 +12,8 @@
 struct RevenueBySupplier ; relation Lineitem (l_orderkey : i64 [0] , l_linenumber : i64 [0] , l_suppkey : i64 [0] , l_extendedprice : Decimal [1] , l_discount : Decimal [1] , l_shipdate : Date [2]) ; relation answer (supplier_key : i64 [0] , revenue : i64 [0]) ; answer (supplier_key , __cq_4_1) : - Lineitem (order_key , line_number , supplier_key , price , discount , shipdate) , where shipdate >= (start) , where shipdate < (end) , let revenue_units : i64 = price . scaled () * (100 - discount . scaled ()) group [discount , line_number , order_key , price , revenue_units , shipdate , supplier_key] by [supplier_key] { __cq_4_1 : i64 = sum (revenue_units) ; } ;
 valuation {
     // O-Restrict/H-Local: restriction of clause 1 on Lineitem@0 heads the scope (H-Local order)
-    restrict Lineitem @ 0 where shipdate >= @ (start) ;
+    // VO-UnaryAccess: c1/c2 bound shipdate to a half-open window (column 5); filter rows before projection, not membership.
+    restrict Lineitem @ 0 ordered 5 identity [1 >= @ (start) exact , 2 < @ (end) exact] where shipdate >= @ (start) ;
     // O-Restrict/H-Local: restriction of clause 2 on Lineitem@0 heads the scope (H-Local order)
     restrict Lineitem @ 0 where shipdate < @ (end) ;
     // S-Connected: no connected ready atom (I3 vacuous)

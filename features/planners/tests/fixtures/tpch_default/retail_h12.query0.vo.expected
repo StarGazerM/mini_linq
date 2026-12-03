@@ -18,7 +18,9 @@ valuation {
     // O-Restrict/H-Local: restriction of clause 3 on Lineitem@0 heads the scope (H-Local order)
     restrict Lineitem @ 0 where commitdate < receiptdate ;
     // O-Restrict/H-Local: restriction of clause 4 on Lineitem@0 heads the scope (H-Local order)
-    restrict Lineitem @ 0 where receiptdate >= @ (start) ;
+    // VO-UnaryAccess: c4/c5 bound receiptdate to a half-open window (column 4); filter rows before projection, not membership.
+    // The shipmode disjunction and the two same-row date comparisons are not closed cuts.
+    restrict Lineitem @ 0 ordered 4 identity [4 >= @ (start) exact , 5 < @ (end) exact] where receiptdate >= @ (start) ;
     // O-Restrict/H-Local: restriction of clause 5 on Lineitem@0 heads the scope (H-Local order)
     restrict Lineitem @ 0 where receiptdate < @ (end) ;
     // S-Connected: no connected ready atom (I3 vacuous); tie with ['@6'] broken by written position (I4 last)
