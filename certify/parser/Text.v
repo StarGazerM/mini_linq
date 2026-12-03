@@ -18,7 +18,7 @@ From Stdlib Require Import List String ZArith Arith Lia Bool.
 Import ListNotations.
 From MenhirLib Require Main.
 From MiniLinq Require Import Premises Rows Relational RustFragment Concrete.
-From MiniLinq Require CQ RA Surface IX Physical.
+From MiniLinq Require CQ RA Surface IX Physical Sequence.
 From MiniLinqParser Require Import Raw Grammar Lexer.
 
 Import MenhirLibParser.Inter.
@@ -54,7 +54,7 @@ Definition eof_free (w : list token) : bool := forallb (fun t => negb (is_eof (G
 
 Definition is_start (n : Gram.nonterminal) : bool :=
   match n with
-  | Gram.ra_text'nt | Gram.cq_text'nt | Gram.ix_text'nt | Gram.physical_text'nt => true
+  | Gram.ra_text'nt | Gram.cq_text'nt | Gram.ix_text'nt | Gram.physical_text'nt | Gram.grade_text'nt => true
   | _ => false
   end.
 
@@ -336,6 +336,53 @@ Proof.
   assert (B1 : (Gram.pt_size t1 <= Nat.pow 2 n)%nat) by (eapply Nat.le_trans; [|apply size_le_pow]; lia).
   assert (B2 : (Gram.pt_size t2 <= Nat.pow 2 n)%nat) by (eapply Nat.le_trans; [|apply size_le_pow]; lia).
   destruct (physical_text n (app_buf (l1 ++ [EOF tt])%list end_of_input)).
+  - contradiction.
+  - lia.
+  - destruct C1 as [H1 _], C2 as [H2 _]. rewrite <- H1 in E1. rewrite <- H2 in E2. congruence.
+Qed.
+
+
+(** ** The graded Sequence stack ([grade] boundary) *)
+
+Definition parse_grade (l : list token) : res rgrade :=
+  match grade_text log_fuel (stream l) with
+  | Parsed_pr x _ => inl x
+  | Fail_pr_full _ t => inr (syntax_error t)
+  | Timeout_pr => inr "parser fuel exhausted"
+  end.
+
+Definition read_grade (s : string) : res (Physical.program value payload * Sequence.sfacts * Sequence.sprogram) :=
+  match lex s with
+  | None => inr "lexical error"
+  | Some l => if eof_free l then rbind (parse_grade l) lower_grade else inr "end-of-input token"
+  end.
+
+(** [g] is a meaning of the stack's token text [s]. *)
+Definition grade_meaning (s : string) (g : Physical.program value payload * Sequence.sfacts * Sequence.sprogram) : Prop :=
+  exists l (tree : Gram.parse_tree (Gram.NT Gram.grade_text'nt) (l ++ [EOF tt])%list),
+    lex s = Some l /\ lower_grade (Gram.pt_sem tree) = inl g.
+
+Theorem read_grade_sound s g : read_grade s = inl g -> grade_meaning s g.
+Proof.
+  unfold read_grade, parse_grade. destruct (lex s) as [l|] eqn:L; [|discriminate].
+  destruct (eof_free l) eqn:F; [|discriminate].
+  pose proof (grade_text_correct log_fuel (stream l)) as C.
+  destruct (grade_text log_fuel (stream l)) as [st t| |sem rest]; simpl; try discriminate.
+  intros E. destruct C as [word [tree [B S]]].
+  pose proof (whole_word _ l word rest tree eq_refl F B) as W. subst word sem.
+  exists l, tree. auto.
+Qed.
+
+Theorem grade_meaning_unique s g1 g2 : grade_meaning s g1 -> grade_meaning s g2 -> g1 = g2.
+Proof.
+  intros [l1 [t1 [L1 E1]]] [l2 [t2 [L2 E2]]].
+  rewrite L1 in L2. injection L2 as <-.
+  set (n := (Gram.pt_size t1 + Gram.pt_size t2)%nat).
+  pose proof (grade_text_complete n _ end_of_input t1) as C1.
+  pose proof (grade_text_complete n _ end_of_input t2) as C2.
+  assert (B1 : (Gram.pt_size t1 <= Nat.pow 2 n)%nat) by (eapply Nat.le_trans; [|apply size_le_pow]; lia).
+  assert (B2 : (Gram.pt_size t2 <= Nat.pow 2 n)%nat) by (eapply Nat.le_trans; [|apply size_le_pow]; lia).
+  destruct (grade_text n (app_buf (l1 ++ [EOF tt])%list end_of_input)).
   - contradiction.
   - lia.
   - destruct C1 as [H1 _], C2 as [H2 _]. rewrite <- H1 in E1. rewrite <- H2 in E2. congruence.

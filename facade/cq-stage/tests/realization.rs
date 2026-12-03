@@ -232,13 +232,20 @@ fn annotation_envelopes_reject_unconsumed_tokens() {
 }
 
 #[test]
-fn observation_identifies_only_the_selected_program() {
+fn observation_identifies_the_selected_program_and_a_sequence_stack() {
     let output = Triple::rewrite(quote!(pipeline {} observe { inspect }; input; hash = input; rows = input, hash), |p, s, q, _| {
         Ok((p.clone(), s.clone(), q.clone()))
     });
-    assert_eq!(output.to_string(), quote!(inspect! { ; rows = input, hash }).to_string());
+    let envelope = quote!(realization {
+        physical { input } structures { ; hash = input } sequence { ; rows = input, hash }
+    });
+    assert_eq!(output.to_string(), quote!(inspect! { #envelope }).to_string());
     let stack: Triple = syn::parse_quote!(input; hash = input; rows = input, hash);
-    assert_eq!(stack.program_tokens().to_string(), "; rows = input , hash");
+    assert_eq!(stack.program_tokens().to_string(), envelope.to_string());
+    // The observed stack reads back as the same checked stack.
+    let observed: Triple = syn::parse2(stack.program_tokens()).unwrap();
+    observed.check().unwrap();
+    assert_eq!(observed.to_token_stream().to_string(), envelope.to_string());
     let pair = Pair::new(stack.physical, stack.structures);
     assert_eq!(pair.program_tokens().to_string(), "; hash = input");
 }
@@ -300,6 +307,7 @@ fn refinement_rewrites_are_checked_at_both_levels() {
         base { input; hash = input; rows = input, hash } refined { ; rows } extra
     })).is_err());
     let stack: Refined = syn::parse_quote!(input; hash = input; rows = input, hash; rows);
-    assert_eq!(stack.program_tokens().to_string(), "; rows = input , hash ; rows");
+    let envelope = stack.base.to_token_stream();
+    assert_eq!(stack.program_tokens().to_string(), quote!(#envelope ; rows).to_string());
 }
 

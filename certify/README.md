@@ -34,6 +34,9 @@ The scripts call `opam exec --switch=mini-linq`.
 | `theories/Validate.v` | `validate` / `validate_reason` (normalisation, checked homomorphisms, mutual containment), `validate_sound` |
 | `theories/Concrete.v` | payload equality and `ra_validate` for the concrete host, `ra_validate_sound` |
 | `theories/Domain.v` | code domains: the codec and its trusted laws (as premises), the A-Domain pass `adom` on CQ_NF, `adom_sound` (section "Strings and code domains") |
+| `theories/Sequence.v` | the graded Sequence program: syntax, the stream meaning `run`, `seq_answers` (section "Structures and Sequence") |
+| `theories/SequenceValidate.v` | `seq_validate` and `seq_validate_sound` (Sequence against its Physical program, D1) |
+| `parser/SequenceTokens.v` | `validate_sequence_tokens` (five payload texts, `grade` included) and `validate_sequence_tokens_sound` |
 | `parser/Lexer.v` | lexer of observer token text (a `stringify!` payload) into tokens, in Rocq |
 | `parser/Grammar.vy` | Menhir grammar (Rocq back end) of the `relational_plan` and `cq` token text; the generated parser is checked by MenhirLib |
 | `parser/Raw.v` | the raw syntax the grammar builds, and its reading into RA′ (`lower_plan`) and the surface CQ (`lower_query`) |
@@ -806,14 +809,16 @@ the observed queue with `resolve_observed` (section "Real compiles"). The
 authored pipeline reports every configuration module; a `--planner` pipeline
 reports the `default` module (the authored `default` configuration, including
 its `tpch_evidence` surface, R-TpchEvidence) with its plan replaced. The
-`index_requirements` and `physical` boundaries are observed the same way and,
-with the `cq` and `relational_plan` payloads, validated by
-`certify physical-validate-tokens` (`certify::certify_stages`, section "Below
-RA′: IX and Physical"). Output:
+`index_requirements`, `physical` and `grade` boundaries are observed the same
+way. Together with the `cq` and `relational_plan` payloads, they are validated
+by `certify physical-validate-tokens` and `certify sequence-validate-tokens`
+(`certify::certify_stages`; see the sections "Below RA′: IX and Physical" and
+"Structures and Sequence"). Output goes to
 `features/workloads/target/mini-linq-certify/tpch/<pipeline>/<kernel>/<module>/`
-(payloads, documents, per-queue `queues.tsv` and `stages.tsv`) and
+(payloads, documents, and per-queue `queues.tsv` and `stages.tsv`) and to
 `summary.tsv` (`kernel module pipeline queues verdict reason token_verdict
-token_reason physical_verdict physical_reason`).
+token_reason physical_verdict physical_reason sequence_verdict
+sequence_reason`).
 
 **The production build is unchanged.** Nothing in the kernels, in
 `tpch_runtime.rs` or in the worker build reads a flag, cfg or environment
@@ -1461,3 +1466,307 @@ or compile bug to classify on these runs.
    declared `in (D)` is stored with the dictionary that `D` evaluates to in
    the captures is the `stored` premise, and that the same spelling of `D`
    names one dictionary within a program is part of it.
+
+## Structures and Sequence (`theories/Sequence.v`, `SequenceValidate.v`, `parser/SequenceTokens.v`)
+
+The validation now reaches the `grade` boundary (D5): the graded Sequence
+program, the last stage before the printers. `certify sequence-validate-tokens
+CQ RA IX PHYSICAL GRADE` reads five observer payloads of one queue and exits as
+`ra-validate-tokens` (0 accepted, 1 rejected, 3 out of fragment). A rejection
+names its stage (`structures:` or `sequence:`).
+
+### The `grade` envelope
+
+The `grade` payload is the Sequence carrier's whole stack,
+`realization { physical { E } structures { S } sequence { Q } }`
+(`cq_stage::Sequence::program_tokens`, facade/cq-stage/src/realization.rs).
+Before this change it was only `sequence { Q }`, which names Physical results
+without carrying them. The envelope:
+* adds no dialect vocabulary (DIA-Zero). It is the carrier's
+  `to_token_stream`, which already prints every stage it holds;
+* is used only on observe paths. Passes still receive
+  `start_with_context(target.to_token_stream(), ..)`.
+  `tools/expanded_gate.py --baseline HEAD --targets all` reported 46 of 46
+  catalog expansions identical (0 hunks).
+
+The xtask observes `grade` alongside `index_requirements` and `physical`
+(`STAGE_BOUNDARIES`). `summary.tsv` gains `sequence_verdict sequence_reason`.
+A failure to observe `grade` affects only the sequence column.
+
+### Meaning, from the spec
+
+* **Structures** (`base_check`). The meaning of a Structures program is that
+  of its Physical program (ir_structures.tex:736-740; Rust lib.rs:1814-1822).
+  So Structures is validated by checking that the stack's Physical `E` is the
+  observed `physical` payload. They must have the same erasure (`plan_eqb`),
+  the same names, canon flags and return flags, and the same modes. The one
+  exception is that `pipe` may become `let` on a host rename, which is
+  catalog retention (cq-lang-structures lib.rs:1859-1956).
+  `base_check_sound`: the two programs have the same answers and the same
+  `consumer canonical`. Only one part of Structures is read, the canonical
+  references `r canon = rows | host | [K]` that BE-CanonUnique needs. Provider
+  declarations, reads, `stage` and `output_consumer` carry no meaning here.
+* **Sequence** (`Sequence.v`). A term denotes the streams a realization may
+  produce: lists of rows, as the relation `run t l`. Its support is the
+  front-end set, and its multiplicity is what duplicate-freeness (D1) is
+  about. The equations, one per constructor:
+  * `rows r`: the rows of Physical result `r`. A host rename's scan enumerates
+    the stored tuples once each, renamed (PH-UniqueInput,
+    ir_physical.tex:334-342). `unit` has at most one row.
+  * `map r t` / `compact r t`: the Kleisli composite of the row path from
+    `t`'s result to `r` (backend_ir.tex "Map and compact", :141-218).
+    `compact r (lookup b [K] t)` is the membership filter of the Physical
+    semi/probe/anti `r`.
+  * `flatten (lookup b [K] t)` (BE-Bind): each row merged with every row of
+    `b`'s build stream that agrees with it on `K`. The build stream
+    (`build_run`) is the stream of the earlier definition named `b` when there
+    is one (the record a `let` result's definition stores), otherwise
+    `rows b`.
+  * `group r t`: one row per distinct key of the stream, aggregated over the
+    stream. It equals RA′ `group` when the stream is distinct (`Group.v`).
+  * `canon t`: BE-CanonUnique (backend_ir.tex:267-272). A distinct-row build
+    happens where the canonical reference executes one: a `host` reference,
+    or `rows` of a `let` result, on a flat stream. It also happens on a
+    `partition_k` of such a stream with a `rows` reference: each part is
+    deduplicated, and equal rows have equal keys, so they share a part
+    (BE-KeyPartCanon, contract.rs:1389-1415). Elsewhere `canon` may pass the
+    stream through or deduplicate it.
+  * `store t`: the same stream. `store canon t` may publish a distinct record
+    (BE-CanonPublished, :274-278).
+  * `tile` and `partition_k`: a permutation of the stream. `flatten` of such
+    a level, possibly under `canon`, is the same stream (BE-Offsets). Row
+    operators and `group` read the rows whatever the level: a `group` over
+    tiles folds per part and merges once (BE-GroupPartial). `choose`: any
+    arm. `union`: concatenation.
+  * `fold` (D2) and an unflattened `lookup` have no meaning, so they are out
+    of the fragment.
+
+  `seq_answers`: the printed list is the head projection of a run of the
+  final definition (deduplicated under a recorded head dedup, PH-HeadDedup),
+  or empty when an `if` capture is false. `graded`, `evidence`,
+  `representation` and `output count|rows` are not meaning
+  (backend_ir.tex:420-423).
+
+### Validator (`SequenceValidate.seq_validate`)
+
+`stands D t` computes the Physical result a term stands for (the erasure of
+sequence-meaning.md §3.4) and whether it is flat. `chk` checks every
+definition in order and returns whether its stream is proved distinct:
+* `map`/`compact` must be a row path of single-input operators.
+* `compact (lookup ..)` must be the Physical membership read of `r`: the same
+  input, provider and key set, with the key equal to the common heading. For
+  a `probe`, the provider's heading must also lie in the key, because the
+  stream must be the probe's rows.
+* `flatten (lookup b [K] t)` must be a Physical probe or merge of `t`'s result
+  and `b` on `K`, with `K` the common heading (PH-H-Keys).
+* `group` must read a distinct stream of its Physical input.
+* `choose` arms must all stand for one result.
+* `union` arms must be the operands, in order, of a Physical union.
+
+`seq_check` requires the final definition to stand for Physical's returned
+result (BE-Output). It then requires one of three things: a head dedup is
+recorded, the program is `consumer canonical`, or the final stream is
+distinct and its heading lies in the head.
+
+Distinctness is derived from the following:
+* full host renames over set relations (`db_sets`);
+* `unit`;
+* an executed `canon`;
+* `group`;
+* injective path operators: select, point, range, guard, a scalar bind of a
+  new column, and a heading-preserving project;
+* membership filters;
+* `flatten` of a distinct input with a distinct build stream.
+
+### Theorems (closed; `check.sh`: `106 of 106 results closed`)
+
+* `SequenceValidate.chk_sound`, `build_sound`, `seq_check_sound`: under the
+  invariant that every earlier definition stands for its result, every run
+  of an accepted term has the support of the Physical result it stands for,
+  and it is distinct when `chk` says so.
+* `SequenceValidate.seq_validate_sound`: suppose the host has free-variable
+  preservation and `seq_validate P F Q = None`. Then for every database of
+  sets (`db_sets`) with the declared widths (`db_wf`), every parameter row
+  and every printed list `ts` with `seq_answers P F Q params ts`:
+  `t ∈ ts ↔ Physical.answers_den P params t`, and
+  `ph_consumer_canonical P = false → NoDup ts`.
+* `Text.read_grade_sound`, `Text.grade_meaning_unique`, and
+  `Grammar.grade_text_correct/complete`: an accepted reading is the unique
+  meaning of the `grade` text.
+* `SequenceTokens.base_check_sound`, as above.
+* `SequenceTokens.validate_sequence_tokens_sound`: suppose
+  `validate_sequence_tokens cq ra ix ph grade = inl None`. The five texts
+  have meanings `s p x e (pe, F, Q)`. Take any lawful codec, any logical
+  database `L` stored as `S`, with `S` a database of sets of the declared
+  widths, any parameter row on which the captures evaluate with the codec's
+  codes, and any answer list `ts` the graded program prints. Then `ts`'s
+  elements are exactly the encodings of the surface CQ's answers, and `ts`
+  has no duplicates unless Physical records `consumer canonical`:
+  **surface CQ text, graded Sequence text accepted ⇒ printed answers =
+  surface CQ answers, duplicate-free (D1)**.
+
+### Token text
+
+`Grammar.vy` has a new start symbol, `grade_text`. Its Physical part reuses
+`physical_body` (the `physical_text` rule without `EOF`). The Structures and
+Sequence bodies are read as token trees (`vtt`: names, integers, punctuation,
+delimited groups, other tokens). `Raw.read_structures` and
+`Raw.read_sequence` read them as syn's `Parse` impls do
+(cq-lang-sequence lib.rs:681-856):
+* constructor spellings are contextual, and a name at a term boundary is a
+  reference;
+* `choose` guards are dropped;
+* tile/store sizes are not read;
+* a term deeper than `term_fuel` (1000) is out of the fragment.
+
+The grammar is still LR(1) with no conflicts and checked by MenhirLib.
+Lifetimes (`'_`) in Structures read as `OTHERLIT` tokens of a token tree.
+
+### Trusted base delta
+
+**Leave the trusted base** for every accepted queue:
+* the Structures passes and Structures planning, together with the Rust
+  `cq_lang_structures` contract for meaning;
+* Sequence lowering (`cq-sequence-pull`) and the `cq_lang_sequence`
+  contract's BE-Output, BE-Bind, BE-Alpha (row paths) and BE-CanonUnique
+  obligations, as far as answers are concerned.
+
+**Added to the trusted base:**
+* the `grade` observation (`Sequence::program_tokens`, and the round-trip
+  test in facade/cq-stage/tests/realization.rs);
+* the specification of the new text: the `grade_text`/`vtt` rules of
+  `Grammar.vy`, and `Raw.v`'s `read_structures`, `read_sequence` and
+  `lower_grade`;
+* the meaning `Sequence.v`. This is the printers' realization, made per
+  constructor: the T-Pull obligation `supp α(run_M t) = ⟦s⟧`
+  (backend_ir.tex:975-991). It includes:
+  * the provider law that lookups enumerate exactly the matching build items
+    (ir_structures.tex:736-740);
+  * the rule that a provider over result `b` is built from the definition
+    named `b` when one exists;
+  * the printers' canon placement (backend_ir.tex:357-374).
+
+  These are definitions, not axioms.
+* the premises `db_sets` (the stored relations are sets: the IO set contract,
+  PH-UniqueInput) and `db_wf (ph_decls P)`. They are theorem premises.
+
+**Still not certified:** `fold` (D2), the printers themselves (code
+generation), layouts, `graded`/`evidence`/`representation`, the GPU
+refinement (`cq_stage::Refinement`), and the order of answers.
+
+### Results (run 2026-12-02)
+
+`cargo xtask certify --all` and `--tpch`, with the default pipeline and the
+12 planner variants of "Real compiles". Each was run once, one run at a time.
+`sequence` is the new `summary.tsv` column.
+
+| Run | Physical accept / reject / out | Sequence accept / reject / out | observation failure, timeout, malformed |
+|---|---|---|---|
+| `--all`, default | 56 / 0 / 2 | 56 / 0 / 2 | 0 |
+| `--all`, each of the 12 planner variants | 56 / 0 / 2 | 56 / 0 / 2 | 0 |
+| `--tpch`, authored pipeline, all kernel configurations (320) | 191 / 0 / 129 | 166 / 25 / 129 | 0 |
+| `--tpch`, module `default` | 16 / 0 / 13 | 14 / 2 / 13 | 0 |
+| `--tpch` (module `default`), `order(written, coarse)` | 16 / 0 / 13 | 14 / 2 / 13 | 0 |
+| `order(written, fine)` | 16 / 0 / 13 | 15 / 1 / 13 | 0 |
+| `order(hypergraph)` | 16 / 0 / 13 | 14 / 2 / 13 | 0 |
+| `order(transfer)` | 16 / 0 / 13 | 14 / 2 / 13 | 0 |
+| `order(le)` | 16 / 0 / 13 | 16 / 0 / 13 | 0 |
+| `order(prefix connected, coarse)` | 16 / 0 / 13 | 14 / 2 / 13 | 0 |
+| `order(prefix connected, fine)` | 16 / 0 / 13 | 15 / 1 / 13 | 0 |
+| `order(prefix greedy, coarse)` | 16 / 0 / 13 | 13 / 3 / 13 | 0 |
+| `order(prefix greedy, fine)` | 16 / 0 / 13 | 14 / 2 / 13 | 0 |
+| `order(elimination, coarse)` | 16 / 0 / 13 | 13 / 3 / 13 | 0 |
+| `order(elimination, fine)` | 16 / 0 / 13 | 13 / 3 / 13 | 0 |
+| `passes::plan(no_reduce)` | 16 / 0 / 13 | 14 / 2 / 13 | 0 |
+
+Authored TPC-H modules, sequence column (accept / reject / out):
+
+| Module(s) | Sequence accept / reject / out |
+|---|---|
+| `advised` | 13 / 3 / 11 |
+| `built_hash`, `built_radix` | 10 / 4 / 3 each |
+| `default`, `no_reduce`, `par`, `radix`, `radix_retained`, `transfer` | 14 / 2 / 13 each |
+| `le`, `le_runs` | 16 / 0 / 13 each |
+| `tuned` | 12 / 2 / 1 |
+| `hypergraph_extra`, `hypergraph_zone`, `step_r`, `step_r_lookups`, `step_r_retained` | 1 / 0 / 0 each |
+| `blocks_*` (4), `staged`, `generic_smallest` | 0 / 0 / 1 (`generic_smallest`: 0 / 0 / 2) |
+
+Totals:
+* `--all`: 754 case verdicts. 728 accept, 0 reject, 26 out of fragment, the
+  same as the Physical column. The out-of-fragment verdicts are
+  `correlated_exists`/`correlated_scalar`, which fail at the `cq` payload.
+* `--tpch` authored: 166 accept, 25 reject, 129 out of fragment.
+* `--tpch` planners: 169 accept, 23 reject, 156 out of fragment.
+
+In every run, a queue that is out of fragment for Sequence is already out of
+fragment at the `cq` payload. No queue failed at Structures (`base_check`).
+
+**Rejections: 48, all one class, all validator incompleteness.** The 25 +
+23 rejected TPC-H configurations (`retail_h04`, `retail_d27`, `retail_h03`,
+`retail_h08`, `retail_d85`) all read a membership
+`compact r (lookup b [K] l)` of a Physical `probe first [K] l, b`. In each,
+the provider `b` has a column outside `K` that no later operator reads:
+* `order_date` of `range select ..` (h04, d27, h03);
+* `_supplier_region` (h08, d85).
+
+So the Sequence stream (the rows of `l` that have a partner) is the probe's
+rows without that column. The Rust contract gives the compact the meaning
+`Result(r)` (contract.rs:833-882). It is admitted because Structures marks
+`(b, K)` as membership (cq-lang-structures lib.rs:1161-1187, 1335-1366,
+STR-FullKey with a filtered index) and because a column-liveness analysis
+(`required_columns`, filtered.rs:1-60) shows that the extra columns are
+dead: each run's next row path projects them away. certify has no liveness
+argument. Its membership read for a `probe` requires the provider's heading
+to lie in `K`, which is what makes the stream exactly the probe's rows. The
+answers are right on every one: the final projection drops the column.
+`le`/`le_runs` produce no such probe, so they have no rejections. Nothing
+was rejected for a reason that points at a compile bug.
+
+**Mutation spot-checks** (`/data/tmp-targets/seqmut`, on observed payloads):
+* Rejected:
+  * `store r5` → `store r4` (BE-Output: the final definition stands for
+    `r4`);
+  * the flatten key `[y]` → `[x]` (no Physical probe reads it);
+  * `map r5 r4` → `map r5 r2` (no row path);
+  * `flatten lookup` → `lookup` (an unflattened lookup);
+  * dropping `canon` from `canon map r4 r3`, or dropping `r4 canon = rows`
+    from Structures (`surface_computed_head`: the answer is not proved
+    duplicate-free);
+  * in the stack's Physical program, `pipe rename` → `exists rename` and a
+    changed project list (structures: not the observed Physical program).
+* Accepted, correctly:
+  * `pipe rename` → `let rename` on a host rename (catalog retention);
+  * an extra canonical entry for a result Sequence does not canonicalise;
+  * a `tile` or `partition_k` level added under a row path;
+  * `canon partition_k [x] (4) ..` in place of `canon ..`
+    (BE-KeyPartCanon).
+
+### Findings
+
+1. **The Sequence meaning of a membership compact depends on dead columns.**
+   See the rejections above. `compact r (lookup b [K] t)` over a Physical
+   `probe` stands for `r` in the Rust contract (contract.rs:879), although
+   its rows lack `b`'s non-key columns. This is sound only together with
+   Structures' liveness analysis. backend_ir.tex "Map and compact"
+   (:141-218) states the membership reading for semi/anti only. The tex does
+   not state the probe case or its dead-column condition.
+2. **The provider stream of a retained result.** The Rust contract keys a
+   result by any definition that stands for it, taking the lexically
+   smallest name (contract.rs:399-416). It uses that key for every provider
+   over the result (contract.rs:1149-1153). It does not tie the key to the
+   stream the provider is built from. certify makes this explicit and
+   trusted: a provider over `b` is built from the definition named `b` when
+   one exists (`build_run`). That definition must stand for `b`
+   (`build_check`). `claw` under `order(hypergraph)` needs it: the provider
+   `r5` is the stored `compact` of a set, and before this rule `claw` was
+   rejected as not proved duplicate-free.
+3. **The `grade` payload did not carry its bases.** Observed alone,
+   `sequence { .. }` names Physical results and Structures facts without
+   carrying them, so it has no meaning by itself. The envelope fixes this
+   (above) without changing any expansion.
+4. **Flatness is about the realization, not the meaning.** Row operators,
+   lookups and `group` are checked in Rust at given depths (BE-Offsets,
+   BE-GroupPartial, BE-KeyPartGroup, contract.rs:998-1300). The stream
+   meaning forgets levels, so certify needs flatness only where it changes
+   the meaning: whether `canon` executes a distinct build. Before this,
+   requiring flat inputs rejected every `par` configuration.

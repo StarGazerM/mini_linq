@@ -52,10 +52,19 @@
 //! keys checked) against IX's RA′ program (certify/README.md, "Below RA′: IX
 //! and Physical").
 //!
+//! Below Physical, the `grade` boundary (the graded Sequence program the
+//! printer receives) is observed as the facade's complete stack
+//! `realization { physical { .. } structures { .. } sequence { .. } }`, and
+//! `certify sequence-validate-tokens CQ RA IX PHYSICAL GRADE` validates the
+//! stack's Physical against the observed `physical` boundary (Structures) and
+//! the Sequence program's answers and duplicate-freeness against that
+//! Physical (certify/README.md, "Structures and Sequence").
+//!
 //! Output: `target/mini-linq-certify/summary.tsv` (this run) and
 //! `target/mini-linq-certify/<pipeline>/summary.tsv` with one line per case:
 //! `case suite pipeline queues verdict reason token_verdict token_reason
-//! physical_verdict physical_reason` (`verdict` is the encoder path's), each
+//! physical_verdict physical_reason sequence_verdict sequence_reason`
+//! (`verdict` is the encoder path's), each
 //! verdict one of `accept`, `reject`, `out-of-fragment`,
 //! `observation-failure`, `timeout`, `malformed`.
 //! The run lists every case whose encoder and token-text verdicts differ.
@@ -66,7 +75,8 @@
 //! `<pipeline>/<case>/` keeps the payloads (`*.tokens`), the encoded
 //! documents (`cq.sexp`, `ra.sexp`), any observer diagnostic, and
 //! `stages.tsv` (per queue: the physical verdict and whether IX and Physical
-//! were accepted as exact or by normal forms).
+//! were accepted as exact or by normal forms, then the sequence verdict and
+//! how the output and its duplicate-freeness were established).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -84,10 +94,13 @@ type Result<T, E = Box<dyn std::error::Error>> = std::result::Result<T, E>;
 
 const VALIDATE_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const BOUNDARIES: [&str; 2] = ["cq", "relational_plan"];
-/// The boundaries below RA′ that `certify physical-validate-tokens` reads
-/// together with [`BOUNDARIES`]: IX (the index pass's output) and Physical
-/// (the lowering's output after the authored `physical = [..]` rewrites).
-pub(crate) const STAGE_BOUNDARIES: [&str; 2] = ["index_requirements", "physical"];
+/// The boundaries below RA′ that `certify physical-validate-tokens` and
+/// `certify sequence-validate-tokens` read together with [`BOUNDARIES`]: IX
+/// (the index pass's output), Physical (the lowering's output after the
+/// authored `physical = [..]` rewrites) and the graded Sequence stack (the
+/// printer's input, with the Physical and Structures programs it is checked
+/// against).
+pub(crate) const STAGE_BOUNDARIES: [&str; 3] = ["index_requirements", "physical", "grade"];
 pub(crate) const VERDICTS: [&str; 6] = [
     "accept",
     "reject",
@@ -423,10 +436,11 @@ pub fn run(arguments: Vec<String>, repository_root: &Path) -> Result<()> {
     let observed = observe(&out, &roots, &bins)?;
 
     let mut summary =
-        String::from("case\tsuite\tpipeline\tqueues\tverdict\treason\ttoken_verdict\ttoken_reason\tphysical_verdict\tphysical_reason\n");
+        String::from("case\tsuite\tpipeline\tqueues\tverdict\treason\ttoken_verdict\ttoken_reason\tphysical_verdict\tphysical_reason\tsequence_verdict\tsequence_reason\n");
     let mut counts: Vec<BTreeMap<&'static str, usize>> = vec![BTreeMap::new(); pipelines.len()];
     let mut token_counts: Vec<BTreeMap<&'static str, usize>> = vec![BTreeMap::new(); pipelines.len()];
     let mut physical_counts: Vec<BTreeMap<&'static str, usize>> = vec![BTreeMap::new(); pipelines.len()];
+    let mut sequence_counts: Vec<BTreeMap<&'static str, usize>> = vec![BTreeMap::new(); pipelines.len()];
     let mut disagreements = Vec::new();
     for (p, pipeline) in pipelines.iter().enumerate() {
         let directory = out.join(&pipeline.directory);
@@ -438,21 +452,23 @@ pub fn run(arguments: Vec<String>, repository_root: &Path) -> Result<()> {
             let case_directory = directory.join(source.name);
             fs::create_dir_all(&case_directory)?;
             let observed = |boundary: &str| &observed[&bin_name(source.name, p, boundary)];
-            let (queues, verdict, token_verdict, physical_verdict) = match query {
+            let (queues, verdict, token_verdict, physical_verdict, sequence_verdict) = match query {
                 Err(error) => {
                     let failure = Verdict::Observation(format!("catalog source: {error}"));
-                    (0, failure.clone(), failure.clone(), failure)
+                    (0, failure.clone(), failure.clone(), failure.clone(), failure)
                 }
                 Ok(_) => {
                     let (queues, verdict, token_verdict) =
                         certify_case(&certify, &case_directory, observed)?;
-                    let physical_verdict = certify_stages(&certify, &case_directory, observed)?;
-                    (queues, verdict, token_verdict, physical_verdict)
+                    let (physical_verdict, sequence_verdict) =
+                        certify_stages(&certify, &case_directory, observed)?;
+                    (queues, verdict, token_verdict, physical_verdict, sequence_verdict)
                 }
             };
             *counts[p].entry(verdict.name()).or_default() += 1;
             *token_counts[p].entry(token_verdict.name()).or_default() += 1;
             *physical_counts[p].entry(physical_verdict.name()).or_default() += 1;
+            *sequence_counts[p].entry(sequence_verdict.name()).or_default() += 1;
             if verdict.name() != token_verdict.name() {
                 disagreements.push(format!(
                     "{}\t{}\tencoder {}\ttoken text {}\t{}",
@@ -464,7 +480,7 @@ pub fn run(arguments: Vec<String>, repository_root: &Path) -> Result<()> {
                 ));
             }
             let line = format!(
-                "{}\t{}\t{}\t{queues}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{queues}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 source.name,
                 source.suite,
                 pipeline.label,
@@ -473,7 +489,9 @@ pub fn run(arguments: Vec<String>, repository_root: &Path) -> Result<()> {
                 token_verdict.name(),
                 token_verdict.reason(),
                 physical_verdict.name(),
-                physical_verdict.reason()
+                physical_verdict.reason(),
+                sequence_verdict.name(),
+                sequence_verdict.reason()
             );
             lines.push_str(&line);
             print!("{line}");
@@ -487,6 +505,7 @@ pub fn run(arguments: Vec<String>, repository_root: &Path) -> Result<()> {
         ("token text", &token_counts),
         ("encoder (comparison)", &counts),
         ("physical (RA′, IX, Physical)", &physical_counts),
+        ("sequence (Structures, Sequence)", &sequence_counts),
     ] {
         println!();
         print!("{:<48}", format!("pipeline: {title}"));
@@ -582,21 +601,27 @@ pub(crate) fn certify_case<'a>(
     Ok((count, verdict, token_verdict))
 }
 
-/// Validate each queue down to Physical: `certify physical-validate-tokens
-/// CQ RA IX PHYSICAL` on the four payload texts of the queue
-/// (certify/README.md, "Below RA′: IX and Physical"): RA′ against the
-/// surface CQ, IX against RA′, Physical (by erasure) against IX's RA′
-/// program. Queues are paired in expansion order, as in [`certify_case`].
-/// Writes the payloads and `stages.tsv` (per queue: verdict, reason, and
-/// for an accept which path each stage took: `exact` or `normal forms`);
-/// returns the case verdict, the most severe of its queues'.
+/// Validate each queue down to Physical and then to the graded Sequence:
+/// `certify physical-validate-tokens CQ RA IX PHYSICAL` on the first four
+/// payload texts of the queue (certify/README.md, "Below RA′: IX and
+/// Physical"): RA′ against the surface CQ, IX against RA′, Physical (by
+/// erasure) against IX's RA′ program; and `certify sequence-validate-tokens
+/// CQ RA IX PHYSICAL GRADE`, which repeats those stages and validates the
+/// `grade` stack (certify/README.md, "Structures and Sequence"). Queues are
+/// paired in expansion order, as in [`certify_case`]. Writes the payloads and
+/// `stages.tsv` (per queue: verdicts, reasons, and for an accept which path
+/// each stage took); returns the two case verdicts, each the most severe of
+/// its queues'.
 pub(crate) fn certify_stages<'a>(
     certify: &Path,
     directory: &Path,
     observed: impl Fn(&str) -> &'a Result<Vec<String>, String>,
-) -> Result<Verdict> {
-    let boundaries = [BOUNDARIES[0], BOUNDARIES[1], STAGE_BOUNDARIES[0], STAGE_BOUNDARIES[1]];
+) -> Result<(Verdict, Verdict)> {
+    let boundaries = [BOUNDARIES[0], BOUNDARIES[1], STAGE_BOUNDARIES[0], STAGE_BOUNDARIES[1], STAGE_BOUNDARIES[2]];
+    // A failure at one of the first four boundaries fails both verdicts; a
+    // failure at `grade` only the sequence verdict.
     let mut counts = Vec::new();
+    let mut grade_failure = None;
     for boundary in boundaries {
         match observed(boundary) {
             Ok(payloads) => {
@@ -608,25 +633,48 @@ pub(crate) fn certify_stages<'a>(
             Err(diagnostic) => {
                 fs::write(directory.join(format!("{boundary}.error.txt")), diagnostic)?;
                 let first = diagnostic.lines().next().unwrap_or_default();
-                return Ok(Verdict::Observation(format!("{boundary}: {first}")));
+                let failure = Verdict::Observation(format!("{boundary}: {first}"));
+                if boundary != STAGE_BOUNDARIES[2] {
+                    return Ok((failure.clone(), failure));
+                }
+                grade_failure = Some(failure);
             }
         }
     }
-    if counts.iter().any(|&n| n != counts[0]) {
-        return Ok(Verdict::Observation(format!("payloads per boundary differ: {counts:?}")));
+    if counts[..4].iter().any(|&n| n != counts[0]) {
+        let failure = Verdict::Observation(format!("payloads per boundary differ: {counts:?}"));
+        return Ok((failure.clone(), failure));
+    }
+    if grade_failure.is_none() && counts[4] != counts[0] {
+        grade_failure = Some(Verdict::Observation(format!("payloads per boundary differ: {counts:?}")));
     }
     let count = counts[0];
-    let mut verdict = Verdict::Accept;
-    let mut queues = String::from("queue\tverdict\treason\tpath\n");
+    let (mut verdict, mut sequence_verdict) = (Verdict::Accept, Verdict::Accept);
+    let mut queues = String::from("queue\tverdict\treason\tpath\tsequence_verdict\tsequence_reason\tsequence_path\n");
     for i in 0..count {
         let files = boundaries.map(|boundary| directory.join(file_name(boundary, i, count, "tokens")));
-        let (next, stdout) = run_certify(certify, "physical-validate-tokens", &files)?;
+        let (next, stdout) = run_certify(certify, "physical-validate-tokens", &files[..4])?;
         let path = stdout.trim().strip_prefix("accepted: ").unwrap_or_default().to_owned();
-        queues.push_str(&format!("{}\t{}\t{}\t{path}\n", i + 1, next.name(), next.reason()));
+        let (sequence_next, sequence_path) = match &grade_failure {
+            Some(failure) => (failure.clone(), String::new()),
+            None => {
+                let (sequence_next, stdout) = run_certify(certify, "sequence-validate-tokens", &files)?;
+                (sequence_next, stdout.trim().strip_prefix("accepted: ").unwrap_or_default().to_owned())
+            }
+        };
+        queues.push_str(&format!(
+            "{}\t{}\t{}\t{path}\t{}\t{}\t{sequence_path}\n",
+            i + 1,
+            next.name(),
+            next.reason(),
+            sequence_next.name(),
+            sequence_next.reason()
+        ));
         verdict = most_severe(verdict, next, i, count);
+        sequence_verdict = most_severe(sequence_verdict, sequence_next, i, count);
     }
     fs::write(directory.join("stages.tsv"), queues)?;
-    Ok(verdict)
+    Ok((verdict, sequence_verdict))
 }
 
 /// The case verdict so far and queue `index`'s verdict: the more severe,

@@ -793,10 +793,41 @@ fn facade_observes_every_default_boundary_without_executing_the_query() {
         |input: syn::parse::ParseStream<'_>| cq_lang_structures::Program::parse(input, &physical),
         observe!(stage),
     ).unwrap();
-    syn::parse_str::<cq_lang_sequence::Program>(observe!(sequence)).unwrap();
-    let decomposed: cq_lang_sequence::Program = syn::parse_str(observe!(decompose)).unwrap();
-    let graded: cq_lang_sequence::Program = syn::parse_str(observe!(grade)).unwrap();
+    // A Sequence boundary prints its complete stack: the exact Physical and
+    // Structures programs the Sequence program is checked against.
+    let stack = |observed: &str| {
+        syn::parse::Parser::parse_str(
+            |input: syn::parse::ParseStream<'_>| {
+                let braced = |input: syn::parse::ParseStream<'_>, keyword: &str| {
+                    let name: syn::Ident = input.parse()?;
+                    if name != keyword {
+                        return Err(syn::Error::new(name.span(), format!("expected {keyword}")));
+                    }
+                    let body;
+                    syn::braced!(body in input);
+                    body.parse::<proc_macro2::TokenStream>()
+                };
+                let body = braced(input, "realization")?;
+                let parts = |input: syn::parse::ParseStream<'_>| {
+                    let physical: cq_lang_physical::Program = syn::parse2(braced(input, "physical")?)?;
+                    let structures = syn::parse::Parser::parse2(
+                        |input: syn::parse::ParseStream<'_>| cq_lang_structures::Program::parse(input, &physical),
+                        braced(input, "structures")?,
+                    )?;
+                    let sequence: cq_lang_sequence::Program = syn::parse2(braced(input, "sequence")?)?;
+                    Ok((physical, structures, sequence))
+                };
+                syn::parse::Parser::parse2(parts, body)
+            },
+            observed,
+        )
+        .unwrap()
+    };
+    stack(observe!(sequence));
+    let (_, _, decomposed) = stack(observe!(decompose));
+    let (graded_physical, graded_structures, graded) = stack(observe!(grade));
     assert_eq!(decomposed, graded);
+    cq_lang_sequence::check_grading(&graded_physical, &graded_structures, &graded, &cq_sequence_pull::machine()).unwrap();
     cq_lang_sequence::check_grading(&physical, &staged, &graded, &cq_sequence_pull::machine()).unwrap();
     let rust = observe!(final_rust);
     syn::parse_str::<syn::Expr>(rust).unwrap();

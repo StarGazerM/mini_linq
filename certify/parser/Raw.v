@@ -17,7 +17,7 @@
 From Stdlib Require Import List String Ascii ZArith Bool.
 Import ListNotations.
 From MiniLinq Require Import Relational RustFragment Group.
-From MiniLinq Require RA CQ Surface IX Physical.
+From MiniLinq Require RA CQ Surface IX Physical Sequence.
 
 Local Open Scope string_scope.
 
@@ -152,6 +152,32 @@ Record rphys : Type := RPhys {
   rh_output : string;
   rh_head_relation : string;
   rh_head : list rx;
+}.
+
+(** ** Raw token trees (the Structures and Sequence bodies of the [grade] stack)
+
+    The grammar reads the Structures and Sequence programs as token trees:
+    an identifier (every name token, contextual keywords included, by its
+    spelling), an integer, a punctuation character, a delimited group, or
+    any other token.  [read_sequence] and [read_structures] below read them
+    as syn's [Parse] impls do (languages/cq-lang-sequence/src/lib.rs:681-856,
+    languages/cq-lang-structures/src/lib.rs:25-45). *)
+Inductive rtt : Type :=
+| TId (s : string)
+| TInt (z : Z)
+| TP (p : string)
+| TG (delim : string) (ts : list rtt)
+| TO.
+
+(** [realization { physical { P } structures { S } sequence { Q } }]
+    (facade/cq-stage/src/realization.rs:293-300). *)
+Record rgrade : Type := RGrade {
+  rg_realization : string;
+  rg_physical : rphys;
+  rg_structures_kw : string;
+  rg_structures : list rtt;
+  rg_sequence_kw : string;
+  rg_sequence : list rtt;
 }.
 
 (** ** Reading the raw syntax *)
@@ -629,3 +655,134 @@ Definition lower_query (q : rquery) : res (Surface.sprogram value payload) :=
   do caps <- map_res lower_surface_capture (rq_captures q);
   do doms <- lower_doms (rq_doms q);
   inl (Surface.SProgram (rq_decls q) (Surface.SQuery (rq_head_relation q) head body caps) doms).
+
+
+(** ** Reading the graded Sequence stack *)
+
+(** Top-level items of a token tree list, split at [;]. *)
+Fixpoint split_at (p : string) (ts : list rtt) : list (list rtt) :=
+  match ts with
+  | [] => [[]]
+  | TP q :: rest => if String.eqb p q then [] :: split_at p rest
+                    else match split_at p rest with c :: cs => (TP q :: c) :: cs | [] => [[TP q]] end
+  | t :: rest => match split_at p rest with c :: cs => (t :: c) :: cs | [] => [[t]] end
+  end.
+
+Definition ident_list (ts : list rtt) : res (list string) :=
+  map_res (fun c => match c with [TId x] => inl x | _ => inr "expected an identifier list" end)
+          (match ts with [] => [] | _ => split_at "," ts end).
+
+(** Structures: only the canonical references are read
+    ([r canon = rows | host | [K];], [CanonSource]); every other entry
+    carries no meaning (ir_structures.tex:736-740). *)
+Definition canon_entry (e : list rtt) : option (string * Sequence.canon_ref) :=
+  match e with
+  | [TId r; TId "canon"; TP "="; TId "rows"] => Some (r, Sequence.CanonRows)
+  | [TId r; TId "canon"; TP "="; TId "host"] => Some (r, Sequence.CanonHost)
+  | [TId r; TId "canon"; TP "="; TG "[" _] => Some (r, Sequence.CanonKeys)
+  | _ => None
+  end.
+
+Fixpoint filter_some {A} (l : list (option A)) : list A :=
+  match l with [] => [] | Some a :: l' => a :: filter_some l' | None :: l' => filter_some l' end.
+
+Definition read_structures (ts : list rtt) : res Sequence.sfacts :=
+  match ts with
+  | TId "structures" :: TG "{" body :: _ =>
+      let entries := match body with TId "providers" :: TG "{" _ :: rest => rest | _ => body end in
+      inl (filter_some (map canon_entry (split_at ";" entries)))
+  | _ => inr "expected a Structures program"
+  end.
+
+(** A term boundary after an identifier: the identifier is a reference
+    (lib.rs:739-747). *)
+Definition at_boundary (ts : list rtt) : bool :=
+  match ts with [] => true | TP ";" :: _ | TP "," :: _ => true | _ => false end.
+
+Definition nat_of (z : Z) : nat := Z.to_nat z.
+
+(** The [=>] of a [choose] arm: its guard is not meaning (BE-Choose). *)
+Fixpoint after_arrow (ts : list rtt) : option (list rtt) :=
+  match ts with
+  | TP "=" :: TP ">" :: rest => Some rest
+  | _ :: rest => after_arrow rest
+  | [] => None
+  end.
+
+Fixpoint read_term (fuel : nat) (ts : list rtt) : res (Sequence.sterm * list rtt) :=
+  match fuel with
+  | O => inr "Sequence term too deep"
+  | S f =>
+      let arms (body : list rtt) : res (list Sequence.sterm) :=
+        map_res (fun c => do r <- read_term f c;
+                          match r with (t, []) => inl t | _ => inr "unexpected tokens after an arm" end)
+                (split_at "," body) in
+      match ts with
+      | TId x :: rest =>
+          if at_boundary rest then inl (Sequence.SRef x, rest) else
+          match x, rest with
+          | "union", TG "[" body :: rest' => do a <- arms body; inl (Sequence.SUnion a, rest')
+          | "rows", TId r :: rest' => inl (Sequence.SRows r, rest')
+          | "map", TId r :: rest' => do p <- read_term f rest'; inl (Sequence.SMap r (fst p), snd p)
+          | "compact", TId r :: rest' => do p <- read_term f rest'; inl (Sequence.SCompact r (fst p), snd p)
+          | "flatten", _ => do p <- read_term f rest; inl (Sequence.SFlatten (fst p), snd p)
+          | "partition_k", TG "[" ks :: TG "(" [TInt n] :: rest' =>
+              do keys <- ident_list ks; do p <- read_term f rest';
+              inl (Sequence.SPartition keys (nat_of n) (fst p), snd p)
+          | "tile", TInt n :: TId "items" :: TInt _ :: rest' =>
+              do p <- read_term f rest'; inl (Sequence.STile (nat_of n) (fst p), snd p)
+          | "tile", TInt n :: rest' => do p <- read_term f rest'; inl (Sequence.STile (nat_of n) (fst p), snd p)
+          | "lookup", TId b :: TG "[" ks :: rest' =>
+              do keys <- ident_list ks; do p <- read_term f rest'; inl (Sequence.SLookup b keys (fst p), snd p)
+          | "fold", TId "count" :: rest' => do p <- read_term f rest'; inl (Sequence.SFold Sequence.MCount (fst p), snd p)
+          | "fold", TId "or" :: rest' => do p <- read_term f rest'; inl (Sequence.SFold Sequence.MOr (fst p), snd p)
+          | "fold", TId "sum" :: TId c :: rest' => do p <- read_term f rest'; inl (Sequence.SFold (Sequence.MSum c) (fst p), snd p)
+          | "group", TId r :: rest' => do p <- read_term f rest'; inl (Sequence.SGroup r (fst p), snd p)
+          | "canon", _ => do p <- read_term f rest; inl (Sequence.SCanon (fst p), snd p)
+          | "store", TId "capacity" :: TInt _ :: rest' => do p <- read_term f rest'; inl (Sequence.SStore (fst p), snd p)
+          | "store", _ => do p <- read_term f rest; inl (Sequence.SStore (fst p), snd p)
+          | "choose", TG "[" body :: rest' =>
+              do a <- map_res (fun c => match after_arrow c with
+                                       | Some t => do r <- read_term f t;
+                                                   match r with (t', []) => inl t' | _ => inr "unexpected tokens after a choose arm" end
+                                       | None => inr "a choose arm without =>"
+                                       end) (split_at "," body);
+              inl (Sequence.SChoose a, rest')
+          | _, _ => inl (Sequence.SRef x, rest)
+          end
+      | _ => inr "expected a Sequence term"
+      end
+  end.
+
+(** The nesting bound of a Sequence term (deeper terms are out of the
+    fragment, never accepted). *)
+Definition term_fuel : nat := 1000.
+
+Definition read_definition (c : list rtt) : res (string * Sequence.sterm) :=
+  match c with
+  | TId n :: TP "=" :: rest =>
+      do r <- read_term term_fuel rest;
+      match r with (t, []) => inl (n, t) | _ => inr ("unexpected tokens after Sequence definition " ++ n) end
+  | _ => inr "expected a Sequence definition"
+  end.
+
+(** [sequence { d; ..; [output p;] } [graded ..] [evidence ..] [representation ..]]:
+    only the definitions are meaning. *)
+Definition read_sequence (ts : list rtt) : res Sequence.sprogram :=
+  match ts with
+  | TId "sequence" :: TG "{" body :: _ =>
+      let items := filter (fun c => match c with [] => false | TId "output" :: _ => false | _ => true end)
+                          (split_at ";" body) in
+      do ds <- map_res read_definition items; inl (Sequence.SProgram ds)
+  | _ => inr "expected a Sequence program"
+  end.
+
+Definition lower_grade (g : rgrade) : res (Physical.program value payload * Sequence.sfacts * Sequence.sprogram) :=
+  if negb (String.eqb (rg_realization g) "realization" && String.eqb (rg_structures_kw g) "structures"
+           && String.eqb (rg_sequence_kw g) "sequence")
+  then inr "expected a realization { physical .. structures .. sequence .. } stack"
+  else
+    do e <- lower_physical (rg_physical g);
+    do f <- read_structures (rg_structures g);
+    do q <- read_sequence (rg_sequence g);
+    inl (e, f, q).

@@ -110,3 +110,24 @@ Print Assumptions Domain.adom_captures.
 Print Assumptions Domain.adom_dcaps.
 Print Assumptions SurfaceConcrete.dom_step_sound.
 Print Assumptions SurfaceConcrete.normalize_any.
+
+(* Structures and Sequence at the grade boundary (README "Structures and
+   Sequence"): provider, codec and printer laws are premises or the
+   definition of the meaning, not axioms. *)
+From MiniLinq Require Sequence SequenceValidate.
+From MiniLinqParser Require SequenceTokens.
+Print Assumptions SequenceValidate.map_sound.
+Print Assumptions SequenceValidate.rename_scan_distinct.
+Print Assumptions SequenceValidate.membership_sound.
+Print Assumptions SequenceValidate.flatten_sound.
+Print Assumptions SequenceValidate.group_den_sup.
+Print Assumptions SequenceValidate.gstream_distinct.
+Print Assumptions SequenceValidate.union_sound.
+Print Assumptions SequenceValidate.build_sound.
+Print Assumptions SequenceValidate.chk_sound.
+Print Assumptions SequenceValidate.seq_check_sound.
+Print Assumptions SequenceValidate.seq_validate_sound.
+Print Assumptions Text.read_grade_sound.
+Print Assumptions Text.grade_meaning_unique.
+Print Assumptions SequenceTokens.base_check_sound.
+Print Assumptions SequenceTokens.validate_sequence_tokens_sound.

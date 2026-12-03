@@ -38,14 +38,16 @@
 //! (`certify.rs`) does for a case's authored pipeline. A module that compiles
 //! several queries (staged kernels) or a query whose surface runs several
 //! queues yields several payload pairs, paired in expansion order
-//! (`certify::certify_case`). The `index_requirements` and `physical`
-//! boundaries are observed the same way and validated with the RA′ pair by
-//! `certify::certify_stages` (`certify physical-validate-tokens`).
+//! (`certify::certify_case`). The `index_requirements`, `physical` and
+//! `grade` boundaries are observed the same way and validated with the RA′
+//! pair by `certify::certify_stages` (`certify physical-validate-tokens` and
+//! `certify sequence-validate-tokens`).
 //!
 //! Output: `target/mini-linq-certify/tpch/summary.tsv` (this run) and
 //! `target/mini-linq-certify/tpch/<pipeline>/summary.tsv`, one line per kernel
 //! and configuration module: `kernel module pipeline queues verdict reason
-//! token_verdict token_reason physical_verdict physical_reason`.
+//! token_verdict token_reason physical_verdict physical_reason
+//! sequence_verdict sequence_reason`.
 //! `<pipeline>/<kernel>/<module>/` keeps the payloads, documents and per-queue
 //! verdicts (`queues.tsv`, `stages.tsv`); a module whose payloads equal an
 //! earlier module's is validated once: its directory holds copies of that
@@ -69,7 +71,8 @@ const OBSERVED_COMPILE: &str = "crate::tpch_runtime::certify_compile!";
 /// The configuration module a `--planner` pipeline replaces the plan of.
 const DEFAULT_MODULE: &str = "default";
 /// Every observed boundary, in `certify::certify_stages`'s order.
-const OBSERVED: [&str; 4] = [BOUNDARIES[0], BOUNDARIES[1], STAGE_BOUNDARIES[0], STAGE_BOUNDARIES[1]];
+const OBSERVED: [&str; 5] =
+    [BOUNDARIES[0], BOUNDARIES[1], STAGE_BOUNDARIES[0], STAGE_BOUNDARIES[1], STAGE_BOUNDARIES[2]];
 /// Separates the runtime text from the observer macros appended to its copy.
 const MARKER: &str = "\n// `cargo xtask certify --tpch` observer (xtask/src/tpch/certify.rs).\n";
 
@@ -184,15 +187,15 @@ pub(crate) fn run(arguments: Vec<String>, root: &Path) -> Result<()> {
     let mut observed = observe(&crate_directory, &bins)?;
 
     let mut summary = String::from(
-        "kernel\tmodule\tpipeline\tqueues\tverdict\treason\ttoken_verdict\ttoken_reason\tphysical_verdict\tphysical_reason\n",
+        "kernel\tmodule\tpipeline\tqueues\tverdict\treason\ttoken_verdict\ttoken_reason\tphysical_verdict\tphysical_reason\tsequence_verdict\tsequence_reason\n",
     );
     // Counts of the `default` module per pipeline, and of every authored
     // configuration module (authored pipeline only), per path: token text,
-    // encoder, physical (`certify::certify_stages`).
-    let mut counts: Vec<[BTreeMap<&'static str, usize>; 3]> = vec![Default::default(); pipelines.len()];
-    let mut authored: BTreeMap<String, [BTreeMap<&'static str, usize>; 3]> = BTreeMap::new();
+    // encoder, physical and sequence (`certify::certify_stages`).
+    let mut counts: Vec<[BTreeMap<&'static str, usize>; 4]> = vec![Default::default(); pipelines.len()];
+    let mut authored: BTreeMap<String, [BTreeMap<&'static str, usize>; 4]> = BTreeMap::new();
     let mut disagreements = Vec::new();
-    let mut validated: BTreeMap<Vec<Vec<String>>, ([Verdict; 3], usize, PathBuf)> = BTreeMap::new();
+    let mut validated: BTreeMap<Vec<Vec<String>>, ([Verdict; 4], usize, PathBuf)> = BTreeMap::new();
     for (p, pipeline) in pipelines.iter().enumerate() {
         let directory = out.join(&pipeline.directory);
         if directory.exists() {
@@ -237,7 +240,7 @@ pub(crate) fn run(arguments: Vec<String>, root: &Path) -> Result<()> {
                 };
                 let key: Option<Vec<Vec<String>>> =
                     results.iter().map(|result| result.as_ref().ok().cloned()).collect();
-                let ([verdict, token_verdict, physical_verdict], queues) =
+                let ([verdict, token_verdict, physical_verdict, sequence_verdict], queues) =
                     match key.as_ref().and_then(|key| validated.get(key)) {
                         Some((verdicts, queues, first)) => {
                             // The same payloads, documents and per-queue verdicts
@@ -256,16 +259,16 @@ pub(crate) fn run(arguments: Vec<String>, root: &Path) -> Result<()> {
                         None => {
                             let (queues, verdict, token_verdict) =
                                 certify::certify_case(&certify, &module_directory, observed)?;
-                            let physical_verdict =
+                            let (physical_verdict, sequence_verdict) =
                                 certify::certify_stages(&certify, &module_directory, observed)?;
-                            let verdicts = [verdict, token_verdict, physical_verdict];
+                            let verdicts = [verdict, token_verdict, physical_verdict, sequence_verdict];
                             if let Some(key) = key {
                                 validated.insert(key, (verdicts.clone(), queues, module_directory.clone()));
                             }
                             (verdicts, queues)
                         }
                     };
-                let paths = [&token_verdict, &verdict, &physical_verdict];
+                let paths = [&token_verdict, &verdict, &physical_verdict, &sequence_verdict];
                 if module == DEFAULT_MODULE {
                     for (counts, verdict) in counts[p].iter_mut().zip(paths) {
                         *counts.entry(verdict.name()).or_default() += 1;
@@ -287,7 +290,7 @@ pub(crate) fn run(arguments: Vec<String>, root: &Path) -> Result<()> {
                     ));
                 }
                 let line = format!(
-                    "{}\t{module}\t{}\t{queues}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                    "{}\t{module}\t{}\t{queues}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                     case.name,
                     pipeline.label,
                     verdict.name(),
@@ -295,7 +298,9 @@ pub(crate) fn run(arguments: Vec<String>, root: &Path) -> Result<()> {
                     token_verdict.name(),
                     token_verdict.reason(),
                     physical_verdict.name(),
-                    physical_verdict.reason()
+                    physical_verdict.reason(),
+                    sequence_verdict.name(),
+                    sequence_verdict.reason()
                 );
                 lines.push_str(&line);
                 print!("{line}");
@@ -321,7 +326,7 @@ pub(crate) fn run(arguments: Vec<String>, root: &Path) -> Result<()> {
             println!();
         }
     };
-    for (path, title) in ["token text", "encoder (comparison)", "physical (RA′, IX, Physical)"].into_iter().enumerate() {
+    for (path, title) in ["token text", "encoder (comparison)", "physical (RA′, IX, Physical)", "sequence (Structures, Sequence)"].into_iter().enumerate() {
         table(
             &format!("module default, {title}"),
             pipelines.iter().zip(&counts).map(|(pipeline, counts)| (pipeline.label.as_str(), &counts[path])).collect(),

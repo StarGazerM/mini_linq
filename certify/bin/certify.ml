@@ -35,6 +35,12 @@
    RA′, whether the stage's RA′ program is syntactically its input's
    ("exact") or only has equivalent normal forms ("normal forms";
    diagnostic, [PhysicalValidate.exact_plan]).
+   sequence-validate-tokens CQ_TOKENS RA_TOKENS IX_TOKENS PHYSICAL_TOKENS GRADE_TOKENS
+   validates the queue as physical-validate-tokens and then the graded
+   Sequence stack of the grade boundary: Structures against the observed
+   Physical, Sequence against the stack's Physical
+   ([SequenceTokens.validate_sequence_tokens_sound]).  Exit status as
+   ra-validate-tokens.
    ra-text-check RA_TOKENS RA_FILE (diagnostic) exits 0 when the token text
    reads as the same plan as the S-expression document, 1 when it does not,
    3 when the token text is out of the fragment. *)
@@ -197,6 +203,14 @@ let validate_physical_tokens cq_tokens ra_tokens ix_tokens ph_tokens =
              (path p x.C.ix_plan) (path x.C.ix_plan (C.erase e))
        | _ -> print_endline "accepted")
 
+let validate_sequence_tokens cq_tokens ra_tokens ix_tokens ph_tokens gr_tokens =
+  let cq = load_text cq_tokens and ra = load_text ra_tokens and ix = load_text ix_tokens
+  and ph = load_text ph_tokens and gr = load_text gr_tokens in
+  match C.validate_sequence_tokens cq ra ix ph gr with
+  | C.Inr reason -> Printf.eprintf "certify: out of fragment: %s\n" reason; exit 3
+  | C.Inl (Some reason) -> Printf.eprintf "certify: rejected: %s\n" reason; exit 1
+  | C.Inl None -> print_endline "accepted"
+
 let read_text kind path =
   let text = load_text path in
   let ok = function C.Inl _ -> None | C.Inr m -> Some m in
@@ -303,11 +317,13 @@ let () =
   | [| _; "ra-validate-tokens"; cq; ra |] -> validate_tokens cq ra
   | [| _; "ra-text-check"; ra_tokens; ra |] -> ra_text_check ra_tokens ra
   | [| _; "physical-validate-tokens"; cq; ra; ix; ph |] -> validate_physical_tokens cq ra ix ph
+  | [| _; "sequence-validate-tokens"; cq; ra; ix; ph; gr |] -> validate_sequence_tokens cq ra ix ph gr
   | [| _; "read-text"; ("cq" | "ra" | "ix" | "physical" as kind); path |] -> read_text kind path
   | _ ->
       prerr_endline
         "usage: certify (eval-cq | eval-ra) FILE | certify ra-validate CQ_FILE RA_FILE\n\
         \       certify ra-validate-tokens CQ_TOKENS RA_TOKENS | certify ra-validate-text CQ_FILE RA_TOKENS\n\
         \       certify physical-validate-tokens CQ_TOKENS RA_TOKENS IX_TOKENS PHYSICAL_TOKENS\n\
+        \       certify sequence-validate-tokens CQ_TOKENS RA_TOKENS IX_TOKENS PHYSICAL_TOKENS GRADE_TOKENS\n\
         \       certify ra-text-check RA_TOKENS RA_FILE | certify read-text (cq | ra | ix | physical) TOKENS";
       exit 2

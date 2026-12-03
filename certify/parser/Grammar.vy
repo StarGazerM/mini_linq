@@ -43,6 +43,7 @@ From MiniLinqParser Require Import Raw.
 %start<rquery> cq_text
 %start<rix> ix_text
 %start<rphys> physical_text
+%start<rgrade> grade_text
 
 %type<string> name
 %type<list string> names names1
@@ -106,6 +107,9 @@ From MiniLinqParser Require Import Raw.
 %type<string> name_base name_nc name_ret name_u0 name_u1
 %type<list (string * string * list rx)> gaggs
 %type<string * string * list rx> gagg
+%type<rphys> physical_body
+%type<rtt> vtt
+%type<list rtt> vtts
 
 %%
 
@@ -188,9 +192,45 @@ supply:
    `any`/`all`/`fused`, and after a witness not `fused`. *)
 
 physical_text:
+| physical_body EOF { $1 }
+
+physical_body:
 | PHYSICAL LBRACE decls captures facts pdefs RETURN canon_flag dedup_flag name_ret
-    AS name LPAREN exprs RPAREN SEMI RBRACE EOF
+    AS name LPAREN exprs RPAREN SEMI RBRACE
     { RPhys (map rdecl_decl $3) $4 $5 $6 $8 $9 $10 $12 $14 }
+
+(* The `grade` observation: the Sequence carrier's complete stack
+   `realization { physical { P } structures { S } sequence { Q } }`
+   (facade/cq-stage/src/realization.rs:293-300).  Physical is read as at
+   the `physical` boundary; Structures and Sequence are token trees, read by
+   Raw.read_structures / Raw.read_sequence (their keywords are contextual:
+   syn reads a constructor spelling at a term boundary as a reference). *)
+grade_text:
+| name LBRACE PHYSICAL LBRACE physical_body RBRACE name LBRACE vtts RBRACE name LBRACE vtts RBRACE RBRACE EOF
+    { RGrade $1 $5 $7 $9 $11 $13 }
+
+vtts:
+|          { [] }
+| vtt vtts { $1 :: $2 }
+
+vtt:
+| name { TId $1 }
+| INT { TInt $1 }
+| LPAREN vtts RPAREN { TG "(" $2 }
+| LBRACK vtts RBRACK { TG "[" $2 }
+| LBRACE vtts RBRACE { TG "{" $2 }
+| SEMI { TP ";" } | COMMA { TP "," } | EQ { TP "=" } | LT { TP "<" } | GT { TP ">" }
+| PLUS { TP "+" } | DOT { TP "." } | AT { TP "@" } | COLON { TP ":" } | COLON2 { TP "::" }
+| MINUS { TP "-" } | STAR { TP "*" } | AMP { TP "&" } | POUND { TP "#" } | BANG { TP "!" }
+| EQEQ { TP "==" } | NE { TP "!=" } | LE { TP "<=" } | GE { TP ">=" } | SLASH { TP "/" }
+| PERCENT { TP "%" } | ANDAND { TP "&&" } | OROR { TP "||" } | PIPE { TP "|" }
+| DOTDOT { TP ".." } | DOTDOTEQ { TP "..=" } | UNDERSCORE { TP "_" }
+| AS { TId "as" } | ELSE { TId "else" } | FALSE { TId "false" } | FOR { TId "for" }
+| IF { TId "if" } | IN { TId "in" } | LET { TId "let" } | MUT { TId "mut" } | PUB { TId "pub" }
+| STRUCT { TId "struct" } | TRUE { TId "true" } | WHERE { TId "where" }
+| RELATION { TId "relation" } | CAPTURE { TId "capture" } | OUTPUT { TId "output" }
+| RETURN { TId "return" } | CONST { TId "const" } | DECLARED_EVIDENCE { TId "declared_evidence" }
+| STR { TO } | CHAR { TO } | OTHERLIT { TO } | KEYWORD { TO } | OTHERPUNCT { TO }
 
 (* Fact ::= "consumer" "canonical" ";" (a second one is a syn error). *)
 facts:

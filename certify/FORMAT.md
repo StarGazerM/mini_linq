@@ -169,6 +169,15 @@ with the validator:
 Anything the grammar does not derive is an out-of-fragment syntax error naming
 the offending token (exit 3), never a guess.
 
+`certify sequence-validate-tokens` also reads `grade.tokens`, the Sequence
+carrier's stack `realization { physical { P } structures { S } sequence { Q } }`
+(`grade_text`). `P` reads as the `physical` payload does. `S` and `Q` are
+token trees. From `S`, only the `r canon = rows | host | [K];` entries are
+read. From `Q`, only the definitions are read, as `Sequence.sterm`
+(`Raw.read_sequence`). Sizes, `choose` guards, `output`, `graded`, `evidence`
+and `representation` are dropped. A lifetime (`'_`) is an `OTHERLIT` token,
+which a token tree accepts.
+
 ## Surface CQ (`theories/Surface.v`)
 
 The program as parsed from the `cq` payload, before normalisation.

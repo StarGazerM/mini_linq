@@ -320,7 +320,11 @@ where
     }
     fn context(&self) -> Context { self.physical.context() }
     fn output_consumer(&self) -> Option<&OutputConsumer> { self.sequence.output_consumer() }
-    fn program_tokens(&self) -> TokenStream { self.sequence.to_token_stream() }
+    /// The complete stack: a Sequence program is checked against, and means
+    /// nothing without, the exact Physical and Structures programs it carries.
+    /// An observer therefore receives `realization { physical { .. }
+    /// structures { .. } sequence { .. } }`, which [`Parse`] reads back.
+    fn program_tokens(&self) -> TokenStream { self.to_token_stream() }
 }
 
 /// A complete checked stack and a lower refinement of it (ST-Refine).
