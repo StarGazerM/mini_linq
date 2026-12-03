@@ -222,7 +222,10 @@ Definition path_constant (global : bool) (segments : list string) : option Z :=
   else None.
 
 (** One-argument calls read as the identity (certify.rs [is_identity_call]):
-    the path, without one leading [::], is one of these. *)
+    the path, without one leading [::], is one of these.  [i128::from] and
+    [i64::from] are [From] conversions, which Rust defines only where they are
+    lossless (widening); values are exact integers ([RustFragment.v]), so a
+    widening conversion is the identity. *)
 Definition is_identity_call (f : rx) : bool :=
   match f with
   | XPath _ segments =>
@@ -230,6 +233,7 @@ Definition is_identity_call (f : rx) : bool :=
       String.eqb t "std::convert::identity" || String.eqb t "core::convert::identity"
       || String.eqb t "std::clone::Clone::clone" || String.eqb t "core::clone::Clone::clone"
       || String.eqb t "Clone::clone"
+      || String.eqb t "i128::from" || String.eqb t "i64::from"
   | _ => false
   end.
 
@@ -273,6 +277,9 @@ Fixpoint lower_expr (e : rx) : res rexpr :=
            end)
   | XMethod recv m [] =>
       if String.eqb m "to_owned" || String.eqb m "clone" then lower_expr recv
+      (* Premise StoredCoefficient (RustFragment.v): a [Date] / [Decimal<S>]
+         value is its stored integer, so these accessors read as the identity. *)
+      else if stored_coefficient_method m then lower_expr recv
       else if String.eqb m "unwrap" then
         match recv with
         | XCall (XPath false ["Some"]) [a] => lower_expr a

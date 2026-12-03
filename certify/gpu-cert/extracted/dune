@@ -1,0 +1,9 @@
+(coq.extraction
+ (prelude Extract)
+ (extracted_modules gpucertified)
+ (theories Stdlib MenhirLib MiniLinq MiniLinqParser MiniLinqGpuCert))
+
+(library
+ (name gpucertified)
+ (modules gpucertified)
+ (flags (:standard -w -a)))

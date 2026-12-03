@@ -52,6 +52,7 @@ The scripts call `opam exec --switch=mini-linq`.
 | `validate.sh` | runs the validator over the planner exports and reports |
 | `../features/workloads/xtask/src/certify.rs` | `cargo xtask certify`: verdicts for the real compiles of the workload catalog (section "Real compiles") |
 | `../features/workloads/xtask/src/tpch/certify.rs` | `cargo xtask certify --tpch`: the same for the TPC-H-derived kernels (section "TPC-H kernels") |
+| `gpu-cert/` | per-run result certificates for GPU executions: the fast verified evaluator (`Fast.fast_answers_eq`), the run checker `check_run` / `check_run_sound`, `gpucert check DIR` (gpu-cert/README.md) |
 
 ## What is modelled
 
@@ -67,6 +68,8 @@ predicates map to `doc/formal/denotation.tex` as follows:
 | `TotalValue`, `TotalTest` (predicates) | Total functional Rust, denotation.tex:101-104 |
 | `TotalIter` (predicate; finiteness is structural, an iterator is a `list`) | Finite pure generators, denotation.tex:105-107 |
 | `FreeVariablePreservation` (predicate) | Free-variable preservation, denotation.tex:108-111 |
+| `stored_coefficient_method` (`RustFragment.v`), read by `Raw.lower_expr` and the encoder `rexpr` | **StoredCoefficient** (trusted, about Rust host values): a `cq_load::Date` value is `VInt` of its epoch-day count and a `cq_load::Decimal<S>` value is `VInt` of its scaled coefficient value·10^S. Source: `pub struct Decimal<const SCALE: u32 = 2>(i64)`, io/cq-load/src/scalar.rs:71-76, with `scaled(self) -> i64 { self.0 }` at :87-89; `pub struct Date(i32)`, :277-279, with `days_since_epoch(self) -> i32 { self.0 }` at :287-289; both derive `Ord` on that integer (:74, :278). Under it `e.days_since_epoch()` and `e.scaled()` denote `e`; only these two method names, with no arguments, read so. Every theorem about a payload containing one of them describes the Rust run only under this premise. |
+| `is_identity_call` (`Raw.v`), encoder `is_identity_call` | `i128::from(e)` and `i64::from(e)` denote `e`: Rust implements `From` only for lossless (widening) integer conversions, and values are exact integers (no new premise) |
 
 Evaluation returns `option`. `None` means the input is outside the premises:
 a panic, an ill-typed value or an unbound name. The meaning itself has no

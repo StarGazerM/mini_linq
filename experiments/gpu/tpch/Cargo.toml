@@ -3,6 +3,17 @@ name = "cq-gpu-tpch"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# Per-run result certificates (certify/gpu-cert/README.md): a separate driver
+# binary and one certificate writer per stage. Without it the generated
+# production code is unchanged.
+certificates = []
+
+[[bin]]
+name = "cq-gpu-tpch-certify"
+path = "src/bin/cq-gpu-tpch-certify.rs"
+required-features = ["certificates"]
+
 [dependencies]
 cq-lang-gpu = { path = "../sequence/ir" }
 bench-check = { path = "../../../testkit/bench-check" }

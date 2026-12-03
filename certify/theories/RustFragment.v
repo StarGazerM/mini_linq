@@ -40,6 +40,20 @@
       spell, so no capture or parameter of the program binds it).  What that
       value must be is the codec premise of [Domain.v]: the code [f(t)] of a
       lawful codec; the theorems quantify over the host, hence over the codec.
+    - Premise StoredCoefficient (representation of [cq_load::Date] and
+      [cq_load::Decimal<S>]): a value of either type is the integer it stores,
+      [VInt] of the signed epoch-day count ([Date(i32)],
+      io/cq-load/src/scalar.rs:277-279) or of the scaled coefficient
+      [value·10^S] ([Decimal<S>(i64)], scalar.rs:71-76).  Their derived [Ord]
+      is the integer's (scalar.rs:74, 278).  Under this premise the accessors
+      [e.days_since_epoch()] (scalar.rs:287-289, returns [self.0]) and
+      [e.scaled()] (scalar.rs:87-89, returns [self.0]) denote [e]; the reading
+      ([Raw.lower_expr], [stored_coefficient_method]) and the encoder
+      (certify.rs [rexpr]) map them to their receiver.  The premise is about
+      the Rust host values a run supplies (stored columns, parameters), not a
+      Rocq fact: it is listed in certify/README.md's trusted table, and every
+      theorem about a payload that contains one of these accessors holds of
+      the Rust run only under it.
 
     Proved here: the Leibniz and Order premises for [value]
     ([concrete_host]) and free-variable preservation
@@ -235,6 +249,12 @@ Inductive payload : Type :=
 (** The reserved host name of the code of domain capture [k]: a space never
     occurs in a Rust identifier. *)
 Definition dslot (k : string) : string := String.append "domain " k.
+
+(** The accessors that denote their receiver under premise StoredCoefficient
+    (header): exactly the method names [days_since_epoch] ([cq_load::Date])
+    and [scaled] ([cq_load::Decimal<S>]), with no arguments. *)
+Definition stored_coefficient_method (m : string) : bool :=
+  String.eqb m "days_since_epoch" || String.eqb m "scaled".
 
 Definition extend (s : string -> option value) (x : string) (v : value) : string -> option value :=
   fun y => if String.eqb y x then Some v else s y.

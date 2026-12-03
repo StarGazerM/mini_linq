@@ -118,6 +118,12 @@ readings in Rocq:
   `::core::clone::Clone::clone(x)`, as the recursion surface emits it),
   `Some(x).unwrap()`, `std::convert::identity(x)`, `*x` and parentheses
   denote `x`;
+* the lossless `From` conversions `i128::from(x)` and `i64::from(x)` denote
+  `x` (values are exact integers);
+* `x.days_since_epoch()` and `x.scaled()` denote `x`, under premise
+  StoredCoefficient (`theories/RustFragment.v`): a `cq_load::Date` or
+  `cq_load::Decimal<S>` value is its stored integer (day count, scaled
+  coefficient). Only these two method names, with no arguments;
 * `i32::MAX`, `i32::MIN`, `i64::MAX`, `i64::MIN`, `u32::MAX`, `u64::MAX`,
   `usize::MAX` and the unsigned `MIN`s become integer literals;
 * integer literal suffixes are dropped (`5i64` is `5`);

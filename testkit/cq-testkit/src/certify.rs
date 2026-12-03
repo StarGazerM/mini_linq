@@ -54,6 +54,16 @@ pub fn cq_document(program: &cq::Program, database: &Database, parameters: &Para
         .map(|d| (name(&d.name), d.columns.iter().map(|c| c.domain.as_ref().and_then(|d| d.id)).collect()))
         .collect();
     let context = Context { logical: &logical, domains: &domains, captures: &query.captures };
+    // Out of the fragment as on the token path (`SurfaceConcrete.normalize_any`):
+    // a grouped query whose valuation reads a variable at a code-domain column
+    // (min/max fold over codes; certify/README.md "Code domains", finding 2).
+    if let Some(group) = &query.group {
+        let mut coded = BTreeSet::new();
+        coded_variables(&query.body, &domains, &mut coded);
+        if group.valuation.iter().any(|v| coded.contains(&name(v))) {
+            return Err("a grouped query over code-domain variables".into());
+        }
+    }
     let body = items(&query.body, &context)?;
     let group = match &query.group {
         Some(group) => format!(
@@ -358,9 +368,10 @@ fn path_constant(path: &syn::Path) -> Option<String> {
     })
 }
 
-/// One-argument calls the encoder reads as the identity: `identity(x)` and the
+/// One-argument calls the encoder reads as the identity: `identity(x)`, the
 /// fully qualified `Clone::clone(x)` that surface extensions emit (the same
-/// reading as `x.clone()`).
+/// reading as `x.clone()`), and the lossless (widening) `From` conversions
+/// `i128::from(x)` / `i64::from(x)` (values are exact integers).
 fn is_identity_call(func: &syn::Expr) -> bool {
     let syn::Expr::Path(p) = func else { return false };
     let text = p.path.to_token_stream().to_string().replace(' ', "");
@@ -372,6 +383,8 @@ fn is_identity_call(func: &syn::Expr) -> bool {
             | "std::clone::Clone::clone"
             | "core::clone::Clone::clone"
             | "Clone::clone"
+            | "i128::from"
+            | "i64::from"
     )
 }
 
@@ -420,6 +433,16 @@ fn rexpr(expr: &syn::Expr) -> Result<String> {
         }
         // Identity conversions: `x.to_owned()`, `x.clone()`, `Some(x).unwrap()`.
         Expr::MethodCall(m) if m.args.is_empty() && (m.method == "to_owned" || m.method == "clone") => {
+            rexpr(&m.receiver)?
+        }
+        // Premise StoredCoefficient (certify/theories/RustFragment.v): a
+        // `cq_load::Date` / `Decimal<S>` value is its stored integer, so
+        // `days_since_epoch()` and `scaled()` denote their receiver.
+        Expr::MethodCall(m)
+            if m.args.is_empty()
+                && m.turbofish.is_none()
+                && (m.method == "days_since_epoch" || m.method == "scaled") =>
+        {
             rexpr(&m.receiver)?
         }
         Expr::MethodCall(m) if m.args.is_empty() && m.method == "unwrap" => match &*m.receiver {
@@ -523,6 +546,26 @@ fn binders(body: &cq_syntax::CommaList<cq::BodyItem>, out: &mut BTreeSet<String>
             cq::BodyItem::Let(l) => out.extend(cq::rust::bindings(&l.pattern).iter().map(name)),
             cq::BodyItem::For(f) => out.extend(cq::rust::bindings(&f.pattern).iter().map(name)),
             cq::BodyItem::Block(b) => b.branches.iter().for_each(|branch| binders(&branch.body, out)),
+            _ => (),
+        }
+    }
+}
+
+/// The variables bound at a code-domain column of a positive atom.
+fn coded_variables(body: &cq_syntax::CommaList<cq::BodyItem>, domains: &Domains, out: &mut BTreeSet<String>) {
+    for item in body {
+        match item {
+            cq::BodyItem::Positive { atom } => {
+                let columns = domains.get(&name(&atom.relation));
+                for (position, argument) in atom.args.iter().enumerate() {
+                    if columns.and_then(|c| c.get(position).copied().flatten()).is_some() {
+                        if let Some(v) = cq::rust::variable(argument) {
+                            out.insert(name(v));
+                        }
+                    }
+                }
+            }
+            cq::BodyItem::Block(b) => b.branches.iter().for_each(|branch| coded_variables(&branch.body, domains, out)),
             _ => (),
         }
     }

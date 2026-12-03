@@ -20,6 +20,31 @@ pub fn sequence(input: TokenStream) -> TokenStream {
     }
 }
 
+/// `sequence!` that also returns the run's graded Sequence stack as the
+/// `grade` observation prints it (`realization { physical { .. } structures
+/// { .. } sequence { .. } }`, facade/cq-stage/src/realization.rs), for the
+/// per-run result certificates of tests/certificates.rs
+/// (certify/gpu-cert/README.md). The executed expression is `sequence!`'s.
+#[proc_macro]
+pub fn certified_sequence(input: TokenStream) -> TokenStream {
+    let Stack { physical, structures, program } = syn::parse_macro_input!(input as Stack);
+    let result = cq_gpu_sequence_core::bind_structures(&physical, &structures)
+        .and_then(|structures| {
+            let program = cq_gpu_sequence_core::runs::record_representation(&physical, &structures, &program)?;
+            let analysis = cq_gpu_sequence::check_grading(&physical, &structures, &program, &Default::default())?;
+            let expression = cq_gpu_sequence::translate(&physical, &structures, &program, &analysis)?;
+            let grade = quote::quote!(realization {
+                physical { #physical } structures { #structures } sequence { #program }
+            })
+            .to_string();
+            Ok(quote::quote!((#expression, #grade)))
+        });
+    match result {
+        Ok(expression) => expression.into(),
+        Err(error) => error.into_compile_error().into(),
+    }
+}
+
 #[allow(dead_code)]
 #[path = "../../h05_program.rs"]
 mod h05_program;
