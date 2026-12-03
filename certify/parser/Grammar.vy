@@ -53,7 +53,7 @@ From MiniLinqParser Require Import Raw.
 %type<rdecl> decl
 %type<list (string * option rx)> columns
 %type<string * option rx> column
-%type<unit> dom_id
+%type<unit> dom_id col_preds col_pred bound
 %type<list rcapture> captures cap_items
 %type<rcapture> cap_item
 %type<bool * rx> cap_value
@@ -462,10 +462,36 @@ decls:
 decl:
 | RELATION name LPAREN columns RPAREN decl_rest SEMI { ($2, $4) }
 
+(* A column refinement `where [id] p, ..` (ir_cq.tex, IF-Refine) is not
+   read: its first predicate is part of the column's type tokens, and later
+   predicates follow the column as [col_preds], before the column's code
+   domain. Relation predicates `where key(..), ..` are part of
+   [decl_rest]. *)
 columns:
-|                        { [] }
-| column                 { [$1] }
-| column COMMA columns   { $1 :: $3 }
+|                                      { [] }
+| column                               { [$1] }
+| column COMMA columns                 { $1 :: $3 }
+| column COMMA col_preds               { [$1] }
+| column COMMA col_preds COMMA columns { $1 :: $5 }
+| column COMMA col_preds IN dom_id LPAREN dom_expr RPAREN
+    { [(fst $1, Some $7)] }
+| column COMMA col_preds IN dom_id LPAREN dom_expr RPAREN COMMA columns
+    { (fst $1, Some $7) :: $10 }
+
+col_preds:
+| col_pred                 { tt }
+| col_preds COMMA col_pred { tt }
+
+(* `lo..hi`, `lo..=hi`, `unordered` or `eq(P)`. *)
+col_pred:
+| bound DOTDOT bound   { tt }
+| bound DOTDOTEQ bound { tt }
+| IDENT                { tt }
+| IDENT group          { tt }
+
+bound:
+| INT       { tt }
+| MINUS INT { tt }
 
 (* ColumnDecl: the type and its logical id are not read; a code domain
    `in [id] (D)` (ir_cq.tex:11, 29-32) is read as its expression [D]. *)

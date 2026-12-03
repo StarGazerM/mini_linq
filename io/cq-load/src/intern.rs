@@ -45,11 +45,14 @@ pub struct StringDictionary {
 impl StringDictionary {
     /// Builds a dictionary, copying each distinct string only once.
     ///
-    /// Panics if more than `u32::MAX` distinct values are supplied.
+    /// Input contract of the in-memory constructors: fewer than `u32::MAX`
+    /// distinct values (one code is reserved for [`StringCode::MAX`]). A larger
+    /// input panics. File loaders report the same condition as a typed
+    /// [`crate::Error`] instead.
     pub fn new<'a>(values: impl IntoIterator<Item = &'a str>) -> Self {
         let mut interner = StringInterner::default();
         for value in values {
-            interner.encode(value);
+            interner.encode(value).expect(CODE_SPACE);
         }
         interner.finish()
     }
@@ -57,11 +60,12 @@ impl StringDictionary {
     /// Encode borrowed strings in one input pass, allocating text only for
     /// distinct dictionary entries. Finalization sorts those entries and remaps
     /// integer codes; it never hashes or searches the source strings again.
+    /// Same input contract as [`StringDictionary::new`].
     pub fn encode<'a>(values: impl IntoIterator<Item = &'a str>) -> (Self, Vec<StringCode>) {
         let mut interner = StringInterner::default();
         let mut codes: Vec<_> = values
             .into_iter()
-            .map(|value| interner.encode(value))
+            .map(|value| interner.encode(value).expect(CODE_SPACE))
             .collect();
         let dictionary = interner.finish();
         for code in &mut codes {
@@ -234,31 +238,44 @@ pub struct StringInterner {
     remap: Vec<u32>,
 }
 
+/// The load error for a column with `u32::MAX` or more distinct values.
+const CODE_SPACE: &str = "string dictionary exceeds u32 codes";
+
 impl StringInterner {
-    fn encode(&mut self, value: &str) -> StringCode {
+    /// Encode one source string. Codes are `0..u32::MAX`; a new distinct
+    /// value beyond them is a load error, never a reused or wrapped code.
+    fn encode(&mut self, value: &str) -> std::result::Result<StringCode, String> {
+        self.encode_within(value, u32::MAX as usize)
+    }
+
+    /// [`StringInterner::encode`] with at most `codes` distinct values.
+    fn encode_within(
+        &mut self,
+        value: &str,
+        codes: usize,
+    ) -> std::result::Result<StringCode, String> {
         let hash = self.hasher.hash_one(value);
         let entries = &mut self.entries;
         let next = entries.len();
-        let entry = self
-            .index
-            .entry(
-                hash,
-                |&code| entries[code as usize].value == value,
-                |&code| entries[code as usize].hash,
-            )
-            .or_insert_with(|| {
-                assert!(
-                    next < u32::MAX as usize,
-                    "string dictionary exceeds u32 codes"
-                );
+        match self.index.entry(
+            hash,
+            |&code| entries[code as usize].value == value,
+            |&code| entries[code as usize].hash,
+        ) {
+            hashbrown::hash_table::Entry::Occupied(entry) => Ok(StringCode(*entry.get())),
+            hashbrown::hash_table::Entry::Vacant(entry) => {
+                if next >= codes {
+                    return Err(CODE_SPACE.into());
+                }
                 entries.push(InternEntry {
                     value: value.to_owned(),
                     hash,
                     code: next as u32,
                 });
-                next as u32
-            });
-        StringCode(*entry.get())
+                entry.insert(next as u32);
+                Ok(StringCode(next as u32))
+            }
+        }
     }
 
     fn finish(&mut self) -> StringDictionary {
@@ -318,8 +335,10 @@ impl InternedField for StringCode {
     type Source = String;
     type State = StringInterner;
 
+    /// In-memory fixture rows: the input contract of [`StringDictionary::new`]
+    /// (fewer than `u32::MAX` distinct values per column) applies.
     fn encode(value: String, state: &mut StringInterner) -> Self {
-        state.encode(&value)
+        state.encode(&value).expect(CODE_SPACE)
     }
     fn column(batch: &Batch<'_>, index: usize, state: &mut StringInterner) -> Result<Vec<Self>> {
         batch.strings(index, |value| state.encode(value))
@@ -352,7 +371,8 @@ impl<F: cq_storage::scan::Family> crate::ColumnarField<F> for StringCode {
 
     fn append(batch: &Batch<'_>, index: usize, builder: &mut Self::Builder) -> Result<()> {
         batch.visit_strings(index, |value| {
-            builder.codes.push(builder.state.encode(value))
+            builder.codes.push(builder.state.encode(value)?);
+            Ok(())
         })
     }
 
@@ -569,6 +589,19 @@ mod tests {
         let mut dictionaries = Dictionaries::default();
         dictionaries.insert("name", ["z"]);
         dictionaries.insert("name", ["a", "z"]);
+    }
+
+    #[test]
+    fn exhausted_code_space_is_a_typed_error_and_keeps_existing_codes() {
+        let mut interner = super::StringInterner::default();
+        assert_eq!(interner.encode_within("b", 2), Ok(StringCode(0)));
+        assert_eq!(interner.encode_within("a", 2), Ok(StringCode(1)));
+        assert_eq!(interner.encode_within("b", 2), Ok(StringCode(0)));
+        assert_eq!(interner.encode_within("c", 2), Err(super::CODE_SPACE.to_owned()));
+        let dictionary = interner.finish();
+        assert_eq!(dictionary.lookup("a"), Some(0));
+        assert_eq!(dictionary.lookup("b"), Some(1));
+        assert_eq!(dictionary.lookup("c"), None);
     }
 
     #[test]

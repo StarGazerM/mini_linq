@@ -163,8 +163,8 @@ fn all_integer_types_and_exact_scalars() {
     let host = ZoneRows::from_rows::<(MinMax<Date>, MinMax<Decimal<2>>, MinMax<bool>)>(
         vec![
             (date("1969-12-31"), price("-0.01"), true),
-            (date("2000-02-29"), price("92233720368547758.07"), false),
-            (date("0000-01-01"), price("-92233720368547758.08"), true),
+            (date("2000-02-29"), price("9999999999999999.99"), false),
+            (date("0000-01-01"), price("-9999999999999999.99"), true),
         ],
         2.try_into().unwrap(),
     );

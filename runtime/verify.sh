@@ -10,8 +10,9 @@
 # any check fails. Nothing here builds or runs code that ships: the Kani
 # crate is its own workspace and the Verus files are standalone.
 #
-# Environment: VERUS (default ~/.local/bin/verus), KANI_JOBS (8),
-# KANI_TIMEOUT (per harness, 30m), KANI_MEMORY_KB (virtual memory per CBMC
+# Environment: VERUS (default ~/.local/bin/verus), KANI_JOBS (4),
+# KANI_TIMEOUT (per harness, 100m: the membership harnesses need 290-440 s of
+# CBMC alone and more under cpu-hold's nice 10 / hold freezes), KANI_MEMORY_KB (virtual memory per CBMC
 # process, 8000000), VERIFY_OUT (logs; /data/tmp-targets/certify-verify),
 # CARGO_TARGET_DIR (/data/tmp-targets/certify-kani). Heavy: run it under the
 # CPU set you are allowed (taskset applies to every child).
@@ -57,8 +58,8 @@ log="$OUT/kani.log"
 (
     ulimit -v "${KANI_MEMORY_KB:-8000000}"
     cd "$ROOT/runtime/verify/kani" &&
-        cargo kani -j "${KANI_JOBS:-8}" --output-format terse \
-            -Z unstable-options --harness-timeout "${KANI_TIMEOUT:-30m}" "${filters[@]}"
+        cargo kani -j "${KANI_JOBS:-4}" --output-format terse \
+            -Z unstable-options --harness-timeout "${KANI_TIMEOUT:-100m}" "${filters[@]}"
 ) >"$log" 2>&1
 python3 "$ROOT/runtime/verify/report.py" kani "$log" | tee -a "$rows" || status=1
 grep -q "Complete - .* 0 failures" "$log" || status=1

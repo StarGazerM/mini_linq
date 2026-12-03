@@ -148,10 +148,11 @@ impl HostValue for cq_load::StringCode {
 impl HostValue for cq_load::Date {
     fn read(manifest: &Manifest, table: &str, column: &str) -> Result<Vec<Self>> {
         // DECODE ?: Date HostValue reconstruction serves typed host inputs; caller rust_reads versus reference-only use determines necessity.
+        // Prepared column files are input from outside the type: checked, like Decimal below.
         manifest
             .read_column(table, column)?
             .into_iter()
-            .map(|value| Ok(Self::from_days(i32::try_from(value)?)))
+            .map(|value| Ok(Self::from_days(i32::try_from(value)?)?))
             .collect()
     }
 }

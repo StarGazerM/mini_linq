@@ -58,9 +58,11 @@ pub fn declarations(inputs: &[Relation]) -> Vec<cq_syntax::RelationDecl> {
                         },
                     }),
                     logical_type_id: None,
+                    refinement: None,
                     domain: None,
                 })
                 .collect(),
+            refinement: None,
             value: None,
             hosts: Vec::new(),
             semi_token: Default::default(),

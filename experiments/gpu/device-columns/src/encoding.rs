@@ -267,13 +267,15 @@ impl<'data> EncodeValue<'data> for &cq_load::Date {
 impl<'data> DecodeValue<'data> for cq_load::Date {
     type Word = i32;
     #[inline]
+    /// Input contract of `from_encoded_days`: device Date words are `encode`
+    /// outputs of loaded Dates, carried unchanged.
     fn from_word(value: i32, _: &Dictionary<'data>) -> Result<Self> {
-        Ok(Self::from_days(value))
+        Ok(Self::from_encoded_days(value))
     }
     // DECODE ?: Date inverse is host-only but its caller must establish publication or opaque read.
     fn decode(value: i64, dictionary: &Dictionary<'data>) -> Result<Self> {
         // DECODE ?: checked day-carrier inverse and Date construction inherit the host caller boundary.
-        decode_value::<i32>(value, dictionary).map(Self::from_days)
+        decode_value::<i32>(value, dictionary).map(Self::from_encoded_days)
     }
 }
 
@@ -344,7 +346,11 @@ mod tests {
     fn decimal_publication_preserves_coefficients_and_scale() {
         fn round_trip<const SCALE: u32>() {
             let mut dictionary = Dictionary::default();
-            for coefficient in [i64::MIN, -12345, 0, 12345, i64::MAX] {
+            let (min, max) = (
+                cq_load::Decimal::<SCALE>::MIN.scaled(),
+                cq_load::Decimal::<SCALE>::MAX.scaled(),
+            );
+            for coefficient in [min, -12345, 0, 12345, max] {
                 // DECODE P: diagnostic Decimal fixture constructs the expected coefficient answer.
                 let value = cq_load::Decimal::<SCALE>::from_scaled(coefficient).unwrap();
                 assert_eq!(encode_value(value, &mut dictionary).unwrap(), coefficient);
@@ -366,9 +372,9 @@ mod tests {
     #[test]
     fn date_publication_preserves_epoch_days_and_checks_range() {
         let mut dictionary = Dictionary::default();
-        for days in [i32::MIN, -1, 0, 1, i32::MAX] {
+        for days in [cq_load::Date::MIN.days_since_epoch(), -1, 0, 1, cq_load::Date::MAX.days_since_epoch()] {
             // DECODE P: diagnostic Date fixture constructs the expected epoch-day answer.
-            let value = cq_load::Date::from_days(days);
+            let value = cq_load::Date::from_days(days).unwrap();
             assert_eq!(
                 encode_value(value, &mut dictionary).unwrap(),
                 i64::from(days)
@@ -398,7 +404,7 @@ mod tests {
             // DECODE P: diagnostic row fixture constructs its Decimal field.
             cq_load::Decimal::from_scaled(-12345).unwrap(),
             // DECODE P: diagnostic row fixture constructs its Date field.
-            cq_load::Date::from_days(-1),
+            cq_load::Date::from_days(-1).unwrap(),
             String::from("published"),
         );
         let mut dictionary = Dictionary::default();

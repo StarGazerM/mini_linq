@@ -1,4 +1,4 @@
-use crate::{Batch, BatchData, DEFAULT_BATCH_SIZE, Date, Error, Relation, Result};
+use crate::{Batch, BatchData, DEFAULT_BATCH_SIZE, Error, Relation, Result};
 use arrow_array::{Array, LargeStringArray, StringArray, StringViewArray};
 use parquet::arrow::arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder};
 use std::fs::File;
@@ -335,7 +335,7 @@ fn parse_arrow_nonstring<T>(
     if let Some(array) = column.as_any().downcast_ref::<arrow_array::Date32Array>() {
         return array.iter().enumerate().try_for_each(|(row, value)| {
             // DECODE ?: Arrow epoch days become Date for fallback rendering, with no opaque-read or answer fact.
-            let value = Date::from_days(value.ok_or_else(|| ColumnError::null(row))?).to_string();
+            let value = crate::scalar::date32(row, value)?.to_string();
             // DECODE ?: the rendered Date is parsed into arbitrary T whose subsequent consumer is unrecorded.
             parse(&value)
                 .map_err(|message| ColumnError {

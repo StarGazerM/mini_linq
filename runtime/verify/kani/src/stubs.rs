@@ -43,3 +43,15 @@ pub(crate) fn insertion_sort<T, F: FnMut(&T, &T) -> bool>(v: &mut [T], is_less: 
 pub(crate) fn stable_insertion_sort<T, F: FnMut(&T, &T) -> bool, B>(v: &mut [T], is_less: &mut F) {
     insertion_sort(v, is_less)
 }
+
+/// Replaces `cq_load::refine::permuted_excess` in harnesses whose rows are
+/// already ordered by the projection: reaching it is a failure.
+#[allow(dead_code)] // named by `kani::stub` attributes only
+pub(crate) fn unreachable_excess<Row>(
+    _: &[Row],
+    _: fn(&Row, &Row) -> std::cmp::Ordering,
+    _: u128,
+) -> Option<usize> {
+    assert!(false, "rows ordered by the projection take the in-place scan");
+    None
+}

@@ -38,7 +38,7 @@ mod collection {
     impl CalibrationCell for Date {
         fn calibration_value(&self) -> ScalarValue<'_> { ScalarValue::Date(i64::from(self.days_since_epoch())) }
     }
-    impl<const SCALE: u32> CalibrationCell for Decimal<SCALE> {
+    impl<const SCALE: u32, const PRECISION: u32> CalibrationCell for Decimal<SCALE, PRECISION> {
         fn calibration_value(&self) -> ScalarValue<'_> { ScalarValue::Decimal { unscaled: self.scaled(), scale: SCALE } }
     }
     impl CalibrationCell for crate::StringCode {
@@ -260,7 +260,7 @@ impl ColumnState {
             ScalarDomain::SignedInteger => Ok(batch.column::<i64>(index)?.into_iter().map(|v| self.number(v)).collect()),
             ScalarDomain::Date { .. } => Ok(batch.column::<Date>(index)?.into_iter().map(|v| self.number(i64::from(v.days_since_epoch()))).collect()),
             ScalarDomain::Symbol { .. } => Ok(batch.column::<u64>(index)?.into_iter().map(|v| self.symbol(v)).collect()),
-            ScalarDomain::Utf8 => batch.strings(index, |v| self.text(v)),
+            ScalarDomain::Utf8 => batch.strings(index, |v| Ok(self.text(v))),
             ScalarDomain::Decimal { scale } => {
                 // Dispatch to the existing const-generic Load implementation,
                 // including its native Arrow rescaling and precision checks.

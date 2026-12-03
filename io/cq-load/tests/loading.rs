@@ -134,7 +134,7 @@ fn primitive_ranges_and_owned_extension() {
 }
 
 #[test]
-fn decimals_are_exact_and_checked_at_i64_boundaries() {
+fn decimals_are_exact_and_checked_at_precision_boundaries() {
     // DECODE P: the cents diagnostic exposes the decoded decimal coefficient for an exactness assertion.
     assert_eq!(Decimal::<2>::load("12.30").unwrap().scaled(), 1230);
     assert_eq!(
@@ -154,15 +154,20 @@ fn decimals_are_exact_and_checked_at_i64_boundaries() {
         1
     );
     for (source, expected) in [
-        ("92233720368547758.07", i64::MAX),
-        ("-92233720368547758.08", i64::MIN),
+        ("9999999999999999.99", 999_999_999_999_999_999),
+        ("-9999999999999999.99", -999_999_999_999_999_999),
     ] {
         // DECODE P: decimal-boundary diagnostics reconstruct extrema only for exact coefficient and display assertions.
         let value = Decimal::<2>::load(source).unwrap();
         assert_eq!(value.scaled(), expected);
         assert_eq!(value.to_string(), source);
     }
+    assert_eq!(Decimal::<2>::MAX.scaled(), 999_999_999_999_999_999);
+    assert_eq!(Decimal::<2, 4>::MIN.scaled(), -9_999);
     for source in [
+        "10000000000000000.00",
+        "-10000000000000000.00",
+        "92233720368547758.07",
         "92233720368547758.08",
         "-92233720368547758.09",
         "1.001",
@@ -177,10 +182,19 @@ fn decimals_are_exact_and_checked_at_i64_boundaries() {
         // DECODE P: malformed-decimal diagnostics expose reconstruction failures without relational processing.
         assert!(Decimal::<2>::load(source).is_err(), "{source}");
     }
+    // DECODE P: declared-precision diagnostics expose the accepted and rejected coefficient boundaries.
+    assert_eq!(Decimal::<2, 4>::load("99.99").unwrap().scaled(), 9_999);
+    // DECODE P: the precision diagnostic exposes the rejected five-digit coefficient.
+    assert!(Decimal::<2, 4>::load("100.00").is_err());
+    assert!(Decimal::<2, 4>::from_scaled(-10_000).is_err());
+    assert!(Decimal::<2, 4>::from_scaled(-9_999).is_ok());
+    assert!(Decimal::<2>::from_scaled(i64::MAX).is_err());
     // DECODE P: the unsupported-text-scale diagnostic exposes the rejected decimal parse.
     assert!(Decimal::<19>::load("0").is_err());
     // DECODE P: the unsupported-coefficient-scale diagnostic exposes the rejected Decimal construction.
     assert!(Decimal::<19>::from_scaled(0).is_err());
+    // A scale above the declared precision is rejected by every constructor.
+    assert!(Decimal::<3, 2>::from_scaled(0).is_err());
 }
 
 #[test]
@@ -222,11 +236,23 @@ fn dates_validate_gregorian_leap_days_and_roundtrip_epoch() {
         assert_eq!(
             // DECODE P: the epoch sweep constructs Date from days solely for its diagnostic text round trip.
             // DECODE P: the epoch sweep parses the rendered date solely for its diagnostic day-count assertion.
-            Date::load(&Date::from_days(day).to_string())
+            Date::load(&Date::from_days(day).unwrap().to_string())
                 .unwrap()
                 .days_since_epoch(),
             day
         );
+    }
+    // The type range is exactly the parsed range: 0000-01-01..=9999-12-31.
+    assert_eq!(Date::load("0000-01-01").unwrap(), Date::MIN);
+    assert_eq!(Date::load("9999-12-31").unwrap(), Date::MAX);
+    let (min, max) = (Date::MIN.days_since_epoch(), Date::MAX.days_since_epoch());
+    for day in [min, max] {
+        // DECODE P: the boundary diagnostic round-trips each range endpoint through text.
+        let date = Date::from_days(day).unwrap();
+        assert_eq!(Date::load(&date.to_string()).unwrap(), date);
+    }
+    for day in [i32::MIN, min - 1, max + 1, i32::MAX] {
+        assert!(Date::from_days(day).is_err(), "{day}");
     }
 }
 
@@ -453,6 +479,19 @@ mod parquet_tests {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
         file
+    }
+
+    #[test]
+    fn arrow_date32_input_is_checked_against_the_date_range() {
+        let max = Date::MAX.days_since_epoch();
+        let column = Date32Array::from(vec![0, max, max + 1]);
+        // DECODE P: the Date32 diagnostic exposes the rejected out-of-range cell.
+        let error = Date::load_arrow(&column).unwrap_err();
+        assert_eq!((error.row, error.value.as_str()), (2, "2932897"));
+        let mut emitted = Vec::new();
+        let error = Date::load_arrow_into(&column, |date| emitted.push(date)).unwrap_err();
+        assert_eq!(error.row, 2);
+        assert_eq!(emitted, [Date::from_days(0).unwrap(), Date::MAX]);
     }
 
     fn certificate(file: &FileFixture, keys: &[&[&str]]) -> FileFixture {

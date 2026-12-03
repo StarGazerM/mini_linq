@@ -27,6 +27,32 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
   For a point between two endpoint columns, block prefix maxima also prune
   overlapping and nested intervals. A parent-only set result stops at its
   first witness after checking the original predicates.
+
+- Declaration refinements and the fit report (value-types steps 1, 2, 4).
+  Input declarations may state `c: T where lo..=hi` (also `lo..hi`,
+  `unordered`, `eq(Path)`) and `relation R(..) where key(..), degree(..) <= d,
+  rows <= n` (IF-Refine); result declarations may not. Refinements are
+  interned once as `where [id]` beside the logical type id, which they do not
+  change, ride verbatim in every IR and are read by no printer, so every
+  program expands as before. `cq_lang_cq::fit::check` reports the aggregates
+  and expressions that fail Op-Fit, Sum-Fit or Count-Fit over the declared
+  facts; it rejects nothing. `backend_ir.tex` states the fold semantics
+  selected by the aggregate's type (exact requires fit) and records where code
+  and models disagree.
+
+- Refined inputs (LD-Refine). `cq_load::Refined<Vec<Row>, Σ>` is obtained
+  only through the new refined entry points (`Loader::csv_refined`,
+  `parquet_refined`, `parquet_interned_refined`, `Refined::establish`). They
+  canonicalize, then check the declaration's `Σ` (`Refinement`: integer
+  ranges on columns, keys, degree bounds, a row bound) once; a violation is a
+  load error naming it (`Error::refinement`). Existing entry points are
+  unchanged. `Date` now has the range of its parser, 0000-01-01..=9999-12-31:
+  `Date::from_days` returns `Result`, Arrow `Date32` input outside it is a load
+  error, and `Date::from_encoded_days` decodes day counts of valid dates.
+  `Decimal<SCALE, PRECISION = 18>` checks its declared precision in every
+  constructor, so coefficients of 19 digits are rejected. A string column
+  with `u32::MAX` distinct values is a load error instead of a panic.
+
 - Sequence names no machine. The GPU launch, binding, publication and
   realization records, `output reserve_previous` and `roots spread` moved
   out of `cq-lang-sequence` into the GPU refinement IR `cq-lang-gpu`

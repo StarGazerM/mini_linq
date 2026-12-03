@@ -205,16 +205,9 @@ fn family_fixed_width_rule_and_layout() {
 #[test]
 fn runtime_scalar_inverse_laws() {
     use cq_load::{Date, Decimal, StringCode};
-    laws(&[
-        Date::from_days(i32::MIN),
-        Date::from_days(0),
-        Date::from_days(i32::MAX),
-    ]);
-    laws(&[
-        Decimal::<2>::from_scaled(i64::MIN).unwrap(),
-        Decimal::from_scaled(0).unwrap(),
-        Decimal::from_scaled(i64::MAX).unwrap(),
-    ]);
+    // The extremes of each type's range: every constructor establishes it.
+    laws(&[Date::MIN, Date::from_days(0).unwrap(), Date::MAX]);
+    laws(&[Decimal::<2>::MIN, Decimal::from_scaled(0).unwrap(), Decimal::MAX]);
     laws(&[StringCode(0), StringCode(255), StringCode::MAX]);
 }
 

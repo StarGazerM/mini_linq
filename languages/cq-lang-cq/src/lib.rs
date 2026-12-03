@@ -22,6 +22,7 @@
 pub mod blocks;
 mod domain;
 pub use domain::literal_code;
+pub mod fit;
 pub mod group;
 pub mod hypergraph;
 pub mod normal;

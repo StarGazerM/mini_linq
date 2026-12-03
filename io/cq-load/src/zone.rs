@@ -95,7 +95,8 @@ macro_rules! scalar {
 }
 scalar!([] i8, [] i16, [] i32, [] i64, [] i128, [] isize,
         [] u8, [] u16, [] u32, [] u64, [] u128, [] usize,
-        [] bool, [] Date, [] crate::StringCode, [const SCALE: u32] Decimal<SCALE>);
+        [] bool, [] Date, [] crate::StringCode,
+        [const SCALE: u32, const PRECISION: u32] Decimal<SCALE, PRECISION>);
 
 impl ZoneMetadata for MinMax<String> {
     fn heap_bytes(&self) -> usize {

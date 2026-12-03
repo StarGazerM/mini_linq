@@ -194,12 +194,18 @@ fn extrema_use_typed_order_and_exact_load_conversions() {
 #[test]
 fn every_supported_decimal_scale_uses_exact_scaled_coefficients() {
     for scale in 0..=18 {
+        // DECIMAL(18, 18) has no integer digit, so its probe is 0.1.
+        let (text, unscaled) = if scale < 18 {
+            ("1\n+1.0000000000000000000\n-1\n", -10_i64.pow(scale))
+        } else {
+            ("0.1\n+0.1000000000000000000\n-0.1\n", -10_i64.pow(17))
+        };
         let schema = spec(&[("d", ScalarDomain::Decimal { scale })], RelationSemantics::Bag);
-        let relation = exact(&schema, "1\n+1.0000000000000000000\n-1\n");
+        let relation = exact(&schema, text);
         let column = &relation.columns["d"];
         assert_eq!(column.distinct.as_ref().unwrap().value, Some(2));
         assert_eq!(column.max_degree.as_ref().unwrap().value, Some(2));
-        assert_eq!(column.min.as_ref().unwrap().value, Some(Scalar::Decimal { unscaled: (-10_i64.pow(scale)).to_string(), scale }));
+        assert_eq!(column.min.as_ref().unwrap().value, Some(Scalar::Decimal { unscaled: unscaled.to_string(), scale }));
     }
 }
 

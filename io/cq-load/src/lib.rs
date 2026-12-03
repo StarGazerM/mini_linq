@@ -45,11 +45,15 @@
 //! feature enables the Arrow adapter and Snappy (DuckDB's default compression),
 //! not the other compression codecs or network/async APIs.
 //!
-//! [`Decimal<SCALE>`] stores an exact signed `i64` scaled by `10^SCALE`; `SCALE`
-//! defaults to 2 and must be at most 18. Extra trailing fractional zeroes are
-//! accepted, while precision loss and overflow are errors. Display always writes
+//! [`Decimal<SCALE, PRECISION>`] stores an exact signed `i64` coefficient
+//! scaled by `10^SCALE` with at most `PRECISION` digits (SQL
+//! `DECIMAL(PRECISION, SCALE)`); `SCALE` defaults to 2 and `PRECISION` to 18,
+//! the most an `i64` holds. Extra trailing fractional zeroes are accepted,
+//! while precision loss and overflow are errors. Display always writes
 //! exactly `SCALE` fractional digits. [`Date`] stores Gregorian days since
-//! 1970-01-01 and parses exactly `YYYY-MM-DD` (including year 0000).
+//! 1970-01-01 and parses exactly `YYYY-MM-DD` (including year 0000); its range
+//! is [`Date::MIN`]`..=`[`Date::MAX`] (years 0000-9999) for every constructor,
+//! Arrow `Date32` input included.
 //!
 //! `f64` loading preserves Rust's IEEE-754 values, including NaN and infinities.
 //! It is not totally ordered and does not implement `Eq`, `Ord`, or `Hash`:
@@ -71,7 +75,10 @@
 //! column-local state; ordinary [`Load`] types remain unchanged. Each source cell
 //! is hashed once, and only distinct dictionary entries allocate owned strings.
 //! Finalization sorts distinct entries and remaps integer IDs in the loaded rows.
-//! No source text is hashed or searched again during that remapping.
+//! No source text is hashed or searched again during that remapping. A column
+//! with `u32::MAX` or more distinct strings is a load error at the first
+//! string past the code space; in-memory constructors (`StringDictionary::new`,
+//! `Loader::intern`) state fewer distinct strings as their input contract.
 //! Collected CSV/Parquet/interned relations establish full-row sets. Parquet
 //! loaders may skip sorting/deduplication with a matching trusted preparation
 //! certificate (`set_manifest`); other loads canonicalize once. Grouped loaders
@@ -94,6 +101,14 @@
 //! [`cq_storage::dedup::ordered_ref`] to sort and unique within prefix runs;
 //! no unchecked sortedness or uniqueness declaration is accepted.
 //!
+//! Refined declarations (LD-Refine, [`Refinement`]) load through the refined
+//! entry points ([`Loader::csv_refined`], `Loader::parquet_refined`,
+//! `Loader::parquet_interned_refined`) or [`Refined::establish`]. They
+//! canonicalize like the plain loaders, then check column ranges, keys, degree
+//! bounds and the row bound once, and return [`Refined`]. A violation is a load
+//! error whose [`Error::refinement`] names it. The plain entry points are
+//! unchanged and accept no refinement.
+//!
 //! [`stats_source::visit`] borrows a dynamic schema and streams the same CSV and
 //! Arrow batches into statistics collection without retaining source rows.
 //! Its literal-tab mode matches prepared integer inputs: no quoting, blank lines
@@ -104,6 +119,7 @@ mod columnar;
 mod csv_source;
 mod intern;
 mod loader;
+mod refine;
 mod scalar;
 pub mod set_manifest;
 pub mod stats;
@@ -126,6 +142,7 @@ pub use intern::{
     dictionary_where,
 };
 pub use loader::{Group, Loader, canonicalize};
+pub use refine::{ColumnRange, IntegerView, Projection, Refined, Refinement, Sigma, Violation};
 pub use scalar::{Date, Decimal};
 pub use zone::{ColumnAt, MinMax, NoBounds, ZoneField, ZoneMetadata, ZoneRows, ZoneSchema, column};
 
@@ -138,7 +155,9 @@ use std::path::{Path, PathBuf};
 /// The default maximum decoded rows in a batch.
 pub const DEFAULT_BATCH_SIZE: usize = 2048;
 
-/// A contextual source error. A zero line denotes a file-open failure.
+/// A contextual source error. A zero line denotes a failure not tied to one
+/// source record: a file-open failure, a dictionary conflict, or a refinement
+/// violation, which `refinement` then names.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
     pub file: PathBuf,
@@ -146,6 +165,7 @@ pub struct Error {
     pub column: String,
     pub value: String,
     pub message: String,
+    pub refinement: Option<Box<Violation>>,
 }
 
 impl Error {
@@ -162,6 +182,16 @@ impl Error {
             column: column.into(),
             value: value.into(),
             message: message.into(),
+            refinement: None,
+        }
+    }
+
+    /// A relation loaded from `file` violates its refinement `Σ` (LD-Refine).
+    fn refinement<Row>(file: &Path, sigma: &Sigma<'_, Row>, violation: Violation) -> Self {
+        let (column, value, message) = violation.describe(sigma.columns);
+        Self {
+            refinement: Some(Box::new(violation)),
+            ..Self::new(file, 0, column, value, message)
         }
     }
 }
@@ -317,8 +347,13 @@ impl Batch<'_> {
         }
     }
 
-    fn visit_strings(&self, index: usize, mut visit: impl FnMut(&str)) -> Result<()> {
-        let Some((&_column, &source)) = self.columns.get(index).zip(self.mapping.get(index)) else {
+    /// Visit borrowed source text; a visitor error is reported at its record.
+    fn visit_strings(
+        &self,
+        index: usize,
+        mut visit: impl FnMut(&str) -> std::result::Result<(), String>,
+    ) -> Result<()> {
+        let Some((&column, &source)) = self.columns.get(index).zip(self.mapping.get(index)) else {
             return Err(Error::new(
                 self.file,
                 0,
@@ -330,24 +365,22 @@ impl Batch<'_> {
         match self.data {
             BatchData::Csv(records) => {
                 for record in records {
-                    visit(&record[source]);
+                    let value = &record[source];
+                    visit(value).map_err(|message| self.csv_error(record, column, value, message))?;
                 }
                 Ok(())
             }
             #[cfg(feature = "parquet")]
             BatchData::Parquet(batch, first_row) => parquet_source::parse_arrow_into(
                 batch.column(source).as_ref(),
-                |value| {
-                    visit(value);
-                    Ok(())
-                },
+                visit,
                 |_| {},
             )
             .map_err(|error| {
                 Error::new(
                     self.file,
                     first_row + error.row as u64,
-                    _column,
+                    column,
                     error.value,
                     error.message,
                 )
@@ -357,8 +390,12 @@ impl Batch<'_> {
 
     /// Visit borrowed source text while its batch is alive. The closure returns
     /// only an encoded value; no string allocation is needed for string arrays.
-    fn strings<T>(&self, index: usize, mut encode: impl FnMut(&str) -> T) -> Result<Vec<T>> {
-        let Some((&_column, &source)) = self.columns.get(index).zip(self.mapping.get(index)) else {
+    fn strings<T>(
+        &self,
+        index: usize,
+        mut encode: impl FnMut(&str) -> std::result::Result<T, String>,
+    ) -> Result<Vec<T>> {
+        let Some((&column, &source)) = self.columns.get(index).zip(self.mapping.get(index)) else {
             return Err(Error::new(
                 self.file,
                 0,
@@ -368,26 +405,42 @@ impl Batch<'_> {
             ));
         };
         match self.data {
-            BatchData::Csv(records) => Ok(records
-                .iter()
-                .map(|record| encode(&record[source]))
-                .collect()),
+            BatchData::Csv(records) => {
+                let mut values = Vec::with_capacity(records.len());
+                for record in records {
+                    let value = &record[source];
+                    values.push(
+                        encode(value)
+                            .map_err(|message| self.csv_error(record, column, value, message))?,
+                    );
+                }
+                Ok(values)
+            }
             #[cfg(feature = "parquet")]
             BatchData::Parquet(batch, first_row) => {
-                parquet_source::string_values(batch.column(source).as_ref(), |value| {
-                    Ok(encode(value))
-                })
-                .map_err(|error| {
-                    Error::new(
-                        self.file,
-                        first_row + error.row as u64,
-                        _column,
-                        error.value,
-                        error.message,
-                    )
-                })
+                parquet_source::string_values(batch.column(source).as_ref(), encode).map_err(
+                    |error| {
+                        Error::new(
+                            self.file,
+                            first_row + error.row as u64,
+                            column,
+                            error.value,
+                            error.message,
+                        )
+                    },
+                )
             }
         }
+    }
+
+    fn csv_error(&self, record: &csv::StringRecord, column: &str, value: &str, message: String) -> Error {
+        Error::new(
+            self.file,
+            record.position().map_or(1, csv::Position::line),
+            column,
+            value,
+            message,
+        )
     }
 
     /// Decode a declaration column, reporting the original field on failure.

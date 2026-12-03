@@ -148,7 +148,7 @@ fn numeric_rows(count: usize) -> Vec<(i64, Date, Decimal)> {
             };
             (
                 id,
-                Date::from_days(i as i32 - 1500),
+                Date::from_days(i as i32 - 1500).unwrap(),
                 Decimal::from_scaled(i as i64 * 13 - 9000).unwrap(),
             )
         })
@@ -196,9 +196,9 @@ fn columnar_loader_deduplicates_full_rows_across_batches() {
         "2,1970-01-01,1.00\n1,1970-01-01,2.00\n2,1970-01-01,1.00\n1,1970-01-01,3.00\n",
     );
     let expected = [
-        (1, Date::from_days(0), Decimal::from_scaled(200).unwrap()),
-        (1, Date::from_days(0), Decimal::from_scaled(300).unwrap()),
-        (2, Date::from_days(0), Decimal::from_scaled(100).unwrap()),
+        (1, Date::from_days(0).unwrap(), Decimal::from_scaled(200).unwrap()),
+        (1, Date::from_days(0).unwrap(), Decimal::from_scaled(300).unwrap()),
+        (2, Date::from_days(0).unwrap(), Decimal::from_scaled(100).unwrap()),
     ];
     for batch_size in [1, 3, 64] {
         for summaries in [false, true] {
@@ -605,6 +605,7 @@ mod parquet_tests {
             column: "<record>".into(),
             value: "<unreadable>".into(),
             message: "source failed".into(),
+            refinement: None,
         };
         let batches = [Ok(batch(Some(1))), Err(source_error.clone())]
             .into_iter()

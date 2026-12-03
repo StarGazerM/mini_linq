@@ -55,16 +55,21 @@ pub use capture::{Capture, Captures};
 pub mod host;
 pub use host::{HostDecl, HostRead, HostSupport};
 
+pub mod refine;
+pub use refine::{ColumnRefinement, ColumnSigma, RefinementId, RelationRefinement, RelationSigma};
+
 /// One named, typed column in a declared input relation.
 ///
 /// ```text
-/// ColumnDecl ::= Ident ":" Type ["[" LogicalTypeId "]"] ["in" ["[" DomainId "]"] "(" Expr ")"]
+/// ColumnDecl ::= Ident ":" Type ["[" LogicalTypeId "]"] [ColumnRefinement]
+///                ["in" ["[" DomainId "]"] "(" Expr ")"]
 /// ```
 ///
 /// The optional `in (D)` is the column's authored code domain: a query-closed
 /// host value implementing `cq_storage::CodeDomain` whose codes the column
 /// stores (WF-Domain, A-Domain). The type stays opaque; only the domain fact
-/// decides operand translation.
+/// decides operand translation. The optional `where` refinement
+/// ([`refine::ColumnRefinement`]) is an input contract carried verbatim.
 #[derive(Clone, Debug, PartialEq, Eq, syn_derive::Parse, syn_derive::ToTokens)]
 pub struct ColumnDecl {
     pub name: Ident,
@@ -72,6 +77,8 @@ pub struct ColumnDecl {
     pub ty: Type,
     #[syn(optional, peek = token::Bracket)]
     pub logical_type_id: Option<LogicalTypeId>,
+    #[syn(optional, peek = Token![where])]
+    pub refinement: Option<refine::ColumnRefinement>,
     #[syn(optional, peek = Token![in])]
     pub domain: Option<CodeDomain>,
 }
@@ -153,7 +160,7 @@ pub struct CodeDomain {
 ///
 /// ```text
 /// RelationDecl ::= "relation" Ident "(" [ColumnDecl ("," ColumnDecl)* [","]] ")"
-///                  ["=" "(" Expr ")"] HostDecl* ";"
+///                  [RelationRefinement] ["=" "(" Expr ")"] HostDecl* ";"
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, syn_derive::Parse, syn_derive::ToTokens)]
 pub struct RelationDecl {
@@ -164,6 +171,8 @@ pub struct RelationDecl {
     #[syn(in = columns_paren)]
     #[parse(CommaList::parse_terminated)]
     pub columns: CommaList<ColumnDecl>,
+    #[syn(optional, peek = Token![where])]
+    pub refinement: Option<refine::RelationRefinement>,
     #[syn(optional, peek = Token![=])]
     pub value: Option<LeafValue>,
     #[parse(host::parse_hosts)]
@@ -186,6 +195,18 @@ impl RelationDecl {
                 "result declarations cannot bind a host value",
             ));
         }
+        if let Some(refinement) = &self.refinement {
+            return Err(syn::Error::new_spanned(
+                refinement,
+                "result declarations cannot declare input refinements",
+            ));
+        }
+        if let Some(refinement) = self.columns.iter().find_map(|column| column.refinement.as_ref()) {
+            return Err(syn::Error::new_spanned(
+                refinement,
+                "result declarations cannot declare input refinements",
+            ));
+        }
         if let Some(host) = self.hosts.first() {
             return Err(syn::Error::new_spanned(
                 host,
@@ -196,10 +217,13 @@ impl RelationDecl {
     }
 }
 
-/// Intern authored logical type spellings once at the declaration boundary.
+/// Intern authored logical type spellings once at the declaration boundary,
+/// together with the column refinements (see [`refine`]).
 ///
 /// Existing identities are recorded facts, independent of their Rust payload.
+/// A refinement does not change its column's logical type id.
 pub fn intern_logical_types(declarations: &mut [RelationDecl]) -> syn::Result<()> {
+    refine::intern_refinements(declarations)?;
     if declarations
         .iter()
         .flat_map(|declaration| &declaration.columns)
@@ -485,6 +509,7 @@ pub fn check_input_declarations<'a>(
             }
         }
         input.check_hosts()?;
+        input.sigma()?;
         if schema.insert(symbol_name(&input.name), input).is_some() {
             return Err(syn::Error::new_spanned(
                 &input.name,

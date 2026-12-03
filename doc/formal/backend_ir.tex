@@ -563,7 +563,7 @@ GPU instance of the grade.
  {\text{the read is admissible}}
 
 \Rule{BE-Collective}{\mathsf{fold}/\mathsf{scan}/\mathsf{flatten}\text{ at }\ell\quad\ell\text{ has members}\quad\ell\text{ collaborative}\quad
- \text{the whole of }\ell\text{ participates}\quad\oplus\text{ associative}}
+ \text{the whole of }\ell\text{ participates}\quad\oplus\text{ associative on its fold values (Fit-Collective)}}
  {\text{equals the sequential fold; commutative }\oplus\text{ makes it schedule-independent}}
 
 \Rule{BE-Separate}{\ell_1,\ell_2\text{ separated siblings}}
@@ -1506,13 +1506,137 @@ expression values contribute separately. This is SQL grouping over
  {\mathsf{group}_{K;(e_i,M_i)_i}(D)
   =\{(k,(\bigoplus_{M_i,\rho\in D_k}e_i(\rho))_i)\mid k\in G\}}
 \end{mathpar}
-Count uses $(\mathbb N,+,0)$ and $e(\rho)=1$; sum uses the declared additive
-commutative monoid. Min and max use the option lifting of the declared
+Count uses $(\mathbb N,+,0)$ and $e(\rho)=1$; sum uses $(\mathbb Z,+,0)$ over
+the argument values. Min and max use the option lifting of the declared
 total order, with \code{None} as identity and \code{Some} as injection.
 Thus empty keyed input has no answer, while empty global input has one
-answer containing zero counts/sums and absent extrema. These laws assume
-the declared operations satisfy their monoid premises; Rust expressions are
-total by premise and runtime failures must never publish a partial answer.
+answer containing zero counts/sums and absent extrema. These laws are the
+\emph{exact} semantics of the fold; the aggregate's type decides whether it
+is the meaning of a program (below). Rust expressions are total by premise
+and runtime failures must never publish a partial answer.
+
+\paragraph{Fold semantics.}
+The result type $T$ of each aggregate, recorded in RA$'$ as
+\code{a: T = Agg(e)} and in the result declaration, selects its semantics
+$\sigma$. No flag, cargo profile or target selects it, and every non-exact
+semantics is a stated sacrifice named by its type.
+\begin{center}
+\begin{tabular}{@{}p{0.14\linewidth}p{0.2\linewidth}p{0.4\linewidth}p{0.18\linewidth}@{}}
+\toprule
+$\sigma$ & selected by $T$ & answer & premise\\
+\midrule
+exact & plain integer type, \code{Decimal} & the fold above in $\mathbb Z$, in $\mathrm{range}(T)$, on every target and schedule & Sum-Fit, Count-Fit\\
+exact-widened & $T$ wider than the argument type & as exact & Sum-Fit in $T$\\
+modular & \code{Wrapping<T>} & the $\mathbb Z$ sum modulo $2^w$; schedule-independent ($\mathbb Z/2^w$ is a commutative group) & none\\
+saturating & \code{Saturating<T>} & the saturating fold over \emph{some} enumeration order; not schedule-independent & none\\
+checked & \code{Checked<T>} & \code{Ok} of the exact sum, or \code{Err(Overflow)}; \code{Err} also when the exact sum fits but a partial sum of the run's order and partition does not & none\\
+float-reassoc & \code{f32}, \code{f64} & IEEE-754 addition over \emph{some} order and bracketing of the bag & none\\
+\bottomrule
+\end{tabular}
+\end{center}
+A plain integer $T$ means exact, and exact requires proof: a sum or count
+of plain type that fails its fit rule names no semantics and the program is
+ill-typed. It never falls back to modular or checked; a check that makes the
+error not happen is not a semantics of a plain type.
+Until this is enforced (value-types migration step 6), the fit rules run as a
+report: \code{cq\_lang\_cq::fit::check} derives $\Gamma$, $N$ and the
+intervals of the normalized CQ and lists the failing aggregates and
+expressions. It rejects nothing, it is not a semantics flag, and no printer
+reads it.
+
+The fit judgments are static. $\Gamma$ holds the loader-established
+declaration refinements (value ranges, keys, degree and row bounds; LD-Refine
+of the value-types proposal), narrowed by \code{where} predicates along the
+written order. $\Gamma\vdash e:T\langle I\rangle$ states that every
+evaluation of $e$ yields a $T$ value in the integer interval $I$ and that no
+intermediate Rust operation of $e$ overflows or panics; an expression outside
+the arithmetic fragment has the range of its declared type.
+$\Gamma\vdash B\Downarrow N$ bounds the distinct valuations of body $B$ by $N$:
+an atom by its declared \code{rows}, a join by $N(B_1)$ times the degree of
+$B_2$ on the shared variables (one under a declared key, $d$ under a declared
+degree bound, otherwise its rows), filters, negation and \code{let} by their
+input, \code{for} by the input times the generator length, unions by the sum
+of their arms. A grouped fold consumes $D_k\subseteq D$, so $N$ bounds every
+group. Statistics observations (HLL, calibrated) never enter $\Gamma$.
+Write $\Sigma^-=N\cdot\min(lo,0)$ and $\Sigma^+=N\cdot\max(hi,0)$.
+\begin{mathpar}
+\Rule{Op-Fit}{\Gamma\vdash e_1:T\langle I_1\rangle\quad\Gamma\vdash e_2:T\langle I_2\rangle
+ \quad J=I_1\circledast I_2\quad J\subseteq\mathrm{range}(T)}
+ {\Gamma\vdash e_1\circ e_2:T\langle J\rangle}
+
+\Rule{Sum-Fit}{\Gamma\vdash B\Downarrow N\quad\Gamma,B\vdash e:S\langle[lo,hi]\rangle
+ \quad S\subseteq T\quad[\Sigma^-,\Sigma^+]\subseteq\mathrm{range}(T)}
+ {\Gamma\vdash\mathsf{sum}_T(e)\text{ over }B:T\langle[\Sigma^-,\Sigma^+]\rangle\mathrel{!}\mathsf{exact}}
+
+\Rule{Count-Fit}{\Gamma\vdash B\Downarrow N\quad N\le\max(T)}
+ {\Gamma\vdash\mathsf{count}_T()\text{ over }B:T\langle[0,N]\rangle\mathrel{!}\mathsf{exact}}
+
+\Rule{Fit-SubBag}{X\text{ a bag of }n\le N\text{ integers in }[lo,hi]\quad Y\subseteq X}
+ {\textstyle\sum Y\in[\Sigma^-,\Sigma^+]}
+
+\Rule{Fit-Collective}{\Gamma\vdash\mathsf{sum}_T(e)\text{ over }B:T\langle I\rangle\mathrel{!}\mathsf{exact}}
+ {\text{every partial sum of every schedule is in }I\text{; there, }+_T=+_{\mathbb Z}}
+\end{mathpar}
+In Op-Fit, $\circ\in\{+,-,*\}$ and $\circledast$ is its interval transfer
+(for $*$, the hull of the four endpoint products); a lossless widening keeps
+its interval and \code{as} narrowing requires the interval to fit the target.
+Fit-SubBag holds because a sub-bag sums at most $N$ terms, each at least
+$\min(lo,0)$ and at most $\max(hi,0)$. Fit-Collective follows: every value an
+implementation materializes while folding $D_k$ (a prefix of the CPU fold in
+any valuation order, a task partial or its host combine under
+BE-GroupPartial, a GPU block or grid partial) is the sum of a sub-bag of the
+same arguments, so it lies in $\mathrm{range}(T)$, and wrapping, checked or
+overflowing addition in $T$ all compute $\mathbb Z$ addition at every node.
+This is how BE-Collective's associativity premise holds for exact folds: the
+monoid is $\mathbb Z$ addition restricted to the typed interval, which is
+associative and commutative on the values the fold forms, although checked
+addition is not associative as a partial operation on all of $T$. No flag,
+guard or \code{Result} answer is needed, and none can fire.
+For the other semantics: modular folds are a commutative group, so
+BE-Collective and BE-GroupPartial hold as stated; a checked fold equals the
+sequential fold whenever neither schedule overflows a partial; a
+float-reassoc fold equals IEEE addition over some bracketing, so the two
+rules hold up to its stated set of answers; saturating addition is not
+associative, so neither rule applies to a saturating fold.
+
+\paragraph{Findings: where code and models disagree with these semantics.}
+Recorded 2026-12-03 (proposal \code{doc/formal/proposals/value-types.md}
+\S4.3); the code is unchanged by this subsection.
+\begin{enumerate}[nosep]
+\item \emph{Integer sum, four meanings.} The certify model is exact
+  $\mathbb Z$ (\code{certify/theories/Premises.v}, \code{RustFragment.v})
+  and leaves wrapping unmodelled (\code{certify/README.md}). The CPU group
+  fold, Tasks partials and combine, pull \code{fold sum} and
+  \code{aggregate!} add with \code{+=} in $T$
+  (\code{passes/cq-physical-realization/src/operators.rs},
+  \code{features/sequence-tasks/src/keyed.rs},
+  \code{passes/cq-sequence-pull/src/lib.rs},
+  \code{features/extensions/cq-ext-aggregate/src/expansion.rs}), which wraps
+  in release builds and panics in debug builds; \code{aggregate!}'s
+  documentation says that overflow denotes bottom. The GPU checks every
+  partial and combine with a sticky flag (\S GPU-GroupGridFold), i.e. the
+  checked semantics imposed on a plain $T$, with false positives under
+  cancellation. No Sum-Fit derivation exists: exact is the stated meaning
+  but is not proved, so a plain sum of a program that fails Sum-Fit returns a
+  wrapped number on the CPU in release builds.
+\item \emph{Float sum.} BE-Collective and certify's \code{v\_sum\_perm}
+  assume associativity, which IEEE addition lacks; Tasks tiles depend on the
+  worker count, so answers may differ between runs. The float-reassoc
+  semantics above states this; no rule recorded it before.
+\item \emph{\code{let} arithmetic.} certify evaluates in $\mathbb Z$; Rust
+  wraps or panics. Op-Fit is not checked.
+\item \emph{Count.} The fold is $(\mathbb N,+,0)$ and the code uses
+  \code{usize}. Count-Fit is not checked; it is discharged by any finite
+  $N\le 2^{64}-1$, since 32-bit \code{usize} targets are not supported.
+\item \emph{Checked as the meaning of a plain sum} (the withdrawn D8 runtime
+  check) is rejected: checked is a semantics selected only by
+  \code{Checked<T>}.
+\item \emph{\code{Date} range.} The loader admits years 0000--9999 but the
+  public \code{Date::from\_days} does not, so the range is not yet a type
+  invariant that $\Gamma$ may cite.
+\item \emph{certify README.} Code-domain findings 1--2 are resolved by
+  A-DomainOrder; the README text is stale on this point.
+\end{enumerate}
 
 Let $S$ be a store of distinct valuations, partitioned by key, and let
 $o_k,o_{k+1}$ be the owner offsets of key $k$ in the grouped store.

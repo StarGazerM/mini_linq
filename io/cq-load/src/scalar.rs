@@ -68,20 +68,53 @@ macro_rules! owned_strings {
 
 owned_strings!(String, Box<str>, std::sync::Arc<str>, std::rc::Rc<str>);
 
-/// Exact fixed-point value with an `i64` coefficient and compile-time scale.
+/// Exact fixed-point value with an `i64` coefficient, compile-time scale and
+/// declared precision (SQL `DECIMAL(PRECISION, SCALE)`): at most `PRECISION`
+/// decimal digits, `SCALE` of them after the point, so the coefficient lies in
+/// [`Decimal::MIN`]`..=`[`Decimal::MAX`] `= ±(10^PRECISION − 1)`.
+/// `SCALE <= PRECISION <= 18` keeps that range inside `i64`; a precision
+/// above 18 is a compile-time error. Every constructor establishes the range.
 /// Its transparent representation is the signed, scaled coefficient, not a
 /// floating-point approximation. Device layouts may retain these bytes directly.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Decimal<const SCALE: u32 = 2>(i64);
+pub struct Decimal<const SCALE: u32 = 2, const PRECISION: u32 = 18>(i64);
 
-impl<const SCALE: u32> Decimal<SCALE> {
+impl<const SCALE: u32, const PRECISION: u32> Decimal<SCALE, PRECISION> {
+    /// The largest coefficient of the declared precision, `10^PRECISION − 1`.
+    pub const MAX: Self = Self(match 10_i64.checked_pow(PRECISION) {
+        Some(power) => power - 1,
+        None => panic!("Decimal precision must be at most 18"),
+    });
+    /// The smallest coefficient of the declared precision, `−(10^PRECISION − 1)`.
+    pub const MIN: Self = Self(-Self::MAX.0);
+
+    /// The checked constructor: the scale is at most `PRECISION` and 18, and
+    /// the coefficient has at most `PRECISION` digits.
     // DECODE ?: Decimal::from_scaled constructs a logical fixed-point value; this generic constructor has mixed callers.
     pub fn from_scaled(value: i64) -> Result<Self, String> {
         if SCALE > 18 {
             return Err("Decimal scale must be at most 18".into());
         }
+        if SCALE > PRECISION {
+            return Err("Decimal scale must be at most its precision".into());
+        }
+        if !(Self::MIN.0..=Self::MAX.0).contains(&value) {
+            return Err("decimal exceeds its declared precision".into());
+        }
         Ok(Self(value))
+    }
+
+    /// The decode constructor of the coefficient encoding.
+    ///
+    /// Input contract (not checked): `value` is [`Decimal::scaled`] of a valid
+    /// `Decimal<SCALE, PRECISION>`, carried unchanged through an encoding (a
+    /// device column or packed field). The encoder's `Decimal` established
+    /// the precision, so decoding needs no check. Coefficients from any other
+    /// source use [`Decimal::from_scaled`].
+    // DECODE ?: Decimal::from_encoded_scaled reconstructs a logical decimal from its own encoding for mixed callers.
+    pub const fn from_encoded_scaled(value: i64) -> Self {
+        Self(value)
     }
 
     pub const fn scaled(self) -> i64 {
@@ -114,9 +147,18 @@ impl<const SCALE: u32> Decimal<SCALE> {
     }
 }
 
+/// The range view of a decimal is its coefficient: `lo..=hi` on a
+/// `Decimal<SCALE>` column bounds the coefficient, in units of `10^−SCALE`.
+impl<const SCALE: u32, const PRECISION: u32> crate::IntegerView for Decimal<SCALE, PRECISION> {
+    #[inline]
+    fn integer(&self) -> i128 {
+        i128::from(self.0)
+    }
+}
+
 /// IX-OrderKey: the derived order is the scaled coefficient's, so its `i64`
 /// ordinal is the one order embedding (equal scale is part of the type).
-impl<const SCALE: u32> cq_storage::OrderKey for Decimal<SCALE> {
+impl<const SCALE: u32, const PRECISION: u32> cq_storage::OrderKey for Decimal<SCALE, PRECISION> {
     type Ordinal = u64;
 
     #[inline]
@@ -125,7 +167,9 @@ impl<const SCALE: u32> cq_storage::OrderKey for Decimal<SCALE> {
     }
 }
 
-impl<const SCALE: u32> cq_storage::scan::OrdinalDecode for Decimal<SCALE> {
+impl<const SCALE: u32, const PRECISION: u32> cq_storage::scan::OrdinalDecode
+    for Decimal<SCALE, PRECISION>
+{
     const WIDTH: cq_storage::scan::Width = cq_storage::scan::Width::W64;
     fn from_ordinal(ordinal: u64) -> Self {
         Self(<i64 as cq_storage::scan::OrdinalDecode>::from_ordinal(
@@ -134,7 +178,7 @@ impl<const SCALE: u32> cq_storage::scan::OrdinalDecode for Decimal<SCALE> {
     }
 }
 
-impl<const SCALE: u32> Load for Decimal<SCALE> {
+impl<const SCALE: u32, const PRECISION: u32> Load for Decimal<SCALE, PRECISION> {
     const KEY_ENCODING: Option<crate::set_manifest::KeyEncoding> =
         Some(crate::set_manifest::KeyEncoding::Decimal);
     // DECODE ?: Decimal::load parses a logical decimal for generic source, test, and user callers.
@@ -241,7 +285,7 @@ impl<const SCALE: u32> Load for Decimal<SCALE> {
     }
 }
 
-impl<const SCALE: u32> FromStr for Decimal<SCALE> {
+impl<const SCALE: u32, const PRECISION: u32> FromStr for Decimal<SCALE, PRECISION> {
     type Err = String;
     fn from_str(field: &str) -> Result<Self, Self::Err> {
         // DECODE ?: Decimal FromStr forwards logical parsing for callers whose runtime use is not recorded.
@@ -249,7 +293,7 @@ impl<const SCALE: u32> FromStr for Decimal<SCALE> {
     }
 }
 
-impl<const SCALE: u32> fmt::Display for Decimal<SCALE> {
+impl<const SCALE: u32, const PRECISION: u32> fmt::Display for Decimal<SCALE, PRECISION> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if SCALE > 18 {
             return Err(fmt::Error);
@@ -274,18 +318,55 @@ impl<const SCALE: u32> fmt::Display for Decimal<SCALE> {
 
 /// Gregorian date represented by signed days since 1970-01-01.
 /// Its transparent representation is the signed `i32` epoch-day count.
+///
+/// The type's range is the loader's: years 0000 through 9999, i.e. epoch days
+/// [`Date::MIN`]`..=`[`Date::MAX`], exactly the dates `YYYY-MM-DD` parses and
+/// `Display` prints. Every constructor establishes it: parsing and
+/// [`Date::from_days`] check it, and [`Date::from_encoded_days`] decodes only
+/// day counts that a valid `Date` produced.
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Date(i32);
 
 impl Date {
+    /// 0000-01-01.
+    pub const MIN: Self = Self(-719_528);
+    /// 9999-12-31.
+    pub const MAX: Self = Self(2_932_896);
+
+    /// The checked constructor for day counts from outside the type (source
+    /// columns, user input): rejects days outside [`Date::MIN`]`..=`[`Date::MAX`].
     // DECODE ?: Date::from_days constructs a logical date from epoch days with no caller-use contract.
-    pub const fn from_days(days_since_epoch: i32) -> Self {
+    pub fn from_days(days_since_epoch: i32) -> Result<Self, String> {
+        if (Self::MIN.0..=Self::MAX.0).contains(&days_since_epoch) {
+            Ok(Self(days_since_epoch))
+        } else {
+            Err("date outside 0000-01-01..=9999-12-31".into())
+        }
+    }
+
+    /// The decode constructor of the epoch-day encoding.
+    ///
+    /// Input contract (not checked): `days_since_epoch` is
+    /// [`Date::days_since_epoch`] of a valid `Date`, carried unchanged through
+    /// an encoding (a device column, a packed field, a manifest written from
+    /// loaded dates). The encoder's `Date` established the range, so decoding
+    /// needs no check. Day counts from any other source use [`Date::from_days`].
+    // DECODE ?: Date::from_encoded_days reconstructs a logical date from its own encoding for mixed callers.
+    pub const fn from_encoded_days(days_since_epoch: i32) -> Self {
         Self(days_since_epoch)
     }
 
     pub const fn days_since_epoch(self) -> i32 {
         self.0
+    }
+}
+
+/// The range view of a date is its epoch-day count.
+impl crate::IntegerView for Date {
+    #[inline]
+    fn integer(&self) -> i128 {
+        i128::from(self.0)
     }
 }
 
@@ -353,8 +434,11 @@ impl Load for Date {
     // DECODE ?: Date Arrow loading reconstructs dates for arbitrary batch consumers.
     fn load_arrow(column: &dyn arrow_array::Array) -> Result<Vec<Self>, crate::ColumnError> {
         if let Some(array) = column.as_any().downcast_ref::<arrow_array::Date32Array>() {
-            // DECODE ?: Date32 epoch-day values become Date wrappers without opaque-read or publication facts.
-            crate::parquet_source::native_values(array.iter().map(|value| value.map(Self)))
+            array
+                .iter()
+                .enumerate()
+                .map(|(row, value)| date32(row, value))
+                .collect()
         } else {
             // DECODE ?: Date Arrow fallback reconstructs logical dates via the generic parser.
             crate::parquet_source::parse_arrow(column, Self::load)
@@ -368,13 +452,26 @@ impl Load for Date {
     ) -> Result<(), crate::ColumnError> {
         if let Some(array) = column.as_any().downcast_ref::<arrow_array::Date32Array>() {
             for (row, value) in array.iter().enumerate() {
-                emit(Self(value.ok_or_else(|| crate::ColumnError::null(row))?));
+                emit(date32(row, value)?);
             }
             Ok(())
         } else {
             crate::parquet_source::parse_arrow_into(column, Self::load, emit)
         }
     }
+}
+
+/// An Arrow `Date32` cell is source input: its day count is checked against
+/// the type's range, as text is by parsing.
+#[cfg(feature = "parquet")]
+// DECODE ?: Date32 epoch-day values become Date wrappers without opaque-read or publication facts.
+pub(crate) fn date32(row: usize, value: Option<i32>) -> Result<Date, crate::ColumnError> {
+    let days = value.ok_or_else(|| crate::ColumnError::null(row))?;
+    Date::from_days(days).map_err(|message| crate::ColumnError {
+        row,
+        value: days.to_string(),
+        message,
+    })
 }
 
 impl FromStr for Date {

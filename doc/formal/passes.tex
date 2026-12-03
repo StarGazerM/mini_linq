@@ -1328,6 +1328,11 @@ trait obligations and the storage abstraction laws still apply.
 \Rule{IF-Input}{\text{unique relation and column names}\quad\text{positive arity}}
  {\mathsf{layout}(d)=\operatorname{columns}(d)\text{ in declaration order}}
 
+\Rule{IF-Refine}{\text{at most one nonempty range per column, never with \code{unordered}}\quad
+ \code{key}/\code{degree}\text{ name distinct declared columns}\quad
+ \text{result declarations carry no refinement}}
+ {\Sigma(d)=(\text{column ranges and orders},\ \text{keys},\ \text{degree bounds},\ \min\text{ rows})\text{ is an input contract}}
+
 \Rule{IF-Output}{A=\mathsf{collect\_from}(I)\quad
  \alpha(A)=\{r\mid r\in I\}}
  {A:\code{Canonical}\quad A\text{ may supply an input host}}

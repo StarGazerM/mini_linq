@@ -3,7 +3,7 @@ use std::hash::Hash;
 use std::marker::PhantomData;
 use std::path::Path;
 
-use crate::{Csv, CsvOptions, Relation, Result};
+use crate::{Csv, CsvOptions, Refined, Refinement, Relation, Result};
 
 /// Canonicalize complete relation rows in place before passing them to a query.
 ///
@@ -115,6 +115,35 @@ impl<S: Relation> Loader<S> {
     {
         crate::read_parquet_with_manifest::<S>(path, options, manifest)
     }
+
+    /// LD-Refine: read a full-row set like [`Loader::csv`], then check the
+    /// declaration's refinement `R` once on the canonical set.
+    pub fn csv_refined<R>(
+        path: impl AsRef<Path>,
+        options: CsvOptions,
+    ) -> Result<Refined<Vec<S::Row>, R>>
+    where
+        R: Refinement<Row = S::Row>,
+        S::Row: Ord,
+    {
+        let path = path.as_ref();
+        refined::<R>(path, crate::read_csv::<S>(path, options)?)
+    }
+
+    /// LD-Refine: read a full-row set like [`Loader::parquet`], then check the
+    /// declaration's refinement `R` once on the canonical set.
+    #[cfg(feature = "parquet")]
+    pub fn parquet_refined<R>(
+        path: impl AsRef<Path>,
+        options: crate::ParquetOptions,
+    ) -> Result<Refined<Vec<S::Row>, R>>
+    where
+        R: Refinement<Row = S::Row>,
+        S::Row: Ord,
+    {
+        let path = path.as_ref();
+        refined::<R>(path, crate::read_parquet::<S>(path, options)?)
+    }
 }
 
 impl<S: crate::InternedRelation> Loader<S> {
@@ -122,7 +151,9 @@ impl<S: crate::InternedRelation> Loader<S> {
     ///
     /// Useful for in-memory fixtures and callers with an existing source reader.
     /// String fields in the source schema become `StringCode` fields only where
-    /// the authored relation explicitly declares that type.
+    /// the authored relation explicitly declares that type. Input contract:
+    /// fewer than `u32::MAX` distinct strings per column (see
+    /// [`crate::StringDictionary::new`]).
     pub fn intern(
         rows: Vec<<S::Source as Relation>::Row>,
         dictionaries: &mut crate::Dictionaries,
@@ -180,6 +211,35 @@ impl<S: crate::InternedRelation> Loader<S> {
         canonicalize_unless_certified(&mut rows, certified_set);
         Ok(rows)
     }
+
+    /// LD-Refine over interned rows: load like [`Loader::parquet_interned`],
+    /// then check the declaration's refinement `R` once on the canonical set.
+    /// Dictionaries are published only after the check succeeds.
+    #[cfg(feature = "parquet")]
+    pub fn parquet_interned_refined<R>(
+        path: impl AsRef<Path>,
+        options: crate::ParquetOptions,
+        dictionaries: &mut crate::Dictionaries,
+    ) -> Result<Refined<Vec<S::Row>, R>>
+    where
+        R: Refinement<Row = S::Row>,
+        S::Row: Ord,
+    {
+        let path = path.as_ref();
+        let mut pending = crate::Dictionaries::default();
+        let rows = refined::<R>(path, Self::parquet_interned(path, options, &mut pending)?)?;
+        dictionaries.commit(pending)?;
+        Ok(rows)
+    }
+}
+
+/// Check `R` on rows a loader has canonicalized; a violation is a load error.
+fn refined<R: Refinement>(path: &Path, rows: Vec<R::Row>) -> Result<Refined<Vec<R::Row>, R>>
+where
+    R::Row: Ord,
+{
+    Refined::from_canonical(rows)
+        .map_err(|violation| crate::Error::refinement(path, &R::SIGMA, violation))
 }
 
 fn collect_hash<S, const PREFIX: usize>(

@@ -7,8 +7,11 @@ CQ clauses use derived parsing; expressions, patterns and types are
 token trees~\cite{host-synmacro}.
 \begin{lstlisting}
 Program ::= struct Name; Decl* Rule+
-Decl    ::= relation R(ColumnDecl, ...) [= (Expr)];
-ColumnDecl ::= c ":" Type ["[" LogicalTypeId "]"] ["in" ["[" DomainId "]"] "(" Expr ")"]
+Decl    ::= relation R(ColumnDecl, ...) [where RelPred, ...] [= (Expr)];
+ColumnDecl ::= c ":" Type ["[" LogicalTypeId "]"] [Refine] ["in" ["[" DomainId "]"] "(" Expr ")"]
+Refine  ::= where ["[" RefinementId "]"] ColPred, ...
+ColPred ::= Bound .. Bound | Bound ..= Bound | unordered | eq(Path)
+RelPred ::= key(c, ...) | degree(c, ...) <= Int | rows <= Int
 Rule    ::= h(Expr, ...) :- Clause, ... ;
 Clause  ::= R(Arg, ...) | !R(NegArg, ...) | Guard | where P
           | let Pat [: Type] = Expr | for Pat [: Type] in Expr | Block
@@ -32,6 +35,21 @@ The type stays opaque. The declaration table interns the opaque spelling of
 $D$ once, sharing a domain id across input and output declarations.
 Recorded IR prints \code{in [id] (D)} and reparsing preserves that id.
 The id and untouched runtime payload ride in every IR carrying declarations.
+An optional \code{where} after a column's type refines its logical value set:
+a range \code{lo..=hi} (or \code{lo..hi}) of integer literals over the
+column's integer representation (the integer, a \code{Decimal} coefficient,
+\code{Date} days since the epoch), \code{unordered} (no semantic order), or a
+declared equivalence \code{eq(P)}. An optional \code{where} after the columns
+states relation predicates: \code{key(K)} ($|\sigma_{K=k}R|\le1$),
+\code{degree(K) <= d} and \code{rows <= n}. These form the input contract
+$\Sigma$ of the declaration (IF-Refine), established by a refined loader and
+never checked against data by the compiler. Input declarations only carry
+them. The declaration table interns each column refinement's spelling once
+into a \code{RefinementId} at the same boundary as \code{LogicalTypeId}; the
+refined logical type is the pair, and the logical type id still names the
+Rust type spelling, so a refinement never changes representation sharing.
+Recorded IR prints \code{where [id] ...}; refinements ride verbatim in every IR
+carrying declarations, and no printer reads them.
 
 \paragraph{Lexical dependencies.}
 $\fv_S(e)=(F,o)$ returns visible value names and an opacity bit; with logical

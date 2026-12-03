@@ -101,13 +101,12 @@ impl<const SCALE: u32> Scalar for cq_load::Decimal<SCALE> {
         value.scaled()
     }
     // DECODE ?: Decimal construction needs caller read evidence despite identity storage.
+    // Input contract of `from_encoded_scaled`: device Decimal columns hold `encode` outputs.
     fn decode(value: i128) -> Self {
         const {
             assert!(SCALE <= 18, "Decimal scale must be at most 18");
         }
-        // SAFETY: Decimal is transparent over i64; every coefficient is valid
-        // at the supported scale. Avoid the host constructor's String error path.
-        unsafe { core::mem::transmute::<i64, Self>(value as i64) }
+        Self::from_encoded_scaled(value as i64)
     }
 }
 impl sealed::Scalar for cq_load::Date {}
@@ -119,8 +118,9 @@ impl Scalar for cq_load::Date {
         value.days_since_epoch() as i64
     }
     // DECODE ?: epoch-day Date construction carries no caller read or publication fact.
+    // Input contract of `from_encoded_days`: device Date columns hold `encode` outputs.
     fn decode(value: i128) -> Self {
-        Self::from_days(value as i32)
+        Self::from_encoded_days(value as i32)
     }
 }
 
@@ -228,7 +228,7 @@ mod tests {
             <(Amount, Date) as ScalarTuple>::COLUMNS,
             &[Column::I64, Column::I32]
         );
-        for coefficient in [i64::MIN, -12345, 0, 12345, i64::MAX] {
+        for coefficient in [Amount::MIN.scaled(), -12345, 0, 12345, Amount::MAX.scaled()] {
             // DECODE P: diagnostic Decimal fixture constructs the expected coefficient answer.
             let amount = Amount::from_scaled(coefficient).unwrap();
             assert_eq!(encode_scalar(&amount), coefficient);
@@ -244,9 +244,9 @@ mod tests {
             <Decimal<18> as Scalar>::decode(encode_scalar(&fine) as i128),
             fine
         );
-        for days in [i32::MIN, -1, 0, 1, i32::MAX] {
+        for days in [Date::MIN.days_since_epoch(), -1, 0, 1, Date::MAX.days_since_epoch()] {
             // DECODE P: diagnostic Date fixture constructs the expected epoch-day answer.
-            let date = Date::from_days(days);
+            let date = Date::from_days(days).unwrap();
             assert_eq!(encode_scalar(&date), days as i64);
             // DECODE P: diagnostic Date round trip exposes each reconstructed date.
             assert_eq!(<Date as Scalar>::decode(days as i128), date);
