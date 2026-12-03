@@ -369,6 +369,8 @@ pub struct Realization {
     /// Necessary inequalities pushed into a zero-key expansion, by the
     /// Physical selection witnessing them (never inferred from Rust guards).
     pub range_probes: BTreeMap<String, Vec<RangeCut>>,
+    /// Paired inequalities on the same parent and the same empty-key probe.
+    pub stab_probes: Vec<StabProbe>,
     pub steps: Vec<(String, Step)>,
     pub output: Option<HostOutput>,
     pub captures: Captures,
@@ -387,6 +389,21 @@ pub struct RangeCut {
     pub parent: String,
     pub side: Side,
     pub inclusive: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StabProbe {
+    pub provider: String,
+    pub point: String,
+    pub start_predicate: String,
+    pub end_predicate: String,
+    /// Logical field index (the input's fixed fields are not counted).
+    pub end_field: usize,
+    pub start_inclusive: bool,
+    pub end_inclusive: bool,
+    /// Complete filter/project suffix to a parent-only set consumer.
+    /// A partial continuation must still enumerate every matching row.
+    pub existence: Option<BTreeSet<String>>,
 }
 
 /// One PH-Smallest side: a radix provider (rows-provider name) read under

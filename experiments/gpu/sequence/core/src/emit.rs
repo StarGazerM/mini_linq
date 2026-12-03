@@ -620,6 +620,7 @@ struct RangeProbe {
     bounds: TokenStream,
     payload: TokenStream,
     view: syn::Ident,
+    existence: bool,
 }
 
 struct Compiler<'a> {
@@ -1250,6 +1251,96 @@ impl<'a> Compiler<'a> {
         Ok(quote!(#(#copy)*))
     }
 
+    fn stab_probe(&self, provider: &str, rest: &[Operation], parent: &DeviceRow)
+        -> syn::Result<Option<RangeProbe>>
+    {
+        let records = &self.analysis.gpu_bindings.realization.stab_probes;
+        if records.is_empty() { return Ok(None); }
+        let Some(source) = self.rows.whole_lookups.get(provider) else { return Ok(None) };
+        if self.stored.iter().any(|s| &s.result == source || &s.name == source) { return Ok(None); }
+        let mut predicates = BTreeSet::new();
+        for op in rest {
+            match op {
+                Operation::Tile | Operation::Flatten => {}
+                Operation::Map(name, input) => {
+                    for d in self.rows.map_definitions(name, input)? {
+                        predicates.insert(symbol_name(&d.name));
+                    }
+                }
+                _ => break,
+            }
+        }
+        let mut cuts = TokenStream::new();
+        let mut existence = false;
+        let Some((field, scalar, view, extent)) = self.rows.ordered_source(source) else { return Ok(None) };
+        for probe in records.iter().filter(|p| &p.provider == source &&
+            predicates.contains(&p.start_predicate) && predicates.contains(&p.end_predicate)) {
+            let point = self.slot(&probe.point)?;
+            if !parent.0.contains_key(&point) { continue; }
+            existence |= probe.existence.as_ref() == Some(&predicates);
+            let summary = Rows::stab_parameter(source, probe.end_field);
+            self.rows.use_parameter(&summary);
+            let (start, end) = (probe.start_inclusive, probe.end_inclusive);
+            cuts.extend(quote! {
+                hi = ::gpu_datalog_runtime::radix_run::device::partition_field(
+                    #view, __range_run, #field, lo, hi, __row[#point] as i64, #start);
+                lo = ::gpu_datalog_runtime::radix_run::device::stab_begin(
+                    #summary, __range_run, lo, hi, __row[#point] as i64, #end);
+            });
+        }
+        if cuts.is_empty() { return Ok(None); }
+        existence &= rest.iter().all(|op| !matches!(op, Operation::Lookup { .. } | Operation::Fold(_)));
+        let mut residual = TokenStream::new();
+        if existence {
+            // The complete, checked suffix is pure and parent-projecting.
+            // Evaluate its actual predicates (including opaque guards) on
+            // each candidate, without publishing or counting rejected rows.
+            let mut candidate = parent.clone();
+            for &(slot, physical) in self.rows.run_source_fields(source).expect("ordered run") {
+                let physical = physical as u32;
+                candidate.0.insert(slot, quote!(::gpu_datalog_runtime::radix_run::device::decode_key(
+                    #view, __range_run, lo, #physical)));
+            }
+            let mut checks = TokenStream::new();
+            for op in rest {
+                if let Operation::Map(name, input) = op {
+                    checks.extend(self.rows.map(name, input, quote!(__row), quote!(__matches))?);
+                }
+            }
+            let checks = candidate.rewrite(checks)?;
+            residual = quote! {
+                while lo < hi {
+                    let mut __matches = true;
+                    #checks
+                    if __matches { __stab_found = true; hi = lo + 1; break; }
+                    lo += 1;
+                }
+            };
+        }
+        let unmatched = existence.then(|| quote!(&& !__stab_found));
+        if std::env::var_os("CQ_GPU_SEQUENCE_DUMP").is_some() {
+            eprintln!("gpu_interval_stab\t{}\t{}\texistence={existence}", self.physical.program.head.relation, source);
+        }
+        Ok(Some(RangeProbe {
+            existence,
+            payload: if existence { TokenStream::new() } else { self.rows.run_payload(source) },
+            bounds: quote! {
+                let (mut __begin, mut __end) = (0u32, 0u32);
+                if __live #unmatched {
+                    let (mut lo, mut hi) = #extent;
+                    if <#scalar as ::gpu_datalog_runtime::Scalar>::ORDERED { #cuts }
+                    #residual
+                    if hi > u32::MAX as u64 {
+                        ::cq_gpu_sequence_runtime::device::flag_overflow(__meta.add(2));
+                    } else {
+                        (__begin, __end) = (lo as u32, hi as u32);
+                    }
+                }
+            },
+            view,
+        }))
+    }
+
     /// Fuse conjunctive column bounds from this particular continuation into
     /// its empty-key expansion. Keep every predicate at its original site:
     /// conditions on other fields and opaque guards remain residuals.
@@ -1290,6 +1381,7 @@ impl<'a> Compiler<'a> {
                 #view, __range_run, #field, lo, hi, __row[#other] as i64, #after_equal);)
         });
         Ok(Some(RangeProbe {
+            existence: false,
             payload: self.rows.run_payload(source),
             bounds: quote! {
                 let (mut __begin, mut __end) = (0u32, 0u32);
@@ -2151,7 +2243,10 @@ impl Kernel<'_, '_> {
                 smallest,
             } => {
                 let range = if keys.is_empty() && !membership && smallest.is_none() {
-                    self.compiler.range_probe(provider, rest, row)?
+                    match self.compiler.stab_probe(provider, rest, row)? {
+                        some @ Some(_) => some,
+                        None => self.compiler.range_probe(provider, rest, row)?,
+                    }
                 } else { None };
                 let lookup = match (smallest, &range) {
                     (Some(probe), _) => self.compiler.smallest_lookup(probe)?,
@@ -2265,6 +2360,12 @@ impl Kernel<'_, '_> {
                         .compiler
                         .payload(provider, keys, quote!(__child_position))?,
                 };
+                let existence = range.as_ref().is_some_and(|r| r.existence);
+                let after_witness;
+                let rest = if existence {
+                    after_witness = rest.iter().filter(|op| !matches!(op, Operation::Map(_, _))).cloned().collect::<Vec<_>>();
+                    after_witness.as_slice()
+                } else { rest };
                 let (_, partition, _, _) = self.partition_rows(rest, &strip, StripeInput {
                         items: strip.items,
                         inherited: child,
@@ -2539,7 +2640,8 @@ impl Kernel<'_, '_> {
                         },
                         None => quote!(0..#view.keys.run_count),
                     };
-                    Ok(quote! { for #run in #range { #expansion } })
+                    let found = existence.then(|| quote!(let mut __stab_found = false;));
+                    Ok(quote! { #found for #run in #range { #expansion } })
                 } else {
                     Ok(expansion)
                 }

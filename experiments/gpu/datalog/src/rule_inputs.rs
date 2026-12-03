@@ -18,6 +18,7 @@ const PRIMITIVES: &[&str] = &["u8", "u16", "u32", "u64", "usize", "i8", "i16", "
 /// replay proof (`bindings::replay_safe`) classifies the same table.
 pub(crate) const WORD_METHODS: &[(&str, &str, &str)] = &[
     ("dec_u", "u32", "u64"), ("dec_n", "i32", "i64"),
+    ("rank_u", "u64", "u32"), ("rank_n", "i64", "i32"),
     ("lookup_u", "u64", "u32"), ("intern_u", "u64", "u32"),
     ("lookup_n", "i64", "i32"), ("intern_n", "i64", "i32"),
 ];

@@ -16,6 +16,9 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
 - GPU Datalog now probes sorted runs for correlated interval comparisons
   instead of enumerating every pair. Strict or inclusive bounds on either
   side are supported; comparisons with no compatible order remain filters.
+  For a point between two endpoint columns, block prefix maxima also prune
+  overlapping and nested intervals. A parent-only set result stops at its
+  first witness after checking the original predicates.
 
 - GPU admission takes small and counted publications from the writer's device
   cursor. One pass over the sorted bag marks the first occurrence of each key

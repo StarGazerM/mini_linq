@@ -813,6 +813,7 @@ class Lowering:
         binder_vars = {b[0] for b in binders}
         remaining_binders = list(binders)
         remaining_filters = list(filters)
+        filter_positions = {}
         remaining_neg = list(negatives)
         key_temps = {}
         # Variables that key a positive atom (relation or memory image): a
@@ -900,6 +901,7 @@ class Lowering:
                 for f in list(remaining_filters):
                     if (vars_of(f.left) | vars_of(f.right)) <= bound:
                         remaining_filters.remove(f)
+                        filter_positions[id(f)] = len(items)
                         items.append(self.filter_text(f))
                         progress = True
                 for n in list(remaining_neg):
@@ -940,6 +942,49 @@ class Lowering:
             flush()
         if remaining_binders or remaining_filters or remaining_neg or mem_atoms:
             self.err("unschedulable body items (unbound variables)")
+        # Add a necessary typed window for decoded point-in-interval tests.
+        # Keep the logical comparisons: a gap in a static band has the rank
+        # of its right neighbour. Only the generator knows the word domain
+        # and the proven-static endpoints; CQ never parses a Rust guard.
+        ranks = {}
+        replaced = set()
+        for _, fields in positives:
+            names = {x.name for x, _ in fields if isinstance(x, Var)}
+            sides = {}
+            for f in filters:
+                if f.op not in ("<", "<=", ">", ">="):
+                    continue
+                for point, endpoint, lower in ((f.left, f.right, f.op.startswith(">")),
+                                               (f.right, f.left, f.op.startswith("<"))):
+                    if (not isinstance(endpoint, Var) or endpoint.name not in names
+                            or self.var_dynamic(endpoint.name) or not vars_of(point)
+                            or vars_of(point) & names
+                            or isinstance(point, Var) and not self.var_dynamic(point.name)):
+                        continue
+                    sides.setdefault(point, {}).setdefault(lower, []).append((endpoint.name, f))
+            for point, bounds in sides.items():
+                if len(bounds) != 2 or len({n for side in bounds.values() for n, _ in side}) < 2:
+                    continue
+                k = self.infer(point)
+                if k not in WORD:
+                    continue
+                direct = self.code_expr(point, k)
+                exact = direct is not None and all(not self.var_dynamic(v) for v in vars_of(point))
+                if point not in ranks:
+                    rank = ranks[point] = self.fresh("rank")
+                    value = direct if exact else f"words.rank_{WORD[k]}({self.rust(point, k)})"
+                    items.append(f"let v_{rank}: {CODE[k]} = {value}")
+                rank = ranks[point]
+                for lower in (True, False):
+                    for name, f in bounds[lower]:
+                        op = ">" if lower else "<"
+                        if exact:
+                            replaced.add(filter_positions[id(f)])
+                        if not exact or "=" in f.op:
+                            op += "="
+                        items.append(f"where v_{rank} {op} v_{name}")
+        if replaced:
+            items = [item for i, item in enumerate(items) if i not in replaced]
         # 6. head
         hflat = []
         decl = self.prog.decls[head.name]
