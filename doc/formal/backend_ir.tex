@@ -187,7 +187,7 @@ BE-Partition, not the Sequence term.
 
 \emph{Meaning.} BE-Alpha gives
 $\alpha(\mathsf{map}\,r\,t)=\biguplus_{x\in\alpha t}\alpha(\rho^{\rm Seq}_\pi x)$,
-and the same for \code{compact}. Since $\alpha$ and $\mathrm{supp}$ are monad
+and the same for \code{compact}, except a membership compact over a probe (Section~\ref{sec:membership-probe}). Since $\alpha$ and $\mathrm{supp}$ are monad
 morphisms, $\mathrm{supp}\,\alpha(\mathsf{map}\,r\,t)
 =\sem{s_0}\bind\rho_{r_1}\bind\cdots\bind\rho_{r_k}=\sem r$ whenever
 $\mathrm{supp}\,\alpha t=\sem{s_0}$: \code{map r t} and \code{compact r t}
@@ -1642,3 +1642,57 @@ rule labels when present and retain variant, round and hole identities.
 The prior arena-timing mode is restored after each observation. These fenced,
 instrumented event times are diagnostic attribution, not the uninstrumented
 fixpoint measurements used for performance comparisons.
+
+\subsection{Membership compact over a probe}\label{sec:membership-probe}
+For a semi or an anti,
+$\rho_r(x)\subseteq\{x\}$ and the meaning of paragraph ``Map and compact''
+holds as stated. For a probe
+$r=\mathsf{probe}\,[K]\,l,b$, $\rho_r(x)=\{x\bowtie y\mid y\in\sem b,\
+y|_K=x|_K\}$, but its membership compact tests only whether the bucket is
+nonempty and streams $x$ itself: the membership lookup enumerates no payload
+and the compact evaluates the probe as a test (\code{Emitter::lookup},
+\code{Emitter::compact}, passes/cq-sequence-pull/src/lib.rs:552-556,
+710-736). Let $h_l$, $h_b$, $h_r$ be the headings, so that $K=h_l\cap h_b$
+(PH-H-Keys), and let $D=h_b\setminus K$ be the provider's non-key columns.
+Because $(x\bowtie y)|_{h_l}=x$,
+\[
+\mathrm{supp}\,\alpha(\mathsf{compact}\,r\,(\mathsf{lookup}\,b\,[K]\,t))
+=\{z|_{h_r\setminus D}\mid z\in\sem r\}=:\sem r\setminus D
+\quad\text{whenever }\mathrm{supp}\,\alpha t=\sem l .
+\]
+This is $\sem r$ only when $D=\varnothing$, which is STR-FullKey
+($K=\mathsf{heading}(b)$). Otherwise the columns of $D$ are \emph{dead}.
+The checker still assigns the term the meaning \code{Result(r)}
+(languages/cq-lang-sequence/src/contract.rs:823-882), and that is valid
+only when no later consumer of the stream, or of any stream computed from
+it, reads a column of $D$. A consumer reads the following columns:
+\begin{itemize}
+\item a row-path step: the columns of its equalities and constraints, the
+  free variables of its Rust payload, and the target of a bind;
+\item a membership compact or a \code{flatten (lookup ..)}: its key; a
+  flatten also merges the other side's columns into each row, so a column
+  one side has dropped must not belong to the other side;
+\item \code{group}: its whole input heading, since multiplicity is over
+  complete valuations;
+\item the answer: the head.
+\end{itemize}
+A projection reads no column, and a dead column outside its keep list is no
+longer a column of the result. Along a row path that reads no column of $D$,
+$\mathrm{supp}\,\alpha(\mathsf{map}\,r'\,t')=\sem{r'}\setminus D$, and the
+same holds through \code{flatten}, \code{canon}, \code{store}, the levels
+and \code{choose}. If the head reads no column of $D$, the printed answer
+is $\pi_{\mathrm{head}}(\sem{r_{\mathrm{out}}}\setminus D)
+=\pi_{\mathrm{head}}\sem{r_{\mathrm{out}}}$, the Physical answer. Rust checks
+the condition in Structures, with the backward demand
+$\mathsf{required}(t,A,b)$ of \code{filtered::required\_columns}
+(languages/cq-lang-structures/src/filtered.rs:8-94). A provider $b$ that is a
+membership build is either a full key ($D=\varnothing$;
+languages/cq-lang-structures/src/lib.rs:1161-1187,
+1335-1366) or a filtered build. A filtered build has payload $P_b\subseteq K$
+(STR-Existential), and STR-E-Filtered requires
+$\mathsf{required}(t,A,b)\subseteq P_b\cup\mathrm{dom}(C_b)$
+(filtered.rs:258-305). So every downstream demand on a column of $b$ is a
+key or a constant reconstructed from $b$'s selection. certify proves the
+condition itself, forward over the Sequence program, and counts a constant
+of $b$ outside $K$ as dead (certify/README.md, section "Dead columns of a
+membership compact").

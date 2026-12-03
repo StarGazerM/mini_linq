@@ -1516,7 +1516,9 @@ A failure to observe `grade` affects only the sequence column.
   * `map r t` / `compact r t`: the Kleisli composite of the row path from
     `t`'s result to `r` (backend_ir.tex "Map and compact", :141-218).
     `compact r (lookup b [K] t)` is the membership filter of the Physical
-    semi/probe/anti `r`.
+    semi/probe/anti `r`: the rows of `t` with (without, for anti) a partner.
+    For a probe these rows lack `b`'s columns outside `K`, which `r` has
+    (section "Dead columns of a membership compact").
   * `flatten (lookup b [K] t)` (BE-Bind): each row merged with every row of
     `b`'s build stream that agrees with it on `K`. The build stream
     (`build_run`) is the stream of the earlier definition named `b` when there
@@ -1551,22 +1553,28 @@ A failure to observe `grade` affects only the sequence column.
 
 `stands D t` computes the Physical result a term stands for (the erasure of
 sequence-meaning.md §3.4) and whether it is flat. `chk` checks every
-definition in order and returns whether its stream is proved distinct:
-* `map`/`compact` must be a row path of single-input operators.
+definition in order. It returns whether its stream is proved distinct, and
+the stream's dead columns: the columns of its result that the stream lacks.
+* `map`/`compact` must be a row path of single-input operators, none of which
+  reads a dead column.
 * `compact (lookup ..)` must be the Physical membership read of `r`: the same
   input, provider and key set, with the key equal to the common heading. For
-  a `probe`, the provider's heading must also lie in the key, because the
-  stream must be the probe's rows.
+  a `probe`, the provider's columns outside the key become dead.
 * `flatten (lookup b [K] t)` must be a Physical probe or merge of `t`'s result
   and `b` on `K`, with `K` the common heading (PH-H-Keys).
-* `group` must read a distinct stream of its Physical input.
+* `group` must read a distinct stream of its Physical input, with no dead
+  column.
 * `choose` arms must all stand for one result.
 * `union` arms must be the operands, in order, of a Physical union.
+
+Every reader of a stream must avoid its dead columns (section "Dead columns
+of a membership compact").
 
 `seq_check` requires the final definition to stand for Physical's returned
 result (BE-Output). It then requires one of three things: a head dedup is
 recorded, the program is `consumer canonical`, or the final stream is
-distinct and its heading lies in the head.
+distinct and its heading, without the dead columns, lies in the head. The
+head must read no dead column.
 
 Distinctness is derived from the following:
 * full host renames over set relations (`db_sets`);
@@ -1574,22 +1582,23 @@ Distinctness is derived from the following:
 * an executed `canon`;
 * `group`;
 * injective path operators: select, point, range, guard, a scalar bind of a
-  new column, and a heading-preserving project;
+  new column, and a project that keeps every live column of its input;
 * membership filters;
 * `flatten` of a distinct input with a distinct build stream.
 
-### Theorems (closed; `check.sh`: `106 of 106 results closed`)
+### Theorems (closed; `check.sh`: `114 of 114 results closed`)
 
 * `SequenceValidate.chk_sound`, `build_sound`, `seq_check_sound`: under the
   invariant that every earlier definition stands for its result, every run
   of an accepted term has the support of the Physical result it stands for,
-  and it is distinct when `chk` says so.
-* `SequenceValidate.seq_validate_sound`: suppose the host has free-variable
-  preservation and `seq_validate P F Q = None`. Then for every database of
-  sets (`db_sets`) with the declared widths (`db_wf`), every parameter row
-  and every printed list `ts` with `seq_answers P F Q params ts`:
-  `t ∈ ts ↔ Physical.answers_den P params t`, and
-  `ph_consumer_canonical P = false → NoDup ts`.
+  without the term's dead columns, and it is distinct when `chk` says so.
+* `SequenceValidate.seq_validate_sound`: suppose the host `H` has
+  free-variable preservation and `seq_validate H P F Q = None`. Then for
+  every database of sets (`db_sets`) with the declared widths (`db_wf`),
+  every parameter row and every printed list `ts` with
+  `seq_answers P F Q params ts`: `t ∈ ts ↔ Physical.answers_den P params t`,
+  and `ph_consumer_canonical P = false → NoDup ts`. The statement is the
+  same as before dead columns.
 * `Text.read_grade_sound`, `Text.grade_meaning_unique`, and
   `Grammar.grade_text_correct/complete`: an accepted reading is the unique
   meaning of the `grade` text.
@@ -1604,6 +1613,69 @@ Distinctness is derived from the following:
   has no duplicates unless Physical records `consumer canonical`:
   **surface CQ text, graded Sequence text accepted ⇒ printed answers =
   surface CQ answers, duplicate-free (D1)**.
+
+### Dead columns of a membership compact
+
+A membership `compact r (lookup b [K] t)` over a Physical `probe` streams the
+rows of `t` that have a partner in `b`. The probe `r` has those rows merged
+with `b`'s: its heading also has `D`, the columns of `b` outside `K`. The
+stream is `r` without `D` (backend_ir.tex, section "Membership compact over a
+probe"). The Rust contract still gives the term the meaning `r`
+(contract.rs:823-882). That is right only when no later operator reads a
+column of `D`. Rust establishes this in Structures with a backward liveness
+analysis (`filtered::required_columns`, filtered.rs:8-94, and the coverage
+check of STR-E-Filtered, filtered.rs:258-305). certify does not trust that
+analysis. It proves the condition again, forward over the Sequence program.
+
+**Invariant.** `chk` returns `(u, X)`: `X` are the dead columns of the
+term's stream. The proved invariant for a term that stands for `s` is
+`sup_eq l (view s X)`, where `view s X` is the set of rows of `s` with the
+columns `X` removed (`drop`), up to `row_same`. `X = []` is the previous
+invariant up to `row_same`.
+
+**Where columns die.** A membership compact over a probe adds `D` to its
+input's dead columns (`membership_dead`). Semi and anti add none. After every
+step, `X` is cut down to the heading of the step's result (`trim`, sound by
+`view_trim`). So a dead column that a projection drops is no longer
+tracked.
+
+**What a reader must avoid.** Each check below corresponds to one item of
+`required_columns`:
+* a row-path step (`avoids`): the columns of a select's equalities and
+  constraints, the `rust_fv` free variables of a guard or bind payload, and
+  a bind's target. A projection reads nothing. `rowfn_drop` proves that an
+  operator that avoids `X` commutes with `drop X`, in both directions, from
+  the host's free-variable preservation, which is already a premise.
+  `path_view` extends this to a whole row path.
+* a membership compact: its key, in both streams (`exists_agree_view`).
+* `flatten (lookup b [K] t)` (`apart`): a column one side has dropped is not
+  a column of the other side. The result's dead columns are the union, by
+  `merge_drop`.
+* `group`: no dead column, because multiplicity is over complete
+  valuations. This is the same as Rust, which requires the group's whole
+  input heading. `group_den_sim` moves the group between the stream's
+  support and Physical's result up to `row_same`.
+* `union` and `choose`: every arm has the same dead columns
+  (`conj_res_sound`).
+* the answer (`seq_check`): the head reads no dead column. Distinctness
+  needs the stream's live heading, not the whole heading, to lie in the
+  head.
+
+**Theorems** (all in `check.sh`): `rowfn_drop`, `path_view`, `probe_drop`
+(a probe row without `D` is its left row), `memb_char`, `merge_drop`,
+`view_trim`, `group_den_sim`, `conj_res_sound`, and the restated
+`map_sound`, `membership_sound`, `flatten_sound`, `union_sound`,
+`chk_sound`, `seq_check_sound`. `seq_validate_sound` keeps its statement.
+`seq_validate` now takes the host, because `avoids` reads `rust_fv`.
+
+**Difference from Rust.** STR-E-Filtered also admits a downstream read of a
+constant of `b`'s selection outside `K`, which the printer reconstructs
+(`C_b`). certify counts such a column as dead, so a program that reads one
+is rejected. No run below needed it.
+
+**Trusted base.** Unchanged. The Sequence meaning of a membership compact
+over a probe (`Sequence.run`: the filter of `t`'s rows) was already
+trusted, and no Structures fact is read for liveness.
 
 ### Token text
 
@@ -1654,75 +1726,70 @@ Lifetimes (`'_`) in Structures read as `OTHERLIT` tokens of a token tree.
 generation), layouts, `graded`/`evidence`/`representation`, the GPU
 refinement (`cq_stage::Refinement`), and the order of answers.
 
-### Results (run 2026-12-02)
+### Results (run 2026-12-02, with dead columns)
 
 `cargo xtask certify --all` and `--tpch`, with the default pipeline and the
 12 planner variants of "Real compiles". Each was run once, one run at a time.
-`sequence` is the new `summary.tsv` column.
+`sequence` is the `summary.tsv` column. "Before" is the run of this section
+before dead columns, with the same payloads.
 
-| Run | Physical accept / reject / out | Sequence accept / reject / out | observation failure, timeout, malformed |
-|---|---|---|---|
-| `--all`, default | 56 / 0 / 2 | 56 / 0 / 2 | 0 |
-| `--all`, each of the 12 planner variants | 56 / 0 / 2 | 56 / 0 / 2 | 0 |
-| `--tpch`, authored pipeline, all kernel configurations (320) | 191 / 0 / 129 | 166 / 25 / 129 | 0 |
-| `--tpch`, module `default` | 16 / 0 / 13 | 14 / 2 / 13 | 0 |
-| `--tpch` (module `default`), `order(written, coarse)` | 16 / 0 / 13 | 14 / 2 / 13 | 0 |
-| `order(written, fine)` | 16 / 0 / 13 | 15 / 1 / 13 | 0 |
-| `order(hypergraph)` | 16 / 0 / 13 | 14 / 2 / 13 | 0 |
-| `order(transfer)` | 16 / 0 / 13 | 14 / 2 / 13 | 0 |
-| `order(le)` | 16 / 0 / 13 | 16 / 0 / 13 | 0 |
-| `order(prefix connected, coarse)` | 16 / 0 / 13 | 14 / 2 / 13 | 0 |
-| `order(prefix connected, fine)` | 16 / 0 / 13 | 15 / 1 / 13 | 0 |
-| `order(prefix greedy, coarse)` | 16 / 0 / 13 | 13 / 3 / 13 | 0 |
-| `order(prefix greedy, fine)` | 16 / 0 / 13 | 14 / 2 / 13 | 0 |
-| `order(elimination, coarse)` | 16 / 0 / 13 | 13 / 3 / 13 | 0 |
-| `order(elimination, fine)` | 16 / 0 / 13 | 13 / 3 / 13 | 0 |
-| `passes::plan(no_reduce)` | 16 / 0 / 13 | 14 / 2 / 13 | 0 |
+| Run | Physical accept / reject / out | Sequence before | Sequence after | observation failure, timeout, malformed |
+|---|---|---|---|---|
+| `--all`, default | 56 / 0 / 2 | 56 / 0 / 2 | 56 / 0 / 2 | 0 |
+| `--all`, each of the 12 planner variants | 56 / 0 / 2 | 56 / 0 / 2 | 56 / 0 / 2 | 0 |
+| `--tpch`, authored pipeline, all kernel configurations (320) | 191 / 0 / 129 | 166 / 25 / 129 | 191 / 0 / 129 | 0 |
+| `--tpch`, module `default` | 16 / 0 / 13 | 14 / 2 / 13 | 16 / 0 / 13 | 0 |
+| `--tpch` (module `default`), `order(written, coarse)` | 16 / 0 / 13 | 14 / 2 / 13 | 16 / 0 / 13 | 0 |
+| `order(written, fine)` | 16 / 0 / 13 | 15 / 1 / 13 | 16 / 0 / 13 | 0 |
+| `order(hypergraph)` | 16 / 0 / 13 | 14 / 2 / 13 | 16 / 0 / 13 | 0 |
+| `order(transfer)` | 16 / 0 / 13 | 14 / 2 / 13 | 16 / 0 / 13 | 0 |
+| `order(le)` | 16 / 0 / 13 | 16 / 0 / 13 | 16 / 0 / 13 | 0 |
+| `order(prefix connected, coarse)` | 16 / 0 / 13 | 14 / 2 / 13 | 16 / 0 / 13 | 0 |
+| `order(prefix connected, fine)` | 16 / 0 / 13 | 15 / 1 / 13 | 16 / 0 / 13 | 0 |
+| `order(prefix greedy, coarse)` | 16 / 0 / 13 | 13 / 3 / 13 | 16 / 0 / 13 | 0 |
+| `order(prefix greedy, fine)` | 16 / 0 / 13 | 14 / 2 / 13 | 16 / 0 / 13 | 0 |
+| `order(elimination, coarse)` | 16 / 0 / 13 | 13 / 3 / 13 | 16 / 0 / 13 | 0 |
+| `order(elimination, fine)` | 16 / 0 / 13 | 13 / 3 / 13 | 16 / 0 / 13 | 0 |
+| `passes::plan(no_reduce)` | 16 / 0 / 13 | 14 / 2 / 13 | 16 / 0 / 13 | 0 |
 
-Authored TPC-H modules, sequence column (accept / reject / out):
+Authored TPC-H modules, sequence column (accept / reject / out), after:
 
-| Module(s) | Sequence accept / reject / out |
+| Module(s) | Sequence accept / reject / out (before) |
 |---|---|
-| `advised` | 13 / 3 / 11 |
-| `built_hash`, `built_radix` | 10 / 4 / 3 each |
-| `default`, `no_reduce`, `par`, `radix`, `radix_retained`, `transfer` | 14 / 2 / 13 each |
-| `le`, `le_runs` | 16 / 0 / 13 each |
-| `tuned` | 12 / 2 / 1 |
-| `hypergraph_extra`, `hypergraph_zone`, `step_r`, `step_r_lookups`, `step_r_retained` | 1 / 0 / 0 each |
-| `blocks_*` (4), `staged`, `generic_smallest` | 0 / 0 / 1 (`generic_smallest`: 0 / 0 / 2) |
+| `advised` | 16 / 0 / 11 (13 / 3 / 11) |
+| `built_hash`, `built_radix` | 14 / 0 / 3 each (10 / 4 / 3) |
+| `default`, `no_reduce`, `par`, `radix`, `radix_retained`, `transfer` | 16 / 0 / 13 each (14 / 2 / 13) |
+| `le`, `le_runs` | 16 / 0 / 13 each (unchanged) |
+| `tuned` | 14 / 0 / 1 (12 / 2 / 1) |
+| `hypergraph_extra`, `hypergraph_zone`, `step_r`, `step_r_lookups`, `step_r_retained` | 1 / 0 / 0 each (unchanged) |
+| `blocks_*` (4), `staged`, `generic_smallest` | 0 / 0 / 1 (`generic_smallest`: 0 / 0 / 2) (unchanged) |
 
 Totals:
-* `--all`: 754 case verdicts. 728 accept, 0 reject, 26 out of fragment, the
-  same as the Physical column. The out-of-fragment verdicts are
-  `correlated_exists`/`correlated_scalar`, which fail at the `cq` payload.
-* `--tpch` authored: 166 accept, 25 reject, 129 out of fragment.
-* `--tpch` planners: 169 accept, 23 reject, 156 out of fragment.
+* `--all`: 754 case verdicts, 728 accept, 0 reject, 26 out of fragment,
+  unchanged and equal to the Physical column. The out-of-fragment verdicts
+  are `correlated_exists`/`correlated_scalar`, which fail at the `cq`
+  payload.
+* `--tpch` authored: 191 accept, 0 reject, 129 out of fragment (before: 166
+  / 25 / 129). The Sequence column now equals the Physical column.
+* `--tpch` planners: 192 accept, 0 reject, 156 out of fragment (before: 169
+  / 23 / 156), again equal to the Physical column.
 
 In every run, a queue that is out of fragment for Sequence is already out of
 fragment at the `cq` payload. No queue failed at Structures (`base_check`).
 
-**Rejections: 48, all one class, all validator incompleteness.** The 25 +
-23 rejected TPC-H configurations (`retail_h04`, `retail_d27`, `retail_h03`,
-`retail_h08`, `retail_d85`) all read a membership
-`compact r (lookup b [K] l)` of a Physical `probe first [K] l, b`. In each,
-the provider `b` has a column outside `K` that no later operator reads:
-* `order_date` of `range select ..` (h04, d27, h03);
-* `_supplier_region` (h08, d85).
+**Rejections: none.** The 48 rejections before dead columns (25 authored, 23
+planner configurations of `retail_h04`, `retail_d27`, `retail_h03`,
+`retail_h08` and `retail_d85`) all read a membership
+`compact r (lookup b [K] l)` of a Physical `probe first [K] l, b` whose
+provider has a column outside `K`: `order_date` of `range select ..` (h04,
+d27, h03) or `_supplier_region` (h08, d85). They are now all accepted. In
+each, the dead column is dropped by the final `canon map` projection and
+read by nothing before it. They were validator incompleteness, not compile
+bugs: certify had no liveness argument, and its membership read for a
+`probe` required the provider's heading to lie in `K`.
 
-So the Sequence stream (the rows of `l` that have a partner) is the probe's
-rows without that column. The Rust contract gives the compact the meaning
-`Result(r)` (contract.rs:833-882). It is admitted because Structures marks
-`(b, K)` as membership (cq-lang-structures lib.rs:1161-1187, 1335-1366,
-STR-FullKey with a filtered index) and because a column-liveness analysis
-(`required_columns`, filtered.rs:1-60) shows that the extra columns are
-dead: each run's next row path projects them away. certify has no liveness
-argument. Its membership read for a `probe` requires the provider's heading
-to lie in `K`, which is what makes the stream exactly the probe's rows. The
-answers are right on every one: the final projection drops the column.
-`le`/`le_runs` produce no such probe, so they have no rejections. Nothing
-was rejected for a reason that points at a compile bug.
-
-**Mutation spot-checks** (`/data/tmp-targets/seqmut`, on observed payloads):
+**Mutation spot-checks** (`/data/tmp-targets/seqmut`, on observed payloads,
+before dead columns):
 * Rejected:
   * `store r5` → `store r4` (BE-Output: the final definition stands for
     `r4`);
@@ -1741,15 +1808,44 @@ was rejected for a reason that points at a compile bug.
   * `canon partition_k [x] (4) ..` in place of `canon ..`
     (BE-KeyPartCanon).
 
+**Dead-column mutations** (`/data/tmp-targets/deadcols`, run 2026-12-02).
+Each makes a column that a membership compact drops one that a consumer
+reads:
+* `retail_h04` (`default` module), with all five payloads edited
+  consistently (`live/`):
+  * the head also returns `order_date`. Rejected: "the head reads a column
+    the final stream has dropped". The same program with
+    `r4 = flatten lookup r3 [order_key] r1` in place of the compact is
+    accepted.
+  * a select `order_date < receipt_date` between the probe `r4` and the
+    projection. Rejected: "the row path from `r4` to `r5` reads a column the
+    stream has dropped". The flatten control is accepted.
+* every `rN = flatten lookup b [K] t` over a Physical probe in the authored
+  TPC-H payloads (all modules), rewritten as `rN = compact rN lookup b [K] t`
+  so that `b`'s columns outside `K` die (`mutate.py`, `mut-tpch.tsv`). There
+  were 518 mutants. In 70 the unmutated queue is already out of fragment.
+  Of the other 448:
+  * 389 are rejected, every one for a dead-column read: a flatten whose
+    other side has the column (183), a membership key (145), a row-path
+    predicate or payload (35), `choose`/`union` arms that drop different
+    columns (20), the head (6);
+  * 59 are accepted. In these, `b`'s non-key columns are read by nothing
+    later, for example `_supplier_region` in `retail_h08` `r18` (the shape
+    `built_hash` already prints), `order_date` in `retail_h05` `tuned`
+    `r7`, and `available` in `retail_d72_inner` `r10`.
+
 ### Findings
 
 1. **The Sequence meaning of a membership compact depends on dead columns.**
-   See the rejections above. `compact r (lookup b [K] t)` over a Physical
-   `probe` stands for `r` in the Rust contract (contract.rs:879), although
-   its rows lack `b`'s non-key columns. This is sound only together with
-   Structures' liveness analysis. backend_ir.tex "Map and compact"
-   (:141-218) states the membership reading for semi/anti only. The tex does
-   not state the probe case or its dead-column condition.
+   `compact r (lookup b [K] t)` over a Physical `probe` stands for `r` in
+   the Rust contract (contract.rs:879), although its rows lack `b`'s non-key
+   columns. This is sound only together with Structures' liveness analysis.
+   backend_ir.tex "Map and compact" stated the membership reading for
+   semi/anti only. It now has the section "Membership compact over a
+   probe", which gives the probe's stream, its dead columns, and the
+   condition that no later consumer reads them. certify proves that
+   condition itself (section "Dead columns of a membership compact"). The
+   48 rejections it caused are now accepted.
 2. **The provider stream of a retained result.** The Rust contract keys a
    result by any definition that stands for it, taking the lexically
    smallest name (contract.rs:399-416). It uses that key for every provider

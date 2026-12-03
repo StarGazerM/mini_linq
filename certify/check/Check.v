@@ -131,3 +131,14 @@ Print Assumptions Text.read_grade_sound.
 Print Assumptions Text.grade_meaning_unique.
 Print Assumptions SequenceTokens.base_check_sound.
 Print Assumptions SequenceTokens.validate_sequence_tokens_sound.
+
+(* Dead columns of a membership compact over a probe (README "Dead columns
+   of a membership compact"): liveness proved, not trusted. *)
+Print Assumptions SequenceValidate.rowfn_drop.
+Print Assumptions SequenceValidate.path_view.
+Print Assumptions SequenceValidate.probe_drop.
+Print Assumptions SequenceValidate.memb_char.
+Print Assumptions SequenceValidate.merge_drop.
+Print Assumptions SequenceValidate.view_trim.
+Print Assumptions SequenceValidate.group_den_sim.
+Print Assumptions SequenceValidate.conj_res_sound.

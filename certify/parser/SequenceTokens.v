@@ -94,7 +94,7 @@ Definition validate_sequence_tokens (cq ra ix ph gr : string) : res (option stri
       let '(pe, F, Q) := g in
       inl (match base_check e pe with
            | Some m => Some ("structures: " ++ m)
-           | None => stage_reason "sequence" (seq_validate pe F Q)
+           | None => stage_reason "sequence" (seq_validate concrete_host pe F Q)
            end)))
   end).
 
@@ -119,7 +119,7 @@ Proof.
   destruct (tagged "grade" (read_grade gr)) as [[[pe F] Q]|] eqn:Ge; simpl; [|discriminate].
   apply tagged_inl in Ge.
   destruct (base_check e pe) as [m|] eqn:Eb; [discriminate|].
-  destruct (seq_validate pe F Q) as [m|] eqn:Es; [discriminate|]. intros _.
+  destruct (seq_validate concrete_host pe F Q) as [m|] eqn:Es; [discriminate|]. intros _.
   destruct (validate_physical_tokens_sound cq ra ix ph Vp) as [s [p [x [e' [Ms [Mp [Mx [Me Hall]]]]]]]].
   pose proof (physical_meaning_unique ph e e' (read_physical_sound ph e Pe) Me) as <-.
   exists s, p, x, e, pe, F, Q. split; [exact Ms|]. split; [exact Mp|]. split; [exact Mx|]. split; [exact Me|].
