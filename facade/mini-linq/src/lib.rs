@@ -92,5 +92,12 @@ pub mod passes {
     };
 }
 
+/// Link identity of this exact facade build: its `TypeId` differs between
+/// facade artifacts compiled against different dependency graphs, so test
+/// harnesses select the artifact their own binary links rather than whichever
+/// facade build a shared target directory happens to contain.
+#[doc(hidden)]
+pub struct LinkIdentity;
+
 #[cfg(doctest)]
 mod positional_misuse;

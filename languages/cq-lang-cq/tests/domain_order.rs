@@ -274,9 +274,9 @@ fn unordered(query: &str) -> (cq_testkit::rustc::Runtime, String) {
             "cq_storage",
             "cq_storage::NoDense",
         ),
-        cq_testkit::rustc::linked_dependency::<cq_load::ColumnAt<0>>(
+        cq_testkit::rustc::linked_dependency::<mini_linq::LinkIdentity>(
             "mini_linq",
-            "mini_linq::cq_load::ColumnAt<0>",
+            "mini_linq::LinkIdentity",
         ),
     ]);
     (runtime, UNORDERED.replace("QUERY", query))
