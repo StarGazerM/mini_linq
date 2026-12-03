@@ -29,6 +29,10 @@ User decisions this proposal implements (2026-12-03):
   selected by type or IR and never by a flag. Theorems are parameterized by
   the chosen semantics.
 
+The user's answers to the open questions of §10 (2026-12-03) are recorded in
+§12, together with the analyses they requested: guarantee levels, floats,
+dictionary stability, and a survey of numeric typing and overflow.
+
 ---
 
 ## 0. Summary
@@ -700,6 +704,15 @@ the lemmas.
    `cq-storage/src/lib.rs:254-265`, `passes.tex:86-88`). The README text is
    stale on this point.
 
+### 4.4 Principle: every sacrifice is stated
+
+An intentional sacrifice of correctness is always named in a type or IR
+marker, has a stated guarantee in §4.1, appears in the artifact's guarantee
+header, parameterizes the theorem, and is never disguised by a runtime check.
+An unmarked construct means the exact, total semantics and must be proved.
+The full statement, with the `partial` recursion marker, `assume` annotations
+and dataset-scoped facts, is §12.7. Guarantee levels are §12.3.
+
 ---
 
 ## 5. Planner contract
@@ -1028,10 +1041,29 @@ programs.
 9. **Recursion.** The interval fixpoint for Datalog strata (§3.6). For
    converging programs, a proved range and finite domain, i.e. termination
    instead of a caller premise.
+10. **Keys license rewrites** (decision Q4, §12.4). Rewrite
+    `context.tex:198-203`: loader-established keys and inclusion dependencies
+    are input refinements, not context facts. Add each licensed rewrite
+    together with its certify lemma, which is relative to `satisfies L Σ`.
+    Green: unchanged expansion for programs without key refinements, and
+    certify accepts the rewritten queues under `Σ`.
+11. **Guarantee levels** (decisions Q3, Q11, Q12, §12.3). Add fact scopes
+    (`contract`, `spec(g)`, `dataset(h)`), specialization facts with their
+    fallbacks, and the artifact guarantee header. Add the TPC-H spec
+    document, parameterized by SF and checked against each generated dataset.
+    Green: every existing artifact prints `level contract` with no
+    sacrifices, except those explicitly specialized.
+12. **Dictionary codecs** (decision Q8, §12.8). Add the S_m property and the
+    epoch-extended, hybrid and gapped codecs, each selected by type. Adopt
+    each one only after its measurement (`doc/STORAGE.md:804-810` plus
+    §12.8).
 
 ---
 
 ## 10. Open questions for the user
+
+All twelve questions were answered on 2026-12-03. The decisions and the
+follow-up analyses are in §12. The questions are kept below as asked.
 
 * **Q1. Programs without a provable `N`.** Opaque generators and unbounded
   inputs give `N = ⊤`. Is the rule "reject unless a semantics type is
@@ -1140,3 +1172,555 @@ programs.
 * **Size types.** Futhark, already cited by the tex (`backend_ir.tex`
   §related work at HEAD `:1591-1592`). Lengths in types are the cardinality
   analogue of value ranges.
+
+---
+
+## 12. Decisions (2026-12-03) and follow-up analyses
+
+The user answered §10 on 2026-12-03. This section records the decisions and
+the analyses they asked for. Where a decision changes an earlier section, the
+section points here. Citations follow the convention at the top of the
+document. Claims not executed are marked [INFERENCE].
+
+| Q | Decision | Specified in |
+|---|---|---|
+| Q1 | A sum without a provable `N` is rejected unless its type names a semantics | §12.1 |
+| Q2 | `Checked<T>` is an opt-in semantics whose false positives are stated; `Wrapping<T>` gets a GPU carrier | §12.2 |
+| Q3 | Row-count bounds are declared in the schema. The planner may tighten one, as a specialization fact tied to a dataset identity | §12.3 |
+| Q4 | Loader-established keys may enable rewrites; `context.tex:198-203` changes in a step of its own | §12.4, §9 step 10 |
+| Q5 | Where floats occur today, and which uses matter for correctness. Float sums in queries get reassociation semantics | §12.5 |
+| Q6 | Both: a cited table of trusted methods and range annotations on `let` | §12.6 |
+| Q7 | Recursion over unbounded types requires an explicit, stated opt-in. This generalizes to the *stated-sacrifice* principle | §12.7, §4.4 |
+| Q8 | Deeper analysis of dictionary stability under insertion | §12.8 |
+| Q9 | 32-bit `usize` is not supported | §12.9 |
+| Q10 | Adopt SQL `DECIMAL(p,s)` result rules, plus a survey of numeric typing and overflow in PL and DB research | §12.10 |
+| Q11 | TPC-H ranges: generator specification vs observed data | §12.3 |
+| Q12 | Exact statistics tied to a dataset hash may serve as types. The *guarantee level* of a compiled artifact is formalized | §12.3 |
+
+### 12.1 Q1: no provable `N` means rejection
+
+If an aggregate's `N` derivation (§3.5) ends at ⊤, or Sum-Fit or Count-Fit
+fails, the program is ill-typed unless the aggregate's declared type names a
+non-exact semantics from the §4.1 catalog. There is no default semantics. The
+error message names:
+
+* the failing aggregate;
+* the interval and `N` derivation that were obtained;
+* the facts that would close the gap: a range, a key or degree on the join
+  path, or a `rows` bound;
+* the semantics types that would make the program well-typed (`Wrapping<T>`,
+  `Checked<T>`, a wider `T`).
+
+### 12.2 Q2: `Checked<T>` with stated false positives; a GPU carrier for `Wrapping<T>`
+
+**`Checked<T>`.** The type selects the *checked* semantics of §4.1. Its stated
+guarantee, for one run with evaluation order and partition π:
+
+* If the run answers `Ok(v)`, then `v` is the exact sum. This is never a
+  wrapped value.
+* If the exact sum does not fit `T`, the run answers `Err(Overflow)`.
+* **False positives.** The run may also answer `Err(Overflow)` when the exact
+  sum fits `T` but some partial sum *of π* does not. Example: summing
+  `T::MAX, 1, −1` in that order. The set of inputs that produce false
+  positives depends on π:
+  * CPU: valuation order, the tile grouping by worker count
+    (`features/sequence-tasks/src/combine.rs:76-85`), and the combine order;
+  * GPU: block and grid geometry (`gpu.tex:547-550`).
+
+  It is therefore not a property of the query alone. It is empty whenever
+  Sum-Fit holds for `T` (§3.4). With Sum-Fit, `Checked<T>` and `T` give the
+  same answers, and the check is dead.
+* The answer type is `Result<_, Overflow>`, determined by the IR. The D8
+  machinery (uncommitted: `runtime/cq-storage/src/sum.rs`, the
+  SQ-SumResult/P-SumResult rules) is the *implementation* of this semantics.
+  It is kept only behind the type. Its theorems `SumRun.run_correct` and
+  `run_overflow` (uncommitted) are the `checked` instance of `SumSem` (§4.2).
+* The GPU's current sticky flag (A5) *is* this semantics, with `i64` lanes and
+  a final carrier check (`gpu.tex:761-763`). Wider lanes shrink the set of
+  false positives without emptying it.
+
+**`Wrapping<T>` on the GPU.** The carrier is `T`'s two's-complement lanes; the
+partial and combine additions are plain wrapping adds, with no flag. This is
+recorded as a codec/carrier token: the catalog codec tokens of
+`backend_ir.tex:750-759`, and the Scalar carrier records of
+`gpu.tex:663-670`, where a scalar fold "record[s] its monoid's fixed bounds";
+for ℤ/2^w the monoid has no bounds. Lanes may also be wider than `T` (the
+existing `i64` lanes, `group.rs:196-203` (HEAD)): for `w ≤ w'`, reducing the
+`w'`-wrapped sum mod 2^w equals the exact sum mod 2^w, because 2^w divides
+2^{w'}. The result is schedule-independent, since ℤ/2^w is a commutative
+group, so BE-Collective holds (`backend_ir.tex:565-567`).
+
+### 12.3 Q3, Q11, Q12: fact scopes, specialization and the guarantee level of an artifact
+
+**Three scopes.** Every recorded fact φ carries the scope at which it is
+established.
+
+| Scope | What it states | Established by | Example (TPC-H `lineitem`) |
+|---|---|---|---|
+| `contract` | the declared schema: holds for *every* admissible input | the loader, per load (LD-Refine, §6) | `l_shipdate: Date` (type range, 22 bits); `rows ≤ 10_500_000_000` |
+| `spec(g)` | a generator or specification contract for the family of datasets produced by generator identity `g` with parameters (e.g. SF) | the loader, per load, for datasets tagged `g`. The spec says what values are *possible*; the loader confirms that this dataset conforms | `l_shipdate ∈ 1992-01-02..=1998-12-01` (TPC-H `O_ORDERDATE + [1,121]`: about 2 525 days, 12 bits); `rows(lineitem) ≤ 7·1 500 000·SF` |
+| `dataset(h)` | an exact observation on the dataset whose identity is `h` | exact statistics (`Source::Exact`) for the typed-row-stream hash `h` (`io/cq-load/src/stats.rs:401`; `runtime/cq-evidence/src/lib.rs:17-19, 160-167`) | `rows(lineitem) = 6 001 215` at SF 1; observed `max(l_extendedprice)` |
+
+The scopes nest. For each fact kind,
+`⟦φ@dataset(h)⟧ ⊆ ⟦φ@spec(g)⟧ ⊆ ⟦φ@contract⟧`: observed ⊆ spec ⊆ contract.
+Upper bounds can only decrease towards the dataset, and lower bounds only
+increase. Two checks enforce this:
+
+* the IR checker rejects a specialization that is looser than its fallback;
+* the statistics pass rejects a dataset whose observations leave the spec. It
+  is then a non-conforming dataset, reported as a data error, and it does not
+  carry the tag `g`.
+
+**Existing hooks:**
+
+* the planner input already distinguishes `DatasetIdentity::Unbound` and
+  `Bound { dataset_hash, schema_hash, evidence_hash }`
+  (`features/planners/cost/src/export.rs:60-64`);
+* `validate_dataset` refuses evidence for another dataset
+  (`features/planners/cost/src/cost/bounds.rs:36-56`);
+* Parquet key certificates bind verified keys to the whole-file SHA-256
+  (`features/workloads/xtask/src/tpch/data.rs:1-6`; IO-CpuLoadKey,
+  `io/cq-load/src/loader.rs:19-26`);
+* the TPC-H data already carries a generator identity: the marker
+  `TPC-H-derived / DuckDB {version} / CALL dbgen(sf={sf})`
+  (`features/workloads/xtask/src/tpch/data.rs:23-56`, marker at `:31-32`).
+
+**Q3: declared bounds and planner tightening.** `rows ≤ n` (and every other
+refinement) is declared in the schema at `contract` scope. This is the
+*generalized fallback*. When the planner sees a tighter bound, it may record
+it as a **specialization fact** in IR. Sources of a tighter bound:
+
+* a `spec(g)` bound;
+* an exact `dataset(h)` observation, e.g. `rows = 6 001 215`;
+* a tighter interval derived for an IDB column by §3.6.
+
+The record names the fact, its value, its scope, the dataset or generator
+identity, and the fallback it specializes:
+
+```
+fact rows(Lineitem) <= 6_001_215 @dataset(sha256:…)  fallback <= 10_500_000_000 @contract;
+fact range(Lineitem.l_shipdate) 1992-01-02..=1998-12-01 @spec(tpch-dbgen duckdb=1.x, sf=1)
+     fallback Date::MIN..=Date::MAX @contract;
+```
+
+**Guarantee level.** For an artifact P (a printed program with its IR records):
+
+* `facts(P)` is the set of facts cited by P's typing derivations (fit
+  certificates), representation choices (widths, codecs, dense vs hash) and
+  rewrites (§12.4);
+* `level(P)` is the most specialized scope among `facts(P)`: `contract` <
+  `spec(g)` < `dataset(h)`;
+* `sacrifices(P)` lists P's named non-exact semantics and assumptions:
+  `Wrapping`, `Checked`, float reassociation, `partial`, and `assume` (§12.6,
+  §12.7).
+
+The artifact's theorem is:
+
+> For every input `I` that binds to `level(P)`
+> * `contract`: any `I` the loader accepts;
+> * `spec(g)`: `I` tagged `g` and conforming;
+> * `dataset(h)`: `id(I) = h`, or `I` re-validated against every dataset fact
+>   of P,
+>
+> the run of P on `I` returns an answer that `sacrifices(P)` allow for
+> `⟦q⟧_I`. With no sacrifices, the answer is exactly `⟦q⟧_I`.
+
+The three values are printed in the artifact header and in the certify
+verdict:
+
+```
+guarantee {
+  level dataset(sha256:…);
+  facts [ rows(Lineitem) <= 6001215 @dataset(sha256:…), … ];
+  semantics [ sum revenue: exact ];
+  assumptions [ ];
+}
+```
+
+The header is an explicit, inspectable property. Two artifacts can be
+compared by diffing their headers.
+
+**What a tightened bound changes in the guarantee.**
+
+1. *Scope narrows.* A fit certificate or representation choice that uses
+   `rows ≤ 6 001 215 @dataset(h)` is valid only on inputs that bind to `h`.
+   The artifact's level becomes `dataset(h)`.
+2. *Running on other data never yields a wrong answer.* An input with a
+   different identity is refused at bind time with a typed error. The refusal
+   is avoided only if the loader re-validates P's dataset facts value by
+   value on the new input, which makes the facts hold for it. The runtime
+   never runs a specialized artifact on input for which its facts are
+   unestablished.
+3. *Generalization is computable at compile time.* Replace every
+   specialization fact by its fallback and re-run the fit checker and
+   representation selection:
+   * the same choices pass: the artifact generalizes unchanged, and only
+     its level rises;
+   * only wider choices pass, e.g. an `i64` accumulator becomes `i128`, or a
+     98-bit Packed key needs the 128-bit form: the compiler reports this
+     difference;
+   * no exact choice passes: the generalized artifact needs a declaration or
+     a named semantics, and the compiler reports which.
+
+   This answers "plans may be generalized beyond the history data they were
+   derived from". The declaration states how much is guaranteed, and the
+   difference between the specialized and generalized artifacts is known
+   before anything runs.
+4. *Growth invalidates dataset facts.* An incremental insert or a Datalog
+   round produces a new identity, so `dataset(h)` facts stop applying.
+   Growing relations must therefore use `contract`/`spec` facts, or facts
+   derived statically by §3.6, never observations.
+5. *Optional pair of artifacts.* The compiler may emit the specialized and the
+   generalized artifact and select between them at bind time by identity. This
+   is BE-Choose (`backend_ir.tex:291-293`) with a guard on an established input
+   fact, not a per-value check. Both arms are correct on their own domains, so
+   the guard selects; it does not mask an error.
+
+**Q11: TPC-H.** The data is generated by DuckDB's `dbgen`
+(`features/workloads/xtask/src/tpch/data.rs:23-56`). The facts form three
+layers:
+
+* **Spec layer.** The planner receives the generator's specification as a
+  *spec document*. It uses the format of the evidence documents (`Source::Declared`
+  facts), parameterized by SF and scoped `spec(g)`. It contains the TPC-H
+  column value rules (ranges of `L_QUANTITY`, `L_DISCOUNT`, `L_TAX`, the
+  derived `L_EXTENDEDPRICE`, the date windows) and cardinalities (orders =
+  1 500 000·SF; 1-7 lineitems per order, hence `degree(l_orderkey) ≤ 7`).
+* **Observed layer.** Exact statistics of the generated data (`stats.rs`) are
+  the base observations, at `dataset(h)` scope.
+* **Contract layer.** The schema's types are the general fallback.
+
+DuckDB's generator is "TPC-H-derived" (the marker text, `data.rs:31`), not an
+audited implementation. The spec layer is therefore *checked* against every
+generated dataset: observed ⊆ spec, enforced by the loader and statistics. A
+violation is a generator bug, reported, never trusted. The same SF-1 data
+illustrates the gaps between layers:
+
+* `l_shipdate`: contract 22 bits; spec about 2 525 days, i.e. 12 bits;
+  observed per-block FOR mean 12 bits (`doc/STORAGE.md:879`);
+* `l_extendedprice`: spec max 104 949.50, i.e. 24 bits; observed FOR mean
+  24 bits (`STORAGE.md:882`);
+* h10/h14/h15 revenue sums: Sum-Fit holds in `i64` up to SF 836 from the spec
+  alone (§3.7). At SF 1 the dataset bound gives 6 001 215 · 1 049 495 000 ≈
+  6.3·10^15, far below 2^63.
+
+**Q12.** Accepted, with the binding rule above. An exact statistics fact is
+`Source::Exact` and has `Claim::Equal`/`Interval`; it is not `Hll` and not
+`Calibrated` (`bounds.rs:24-33`). When it is tied to the typed-row-stream
+hash of the loaded dataset, it serves as a `dataset(h)` refinement without a
+value-by-value re-check. The loader computes the identity of every dataset it
+binds, and that computation is the check.
+
+### 12.4 Q4: loader-established keys license rewrites
+
+`context.tex:198-203` excludes keys from context facts: "assuming one would
+let a pass replace the query by a different one". Under this proposal a key is
+not assumed. It is an *input type* that the loader establishes (§6). The
+change is its own migration step (§9, step 10):
+
+* **Rewrite `context.tex:198-203`.** Declared keys are input refinements
+  (LD-Refine), not context facts. A pass may use a key, or an inclusion
+  dependency (also loader-established), to replace the query by one that is
+  equivalent on every `I ⊨ Σ`. The refinement relation of `denotation.tex:81-85`
+  ("for every input I satisfying the premises") already has this form; `Σ`
+  becomes part of the premises.
+* **Licensed rewrites (first set).** Each is a known identity under the stated
+  dependency:
+  * eliding a canon/dedup boundary whose heading contains a key (the
+    uniqueness already holds, CK-Return `context.tex:47-49`);
+  * eliding a semijoin into a relation keyed on the join columns, when an
+    inclusion dependency makes it total;
+  * shrinking group keys by functional dependencies (K→A lets A leave the
+    key and be carried as a value);
+  * `N` bounds (§3.5), which only bound, never rewrite.
+* **Guarantee.** A rewritten artifact cites the key in `facts(P)`. If the key
+  is `dataset(h)`-scoped (an observed key), the artifact's level becomes
+  `dataset(h)` (§12.3). The certify obligation is refinement relative to `Σ`:
+  `∀I. I ⊨ Σ → ⟦P⟧_I = ⟦q⟧_I`. This needs one new lemma per rewrite, each
+  using `satisfies L Σ` (§7, item 10).
+
+### 12.5 Q5: where floats occur today
+
+The search ran `rg '\bf64\b|\bf32\b'` over the whole tree, excluding `target`
+and vendored code, and checked each hit. Main's grep is confirmed: **no
+workload query uses float arithmetic.** The only `f64` under
+`features/workloads/src` is a timing metric (`tpch_runtime.rs:422-424`).
+
+| Where | Use | Correctness-relevant? | Notes |
+|---|---|---|---|
+| CQ language: `f64` columns, `let` types, answer types (`languages/cq-lang-cq/tests/normal.rs:247-255`: "relational type obligations are left to rustc") | allowed as payload and computed values | **yes, when used** | Comparing, joining or keying on `f64` is rejected by rustc through the `Eq` bound (`runtime/cq-storage/src/lib.rs:65-70, 183-188`). A float `sum` would get float-reassoc semantics (§4.1). No query in the repository does this today |
+| Loader: `Load for f64` (`io/cq-load/src/scalar.rs:48`), "preserves Rust's IEEE-754 values, including NaN and infinities" (`io/cq-load/src/lib.rs:54`); raw batch decoders for unordered types (`loader.rs:32-33`); intern test (`intern.rs:589`) | value-preserving parse | yes (identity on values) | no arithmetic |
+| Zone summaries: `MinMax<f64>` is a compile error, "Floats cannot acquire exact total-order summaries" (`io/cq-load/src/zone_docs.rs:54-59`); `NoBounds<f64>` never prunes (`zone.rs:157-161`) | — | yes, and already handled by type | a precedent: the type refuses an unsound summary |
+| **RadixSpline** (`runtime/cq-storage/src/radix_spline.rs:84-112, 114-121, 214, 247-282`), used by `RadixRun` lookups (`radix_run.rs:191-195, 292-296`) | float interpolation of a rank, searched in a window of `search_error` ranks | **yes** | STR-RadixRun has the premise `k ∈ D ⇒ rank_D(k) ∈ window(k)` (`ir_structures.tex:626-630`). If float error exceeded the guard, `binary_search` inside the window would miss an existing key: a lost match, i.e. a wrong answer. Protection: integer differences before conversion (`:62-63`); an exact integer fallback for near-zero determinants in corridor construction (`:84-112`); a stated error bound of 4·ε·rank span plus a rounding guard `⌈n·4ε⌉` (`:118-121, 214`). Status: Kani "not established" (`certify/README.md:1500`). Selected only by the `radix_runs` retype (EXT-RadixRuns, `ir_structures.tex:632-635`) and by Datalog radix index runs (`incremental.tex:301-309`). Tradeoff class: *float model with a stated error bound* (§4.1), which needs a proof (Flocq-style error analysis, or Verus over `f64` with a stated rounding model) before it is "proved". It is not a checked or sacrificed semantics: if the bound holds, the answer is exact |
+| HyperLogLog sketches: `runtime/cq-storage/src/statistics.rs:20-119`; loader statistics `io/cq-load/src/stats.rs:309-322`, emitted as `Source::Hll`/`Claim::Observation` (`stats.rs:610-619`) | distinct-count estimates | no | `safe_upper` and `safe_lower` ignore HLL (`bounds.rs:24-33`), so estimates never become bounds or types |
+| `cq-evidence`: JSON floats are rejected, "not evidence integers" (`runtime/cq-evidence/src/lib.rs:478`); exact rationals instead (`lib.rs:327-333`) | — | supports correctness | evidence is exact by construction |
+| Planner cost: selectivities (`features/planners/cost/src/cost/rank.rs:139-147` and others) | cost model | no | choice only (K4) |
+| Timing and metrics: `features/workloads/src/tpch_runtime.rs:422-424`; `features/datalog/oracle/shared/src/harness.rs:75`; the xtask; GPU experiments (`experiments/gpu/tpch/src/certificate.rs:121, 154`, `loader.rs:87-90`, `sequence/core/src/emit.rs:5677-5680`, `printer-runtime/src/lib.rs:144-147`, `device-columns/src/rank.rs:35-40`, `datalog-runtime/src/packed_run/{leaf,merge}.rs`, `stats.rs:86`) | measurements | no | — |
+
+Rule adopted: in queries, a float `sum` (or any float fold) has float-reassoc
+semantics: IEEE addition over *some* order and bracketing of the bag, which
+the type selects. certify uses the relational `float` instance of `SumSem`
+(§4.2). In the runtime, every float use that affects answers must carry a
+stated error bound and a proof obligation. At present only RadixSpline does.
+
+### 12.6 Q6: trusted method table and range annotations on `let`
+
+**Trusted transfer table** (§3.2). Each entry has a law and a citation and is
+part of the trusted base, listed in certify's trusted-base section:
+
+| Method | Transfer | Law and source |
+|---|---|---|
+| `Decimal::<S>::scaled(self) -> i64` | identity on the coefficient interval | `self.0` (`io/cq-load/src/scalar.rs:87-89`) |
+| `Decimal::<S>::from_scaled(i64)` | checked: `Ok` iff in the declared range (after §6) | `scalar.rs:78-85` |
+| `Date::days_since_epoch(self) -> i32` | identity on the day interval | `scalar.rs:287-289` |
+| `<wider>::from(x)` for lossless integer `From` impls | identity | std |
+| `i64::min/max`, `abs` (when `T::MIN ∉ I`), `clamp` | standard interval transfers | std |
+
+Every other method or call is `Opaque` (full type range). The table grows
+only together with the certify transfer lemma for each new entry.
+
+**Range annotations on `let`.** `let x: T where lo..=hi = e` has two
+meanings, which the compiler selects from the expression:
+
+* **Checked ascription.** If `e` is in the fragment and its inferred interval
+  is contained in `lo..=hi`, the annotation is a checked ascription (like a
+  type ascription) and adds no premise. If the inferred interval is not
+  contained, the program is ill-typed. The annotation cannot *narrow* an
+  in-fragment expression.
+* **Stated assumption.** If `e` is opaque, the annotation is a premise of the
+  same kind as totality (`denotation.tex:101-104`), the analogue of SPARK
+  `pragma Assume`. It is recorded in IR as `assume range(x) lo..=hi` and
+  listed under `assumptions` in the artifact's guarantee header (§12.3). It is
+  a *stated sacrifice* (§12.7). No runtime check is inserted.
+
+### 12.7 Q7: recursion over unbounded types and the stated-sacrifice principle
+
+**Recursion.** When §3.6 cannot bound a recursive relation's columns (their
+types are unbounded, e.g. `String`, `Vec`, big integers), the relation needs
+an explicit opt-in:
+
+```
+relation Reach(node: u32, path: Vec<u32>) partial;
+```
+
+The marker `partial` is recorded in Datalog Round IR and in the artifact's
+`sacrifices`. Its stated semantics is the existing one: the least fixpoint if
+reached; divergence otherwise is outside the meaning
+(`incremental.tex:402-404`; `datalog.tex:24-27`). Without the marker, such a
+program is ill-typed. With bounded types and a converging fixpoint, no marker
+is needed, because termination is proved (§3.6).
+
+**The principle (added to the tradeoff catalog as §4.4).** *Every intentional
+sacrifice of correctness, made for performance or expressiveness, is stated,
+named and visible.* Concretely:
+
+1. **Named.** A sacrifice is selected by a type or an IR marker:
+   `Wrapping<T>`, `Saturating<T>`, `Checked<T>`, float types, `partial`,
+   `assume`, or a `dataset(h)`-scoped fact. Never by a flag, a profile, a
+   target or a default. An unmarked construct always means the exact, total
+   semantics, and it must be proved (§3).
+2. **Stated guarantee.** Each sacrifice has a written guarantee in §4.1:
+   what still holds and what may differ.
+3. **Visible in the artifact.** `sacrifices(P)` and `level(P)` appear in the
+   artifact's guarantee header (§12.3) and in the certify verdict. A reader
+   can list every place where the program accepts "incorrect" for
+   performance, without reading code.
+4. **Parameterizes the theorem.** The proof statement is instantiated by the
+   sacrifice (§4.2). It is never silently weakened.
+5. **Not repaired by checks.** A sacrifice is never turned into an apparent
+   guarantee by a runtime check. `Checked<T>` states its false positives
+   instead.
+
+### 12.8 Q8: dictionary stability under insertion
+
+**What the code does today.** There are two worlds, with opposite choices:
+
+| | Static analytics (TPC-H) | Growing relations (Datalog/DOOP, GPU Datalog) |
+|---|---|---|
+| Codec | sorted, dense, frozen `StringDictionary` (`io/cq-load/src/intern.rs:34-107`) | process-global first-sight `IStr`, whose `Ord` "is code order, not string order" (`features/datalog/doop/shared/src/interner.rs:1-7, 18-20`); GPU symbol codecs "fixed for the process" (`doc/formal/datalog.tex:1529-1531`, DL-DeviceSymbols `:1584-1589`) |
+| Properties (§2.3) | E, O, I; not S: growth is refused (`intern.rs:109-113, 126-159`) | E, S, I; not O: ordered comparisons are rejected by rustc (`doc/STORAGE.md:1929-1931`) |
+| Growth | none (a load error) | per round: DL-InsertNew (`incremental.tex:154-160`); runs merge by IX-RunMerge / GPU-RadixPublish (`incremental.tex:301-326`) |
+
+`doc/STORAGE.md` §10 (`:738-810`) already lists policies A-E, marks the
+choice as an open decision, and proposes "C for static, B (assign at
+publication points) for growing". It rejects gapped codes, saying "E rejected
+(breaks density)" (`:799`).
+
+**What insertion costs, by codec.** Sorted runs, merge-path and RadixRun sort
+by code, and partition routing hashes codes (`STORAGE.md:756-762`;
+`runtime/cq-storage/src/sharded.rs:485-492`).
+
+* **Sorted and dense (C).** Inserting `v` shifts the codes of every larger
+  value. Everything that stores codes must be rewritten:
+  * columns and index runs;
+  * Packed words;
+  * dense bitmaps, whose offsets shift;
+  * radix directories;
+  * hash partitions, because routing hashes the code;
+  * GPU-resident runs;
+  * already computed A-Domain captures, which are recomputed per invocation
+    anyway.
+
+  **A correction to `STORAGE.md:758-759`** ("re-coding means re-sorting every
+  run"): for an order-preserving domain, the old→new remap
+  `c ↦ c + |{new values < value(c)}|` is *strictly increasing*. Applying a
+  strictly monotone map to one column preserves the lexicographic order of
+  tuples. Sorted runs therefore stay sorted, and a remap is one streaming
+  pass (a gather on the GPU), not a re-sort. Directories, bitmaps and hash
+  partitions still need rebuilding. Re-sorting is needed only when moving
+  *from* a non-order-preserving codec (first-sight) *to* a sorted one.
+  [INFERENCE: argued, not measured.]
+* **First-sight (A/B).** No rewrite ever. Deltas append codes that stay valid
+  forever. Order reads must decode (I at site) or use a separate rank map.
+  Determinism under parallel interning is lost unless assignment happens at
+  publication points (`STORAGE.md:775-778, 787`).
+* **Gapped order-preserving (E).** Insertion picks a code in the gap between
+  its neighbours. When the gap is exhausted, a *local* relabel is needed. The
+  known techniques:
+  * gaps in order-preserving string dictionaries (Binnig, Hildenbrand,
+    Färber, SIGMOD 2009);
+  * the order-maintenance problem: Dietz & Sleator, STOC 1987; Bender, Cole,
+    Demaine, Farach-Colton, Zito, ESA 2002. These achieve O(log n) amortized
+    relabels per insert with polynomial label space;
+  * ORDPATH (O'Neil et al., SIGMOD 2004): variable-length labels that never
+    relabel ("careting in"), at the cost of a variable-width carrier.
+
+  A local relabel is again strictly monotone, so runs stay sorted and only
+  rows whose codes lie in the relabeled range are rewritten.
+
+**A new codec property: S_m, stable up to monotone remap.** Growth may remap
+codes by a strictly increasing map, published at an epoch boundary: the
+round or load publication that `STORAGE.md:792-794` already identifies as the
+place for code assignment. S_m preserves every *ordered* structure: sorted
+runs, merge-path directories, Packed word order, RadixRun key order. It
+invalidates *cached code values*: hash partitions, dense bitmap offsets,
+captures and GPU-resident payloads, which are refreshed at the epoch. Sorted
+dense dictionaries extended at epochs are S_m. Gapped codes are S between
+relabels and S_m across them. First-sight codes are S. The §2.5 table gains
+one row: operations that cache code values across an epoch (routing, bitmaps,
+captures, resident GPU payloads) require S; ordered structures require only
+S_m.
+
+**Opportunities, i.e. ways to be faster.** Each is [INFERENCE] until measured.
+
+1. **Code-space range scans (needs O).** Prefix and range predicates become
+   code intervals: `LIKE 'abc%'` is `[lower("abc"), lower("abd"))`, and
+   RT-Translate windows work on codes (`ir_structures.tex:443-446`). The tex
+   notes that "sorted order permits intervals but does not itself establish
+   that an interval optimization is implemented" (`STORAGE.md:1939-1941`);
+   today prefix predicates prepare code sets at load (`dictionary_where`,
+   `io/cq-load/src/intern.rs:208-216`). Ordered output, `min`/`max` and
+   ordered merges also stay in code space; grouping on codes measured 0.061×
+   the time of `String` (`STORAGE.md:940`).
+2. **No-rewrite deltas (needs S).** Datalog rounds merge plain code words
+   (IX-RunMerge, GPU-RadixPublish). Decode→merge→re-encode measured
+   4.24-4.27× slower on CPU t1, 2.30-2.73× on t24 and 1.58-1.89× on CUDA
+   (`STORAGE.md:938`). Stable codes also keep partitions and GPU-resident runs
+   valid across rounds (`STORAGE.md:760-762`).
+3. **Hybrid: sorted base plus appended overflow.** Codes `[0, n)` are a sorted
+   base (E, O within the base, S); new values append codes `[n, n+m)`
+   first-sight (E, S). Order reads compare codes directly when both are in
+   the base. Otherwise they go through a rank map `rank: Code → u32`, rebuilt
+   at each epoch: "order at site", the order counterpart of I at site.
+   Equality, joins, canon and routing never need the rank, so Datalog-style
+   workloads, which rarely read string order, pay nothing.
+4. **Epoch re-sort amortization.** When the overflow exceeds a fraction θ of
+   the base, fold it into a new sorted base at a round barrier. This is not
+   monotone in the old codes, so the affected runs re-sort. With geometric θ
+   (as RadixRun's ratio k, `incremental.tex:306-307`), each value is re-sorted
+   O(log n) times amortized. The fold can be fused with the round's existing
+   merge and dedup (`STORAGE.md:787`).
+5. **Gapped codes under a declared growth bound.** A domain refinement
+   `distinct ≤ n_max` (a range on the *code* domain, §2.1) fixes the code
+   width statically: for gap factor `g`, the codes fit
+   `⌈log₂(g·n_max)⌉` bits. Packed widths, GPU `u32` carriers and the dense
+   vs rank choice then become static. Density is lost only for dense bitmaps
+   and dense directories. `STORAGE.md:763-770` already notes that gapped codes
+   "do not invalidate `OrderKey` or RadixRun", and sparse domains keep exact
+   spline search (`ir_structures.tex:585-588`). So gapped codes are a
+   *selectable* codec for growing, order-read domains, rather than rejected
+   outright.
+6. **Monotone remap on the GPU.** For S_m domains, an epoch remap is one
+   gather kernel per column plus directory rebuilds. It replaces the device
+   sort that a non-monotone re-encode would need.
+
+**Recommendation.** Codec properties are chosen by type (§2.3), each a stated
+tradeoff:
+
+| Choice | Props | Insertion | Order reads | Fits |
+|---|---|---|---|---|
+| sorted, frozen (today, TPC-H) | E O I | load error (S by refusal) | code space | static analytics |
+| sorted, epoch-extended | E O I S_m | monotone remap per epoch: one pass, no re-sort | code space | slowly growing analytics with order reads |
+| first-sight (today, DOOP) | E S I | free | decode or rank map | Datalog symbols |
+| hybrid base + overflow | E S I, O via rank | free; amortized epoch fold | base: code space; else rank map | growing domains with occasional order reads |
+| gapped, bounded `n_max` | E O I S_m | local monotone relabel when a gap is exhausted | code space | growing domains with frequent order reads |
+
+The type rules of §2.5 then accept or reject each operation per codec; no
+operation silently decodes. The measurements needed are those listed in
+`STORAGE.md:804-810`, plus:
+
+* remap-pass cost vs run merge, per target;
+* the new-symbol rate per Datalog round;
+* prefix and range predicate speedup in code space;
+* rank-map indirection cost for order reads on overflow codes.
+
+### 12.9 Q9: 32-bit `usize` is not supported
+
+`usize` is 64-bit on every supported target. Count-Fit for `count(): usize`
+reduces to `N ≤ 2^64 − 1`. Any `N` derivation whose bound stays below that
+discharges it: keyed joins over relations of fewer than 2^64 rows, or
+unkeyed products whose declared row bounds multiply to less than 2^64.
+A body whose `N` bound exceeds 2^64 − 1 (a large cross product) still fails
+Count-Fit. Its count must then be declared `u128` or given a named semantics.
+"Not enumerable in practice" is a time argument, and time is outside the
+meaning (`denotation.tex:88-90`). The 64-bit assumption is a compile-time
+assertion in the runtime (`usize::BITS == 64`), not a premise.
+
+### 12.10 Q10: SQL `DECIMAL(p,s)` result rules, and a survey of numeric typing and overflow
+
+**Adopted rules.** `Decimal<P, S>` replaces `Decimal<SCALE>`
+(`io/cq-load/src/scalar.rs:71-89`). The value has `P` decimal digits, `S` of
+them after the point, so the coefficient interval is `±(10^P − 1)`. Arrow and
+Parquet `Decimal128(p, s)` already carry `P` (§6). Result types follow
+SQL-style rules (SQL Server's table, see the precedents):
+
+| Operation | Result precision | Result scale | Carrier |
+|---|---|---|---|
+| `e1 + e2`, `e1 − e2` | `max(s1,s2) + max(p1−s1, p2−s2) + 1` | `max(s1,s2)` | `i64` if P ≤ 18, `i128` if P ≤ 38, otherwise ill-typed |
+| `e1 * e2` | `p1 + p2` (SQL Server adds 1) | `s1 + s2` | as above |
+| `sum` over ≤ N values | `p + ⌈log₁₀ N⌉` (exact Sum-Fit in digits) | `s` | as above. SQL Server fixes 38 |
+| rescale to align scales | `p + k` | `s + k` | Op-Fit on ×10^k |
+
+These precision rules are the *contract-level* typing: they need no data.
+When a tighter interval is known (a declared range or a `spec`/`dataset`
+fact, §12.3), the interval decides the carrier, and the precision rule is the
+generalized fallback. Example: in the TPC-H schema, `l_extendedprice` and
+`l_discount` are `DECIMAL(15,2)`. For h10's `price·(100−discount)`, the
+precision rule gives `100 − discount` 16 digits and the product 15 + 16 = 31
+digits, so the contract requires `i128`. That is exactly what `tpch_q19.rs:116`
+(HEAD) hand-codes. The `spec`-scoped intervals give at most 1.05·10^9, about
+2^30, so the specialized artifact uses `i64` (§3.7).
+
+**Survey: numeric typing and overflow in query and programming languages.**
+
+| Work | What it does | What we take |
+|---|---|---|
+| SQL standard (ISO/IEC 9075-2, numeric value expressions and `<aggregate function>`) | exact numeric result types with scale rules for `+` and `*`; `SUM` keeps the scale with implementation-defined precision; overflow raises *data exception — numeric value out of range* (SQLSTATE 22003) | the scale and precision result rules (above). Not the runtime exception as the default meaning: it is the `Checked` entry of §4.1 |
+| SQL Server and Postgres (precedents §11) | explicit precision tables; Postgres widens `sum(int4) → int8` and `sum(int8) → numeric`; both raise errors on overflow | widening as exact-widened |
+| **DuckDB** | `sum(BIGINT)` returns `HUGEINT` (int128). Its statistics callback `SumPropagateStats` multiplies the input's min/max by `max_cardinality` and, if the product fits `int64`, switches to `sum_no_overflow` with an `int64` accumulator ([`sum.cpp`](https://github.com/duckdb/duckdb/blob/main/extension/core_functions/aggregate/distributive/sum.cpp)). Arithmetic statistics propagation removes overflow checks when ranges prove them unnecessary (`arithmetic.cpp`, `potential_overflow`). Issue [#24081](https://github.com/duckdb/duckdb/issues/24081): `SUM`/`AVG` over `HUGEINT` "silently overflows instead of erroring (on Combine step)" | the closest existing precedent for Sum-Fit: `N·[min,max]` decides the accumulator. DuckDB's stats are bounds of the *current* stored data, i.e. our `dataset(h)` scope, valid because plans are rebuilt per query. The issue shows that runtime checks are easy to miss in the partial-combine path; the sub-bag lemma (§3.4) covers combine by construction |
+| **HyPer / Umbra / CedarDB** (compiling engines) | generate checked arithmetic and raise a "numeric overflow" error, as SQL requires ([CedarDB, "overflow handling"](https://cedardb.com/blog/overflow_handling/)). CedarDB measures scalar checked summation at 4.0-4.4× the time of unchecked, and a hand-vectorized check (AVX-512 `vpternlogd` on sign bits) at about 1.06× ([CedarDB, "vectorized overflow checking"](https://cedardb.com/blog/vectorized_overflows/)) | **They do use runtime checks.** Their inputs carry only SQL column types, and the standard mandates an error. We take the measured cost of the check, and the vectorized flag technique, for `Checked<T>` (the GPU's branch-free flag is the same idea). We do not take runtime checking as the meaning of a plain type |
+| Typed or language-integrated query languages: Ur/Web (Chlipala, PLDI 2010 / POPL 2015), Links (Cooper, Lindley, Wadler, Yallop, 2006), language-integrated query (Cheney, Lindley, Wadler, ICFP 2013) | types guarantee well-formed queries and agreement between host and database types; numeric semantics is the database's | nothing on overflow. This confirms the gap this proposal fills |
+| Refinement types for databases: STORM (Lehmann et al., OSDI 2021, LiquidHaskell over database schemas, for access policies); LiquidHaskell | refinements on schema columns and queries, checked by SMT. To our knowledge, LiquidHaskell's default models `Int` as mathematical integers, so machine overflow is not checked [INFERENCE: from documentation knowledge, not re-verified here] | refinements on columns, discharged at a trusted boundary. We add machine-width Op-Fit, which an unbounded-`Int` model leaves out |
+| F\* / Low\* machine integers (Protzenko et al., ICFP 2017) | `UInt64.add` has a static precondition that the result fits; modular arithmetic is a separate operation (`add_mod`) | exactly Op-Fit with modular arithmetic by name. It confirms that "by type, never by check" is workable in a verified low-level language |
+| SPARK / Ada, Astrée (§11) | proved absence of run-time errors; interval domain with thresholds | Op-Fit and §3.6 |
+| Compiler range analysis: LLVM `nsw`/`nuw` flags (poison on overflow) and `!range` metadata; LazyValueInfo / CorrelatedValuePropagation infer `nsw`/`nuw` from ranges; GCC VRP; Rodrigues, Campos, Pereira, "A Fast and Efficient Range Analysis", CGO 2013 | the inference direction (ranges ⇒ no wrap ⇒ narrower or faster code) and the assumption direction (`nsw` as an unchecked promise) | the inference direction only. Once Sum-Fit or Op-Fit is proved, the printer *may* emit `unchecked_add` or `nsw` (Rust `unchecked_*`) as an optimization justified by the proof. It may never emit them without one |
+| Datalog with arithmetic: Soufflé ("Turing-equivalent through arithmetic functors … programs that may never terminate", e.g. `A(i+1) :- A(i)`; `number` is 32-bit by default) ([tutorial](https://souffle-lang.github.io/tutorial), [types](https://souffle-lang.github.io/types)); lattice Datalogs (Flix, Datafun) that rely on lattice and monotonicity conditions for termination | no static termination or overflow check for arithmetic | §3.6: an interval fixpoint proves termination for bounded types. Soufflé's `A(i+1) :- A(i)` fails Op-Fit at `T::MAX` and is rejected unless the author writes a guard, a modular type or `partial` (§12.7) |
+
+**Summary of what we take.**
+
+* From SQL and DuckDB: result-type rules and the `N·range` test.
+* From SPARK, Astrée and Low\*: static discharge.
+* From LLVM: proof-justified fast arithmetic.
+* From the compiling engines: the honest cost of runtime checks, which is why
+  checks stay opt-in (`Checked<T>`).
+* From Soufflé: the problem statement for recursion.
