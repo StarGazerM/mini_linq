@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cq_syntax::symbol_name;
 
-use crate::{Program, Term, WitnessSchedule, bounds::Bound};
+use crate::{Program, Term, WitnessParents, WitnessSchedule, bounds::Bound};
 
 fn fail<T>(name: &syn::Ident, message: &str) -> syn::Result<T> {
     Err(syn::Error::new_spanned(name, format!("BE-WitnessSchedule: {message}")))
@@ -32,41 +32,44 @@ pub fn witness_extent(
 
 /// The Sequence definition (a non-canonical store or host rows), or the inline
 /// host rows result, whose positions a witness compact reads through only
-/// tiles and flattens; anything else has no stable parent cut.
-fn parents(inner: &Term, program: &Program) -> Option<String> {
-    let mut term = inner;
-    while let Term::Flatten(inner) | Term::Tile { inner, .. } = term {
-        term = inner;
-    }
-    match term {
+/// tiles and their flattens. The flatten of a lookup expansion renumbers
+/// positions and is never stripped.
+fn stored(inner: &Term, definitions: &BTreeMap<String, &Term>) -> Option<String> {
+    match positional_core(inner) {
         Term::Rows(name) => Some(symbol_name(name)),
-        Term::Ref(name) => program
-            .sequence
-            .definitions
-            .iter()
-            .find(|definition| definition.name == *name)
-            .filter(|definition| match &definition.term {
-                Term::Store { inner, .. } => !matches!(inner.as_ref(), Term::Canon(_)),
-                Term::Rows(_) => true,
-                _ => false,
-            })
-            .map(|definition| symbol_name(&definition.name)),
+        Term::Ref(name) => match definitions.get(&symbol_name(name))? {
+            Term::Store { inner, .. } if !matches!(inner.as_ref(), Term::Canon(_)) => Some(symbol_name(name)),
+            Term::Rows(_) => Some(symbol_name(name)),
+            _ => None,
+        },
         _ => None,
     }
 }
 
-/// Every PH-Witness compact `compact w lookup R [K] T`, with its parent cut.
+/// Below the tiles of a parent stream and the flattens that undo them.
+fn positional_core(mut term: &Term) -> &Term {
+    loop {
+        term = match term {
+            Term::Tile { inner, .. } => inner,
+            Term::Flatten(inner) if matches!(inner.as_ref(), Term::Tile { .. }) => inner,
+            _ => return term,
+        };
+    }
+}
+
+/// Every PH-Witness compact `compact w lookup R [K] T`, with its parent
+/// positions or the first step that hides them.
 fn witness_compacts(
     term: &Term,
-    program: &Program,
+    bounds: &Bounds<'_>,
     witnesses: &BTreeMap<String, crate::structures::executable::WitnessRead>,
-    found: &mut BTreeMap<String, Vec<Option<String>>>,
+    found: &mut BTreeMap<String, Vec<Result<WitnessParents, String>>>,
 ) {
     if let Term::Compact(name, inner) = term
         && let Term::Lookup { inner: parent, .. } = inner.as_ref()
         && witnesses.contains_key(&symbol_name(name))
     {
-        found.entry(symbol_name(name)).or_default().push(parents(parent, program));
+        found.entry(symbol_name(name)).or_default().push(bounds.parents(parent));
     }
     match term {
         Term::Map(_, inner)
@@ -78,43 +81,85 @@ fn witness_compacts(
         | Term::Tile { inner, .. }
         | Term::PartitionK { inner, .. }
         | Term::Lookup { inner, .. }
-        | Term::Store { inner, .. } => witness_compacts(inner, program, witnesses, found),
+        | Term::Store { inner, .. } => witness_compacts(inner, bounds, witnesses, found),
         Term::Choose(arms) => {
             for (_, arm) in arms {
-                witness_compacts(arm, program, witnesses, found);
+                witness_compacts(arm, bounds, witnesses, found);
             }
         }
         Term::Union(arms) => {
             for arm in arms {
-                witness_compacts(arm, program, witnesses, found);
+                witness_compacts(arm, bounds, witnesses, found);
             }
         }
         Term::Rows(_) | Term::Ref(_) => {}
     }
 }
 
+/// Every PH-Witness compact with its parents, or the first reason none hold.
+fn parent_positions(
+    program: &Program,
+    physical: &crate::structures::physical::Program,
+    witnesses: &BTreeMap<String, crate::structures::executable::WitnessRead>,
+    prefix_bounds: &BTreeMap<String, Bound>,
+    results: &BTreeMap<String, String>,
+) -> BTreeMap<String, Result<WitnessParents, String>> {
+    let (definitions, operators) = indices(program, physical);
+    let bounds = Bounds { definitions: &definitions, physical: &operators, results, prefix_bounds };
+    let mut found = BTreeMap::new();
+    for definition in &program.sequence.definitions {
+        witness_compacts(&definition.term, &bounds, witnesses, &mut found);
+    }
+    found
+        .into_iter()
+        .map(|(name, reads)| {
+            let first = reads[0].clone();
+            let parents = match reads.iter().find(|read| read.is_err()) {
+                Some(blocked) => blocked.clone(),
+                None if reads.iter().all(|read| *read == first) => first,
+                None => Err("its compacts read different parent positions".to_owned()),
+            };
+            (name, parents)
+        })
+        .collect()
+}
+
+fn indices<'a>(
+    program: &'a Program,
+    physical: &'a crate::structures::physical::Program,
+) -> (BTreeMap<String, &'a Term>, BTreeMap<String, &'a crate::structures::physical::Operator>) {
+    let definitions = program
+        .sequence
+        .definitions
+        .iter()
+        .map(|definition| (symbol_name(&definition.name), &definition.term))
+        .collect();
+    let operators = physical
+        .program
+        .definitions
+        .iter()
+        .map(|definition| (symbol_name(&definition.name), &definition.operator))
+        .collect();
+    (definitions, operators)
+}
+
 /// Formal rule BE-WitnessSchedule: every PH-Witness compact of the program is
 /// cooperative unless one `witness w serial window N` statement names it;
 /// that statement requires a positive `N` at least the checked candidate
 /// extent (a covered prefix key, else the evidence row bound of the right
-/// result, both over all of its runs). A cooperative witness records the
-/// stable parent cut it reads through tiles and flattens only, if any.
+/// result, both over all of its runs). A cooperative witness records its
+/// parent positions: a stored cut read through tiles only, else the root of a
+/// path on which every parent row is exactly one root row.
 pub(crate) fn check(
     program: &Program,
+    physical: &crate::structures::physical::Program,
     witnesses: &BTreeMap<String, crate::structures::executable::WitnessRead>,
     prefix_bounds: &BTreeMap<String, Bound>,
+    results: &BTreeMap<String, String>,
 ) -> syn::Result<BTreeMap<String, WitnessSchedule>> {
-    let mut found = BTreeMap::new();
-    for definition in &program.sequence.definitions {
-        witness_compacts(&definition.term, program, witnesses, &mut found);
-    }
-    let mut schedules: BTreeMap<_, _> = found
+    let mut schedules: BTreeMap<_, _> = parent_positions(program, physical, witnesses, prefix_bounds, results)
         .into_iter()
-        .map(|(name, cuts)| {
-            let first = cuts[0].clone();
-            let parents = cuts.iter().all(|cut| *cut == first).then_some(first).flatten();
-            (name, WitnessSchedule::Cooperative { parents })
-        })
+        .map(|(name, parents)| (name, WitnessSchedule::Cooperative { parents: parents.ok() }))
         .collect();
     let mut serial = BTreeSet::new();
     for statement in &program.sequence.witnesses {
@@ -139,23 +184,284 @@ pub(crate) fn check(
 }
 
 /// GPU premise of BE-WitnessSchedule: a cooperative witness reduces per
-/// stable parent position, so it reads a recorded parent cut.
+/// stable parent position, so it reads a stored cut or direct root positions.
 pub(crate) fn check_materialized(
     program: &Program,
-    schedules: &BTreeMap<String, WitnessSchedule>,
+    physical: &crate::structures::physical::Program,
+    witnesses: &BTreeMap<String, crate::structures::executable::WitnessRead>,
+    analysis: &crate::Analysis,
 ) -> syn::Result<()> {
-    for (name, schedule) in schedules {
-        if let WitnessSchedule::Cooperative { parents: None } = schedule {
-            let ident = program
-                .sequence
-                .definitions
-                .iter()
-                .map(|definition| &definition.name)
-                .find(|definition| symbol_name(definition) == *name)
-                .cloned()
-                .unwrap_or_else(|| syn::Ident::new(name, proc_macro2::Span::call_site()));
-            return fail(&ident, "a cooperative witness on a GPU reads a stored, non-canonical parent cut through tiles and flattens only");
+    let blocked = analysis
+        .witness_schedules
+        .iter()
+        .find(|(_, schedule)| matches!(schedule, WitnessSchedule::Cooperative { parents: None }));
+    let Some((name, _)) = blocked else { return Ok(()) };
+    let reason = parent_positions(program, physical, witnesses, &analysis.prefix_bounds, &analysis.results)
+        .remove(name)
+        .and_then(Result::err)
+        .unwrap_or_default();
+    let ident = program
+        .sequence
+        .definitions
+        .iter()
+        .map(|definition| &definition.name)
+        .find(|definition| symbol_name(definition) == *name)
+        .cloned()
+        .unwrap_or_else(|| syn::Ident::new(name, proc_macro2::Span::call_site()));
+    fail(&ident, &format!("cooperative witness `{name}` on a GPU needs a parent cut: {reason}"))
+}
+
+/// Formal rule BE-WitnessCut: a cooperative witness's parent store is a dedicated cut iff it is a fresh flat bag store (no Canon, one row level) whose only reader, by reference, length guard, statistic or output, is that witness's parent slot; its capacity is RootBound when its term reaches host rows through filters, non-expanding maps and length-preserving tiles only, else its declared capacity hint, else Device. Host rows and shared stores are aliases without an entry.
+pub(crate) fn cut_publications(
+    program: &Program,
+    physical: &crate::structures::physical::Program,
+    analysis: &crate::Analysis,
+) -> BTreeMap<String, crate::WitnessCutCapacity> {
+    let mut readers = BTreeMap::<String, usize>::new();
+    for definition in &program.sequence.definitions {
+        count_readers(&definition.term, &mut readers);
+    }
+    if let Some(last) = program.sequence.definitions.last() {
+        *readers.entry(symbol_name(&last.name)).or_default() += 1;
+    }
+    let (definitions, operators) = indices(program, physical);
+    let bounds = Bounds {
+        definitions: &definitions,
+        physical: &operators,
+        results: &analysis.results,
+        prefix_bounds: &analysis.prefix_bounds,
+    };
+    analysis
+        .witness_schedules
+        .values()
+        .filter_map(|schedule| match schedule {
+            WitnessSchedule::Cooperative { parents: Some(WitnessParents::Stored(parents)) } => Some(parents),
+            _ => None,
+        })
+        .filter_map(|parents| {
+            let Term::Store { capacity, inner } = definitions.get(parents)? else { return None };
+            let flat = analysis.shapes.get(parents).is_some_and(|shape| shape.len() == 1);
+            (readers.get(parents) == Some(&1) && flat && !matches!(inner.as_ref(), Term::Canon(_))).then(|| {
+                let capacity = match (bounds.root(inner), capacity) {
+                    (Some(root), _) => crate::WitnessCutCapacity::RootBound { root },
+                    (None, Some(capacity)) => crate::WitnessCutCapacity::Capacity(*capacity),
+                    (None, None) => crate::WitnessCutCapacity::Device,
+                };
+                (parents.clone(), capacity)
+            })
+        })
+        .collect()
+}
+
+/// Every read of a definition: references, length guards and statistics.
+fn count_readers(term: &Term, readers: &mut BTreeMap<String, usize>) {
+    let length = |len: &crate::Len, readers: &mut BTreeMap<String, usize>| {
+        fn names(len: &crate::Len, out: &mut Vec<String>) {
+            match len {
+                crate::Len::Input(name) | crate::Len::Scan(name) => out.push(name.clone()),
+                crate::Len::Add(left, right) => {
+                    names(left, out);
+                    names(right, out);
+                }
+                crate::Len::CeilDiv(inner, _) => names(inner, out),
+                crate::Len::Lit(_) | crate::Len::Unknown(_) => {}
+            }
+        }
+        let mut out = Vec::new();
+        names(len, &mut out);
+        for name in out {
+            *readers.entry(name).or_default() += 1;
+        }
+    };
+    match term {
+        Term::Ref(name) => *readers.entry(symbol_name(name)).or_default() += 1,
+        Term::Rows(_) => {}
+        Term::Map(_, inner)
+        | Term::Compact(_, inner)
+        | Term::Flatten(inner)
+        | Term::Fold(_, inner)
+        | Term::Group(_, inner)
+        | Term::Canon(inner)
+        | Term::Tile { inner, .. }
+        | Term::PartitionK { inner, .. }
+        | Term::Lookup { inner, .. }
+        | Term::Store { inner, .. } => count_readers(inner, readers),
+        Term::Choose(arms) => {
+            for (guard, arm) in arms {
+                match guard {
+                    crate::Guard::Lt(len, _) | crate::Guard::Ge(len, _) => length(len, readers),
+                    crate::Guard::Statistic(read) => *readers.entry(symbol_name(&read.ready)).or_default() += 1,
+                    crate::Guard::WorkersLt(_) | crate::Guard::Else => {}
+                }
+                count_readers(arm, readers);
+            }
+        }
+        Term::Union(arms) => {
+            for arm in arms {
+                count_readers(arm, readers);
+            }
         }
     }
-    Ok(())
+}
+
+struct Bounds<'a> {
+    definitions: &'a BTreeMap<String, &'a Term>,
+    physical: &'a BTreeMap<String, &'a crate::structures::physical::Operator>,
+    results: &'a BTreeMap<String, String>,
+    prefix_bounds: &'a BTreeMap<String, Bound>,
+}
+
+impl Bounds<'_> {
+    /// A stored cut read through tiles only; else the root whose rows are
+    /// each exactly one parent row; else the first step that renumbers or
+    /// repeats parents.
+    fn parents(&self, term: &Term) -> Result<WitnessParents, String> {
+        if let Some(cut) = stored(term, self.definitions) {
+            return Ok(WitnessParents::Stored(cut));
+        }
+        self.direct(term).map(|root| WitnessParents::Direct { root })
+    }
+
+    /// The chain root of `term` when every row of `term` is one distinct
+    /// root row: one-to-one Physical steps, membership and witness compacts,
+    /// tiles, and flattened lookups matching at most one provider row (a
+    /// covered BE-PrefixBound key, over every run of the provider).
+    fn direct(&self, term: &Term) -> Result<String, String> {
+        match term {
+            Term::Rows(name) => Ok(symbol_name(name)),
+            Term::Ref(name) => {
+                let key = symbol_name(name);
+                match self.definitions.get(&key) {
+                    Some(Term::Store { .. } | Term::Rows(_)) => Ok(key),
+                    Some(term) => self.direct(term),
+                    None => Err(format!("`{key}` has no Sequence definition")),
+                }
+            }
+            Term::Tile { inner, .. } => self.direct(inner),
+            Term::Flatten(inner) => match inner.as_ref() {
+                Term::Tile { .. } => self.direct(inner),
+                Term::Lookup { provider, keys, inner } => {
+                    self.unique(provider, keys)?;
+                    self.direct(inner)
+                }
+                _ => Err("a flatten of nested rows renumbers its parents".to_owned()),
+            },
+            // A membership or witness compact keeps each parent at most once.
+            Term::Compact(_, inner) if let Term::Lookup { inner, .. } = inner.as_ref() => self.direct(inner),
+            Term::Map(name, inner) | Term::Compact(name, inner) => {
+                self.one_to_one(&symbol_name(name), inner)?;
+                self.direct(inner)
+            }
+            Term::Lookup { provider, .. } => Err(format!("unflattened `lookup {provider}` nests its parents")),
+            Term::Union(_) => Err("a union repeats root positions".to_owned()),
+            Term::Choose(_) => Err("a choose has no single root".to_owned()),
+            Term::Fold(..) | Term::Group(..) | Term::Canon(_) | Term::PartitionK { .. } => {
+                Err("a fold, group, canon or partition reorders or merges its rows".to_owned())
+            }
+            Term::Store { .. } => Err("an inline store is its own root".to_owned()),
+        }
+    }
+
+    /// A lookup that matches at most one provider row per parent, over every
+    /// run of the provider: its keys cover a BE-PrefixBound key.
+    fn unique(&self, provider: &syn::Ident, keys: &[syn::Ident]) -> Result<(), String> {
+        let name = symbol_name(provider);
+        let result = self.results.get(&name).unwrap_or(&name);
+        let keys: BTreeSet<_> = keys.iter().map(symbol_name).collect();
+        let covered = self
+            .prefix_bounds
+            .get(result)
+            .is_some_and(|bound| bound.keys.iter().any(|unique| unique.is_subset(&keys)));
+        covered.then_some(()).ok_or_else(|| {
+            format!("`lookup {name} [{}]` may match several provider rows per parent", keys.into_iter().collect::<Vec<_>>().join(", "))
+        })
+    }
+
+    /// `name` reaches the rows of `inner` through one-to-one Physical steps;
+    /// over a flattened lookup, through them to its probe of the provider.
+    fn one_to_one(&self, name: &str, inner: &Term) -> Result<(), String> {
+        use crate::structures::physical::Operator;
+        let fails = || Err(format!("`{name}` is not a one-to-one Physical step of its input"));
+        if let Some(input) = self.result(inner) {
+            return if self.filters(name, &input) { Ok(()) } else { fails() };
+        }
+        let Term::Flatten(lookup) = inner else { return fails() };
+        let Term::Lookup { provider, inner, .. } = lookup.as_ref() else { return fails() };
+        let provider = symbol_name(provider);
+        let provider = self.results.get(&provider).unwrap_or(&provider);
+        let probe = self.filtered(name);
+        match (self.physical.get(&probe), self.result(inner)) {
+            (Some(Operator::Probe(_, keyed)), Some(input))
+                if symbol_name(&keyed.right) == *provider && self.filters(&symbol_name(&keyed.left), &input) =>
+            {
+                Ok(())
+            }
+            _ => fails(),
+        }
+    }
+
+    /// Host rows whose known length bounds every row of `term`, when the
+    /// term never expands: no lookup, generator, union, fold or group.
+    fn root(&self, term: &Term) -> Option<String> {
+        match term {
+            Term::Rows(name) => Some(symbol_name(name)),
+            Term::Ref(name) => self.root(self.definitions.get(&symbol_name(name))?),
+            Term::Store { inner, .. } | Term::Canon(inner) | Term::Tile { inner, .. } => self.root(inner),
+            Term::Flatten(inner) if matches!(inner.as_ref(), Term::Tile { .. }) => self.root(inner),
+            // A membership or witness compact keeps at most its parents.
+            Term::Compact(_, inner) if let Term::Lookup { inner, .. } = inner.as_ref() => self.root(inner),
+            Term::Map(name, inner) | Term::Compact(name, inner) => {
+                let input = self.result(inner)?;
+                self.filters(&symbol_name(name), &input).then(|| self.root(inner)).flatten()
+            }
+            _ => None,
+        }
+    }
+
+    fn result(&self, term: &Term) -> Option<String> {
+        match term {
+            Term::Rows(name) | Term::Map(name, _) | Term::Compact(name, _) => Some(symbol_name(name)),
+            Term::Ref(name) => self.results.get(&symbol_name(name)).cloned(),
+            Term::Store { inner, .. } | Term::Canon(inner) | Term::Tile { inner, .. } | Term::Flatten(inner) => {
+                self.result(inner)
+            }
+            _ => None,
+        }
+    }
+
+    /// The Physical chain from `result` back to `input` only filters or maps rows one to one.
+    fn filters(&self, result: &str, input: &str) -> bool {
+        let mut current = result.to_owned();
+        while current != input {
+            match self.filter_input(&current) {
+                Some(next) => current = next,
+                None => return false,
+            }
+        }
+        true
+    }
+
+    /// The first result below `result` that is not a one-to-one step.
+    fn filtered(&self, result: &str) -> String {
+        let mut current = result.to_owned();
+        while let Some(next) = self.filter_input(&current) {
+            current = next;
+        }
+        current
+    }
+
+    /// The input of a Physical step that keeps or maps each row at most once.
+    fn filter_input(&self, result: &str) -> Option<String> {
+        use crate::structures::physical::Operator;
+        let next = match self.physical.get(result)? {
+            Operator::Select(select) | Operator::Point(_, select) => &select.input,
+            Operator::Bounded(bounded) if bounded.closed_window() => &bounded.read.right,
+            Operator::Guard(guard) => &guard.input,
+            Operator::Bind(bind) if bind.for_token.is_none() => &bind.input,
+            Operator::Project(project) => &project.input,
+            Operator::Semi(_, keyed) | Operator::Anti(_, keyed) => &keyed.left,
+            _ => return None,
+        };
+        Some(symbol_name(next))
+    }
 }

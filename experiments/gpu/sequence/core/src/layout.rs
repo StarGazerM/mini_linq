@@ -62,14 +62,16 @@ pub fn shared_bytes(shape: &DispatchShape) -> syn::Result<usize> {
     for chain in &shape.chains {
         for allocation in chain {
             match allocation {
-                ResourceAllocation::Payload { parents } | ResourceAllocation::WitnessPayload { parents } => {
+                ResourceAllocation::Payload { parents }
+                | ResourceAllocation::WitnessPayload { parents }
+                | ResourceAllocation::OrdinalPayload { parents } => {
                     layout.payload()?;
                     for _column in parents {
                         // The GPU row carrier is i64, independently of the
                         // logical type or the source codec's storage width.
                         layout.parent(8)?;
                     }
-                    if matches!(allocation, ResourceAllocation::WitnessPayload { .. }) {
+                    if matches!(allocation, ResourceAllocation::WitnessPayload { .. } | ResourceAllocation::OrdinalPayload { .. }) {
                         layout.parent(8)?; // ordinal of the immutable parent position
                     }
                 }

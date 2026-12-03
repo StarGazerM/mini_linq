@@ -83,10 +83,16 @@ fn cut(term: &mut Term, name: &Ident, producer: &Ident, found: &mut impl FnMut(T
     }
 }
 
-/// The parent stream below the witness's tiles and flattens.
+/// The parent stream below its tiles and the flattens that undo them; the
+/// flatten of a lookup expansion is part of the stream the cut stores.
 fn core(term: &mut Term) -> &mut Term {
+    let wrapper = matches!(term, Term::Tile { .. })
+        || matches!(term, Term::Flatten(inner) if matches!(inner.as_ref(), Term::Tile { .. }));
+    if !wrapper {
+        return term;
+    }
     match term {
-        Term::Flatten(inner) | Term::Tile { inner, .. } => core(inner),
-        other => other,
+        Term::Tile { inner, .. } | Term::Flatten(inner) => core(inner),
+        _ => unreachable!("a tile or the flatten of a tile"),
     }
 }

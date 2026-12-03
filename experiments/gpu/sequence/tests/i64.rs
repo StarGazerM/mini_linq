@@ -164,8 +164,6 @@ fn membership_case(span: i64) -> cq_gpu_sequence_runtime::Result<()> {
 fn bounded_witness_filters_a_bag_before_its_continuation() -> cq_gpu_sequence_runtime::Result<()> {
     use cq_gpu_runtime::{Codec, DeviceColumns, Dictionary, Pool};
     let pool = Pool::new(0, 0, 0)?;
-    let parents = DeviceColumns::from_rows(pool.clone(), &[(1i32,), (2,), (2,), (3,)],
-        &mut Dictionary::default(), &[Codec::For])?;
     // One parent has no common witness, two equal-valued parent positions
     // have witnesses in disjoint tiles, and the last has its only match
     // in the final partial tile. Cross-tile OR must never merge the parents.
@@ -173,19 +171,36 @@ fn bounded_witness_filters_a_bag_before_its_continuation() -> cq_gpu_sequence_ru
     rows[256] = (2,2);
     rows[64 * 256] = (2,2);
     rows[96 * 256] = (3,3);
-    let candidates = DeviceColumns::from_rows(pool, &rows,
+    let candidates = DeviceColumns::from_rows(pool.clone(), &rows,
         &mut Dictionary::default(), &[Codec::For, Codec::For])?;
-    let output = cq_gpu_sequence_test_macros::sequence! {
+    let populated = [(1i32,), (2,), (2,), (3,)];
+    let expected = [(2,12), (2,12), (3,13)];
+    for (input, wanted) in [
+        (&populated[..], &expected[..]),
+        (&populated[1..], &[][..]), // nonempty root, empty device prefix
+        (&populated[..0], &[][..]), // host-known empty root
+        (&populated[..], &expected[..]),
+    ] {
+        let parents = DeviceColumns::from_rows(pool.clone(), input,
+            &mut Dictionary::default(), &[Codec::For])?;
+        let output = cq_gpu_sequence_test_macros::sequence! {
         physical {
             relation Parents(p:i32) = (&parents);
             relation Candidates(v:i32, tag:i32) = (&candidates);
             consumer canonical;
             l = pipe rename Parents {p -> p};
+            copies = pipe rename Parents {p -> q};
+            product = pipe probe first [] l,copies;
+            chosen = pipe select product if (q = 1);
+            projected = pipe project chosen keep {p};
             r = pipe rename Candidates {v -> v, tag -> tag};
-            yes = pipe @i0 bounded [l] with r as [j] key [] ordered v identity [0 <= p exact]
+            yes = pipe @i0 bounded [projected] with r as [j] key [] ordered v identity [0 <= p exact]
                 membership where [0 discharged as [limit] select (v <= p),
                     1 residual as [valid] guard (*v == *tag && *tag >= *p)];
-            decorated = pipe bind yes with n:i32 = (p.wrapping_add(10));
+            again = pipe @i1 bounded [yes] with r as [j2] key [] ordered v identity [2 <= p exact]
+                membership where [2 discharged as [limit2] select (v <= p),
+                    3 residual as [valid2] guard (*v == *tag && *tag >= *p)];
+            decorated = pipe bind again with n:i32 = (p.wrapping_add(10));
             return decorated as answer(p,n);
         }
         structures {
@@ -193,20 +208,29 @@ fn bounded_witness_filters_a_bag_before_its_continuation() -> cq_gpu_sequence_ru
                 { reads [], build typed, abi columns, bounds resident_columns }; }
             l host scan = @device_columns input { keys 0; columns [i32 => i32] }
                 as ::cq_gpu_runtime::DeviceColumns<'static,(i32,)> [];
+            copies host scan = @device_columns input { keys 0; columns [i32 => i32] }
+                as ::cq_gpu_runtime::DeviceColumns<'static,(i32,)> [];
             r host scan = @device_columns input { keys 0; columns [i32 => i32, i32 => i32] }
                 as ::cq_gpu_runtime::DeviceColumns<'static,(i32,i32)> [];
         }
         sequence {
             parents = store rows l; candidates = rows r;
-            accepted = compact yes lookup r [] flatten tile 256 parents;
+            // The fanout parent count lives only on device. Four product
+            // rows fit the filter, so its one-row reservation must replay.
+            cut = store capacity 1 map projected map chosen flatten lookup copies [] flatten tile 256 parents;
+            accepted = compact yes lookup r [] flatten tile 256 cut;
+            // Both witnesses use the same parent ordinals, but their election
+            // flags must be independent. No second parent cut is needed.
+            twice = compact again lookup r [] accepted;
             // Three surviving bag parents force a retry of the first attempt.
-            output_rows = store capacity 1 map decorated accepted; output count;
+            output_rows = store capacity 1 map decorated twice; output count;
         }
-        graded gpu { parents at host; candidates at host;
-            accepted at host.device.block; output_rows at host.device; }
-    };
-    let mut rows: Vec<(i32,i32)> = output.to_host()?;
-    rows.sort_unstable();
-    assert_eq!(rows, [(2,12), (2,12), (3,13)]);
+        graded gpu { parents at host; candidates at host; cut at host.device;
+            accepted at host.device.block; twice at host.device.block; output_rows at host.device; }
+        };
+        let mut rows: Vec<(i32,i32)> = output.to_host()?;
+        rows.sort_unstable();
+        assert_eq!(rows, wanted);
+    }
     Ok(())
 }

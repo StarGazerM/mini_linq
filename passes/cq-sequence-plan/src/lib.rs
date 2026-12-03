@@ -812,8 +812,16 @@ fn witness_advice(planned: &Planned, facts: &Analysis, machine: &Machine) -> syn
 mod witness_tests {
     use super::*;
 
-    fn planned(sequence: proc_macro2::TokenStream) -> Planned {
+    /// `w` tests each row of `lx`, or, with `fanout`, of `l` expanded by `r`,
+    /// whose rows share `a`.
+    fn planned(fanout: bool, sequence: proc_macro2::TokenStream) -> Planned {
         use syn::parse::Parser;
+        let (relation, definitions, parent) = if fanout {
+            (quote!(relation R(a:u32,b:u32);), quote!(r = let rename R {a -> a,b -> b}; j = pipe probe first [a] l,r;), quote!(j))
+        } else {
+            (quote!(), quote!(lx = pipe select l if (x > 0);), quote!(lx))
+        };
+        let provider = fanout.then(|| quote!(r host scan = @reader as Reader []; r = @provider as Provider [a];));
         let (physical, structures, program) = (|input: syn::parse::ParseStream<'_>| {
             let physical: physical::Program = input.parse()?;
             let structures = structures::Program::parse(input, &physical)?;
@@ -821,17 +829,18 @@ mod witness_tests {
         })
         .parse2(quote! {
             physical {
-                relation L(a:u32,x:i64); relation S(a:u32,y:i64);
+                relation L(a:u32,x:i64); relation S(a:u32,y:i64); #relation
                 l = pipe rename L {a -> a,x -> x};
-                lx = pipe select l if (x > 0);
+                #definitions
                 s = let rename S {a -> a,y -> y};
-                w = pipe @w_idx bounded [lx] with s as [wj] key [a] ordered y identity [0 < x exact] membership where [0 discharged as [wt] select (y < x)];
+                w = pipe @w_idx bounded [#parent] with s as [wj] key [a] ordered y identity [0 < x exact] membership where [0 discharged as [wt] select (y < x)];
                 answer = let canon project w keep {a,x};
                 return answer as answer(a,x);
             } structures { providers { reader = Reader { reads [exact, range, membership], build inferred }; provider = Provider { reads [exact, range, membership], build inferred }; sort = ::cq_storage::dedup::Sort { reads [distinct, comparator_rows], build inferred, shared }; }
                 l host scan = @reader as Reader [];
                 s host scan = @reader as Reader [];
                 s = @provider as Provider [a];
+                #provider
                 answer rows = @sort as ::cq_storage::dedup::Sort; answer canon = rows;
             } #sequence
         })
@@ -872,9 +881,16 @@ mod witness_tests {
     }
 
     #[test]
-    fn gpu_plans_cut_an_uncut_cooperative_witness_and_keep_existing_cuts() {
-        let uncut = planned(quote! {
+    fn gpu_plans_cut_only_an_unaddressable_cooperative_witness() {
+        // A filter keeps `l` positions: Direct, no cut on any machine.
+        let direct = planned(false, quote! {
             sequence { l = rows l; lx = map lx l; w = compact w lookup s [a] lx; result = store canon map answer w; }
+        });
+        assert!(advice(&direct, false).is_empty());
+        assert!(advice(&direct, true).is_empty());
+        // `r` rows sharing `a` repeat `l` positions: a GPU plan cuts them.
+        let uncut = planned(true, quote! {
+            sequence { l = rows l; w = compact w lookup s [a] flatten lookup r [a] l; result = store canon map answer w; }
         });
         assert!(advice(&uncut, false).is_empty());
         let cut = advice(&uncut, true);
@@ -882,7 +898,7 @@ mod witness_tests {
         let mut applied = uncut.clone();
         applied.program = cut[0].apply(&uncut.physical, &uncut.structures, &uncut.program).unwrap().2;
         assert!(advice(&applied, true).is_empty());
-        let stored = planned(quote! {
+        let stored = planned(false, quote! {
             sequence { l = rows l; lx = map lx l; parents = store lx; w = compact w lookup s [a] flatten tile 8 parents; result = store canon map answer w; }
         });
         assert!(advice(&stored, true).is_empty());
@@ -890,7 +906,7 @@ mod witness_tests {
 
     #[test]
     fn evidence_within_one_warp_plans_serial_on_any_machine() {
-        let bounded = planned(quote! {
+        let bounded = planned(false, quote! {
             sequence { l = rows l; lx = map lx l; w = compact w lookup s [a] lx; result = store canon map answer w; }
             evidence from authored("witness advice fixture") { count S = 32; }
         });

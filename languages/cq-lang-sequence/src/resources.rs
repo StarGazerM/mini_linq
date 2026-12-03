@@ -32,6 +32,9 @@ enum Operation {
         /// A cooperative PH-Witness: candidates expand as this level and each
         /// parent position is yielded once (BE-WitnessSchedule).
         witness: bool,
+        /// An expansion of a `WitnessParents::Direct` witness's parent path:
+        /// it carries the root ordinal (BE-WitnessSchedule).
+        ordinal: bool,
     },
     Flatten,
     Tile {
@@ -356,17 +359,28 @@ impl<'p> Builder<'p> {
                 // BE-WitnessSchedule: a cooperative witness expands its
                 // candidates as a payload level; a serial one is membership.
                 let witness = symbol_name(name);
-                let cooperative = matches!(
-                    self.analysis.witness_schedules.get(&witness),
-                    Some(crate::WitnessSchedule::Cooperative { .. })
+                let schedule = self.analysis.witness_schedules.get(&witness);
+                let cooperative = matches!(schedule, Some(crate::WitnessSchedule::Cooperative { .. }));
+                let direct = matches!(
+                    schedule,
+                    Some(crate::WitnessSchedule::Cooperative { parents: Some(crate::WitnessParents::Direct { .. }) })
                 );
                 let mut chains = self.lookup(provider, keys, inner, !cooperative)?;
                 // PH-Witness: each candidate's tests re-read parent columns.
                 let reads = self.witness_reads(&witness);
                 for chain in &mut chains {
-                    if let Some(Operation::Lookup { carried, witness, .. }) = chain.operations.last_mut() {
-                        carried.extend(reads.iter().cloned());
-                        *witness = cooperative;
+                    if let Some((last, upstream)) = chain.operations.split_last_mut() {
+                        if let Operation::Lookup { carried, witness, .. } = last {
+                            carried.extend(reads.iter().cloned());
+                            *witness = cooperative;
+                        }
+                        // Every expansion between the root and a Direct witness
+                        // carries the root ordinal that identifies its parents.
+                        for operation in upstream.iter_mut().filter(|_| direct) {
+                            if let Operation::Lookup { membership: false, witness: false, ordinal, .. } = operation {
+                                *ordinal = true;
+                            }
+                        }
                     }
                     if cooperative {
                         chain.operations.push(Operation::Flatten);
@@ -464,6 +478,7 @@ impl<'p> Builder<'p> {
                 membership,
                 carried,
                 witness: false,
+                ordinal: false,
             });
         }
         Ok(chains)
@@ -756,9 +771,10 @@ impl<'p> Builder<'p> {
                     membership: false,
                     carried,
                     witness,
+                    ordinal,
                     ..
                 } => {
-                    if !witness && virtual_range && terminal_range(rest) {
+                    if !witness && !ordinal && virtual_range && terminal_range(rest) {
                         return Ok(());
                     }
                     let mut live = self.live(rest, sink);
@@ -769,6 +785,8 @@ impl<'p> Builder<'p> {
                         .collect::<syn::Result<_>>()?;
                     demands.push(if *witness {
                         ResourceAllocation::WitnessPayload { parents }
+                    } else if *ordinal {
+                        ResourceAllocation::OrdinalPayload { parents }
                     } else {
                         ResourceAllocation::Payload { parents }
                     });

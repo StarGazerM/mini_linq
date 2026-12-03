@@ -184,12 +184,40 @@ pub struct WitnessStatement {
 pub enum WitnessSchedule {
     /// Default: candidates of all parents are searched in parallel and each
     /// parent position is accepted once if any candidate passes every test.
-    /// `parents` is the stored Sequence definition (or host rows) whose
-    /// positions the witness reads directly, through only tiles and flattens.
-    Cooperative { parents: Option<String> },
+    /// `parents` identifies those positions; `None` has no stable identity.
+    Cooperative { parents: Option<WitnessParents> },
     /// Each parent searches its at most `window` candidates in order and stops
     /// at the first that passes every test.
     Serial { window: u128 },
+}
+
+/// BE-WitnessSchedule: where a cooperative witness's parent positions live.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WitnessParents {
+    /// Positions of this definition, a non-canonical store or host rows,
+    /// read through tiles and flattens of tiles only.
+    Stored(String),
+    /// Positions of the chain root `root` (a stored or host rows definition,
+    /// or an inline host rows result): every parent row is exactly one root
+    /// row through filters, scalar binds, projections, semi/anti and
+    /// membership compacts, tiles, and lookups that match at most one provider
+    /// row (a covered BE-PrefixBound key), so no cut is needed.
+    Direct { root: String },
+}
+
+/// BE-WitnessCut: the sizing proof of a dedicated cooperative witness parent
+/// cut, a fresh flat bag store read only by that witness. Its exact count is
+/// never read back by the host: the device validates it at the consumer and
+/// replays the original terminal on overflow, whatever the variant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WitnessCutCapacity {
+    /// The cut reaches host rows `root` through filters, non-expanding maps
+    /// and length-preserving tiles only: at most the host-known `|root|` rows.
+    RootBound { root: String },
+    /// The store's declared capacity: a reservation hint, never a bound.
+    Capacity(usize),
+    /// No host-side size; the count exists only on the device.
+    Device,
 }
 
 /// Root partition policy of the program's dispatches (EXT-SeqRoots).
@@ -372,8 +400,13 @@ pub enum ResourceAllocation {
     Payload { parents: Vec<ResourceColumn> },
     /// A cooperative PH-Witness expansion (BE-WitnessSchedule): the parent
     /// columns it carries for its continuation and tests. The parent's stable
-    /// position is implicit; the target layout adds its fixed-width slot.
+    /// position is implicit; the target layout adds its fixed-width slot. Under
+    /// `WitnessParents::Direct` that slot is the root ordinal.
     WitnessPayload { parents: Vec<ResourceColumn> },
+    /// An at-most-one-match expansion upstream of a `WitnessParents::Direct`
+    /// witness in its dispatch: like `Payload`, and the target layout adds the
+    /// fixed-width root ordinal slot carried to every later witness.
+    OrdinalPayload { parents: Vec<ResourceColumn> },
     Fold,
 }
 
@@ -627,6 +660,9 @@ pub struct Analysis {
     /// BE-WitnessSchedule: every PH-Witness membership read by the program,
     /// keyed by its membership projection.
     pub witness_schedules: BTreeMap<String, WitnessSchedule>,
+    /// BE-WitnessCut: dedicated parent cuts by store name; aliases of an
+    /// existing publication or host rows have no entry.
+    pub witness_cut_publications: BTreeMap<String, WitnessCutCapacity>,
 }
 
 impl Analysis {

@@ -297,7 +297,7 @@ pub unsafe fn frontier_owner(prefix: *const u64, mut slots: u32, work: u64) -> u
 
 thread_local! {
     static BODIES: RefCell<Vec<(Arc<Pool>, Buffer<u32>)>> = const { RefCell::new(Vec::new()) };
-    static WITNESSES: RefCell<Vec<(Arc<Pool>, Buffer<u32>)>> = const { RefCell::new(Vec::new()) };
+    static WITNESSES: RefCell<Vec<(Arc<Pool>, Buffer<u64>, u32)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Slot bodies of at least `words` words for kernels on `pool`'s stream. One
@@ -311,16 +311,29 @@ pub fn bodies(pool: &Arc<Pool>, words: usize) -> Result<*mut u32> {
     BODIES.with(|cache| scratch(cache, pool, words))
 }
 
-/// Pool-local bitmap for a cooperative witness attempt. Stream ordering
-/// keeps resets after all readers of the previous attempt, including retries.
-pub fn witness_flags(pool: &Arc<Pool>, words: usize) -> Result<*mut u32> {
-    if words == 0 { return Ok(std::ptr::null_mut()); }
+/// The high half of each bitmap word is its attempt generation. Old words
+/// read as zero; an empty device prefix never touches the bitmap. Stream
+/// ordering keeps all launches of one generation before the next one.
+pub fn witness_flags(pool: &Arc<Pool>, words: usize) -> Result<(*mut u64, u32)> {
+    if words == 0 { return Ok((std::ptr::null_mut(), 0)); }
     crate::register_query_cleanup(release_query_cache);
-    let ptr = WITNESSES.with(|cache| scratch(cache, pool, words))?;
-    unsafe {
-        cuda_core::simt::memory::memset_d8_async(ptr as u64, 0, words * 4, pool.stream().cu_stream())?;
-    }
-    Ok(ptr)
+    WITNESSES.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(index) = cache.iter().position(|(owner, _, _)| Arc::ptr_eq(owner, pool)) {
+            let (_, buffer, epoch) = &mut cache[index];
+            if buffer.len() >= words && *epoch != u32::MAX {
+                *epoch += 1;
+                return Ok((buffer.ptr(), *epoch));
+            }
+            cache.swap_remove(index);
+        } else if cache.len() >= crate::POOL_CACHE_ENTRIES {
+            cache.remove(0);
+        }
+        let buffer = Buffer::<u64>::zeroed(pool.clone(), words)?;
+        let ptr = buffer.ptr();
+        cache.push((pool.clone(), buffer, 1));
+        Ok((ptr, 1))
+    })
 }
 
 fn scratch(cache: &RefCell<Vec<(Arc<Pool>, Buffer<u32>)>>, pool: &Arc<Pool>, words: usize) -> Result<*mut u32> {

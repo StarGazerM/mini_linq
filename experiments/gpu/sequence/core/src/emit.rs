@@ -1835,7 +1835,7 @@ struct Kernel<'c, 'p> {
     strips: std::collections::VecDeque<Strip>,
     /// The current chain's recorded BE-Resource payload parents
     /// (`ResourceAllocation::Payload`), consumed in pre-order per expansion.
-    parents: std::collections::VecDeque<Vec<String>>,
+    parents: std::collections::VecDeque<(Vec<String>, bool)>,
     /// GPU-ExpansionShare: the chain's published-expansion pool, when shared.
     share: Option<ShareSites>,
     /// Unconsumed strips after the expansion selected by GPU-ChildSlice.
@@ -2446,12 +2446,13 @@ impl Kernel<'_, '_> {
                 let mut child = DeviceRow::default();
                 // BE-Resource: the recorded payload parents (later uses, live
                 // keys and smallest prefixes, without provider payload).
-                let parents = self
+                let (columns, carry_ordinal) = self
                     .parents
                     .pop_front()
                     .ok_or_else(|| {
                         error("BE-Resource: expansion lacks its recorded payload parents")
-                    })?
+                    })?;
+                let parents = columns
                     .iter()
                     .map(|column| self.compiler.slot(column))
                     .collect::<syn::Result<BTreeSet<_>>>()?;
@@ -2474,12 +2475,14 @@ impl Kernel<'_, '_> {
                 // Unlike a user key, this ordinal distinguishes equal-valued
                 // bag parents. Publish it with the rest of the parent tile so
                 // every resumed window elects against the very same bit.
-                let ordinal = if cursor.is_some() {
+                let ordinal = if carry_ordinal {
                     let at = self.shared.parent(8)?;
                     let id = format_ident!("__parent_ordinal_{at}");
                     pointers.extend(quote!(let #id = __shared.add(#at).cast::<u64>();));
-                    stores.extend(quote!(*#id.add(__tid) = __position + __cq_witness_base;));
+                    let position = row.0.get(&usize::MAX).ok_or_else(|| error("GPU witness lost its root position"))?;
+                    stores.extend(quote!(*#id.add(__tid) = #position;));
                     parent_ids.push((id.clone(), quote!(u64)));
+                    child.0.insert(usize::MAX, quote!(*#id.add(#owner)));
                     Some(quote!(*#id.add(#owner)))
                 } else { None };
                 let strip = self.next_strip()?;
@@ -2518,18 +2521,32 @@ impl Kernel<'_, '_> {
                     (Some(cursor), _, _) => {
                         let candidate = self.compiler.witness_candidate(cursor, &child)?;
                         let ordinal = ordinal.expect("cooperative ordinal");
+                        let flags = format_ident!("__cq_flags_{}", witness.as_ref().expect("witness cursor"));
                         quote! {
                             let __ordinal = #ordinal;
-                            let __bit = 1u32 << (__ordinal & 31);
-                            let __word = ::cuda_device::atomic::DeviceAtomicU32::from_ptr(
-                                __cq_witness_flags.add((__ordinal >> 5) as usize));
+                            let __bit = 1u64 << (__ordinal & 31);
+                            let __generation = (__cq_witness_epoch as u64) << 32;
+                            let __word = ::cuda_device::atomic::DeviceAtomicU64::from_ptr(
+                                #flags.add((__ordinal >> 5) as usize));
                             let __relaxed = ::cuda_device::atomic::AtomicOrdering::Relaxed;
                             __live = false;
-                            if __word.load(__relaxed) & __bit == 0 {
+                            let mut __seen = __word.load(__relaxed);
+                            if __seen >> 32 != __cq_witness_epoch as u64 || __seen & __bit == 0 {
                                 #candidate
                                 // A passing lane elects exactly one continuation,
                                 // including across tiles, runs and frontier passes.
-                                __live = __matches && (__word.fetch_or(__bit, __relaxed) & __bit == 0);
+                                if __matches {
+                                    loop {
+                                        let __bits = if __seen >> 32 == __cq_witness_epoch as u64 {
+                                            __seen as u32 as u64
+                                        } else { 0 };
+                                        if __bits & __bit != 0 { break; }
+                                        match __word.compare_exchange(__seen, __generation | __bits | __bit, __relaxed, __relaxed) {
+                                            Ok(_) => { __live = true; break; }
+                                            Err(actual) => __seen = actual,
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -4047,6 +4064,7 @@ pub(crate) fn translate_with_metadata(
                 "GPU dispatch publication must be an explicit outer store",
             ));
         };
+        let cut = analysis.witness_cut_publications.get(&publication);
         if !analysis.levels.contains_key(&publication)
             || !analysis.shapes.contains_key(&publication)
             || !analysis.lengths.contains_key(&publication)
@@ -4210,6 +4228,7 @@ pub(crate) fn translate_with_metadata(
         for (name, ty, _) in &compiler.rows.parameters {
             parameters.push(abi_parameter(name.clone(), ty.clone()));
         }
+        let mut parent_failures = Vec::new();
         for prior in 0..compiler.stored.len() {
             let rows = format_ident!("__cq_store_rows_{prior}");
             let begin = format_ident!("__cq_store_begin_{prior}");
@@ -4217,7 +4236,24 @@ pub(crate) fn translate_with_metadata(
             let meta = format_ident!("__cq_store_meta_{prior}");
             let length = format_ident!("__cq_store_length_{prior}");
             parameters.push(abi_parameter(length.clone(), syn::parse_quote!(usize)));
-            arguments.push(abi_argument(length.clone(), quote!(#length)));
+            let cut_owner = analysis.witness_cut_publications.contains_key(&compiler.stored[prior].name)
+                .then(|| format_ident!("__cq_witness_cut_{prior}"));
+            let (host_length, host_rows, host_meta) = if let Some(owner) = &cut_owner {
+                (quote!(#owner.capacity()), quote!(#owner.cut_rows()), quote!(#owner.cut_meta()))
+            } else {
+                (quote!(#length), quote!(#rows.ptr()), quote!(#meta.ptr()))
+            };
+            arguments.push(abi_argument(length.clone(), host_length));
+            // Check all preceding cut headers at an existing count boundary.
+            // Invalid ancestors contribute no rows; a rejected prefix is
+            // never dereferenced. The normal result/epoch read carries poison.
+            if cut_owner.is_some() && cut.is_none() {
+                compiler.rows.use_parameter(&meta);
+                compiler.rows.use_parameter(&length);
+                parent_failures.push(quote!(
+                    !#meta.is_null() && (*#meta as usize > #length || *#meta.add(2) != 0)
+                ));
+            }
             parameters.extend([
                 abi_parameter(rows.clone(), syn::parse_quote!(*const i64)),
                 abi_parameter(begin.clone(), syn::parse_quote!(*const u32)),
@@ -4225,10 +4261,10 @@ pub(crate) fn translate_with_metadata(
                 abi_parameter(meta.clone(), syn::parse_quote!(*const u32)),
             ]);
             arguments.extend([
-                abi_argument(rows.clone(), quote!(#rows.ptr())),
+                abi_argument(rows.clone(), host_rows),
                 abi_argument(begin.clone(), quote!(#begin.ptr())),
                 abi_argument(offsets.clone(), quote!(#offsets.ptr())),
-                abi_argument(meta.clone(), quote!(#meta.ptr())),
+                abi_argument(meta.clone(), host_meta),
             ]);
             if let Some(columns) = &compiler.stored[prior].packed {
                 let keys = format_ident!("__cq_store_packed_{prior}");
@@ -4315,32 +4351,51 @@ pub(crate) fn translate_with_metadata(
         // and the row planner's parameter uses for that test.
         let mut root_select: Option<(TokenStream, syn::Ident, syn::Ident, Option<syn::Ident>, Option<TokenStream>)> = None;
         let mut select_uses = BTreeSet::new();
+        let mut device_cut_extent = None;
         for (chain_index, chain) in chains.iter().enumerate() {
             let domain = format_ident!("__cq_domain_{chain_index}");
             let enabled = format_ident!("__cq_enabled_{chain_index}");
             let condition = &chain.condition;
-            let cooperative = chain.operations.iter().any(|op|
-                matches!(op, Operation::Lookup { witness: Some(_), membership: false, .. }));
-            let witness_flags = cooperative.then(|| {
-                let ptr = format_ident!("__cq_witness_flags_{chain_index}");
-                let offset = format_ident!("__cq_witness_offset_{chain_index}");
-                parameters.push(abi_parameter(ptr.clone(), syn::parse_quote!(*mut u32)));
+            let mut witness_flags = TokenStream::new();
+            for name in chain.operations.iter().filter_map(|op| match op {
+                Operation::Lookup { witness: Some(name), membership: false, .. } => Some(name),
+                _ => None,
+            }) {
+                let ptr = format_ident!("__cq_witness_flags_{chain_index}_{name}");
+                let offset = format_ident!("__cq_witness_offset_{chain_index}_{name}");
+                if witness_regions.is_empty() {
+                    let epoch = format_ident!("__cq_witness_epoch");
+                    parameters.push(abi_parameter(epoch.clone(), syn::parse_quote!(u32)));
+                    arguments.push(abi_argument(epoch, quote!(__cq_witness_epoch)));
+                }
+                parameters.push(abi_parameter(ptr.clone(), syn::parse_quote!(*mut u64)));
                 arguments.push(abi_argument(ptr.clone(), quote!(__cq_witness_buffer.wrapping_add(#offset))));
                 witness_regions.push(quote! {
                     let #offset = __cq_witness_words;
                     let __cq_witness_words = #offset + if #enabled { (#domain as usize).div_ceil(32) } else { 0 };
                 });
-                let base = if chunkable { quote!(__cq_chunk_first as u64) } else { quote!(0u64) };
-                quote!(let __cq_witness_flags = #ptr; let __cq_witness_base = #base;)
-            });
-            let (source_length, count, fixed) = if let Some((prior, _)) = compiler
+                let local = format_ident!("__cq_flags_{name}");
+                witness_flags.extend(quote!(let #local = #ptr;));
+            }
+            let cooperative = !witness_flags.is_empty();
+            let (source_length, count, fixed) = if let Some((prior, store)) = compiler
                 .stored
                 .iter()
                 .enumerate()
                 .find(|(_, store)| store.name == dispatch.outer_store)
             {
-                let length = format_ident!("__cq_store_length_{prior}");
-                (quote!(#length), None, None)
+                if analysis.witness_cut_publications.contains_key(&store.name) {
+                    let owner = format_ident!("__cq_witness_cut_{prior}");
+                    let meta = format_ident!("__cq_store_meta_{prior}");
+                    compiler.rows.use_parameter(&meta);
+                    device_cut_extent = Some(quote!(if #meta.is_null() || *#meta > #domain || *#meta.add(2) != 0 {
+                        0
+                    } else { *#meta }));
+                    (quote!(#owner.capacity()), Some(meta), None)
+                } else {
+                    let length = format_ident!("__cq_store_length_{prior}");
+                    (quote!(#length), None, None)
+                }
             } else {
                 let source = analysis
                     .results
@@ -4352,7 +4407,10 @@ pub(crate) fn translate_with_metadata(
             };
             // GPU-SelectedCount: the host launches over a selected source's
             // capacity; the kernel's domain is the selection's device count.
-            let count_shadow = count.as_ref().map(|count| quote!(let #domain: u32 = *#count;));
+            let count_shadow = count.as_ref().map(|count| {
+                let extent = device_cut_extent.clone().unwrap_or_else(|| quote!(*#count));
+                quote!(let #domain: u32 = #extent;)
+            });
             // GPU-FixedPrefix: the host launches over the input's whole
             // layout; each block's domain is its fixed prefix's rows.
             let fixed_shadow = fixed.map(|rows| quote!(let #domain: u32 = (#rows) as u32;));
@@ -4439,7 +4497,7 @@ pub(crate) fn translate_with_metadata(
                 // terminal set-only root factoring cannot erase equal ones.
                 let witness_cut = analysis.witness_schedules.values().any(|schedule|
                     matches!(schedule, cq_lang_sequence::WitnessSchedule::Cooperative {
-                        parents: Some(parents) } if parents == &publication));
+                        parents: Some(cq_lang_sequence::WitnessParents::Stored(parents)) } if parents == &publication));
                 generator.factor = if chains.len() == 1 && !witness_cut {
                     generator.factor_root(&chain.operations, &chain.source)?
                 } else {
@@ -4467,6 +4525,9 @@ pub(crate) fn translate_with_metadata(
                     }
                 }
             };
+            // Capture the absolute source position *after* selected-root and
+            // chunk remapping. A compact never merges equal-valued root rows.
+            let source = if cooperative { quote! { __cq_root_ordinal = __position; #source } } else { source };
             // GPU-RootSelect: a spread single chain whose first step expands
             // a radix/run lookup keyed by root columns first runs a select
             // kernel that keeps the root positions with at least one match;
@@ -4537,9 +4598,12 @@ pub(crate) fn translate_with_metadata(
                 .into_iter()
                 .flatten()
                 .filter_map(|allocation| match allocation {
-                    cq_lang_sequence::ResourceAllocation::Payload { parents }
-                    | cq_lang_sequence::ResourceAllocation::WitnessPayload { parents } => {
-                        Some(parents.iter().map(|column| column.name.clone()).collect())
+                    cq_lang_sequence::ResourceAllocation::Payload { parents } |
+                    cq_lang_sequence::ResourceAllocation::WitnessPayload { parents } |
+                    cq_lang_sequence::ResourceAllocation::OrdinalPayload { parents } => {
+                        Some((parents.iter().map(|column| column.name.clone()).collect(),
+                              matches!(allocation, cq_lang_sequence::ResourceAllocation::WitnessPayload { .. }
+                                  | cq_lang_sequence::ResourceAllocation::OrdinalPayload { .. })))
                     }
                     cq_lang_sequence::ResourceAllocation::Fold => None,
                 })
@@ -4608,13 +4672,18 @@ pub(crate) fn translate_with_metadata(
                     stride: 0,
                 });
             }
+            let mut inherited = DeviceRow::default();
+            let prelude = if cooperative {
+                inherited.0.insert(usize::MAX, quote!(__cq_root_ordinal));
+                quote!(let mut __cq_root_ordinal = 0u64;)
+            } else { TokenStream::new() };
             let (outside_declare, partition, outside_finish, whole) = generator.partition_rows(
                 &chain.operations,
                 &strip,
                 StripeInput {
                     items: strip.items,
-                    inherited: DeviceRow::default(),
-                    prelude: TokenStream::new(),
+                    inherited,
+                    prelude,
                     load: source,
                 },
             )?;
@@ -5069,6 +5138,8 @@ pub(crate) fn translate_with_metadata(
         let share_cohort = (dispatch_share.is_some() && !whole_reduction).then(|| {
             let roots = if root_select.is_some() {
                 quote!(*__cq_select_count)
+            } else if let Some(extent) = &device_cut_extent {
+                quote!(if __cq_enabled_0 { #extent } else { 0 })
             } else {
                 quote!(if __cq_enabled_0 { __cq_domain_0 } else { 0 })
             };
@@ -5102,12 +5173,26 @@ pub(crate) fn translate_with_metadata(
             #bounds
             #[launch_contract(domain=1,block=(256,1,1),dynamic_shared_range=(#shared_u32,#shared_u32))]
         };
+        let has_parent_checks = !parent_failures.is_empty();
+        let parent_check = has_parent_checks.then(|| {
+            let word = if resident {
+                let offset = RESIDENT_HEADER - RESIDENT_POISON;
+                quote!(__meta.wrapping_sub(#offset))
+            } else { quote!(__meta.add(1)) };
+            quote! {
+                if __tid == 0 && ::cuda_device::thread::blockIdx_x() == 0 && (false #(|| (#parent_failures))*) {
+                    ::cuda_device::atomic::DeviceAtomicU32::from_ptr(#word)
+                        .store(1, ::cuda_device::atomic::AtomicOrdering::Relaxed);
+                }
+            }
+        });
         let dispatch_body = quote! {
                 unsafe {
                     #share_cohort
                     #private_cursor
                     #prologue
                     #share_abort
+                    #parent_check
                     // Overflow stops work, not the last-block publication/reset.
                     '__cq_dispatch: { #(#bodies)* }
                     #resident_epilogue
@@ -5622,7 +5707,8 @@ pub(crate) fn translate_with_metadata(
         let reset_witnesses = (!witness_regions.is_empty()).then(|| quote! {
             let __cq_witness_words = 0usize;
             #(#witness_regions)*
-            let __cq_witness_buffer = ::cq_gpu_sequence_runtime::share::witness_flags(&__cq_pool, __cq_witness_words)?;
+            let (__cq_witness_buffer, __cq_witness_epoch) =
+                ::cq_gpu_sequence_runtime::share::witness_flags(&__cq_pool, __cq_witness_words)?;
         });
         // An ordinary attempt and each bounded retry must finish the same
         // pass sequence before the count readback or reuse of either pool.
@@ -5733,7 +5819,7 @@ pub(crate) fn translate_with_metadata(
             }
         });
         // GPU-ResidentMeta: result word 1 is the hole's poison word.
-        let poison_check = (resident && !head).then(|| quote! {
+        let poison_check = ((resident || has_parent_checks) && !head).then(|| quote! {
             if __cq_counts[1] != 0 { __cq_frame_poison }
         });
         let publication_launch = if head { attempt.clone() } else { quote! {
@@ -5780,12 +5866,13 @@ pub(crate) fn translate_with_metadata(
         });
         // GPU-CountedStore (R11Counted §3): a resident arena terminal reports
         // its hole's poison word, so the hole may publish counted stores.
-        if final_output && resident && !head && arena.is_some() {
+        if final_output && !head && ((resident && arena.is_some()) || has_parent_checks) {
             frame_final = Some(FrameFinal {
                 launch: launch_index,
                 words: quote!(#RESIDENT_HEADER + #meta_words #share_words),
                 select: root_select.is_some(),
                 private: defer_private,
+                arena_replay: resident && arena.is_some(),
             });
         }
         // A store that may publish counted: flat rows built only into range
@@ -5860,10 +5947,50 @@ pub(crate) fn translate_with_metadata(
                 packed_columns.as_deref(),
                 dispatch_provider.as_ref(),
             )?;
+            if let Some(sizing) = cut {
+                let slot = reservation_slot.ok_or_else(|| error("GPU witness cut needs a replayable reservation"))?;
+                if virtual_range.is_some() || packed_columns.is_some() || !published.owners.is_empty() {
+                    return Err(error("GPU witness cut must publish only immutable flat parent rows"));
+                }
+                let extent = match sizing {
+                    cq_lang_sequence::WitnessCutCapacity::RootBound { root } =>
+                        compiler.rows.source_domain(root)?.0,
+                    cq_lang_sequence::WitnessCutCapacity::Capacity(hint) => quote!(__cq_reservations[#slot].max(#hint)),
+                    cq_lang_sequence::WitnessCutCapacity::Device => quote!(__cq_reservations[#slot].max(1)),
+                };
+                let roots = (0..chains.len()).map(|i| {
+                    let domain = format_ident!("__cq_domain_{i}");
+                    let enabled = format_ident!("__cq_enabled_{i}");
+                    quote!((#enabled && #domain != 0))
+                });
+                let body = quote! {
+                    #(#host_domains)*
+                    if !#whole_reduction && !(false #(|| #roots)*) {
+                        ::cq_gpu_sequence_runtime::CountedStore::empty_witness()
+                    } else {
+                        let __cq_capacity: usize = #extent;
+                        if __cq_capacity > u32::MAX as usize { return Err("Sequence cut capacity exceeds u32 positions".into()); }
+                        #packing_setup
+                        #select_launch
+                        #launch_setup
+                        #partials_setup
+                        #meta_setup
+                        #allocations
+                        #key_allocation
+                        #meta_allocation
+                        #attempt
+                        #release_select
+                        ::cq_gpu_sequence_runtime::CountedStore::witness(#store_meta, #store_rows, __cq_capacity)
+                    }
+                };
+                counted.push(CountedCandidate { store: index, slot, launch: launch_index, publish: launches.len(),
+                    body, owners: Vec::new(), witness: true });
+            }
             if let Some((slot, body)) = counted_body.filter(|_| !published.owners.is_empty()) {
                 let (counted_publish, published_owners) = (&published.counted, &published.owners);
                 counted.push(CountedCandidate {
                     store: index,
+                    witness: false,
                     slot,
                     launch: launch_index,
                     publish: launches.len(),
@@ -6182,6 +6309,7 @@ struct CountedCandidate {
     publish: usize,
     body: TokenStream,
     owners: Vec<syn::Ident>,
+    witness: bool,
 }
 
 /// The resident arena terminal of a hole: its launch, resident words, root
@@ -6191,6 +6319,7 @@ struct FrameFinal {
     words: TokenStream,
     select: bool,
     private: bool,
+    arena_replay: bool,
 }
 
 /// Replace every `name` identifier by `with`.
@@ -6233,8 +6362,11 @@ fn replay_frame(
 ) -> syn::Result<(Vec<TokenStream>, TokenStream)> {
     use proc_macro2::{Delimiter, Group};
     let mut counted = Vec::new();
-    if terminal.is_some() {
+    let arena_replay = terminal.as_ref().is_some_and(|t| t.arena_replay);
+    {
         for candidate in candidates {
+            if candidate.witness { counted.push(candidate); continue; }
+            if !arena_replay { continue; }
             let names: BTreeSet<String> = ["length", "rows", "meta", "keys", "begin", "offsets"].iter()
                 .map(|kind| format!("__cq_store_{kind}_{}", candidate.store))
                 .chain([format!("__cq_canonical_{}", candidate.store), format!("__cq_fields_{}", candidate.store)])
@@ -6252,6 +6384,11 @@ fn replay_frame(
         }
     }
     let stores = counted.len();
+    // A later host union/group can consume the ordinary witness dispatch.
+    // Its own count boundary validates the cut; no arena is needed to retry.
+    let terminal = terminal.or_else(|| counted.first().map(|first| FrameFinal {
+        launch: first.launch, words: quote!(), select: false, private: false, arena_replay: false,
+    }));
     let frame = terminal.as_ref().filter(|terminal| stores != 0 || terminal.private);
     let brace = |tokens: TokenStream| Group::new(Delimiter::Brace, tokens);
     let paren = |tokens: TokenStream| Group::new(Delimiter::Parenthesis, tokens);
@@ -6276,11 +6413,16 @@ fn replay_frame(
         let owners = candidate.owners.iter().enumerate().map(|(index, owner)| {
             quote!(let #owner = #store.provider(#index);)
         });
+        let cut_owner = candidate.witness.then(|| {
+            let owner = format_ident!("__cq_witness_cut_{}", candidate.store);
+            quote!(let #owner = &#store;)
+        });
         launches[candidate.launch] = quote! {
             let #store = if __cq_from > #ordinal {
                 __cq_retained[#ordinal].take().ok_or("Sequence replay lost a retained counted store")?
             } else { #body };
             #(#owners)*
+            #cut_owner
         };
         launches[candidate.publish] = TokenStream::new();
     }
@@ -6320,15 +6462,44 @@ fn replay_frame(
         }) as ::std::boxed::Box<dyn ::std::any::Any>)
     };
     let start = counted.first().map_or(terminal.launch, |candidate| candidate.launch.min(terminal.launch));
-    let framed = launches.split_off(start).into_iter().map(|tokens| {
+    let framed = launches.split_off(start).into_iter().enumerate().map(|(index, tokens)| {
         let tokens = substitute(tokens, "__cq_frame_select", &paren(quote!(__cq_select_retained.take())));
         let tokens = substitute(tokens, "__cq_frame_resume", &paren(resume.clone()));
         let tokens = substitute(tokens, "__cq_frame_chunk", &brace(chunk.clone()));
-        substitute(tokens, "__cq_frame_poison", &brace(poison.clone()))
+        // An intermediate consumer can observe only cuts already produced.
+        // A miss at that boundary restarts the frame before its publication.
+        let prefix: Vec<_> = counted.iter().enumerate().filter(|(_, c)| c.launch < start + index).collect();
+        if !prefix.is_empty() && prefix.len() != counted.len() {
+            let owners = prefix.iter().map(|(i, _)| &ordinals[*i]);
+            let slots = prefix.iter().map(|(_, c)| c.slot);
+            let early = quote! {
+                let (at, demand) = ::cq_gpu_sequence_runtime::short_store([#(&#owners),*])?
+                    .ok_or("Sequence witness result reported poison without a short cut")?;
+                __cq_reservations[[#(#slots),*][at]] = ::cq_gpu_sequence_runtime::counted_capacity(demand);
+                __cq_from = 0;
+                continue '__cq_replay;
+            };
+            substitute(tokens, "__cq_frame_poison", &brace(early))
+        } else { substitute(tokens, "__cq_frame_poison", &brace(poison.clone())) }
     });
     let words = &terminal.words;
     let poison_word = RESIDENT_POISON;
     let select_type = quote!(::core::option::Option<(::cq_gpu_runtime::Buffer<u32>, ::cq_gpu_runtime::Buffer<u32>)>);
+    if !terminal.arena_replay {
+        launches.push(quote! {
+            let mut __cq_retained: Vec<Option<::cq_gpu_sequence_runtime::CountedStore>> =
+                (0..#stores).map(|_| None).collect();
+            let mut __cq_select_retained: #select_type = None;
+            let mut __cq_from = 0usize;
+            let (__cq_result, __cq_timing_expanded) = '__cq_replay: loop {
+                #(#framed)*
+                #timing_expanded
+                #output
+                break '__cq_replay (__cq_result, __cq_timing_expanded);
+            };
+        });
+        return Ok((launches, TokenStream::new()));
+    }
     let resumed = quote! {
         let __cq_resumed = match __cq_arena.take_resume() {
             ::core::option::Option::Some((__cq_state, __cq_poisoned)) => ::core::option::Option::Some((

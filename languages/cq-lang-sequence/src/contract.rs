@@ -358,6 +358,7 @@ fn analyze_in(
             output: None,
             obligations: Vec::new(),
             witness_schedules: BTreeMap::new(),
+            witness_cut_publications: BTreeMap::new(),
         },
         facts: BTreeMap::new(),
         stored_results: BTreeSet::new(),
@@ -367,11 +368,6 @@ fn analyze_in(
         support: &context.support,
     };
     crate::bounds::check(prefix.execution(), &prefix.analysis.bounded_witnesses, program, &checker.analysis.prefix_bounds)?;
-    checker.analysis.witness_schedules = crate::witness_schedule::check(
-        program,
-        &prefix.analysis.bounded_witnesses,
-        &checker.analysis.prefix_bounds,
-    )?;
     let mut publication_facts = BTreeMap::new();
     for definition in &program.sequence.definitions {
         let name = symbol_name(&definition.name);
@@ -464,6 +460,15 @@ fn analyze_in(
             "output protocol requires a final store",
         );
     }
+    checker.analysis.witness_schedules = crate::witness_schedule::check(
+        program,
+        prefix.execution(),
+        &prefix.analysis.bounded_witnesses,
+        &checker.analysis.prefix_bounds,
+        &checker.analysis.results,
+    )?;
+    checker.analysis.witness_cut_publications =
+        crate::witness_schedule::cut_publications(program, prefix.execution(), &checker.analysis);
     publication::derive(prefix.execution(), &prefix.analysis, program, &mut checker.analysis, &publication_facts)?;
     checker.analysis.task_execution = crate::task_execution::analyze(prefix.execution(), &prefix.analysis, program, &checker.analysis);
     crate::blocks::check_task_covers(prefix.execution(), &prefix.program, program, &prefix.analysis, &checker.analysis)?;

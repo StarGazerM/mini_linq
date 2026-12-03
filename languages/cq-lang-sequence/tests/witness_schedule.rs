@@ -1,6 +1,6 @@
 mod common;
 use common::Stack;
-use cq_lang_sequence::WitnessSchedule;
+use cq_lang_sequence::{WitnessCutCapacity, WitnessParents, WitnessSchedule};
 use quote::quote;
 
 /// `w` accepts each `lx` row once iff one `s` row with its key `a` has `y < x`.
@@ -60,15 +60,68 @@ fn error(result: syn::Result<cq_lang_sequence::Analysis>) -> String {
 #[test]
 fn witnesses_default_to_cooperative_over_their_stable_parent_cut() {
     let schedule = |stack: Stack| common::check(&stack).unwrap().witness_schedules["w"].clone();
-    // A pipe map has no stable positions; a stored bag stream and its tiles do.
-    assert_eq!(schedule(cooperative(quote!(lx), quote!())), WitnessSchedule::Cooperative { parents: None });
+    let direct = WitnessSchedule::Cooperative { parents: Some(WitnessParents::Direct { root: "l".into() }) };
+    // A pipe filter keeps root positions; a stored bag stream and its tiles are a cut.
+    assert_eq!(schedule(cooperative(quote!(lx), quote!())), direct);
     assert_eq!(
         schedule(cooperative(quote!(flatten tile 8 cut), quote!(cut = store lx;))),
-        WitnessSchedule::Cooperative { parents: Some("cut".into()) },
+        WitnessSchedule::Cooperative { parents: Some(WitnessParents::Stored("cut".into())) },
     );
     // Evidence alone never makes a witness serial: only a recorded statement does.
     let analysis = serial(quote!(), counted(8)).unwrap();
-    assert_eq!(analysis.witness_schedules["w"], WitnessSchedule::Cooperative { parents: None });
+    assert_eq!(analysis.witness_schedules["w"], direct);
+}
+
+/// `w` reads `s` by `a` for each row of `l` expanded by `r` on `a`; with
+/// `unique`, `r` is keyed by `a` alone, so each `l` row matches at most one
+/// `r` row. `parent` is the witness's parent stream; `jx` filters the expansion.
+fn probed(unique: bool, parent: proc_macro2::TokenStream) -> Stack {
+    let (relation, rename) = if unique {
+        (quote!(relation R(a:u32);), quote!(r = let rename R {a -> a};))
+    } else {
+        (quote!(relation R(a:u32,b:u32);), quote!(r = let rename R {a -> a,b -> b};))
+    };
+    syn::parse2(quote! {
+        physical {
+            relation L(a:u32,x:i64); #relation relation S(a:u32,y:i64);
+            l = pipe rename L {a -> a,x -> x};
+            #rename
+            s = let rename S {a -> a,y -> y};
+            j = pipe probe first [a] l,r;
+            jx = pipe select j if (x > 0);
+            w = pipe @w_idx bounded [jx] with s as [wj] key [a] ordered y identity [0 < x exact] membership where [0 discharged as [wt] select (y < x)];
+            answer = let canon project w keep {a,x};
+            return answer as answer(a,x);
+        } structures { providers { reader = Reader { reads [exact, range, membership], build inferred }; provider = Provider { reads [exact, range, membership], build inferred }; sort = ::cq_storage::dedup::Sort { reads [distinct, comparator_rows], build inferred, shared }; }
+            l host scan = @reader as Reader [];
+            r host scan = @reader as Reader [];
+            s host scan = @reader as Reader [];
+            r = @provider as Provider [a];
+            s = @provider as Provider [a];
+            answer rows = @sort as ::cq_storage::dedup::Sort; answer canon = rows;
+        } sequence {
+            l = rows l;
+            jx = map jx flatten lookup r [a] l;
+            w = compact w lookup s [a] #parent;
+            result = store canon map answer w;
+        }
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_unique_expansion_keeps_direct_root_positions_and_a_fanout_does_not() {
+    let parents = |stack: Stack| match common::check(&stack).unwrap().witness_schedules["w"].clone() {
+        WitnessSchedule::Cooperative { parents } => parents,
+        serial => panic!("{serial:?}"),
+    };
+    let direct = Some(WitnessParents::Direct { root: "l".into() });
+    // Each `jx` row is one `l` row: the probe matches one `r` row per run.
+    assert_eq!(parents(probed(true, quote!(jx))), direct);
+    assert_eq!(parents(probed(true, quote!(flatten tile 4 jx))), direct);
+    // Two `r` rows with the same `a` give one `l` position two parents.
+    assert_eq!(parents(probed(false, quote!(jx))), None);
+    assert_eq!(parents(probed(false, quote!(flatten tile 4 jx))), None);
 }
 
 #[test]
@@ -144,10 +197,77 @@ fn gpu_grading_rejects_a_cooperative_witness_without_a_parent_cut() {
         },
         layout: None,
     };
-    let mut uncut = cooperative(quote!(lx), quote!());
-    uncut.program.graded = Some(syn::parse_quote!(graded gpu { l at host; lx at host; w at host; result at host; }));
-    assert!(common::check_grading(&uncut, &machine).unwrap_err().to_string().contains("BE-WitnessSchedule"));
+    let mut fanout = probed(false, quote!(jx));
+    fanout.program.graded = Some(syn::parse_quote!(graded gpu { l at host; jx at host; w at host; result at host; }));
+    let message = common::check_grading(&fanout, &machine).unwrap_err().to_string();
+    assert!(
+        message.contains("BE-WitnessSchedule") && message.contains("`lookup r [a]` may match several provider rows per parent"),
+        "{message}"
+    );
     // The same rule on a host machine leaves the uncut witness cooperative.
     machine.gpu = None;
-    common::check_grading(&uncut, &machine).unwrap();
+    common::check_grading(&fanout, &machine).unwrap();
+}
+
+fn cuts(stack: &Stack) -> std::collections::BTreeMap<String, WitnessCutCapacity> {
+    common::check(stack).unwrap().witness_cut_publications
+}
+
+#[test]
+fn a_dedicated_filter_only_cut_is_bounded_by_its_host_root() {
+    // `lx` filters host rows `l`: the cut never exceeds the host-known |l|.
+    let cut = cooperative(quote!(flatten tile 8 cut), quote!(cut = store lx;));
+    assert_eq!(cuts(&cut), [("cut".to_owned(), WitnessCutCapacity::RootBound { root: "l".into() })].into());
+    // An uncut pipe parent records no cut publication.
+    assert!(cuts(&cooperative(quote!(lx), quote!())).is_empty());
+    // Another reader or a length guard make it a shared publication, an alias.
+    for extra in [
+        quote!(cut = store lx; other = store cut;),
+        quote!(cut = store lx; other = store choose [len cut < 4 => lx, else => lx];),
+    ] {
+        let analysis = common::check(&cooperative(quote!(cut), extra.clone()));
+        assert!(analysis.as_ref().is_ok_and(|analysis| analysis.witness_cut_publications.is_empty()), "{extra}: {:?}", analysis.err());
+    }
+}
+
+/// `w` reads `s` for each row of the expansion `j` of `l` by `r`.
+fn expanded(cut: proc_macro2::TokenStream) -> Stack {
+    syn::parse2(quote! {
+        physical {
+            relation L(a:u32,x:i64); relation R(a:u32,b:u32); relation S(b:u32,y:i64);
+            l = pipe rename L {a -> a,x -> x};
+            r = let rename R {a -> a,b -> b};
+            s = let rename S {b -> b,y -> y};
+            j = pipe probe first [a] l,r;
+            w = pipe @w_idx bounded [j] with s as [wj] key [b] ordered y identity [0 < x exact] membership where [0 discharged as [wt] select (y < x)];
+            answer = let canon project w keep {b};
+            return answer as answer(b);
+        } structures { providers { reader = Reader { reads [exact, range, membership], build inferred }; provider = Provider { reads [exact, range, membership], build inferred }; sort = ::cq_storage::dedup::Sort { reads [distinct, comparator_rows], build inferred, shared }; }
+            l host scan = @reader as Reader [];
+            r host scan = @reader as Reader [];
+            s host scan = @reader as Reader [];
+            r = @provider as Provider [a];
+            s = @provider as Provider [b];
+            answer rows = @sort as ::cq_storage::dedup::Sort; answer canon = rows;
+        } sequence {
+            l = rows l;
+            #cut
+            w = compact w lookup s [b] cut;
+            result = store canon map answer w;
+        }
+    })
+    .unwrap()
+}
+
+#[test]
+fn an_expanded_cut_has_only_a_device_count_or_a_capacity_hint() {
+    assert_eq!(
+        cuts(&expanded(quote!(cut = store flatten lookup r [a] l;))),
+        [("cut".to_owned(), WitnessCutCapacity::Device)].into(),
+    );
+    // A declared capacity is a reservation hint, never a bound.
+    assert_eq!(
+        cuts(&expanded(quote!(cut = store capacity 64 flatten lookup r [a] l;))),
+        [("cut".to_owned(), WitnessCutCapacity::Capacity(64))].into(),
+    );
 }

@@ -322,6 +322,8 @@ pub(crate) fn derive(
                 if chains.len() == 1
                     && Some(name) != final_name.as_ref()
                     && !host_references.contains(name)
+                    // A witness cut publishes flat parent rows (BE-WitnessCut).
+                    && !analysis.witness_cut_publications.contains_key(name)
                     && analysis.results.get(name).is_some_and(|result| {
                         !structure_analysis.built.contains_key(result)
                             && !host_results.contains(result)
@@ -725,12 +727,18 @@ fn resident_raw_terminal<'a>(
 /// Formal rule GPU-HeadCursor: the enclosing binding can own completion of
 /// a raw terminal append only when no subsequent Sequence operation needs
 /// its length, offsets, or partial folds. Intermediate stores stay private.
+/// A witness cut without a host bound may overflow on the device and replay
+/// the original terminal, which a mutated head cursor cannot (BE-WitnessCut).
 fn admits_head_cursor(program: &Program, analysis: &Analysis, dispatch: &crate::Dispatch) -> bool {
     use publication::{Granularity, PackedKeys, PublicationStorage};
-    resident_raw_terminal(program, analysis, dispatch).is_some_and(|record| {
-        matches!(&record.storage,
-            PublicationStorage::PackedKeys(PackedKeys { granularity: Granularity::Rows, .. }))
-    })
+    analysis
+        .witness_cut_publications
+        .values()
+        .all(|capacity| matches!(capacity, crate::WitnessCutCapacity::RootBound { .. }))
+        && resident_raw_terminal(program, analysis, dispatch).is_some_and(|record| {
+            matches!(&record.storage,
+                PublicationStorage::PackedKeys(PackedKeys { granularity: Granularity::Rows, .. }))
+        })
 }
 
 /// Refine the graded dispatch only at a binding-requested head terminal.
