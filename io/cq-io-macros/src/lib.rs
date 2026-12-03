@@ -12,7 +12,13 @@ mod schema;
 /// Generate typed source readers from IO relation declarations.
 ///
 /// Accepts one or more `relation Name(column: RustType, ...);` declarations.
-/// Full CQ programs, rules and compiler metadata are not IO schemas.
+/// Full CQ programs, rules and compiler metadata are not IO schemas. A
+/// declaration may state input refinements in CQ's spelling (column
+/// `where lo..=hi`; relation `where key(..), degree(..) <= d, rows <= n`). It
+/// then also gets a `cq_load::Refinement` marker, named by
+/// `relation_refinement!(Name)`, for the refined entry points
+/// (`Loader::parquet_refined::<relation_refinement!(Name)>`, ...), which
+/// establish it at load time (LD-Refine).
 #[proc_macro]
 pub fn relation_loaders(input: TokenStream) -> TokenStream {
     load::expand(input, false)

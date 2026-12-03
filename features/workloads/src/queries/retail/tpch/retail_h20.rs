@@ -45,44 +45,59 @@ pub struct Data {
     pub dictionaries: cq_load::Dictionaries,
 }
 
+// TPC-H 3.0.1 refinements at contract scope (SF <= 100), loaded by refined
+// entry points; derivations in features/workloads/tpch/numeric_contract.txt.
 cq_load::interned_relation_loaders! {
-    relation Part(p_partkey: i64, p_name: StringCode);
-    relation Partsupp(ps_partkey: i64, ps_suppkey: i64, ps_availqty: i64);
-    relation Lineitem(l_orderkey: i64, l_linenumber: i64, l_partkey: i64,
-        l_suppkey: i64, l_quantity: Decimal, l_shipdate: Date);
-    relation Supplier(s_suppkey: i64, s_nationkey: i32, s_name: StringCode, s_address: StringCode);
-    relation Nation(n_nationkey: i32, n_name: StringCode);
+    relation Part(
+        p_partkey: i64 where 1..=20_000_000, p_name: StringCode
+    ) where key(p_partkey), rows <= 20_000_000;
+    relation Partsupp(
+        ps_partkey: i64 where 1..=20_000_000, ps_suppkey: i64 where 1..=1_000_000,
+        ps_availqty: i64 where 1..=9_999
+    ) where key(ps_partkey, ps_suppkey), degree(ps_partkey) <= 4, rows <= 80_000_000;
+    relation Lineitem(
+        l_orderkey: i64 where 1..=600_000_000, l_linenumber: i64 where 1..=7,
+        l_partkey: i64 where 1..=20_000_000, l_suppkey: i64 where 1..=1_000_000,
+        l_quantity: Decimal where 100..=5_000, l_shipdate: Date where 8_036..=10_561
+    ) where key(l_orderkey, l_linenumber), degree(l_orderkey) <= 7, rows <= 1_050_000_000;
+    relation Supplier(
+        s_suppkey: i64 where 1..=1_000_000, s_nationkey: i32 where 0..=24, s_name: StringCode,
+        s_address: StringCode
+    ) where key(s_suppkey), rows <= 1_000_000;
+    relation Nation(
+        n_nationkey: i32 where 0..=24, n_name: StringCode
+    ) where key(n_nationkey), rows <= 25;
 }
 
 pub fn load(root: &std::path::Path, config: &str) -> Result<Data, Box<dyn std::error::Error>> {
     assert!(CONFIGS.contains(&config), "unknown H20 configuration");
     let mut dictionaries = cq_load::Dictionaries::default();
     Ok(Data {
-        part: <relation_loader!(Part)>::parquet_interned(
+        part: <relation_loader!(Part)>::parquet_interned_refined::<relation_refinement!(Part)>(
             root.join("part.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
-        partsupp: <relation_loader!(Partsupp)>::parquet_interned(
+        )?.into_inner(),
+        partsupp: <relation_loader!(Partsupp)>::parquet_interned_refined::<relation_refinement!(Partsupp)>(
             root.join("partsupp.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
-        lineitem: <relation_loader!(Lineitem)>::parquet_interned(
+        )?.into_inner(),
+        lineitem: <relation_loader!(Lineitem)>::parquet_interned_refined::<relation_refinement!(Lineitem)>(
             root.join("lineitem.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
-        supplier: <relation_loader!(Supplier)>::parquet_interned(
+        )?.into_inner(),
+        supplier: <relation_loader!(Supplier)>::parquet_interned_refined::<relation_refinement!(Supplier)>(
             root.join("supplier.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
-        nation: <relation_loader!(Nation)>::parquet_interned(
+        )?.into_inner(),
+        nation: <relation_loader!(Nation)>::parquet_interned_refined::<relation_refinement!(Nation)>(
             root.join("nation.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
+        )?.into_inner(),
         forest_names: cq_load::dictionary_where(&dictionaries, "p_name", |value: &str| {
             value.starts_with("forest")
         }),
@@ -104,8 +119,11 @@ crate::tpch_runtime::standalone_configs! { $;
         let Shipped: Vec<(i64, i64, i64)> = query! {
             plan(no_reduce, order(Lineitem));
             struct Shipments;
-            relation Lineitem(l_orderkey: i64, l_linenumber: i64, l_partkey: i64,
-                l_suppkey: i64, l_quantity: Decimal, l_shipdate: Date);
+            relation Lineitem(
+                l_orderkey: i64 where 1..=600_000_000, l_linenumber: i64 where 1..=7,
+                l_partkey: i64 where 1..=20_000_000, l_suppkey: i64 where 1..=1_000_000,
+                l_quantity: Decimal where 100..=5_000, l_shipdate: Date where 8_036..=10_561
+            ) where key(l_orderkey, l_linenumber), degree(l_orderkey) <= 7, rows <= 1_050_000_000;
             relation answer(part_key: i64, supplier_key: i64, quantity_units: i64);
             answer(part_key, supplier_key, sum(quantity_units)) :-
                 Lineitem(order_key, line_number, part_key, supplier_key, quantity, shipdate),
@@ -116,12 +134,23 @@ crate::tpch_runtime::standalone_configs! { $;
         query! {
             plan(no_reduce, order(Part, ForestNames, Partsupp, Shipped, Supplier, Nation));
             struct Query;
-            relation Part(p_partkey: i64, p_name: StringCode);
+            relation Part(
+                p_partkey: i64 where 1..=20_000_000, p_name: StringCode
+            ) where key(p_partkey), rows <= 20_000_000;
             relation ForestNames(name: StringCode);
-            relation Partsupp(ps_partkey: i64, ps_suppkey: i64, ps_availqty: i64);
+            relation Partsupp(
+                ps_partkey: i64 where 1..=20_000_000, ps_suppkey: i64 where 1..=1_000_000,
+                ps_availqty: i64 where 1..=9_999
+            ) where key(ps_partkey, ps_suppkey), degree(ps_partkey) <= 4, rows <= 80_000_000;
             relation Shipped(part_key: i64, supplier_key: i64, quantity_units: i64);
-            relation Supplier(s_suppkey: i64, s_nationkey: i32, s_name: StringCode, s_address: StringCode);
-            relation Nation(n_nationkey: i32, n_name: StringCode in (data.dictionaries.domain("n_name")));
+            relation Supplier(
+                s_suppkey: i64 where 1..=1_000_000, s_nationkey: i32 where 0..=24,
+                s_name: StringCode, s_address: StringCode
+            ) where key(s_suppkey), rows <= 1_000_000;
+            relation Nation(
+                n_nationkey: i32 where 0..=24,
+                n_name: StringCode in (data.dictionaries.domain("n_name"))
+            ) where key(n_nationkey), rows <= 25;
             relation answer(supplier_name: StringCode, address: StringCode);
             answer(supplier_name, address) :-
                 Part(part_key, part_name), ForestNames(part_name),

@@ -23,18 +23,24 @@ pub struct Data {
     pub dictionaries: cq_load::Dictionaries,
 }
 
+// TPC-H 3.0.1 refinements at contract scope (SF <= 100), loaded by refined
+// entry points; derivations in features/workloads/tpch/numeric_contract.txt.
 cq_load::interned_relation_loaders! {
-    relation Customer(c_custkey: i64, c_phone: StringCode);
-    relation Orders(o_orderkey: i64, o_custkey: i64);
+    relation Customer(
+        c_custkey: i64 where 1..=15_000_000, c_phone: StringCode
+    ) where key(c_custkey), rows <= 15_000_000;
+    relation Orders(
+        o_orderkey: i64 where 1..=600_000_000, o_custkey: i64 where 1..=15_000_000
+    ) where key(o_orderkey), rows <= 150_000_000;
 }
 
 pub fn load(root: &std::path::Path, _config: &str) -> Result<Data, Box<dyn std::error::Error>> {
     let mut dictionaries = cq_load::Dictionaries::default();
     Ok(Data {
-        customer: <relation_loader!(Customer)>::parquet_interned(
-            root.join("customer.parquet"), cq_load::ParquetOptions::default(), &mut dictionaries)?,
-        orders: <relation_loader!(Orders)>::parquet_interned(
-            root.join("orders.parquet"), cq_load::ParquetOptions::default(), &mut dictionaries)?,
+        customer: <relation_loader!(Customer)>::parquet_interned_refined::<relation_refinement!(Customer)>(
+            root.join("customer.parquet"), cq_load::ParquetOptions::default(), &mut dictionaries)?.into_inner(),
+        orders: <relation_loader!(Orders)>::parquet_interned_refined::<relation_refinement!(Orders)>(
+            root.join("orders.parquet"), cq_load::ParquetOptions::default(), &mut dictionaries)?.into_inner(),
         qualifying_phones: cq_load::dictionary_where(
             &dictionaries, "c_phone", |value: &str|
                 ["13", "31", "23", "29", "30", "18", "17"].iter()
@@ -52,8 +58,12 @@ macro_rules! query_body {
             let QualifyingPhones = data.qualifying_phones.as_slice();
             query! {
                 struct Query;
-                relation Customer(c_custkey: i64, c_phone: StringCode);
-                relation Orders(o_orderkey: i64, o_custkey: i64);
+                relation Customer(
+                    c_custkey: i64 where 1..=15_000_000, c_phone: StringCode
+                ) where key(c_custkey), rows <= 15_000_000;
+                relation Orders(
+                    o_orderkey: i64 where 1..=600_000_000, o_custkey: i64 where 1..=15_000_000
+                ) where key(o_orderkey), rows <= 150_000_000;
                 relation QualifyingPhones(phone: StringCode);
                 relation answer(custkey: i64);
                 answer(custkey) :- Customer(custkey, phone), QualifyingPhones(phone),

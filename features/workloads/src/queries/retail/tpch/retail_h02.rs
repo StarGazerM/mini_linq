@@ -58,44 +58,59 @@ pub struct Data {
     pub dictionaries: cq_load::Dictionaries,
 }
 
+// TPC-H 3.0.1 refinements at contract scope (SF <= 100), loaded by refined
+// entry points; derivations in features/workloads/tpch/numeric_contract.txt.
 cq_load::interned_relation_loaders! {
-    relation Part(p_partkey: i64, p_mfgr: StringCode, p_size: i32, p_type: StringCode);
-    relation Partsupp(ps_partkey: i64, ps_suppkey: i64, ps_supplycost: Decimal);
-    relation Supplier(s_suppkey: i64, s_nationkey: i32, s_acctbal: Decimal,
-        s_name: StringCode, s_address: StringCode, s_phone: StringCode, s_comment: StringCode);
-    relation Nation(n_nationkey: i32, n_regionkey: i32, n_name: StringCode);
-    relation Region(r_regionkey: i32, r_name: StringCode);
+    relation Part(
+        p_partkey: i64 where 1..=20_000_000, p_mfgr: StringCode, p_size: i32 where 1..=50,
+        p_type: StringCode
+    ) where key(p_partkey), rows <= 20_000_000;
+    relation Partsupp(
+        ps_partkey: i64 where 1..=20_000_000, ps_suppkey: i64 where 1..=1_000_000,
+        ps_supplycost: Decimal where 100..=100_000
+    ) where key(ps_partkey, ps_suppkey), degree(ps_partkey) <= 4, rows <= 80_000_000;
+    relation Supplier(
+        s_suppkey: i64 where 1..=1_000_000, s_nationkey: i32 where 0..=24,
+        s_acctbal: Decimal where -99_999..=999_999, s_name: StringCode, s_address: StringCode,
+        s_phone: StringCode, s_comment: StringCode
+    ) where key(s_suppkey), rows <= 1_000_000;
+    relation Nation(
+        n_nationkey: i32 where 0..=24, n_regionkey: i32 where 0..=4, n_name: StringCode
+    ) where key(n_nationkey), rows <= 25;
+    relation Region(
+        r_regionkey: i32 where 0..=4, r_name: StringCode
+    ) where key(r_regionkey), rows <= 5;
 }
 
 pub fn load(root: &std::path::Path, config: &str) -> Result<Data, Box<dyn std::error::Error>> {
     assert!(CONFIGS.contains(&config), "unknown H02 configuration");
     let mut dictionaries = cq_load::Dictionaries::default();
     Ok(Data {
-        part: <relation_loader!(Part)>::parquet_interned(
+        part: <relation_loader!(Part)>::parquet_interned_refined::<relation_refinement!(Part)>(
             root.join("part.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
-        partsupp: <relation_loader!(Partsupp)>::parquet_interned(
+        )?.into_inner(),
+        partsupp: <relation_loader!(Partsupp)>::parquet_interned_refined::<relation_refinement!(Partsupp)>(
             root.join("partsupp.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
-        supplier: <relation_loader!(Supplier)>::parquet_interned(
+        )?.into_inner(),
+        supplier: <relation_loader!(Supplier)>::parquet_interned_refined::<relation_refinement!(Supplier)>(
             root.join("supplier.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
-        nation: <relation_loader!(Nation)>::parquet_interned(
+        )?.into_inner(),
+        nation: <relation_loader!(Nation)>::parquet_interned_refined::<relation_refinement!(Nation)>(
             root.join("nation.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
-        region: <relation_loader!(Region)>::parquet_interned(
+        )?.into_inner(),
+        region: <relation_loader!(Region)>::parquet_interned_refined::<relation_refinement!(Region)>(
             root.join("region.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
+        )?.into_inner(),
         brass_types: cq_load::dictionary_where(&dictionaries, "p_type", |value: &str| {
             value.ends_with("BRASS")
         }),
@@ -115,11 +130,22 @@ crate::tpch_runtime::standalone_configs! { $;
         let MinimumCost: Vec<(i64, Option<i64>)> = query! {
             plan(no_reduce, order(Region, Nation, Supplier, Partsupp));
             struct Minimum;
-            relation Partsupp(ps_partkey: i64, ps_suppkey: i64, ps_supplycost: Decimal);
-            relation Supplier(s_suppkey: i64, s_nationkey: i32, s_acctbal: Decimal,
-                s_name: StringCode, s_address: StringCode, s_phone: StringCode, s_comment: StringCode);
-            relation Nation(n_nationkey: i32, n_regionkey: i32, n_name: StringCode);
-            relation Region(r_regionkey: i32, r_name: StringCode in (data.dictionaries.domain("r_name")));
+            relation Partsupp(
+                ps_partkey: i64 where 1..=20_000_000, ps_suppkey: i64 where 1..=1_000_000,
+                ps_supplycost: Decimal where 100..=100_000
+            ) where key(ps_partkey, ps_suppkey), degree(ps_partkey) <= 4, rows <= 80_000_000;
+            relation Supplier(
+                s_suppkey: i64 where 1..=1_000_000, s_nationkey: i32 where 0..=24,
+                s_acctbal: Decimal where -99_999..=999_999, s_name: StringCode,
+                s_address: StringCode, s_phone: StringCode, s_comment: StringCode
+            ) where key(s_suppkey), rows <= 1_000_000;
+            relation Nation(
+                n_nationkey: i32 where 0..=24, n_regionkey: i32 where 0..=4, n_name: StringCode
+            ) where key(n_nationkey), rows <= 25;
+            relation Region(
+                r_regionkey: i32 where 0..=4,
+                r_name: StringCode in (data.dictionaries.domain("r_name"))
+            ) where key(r_regionkey), rows <= 5;
             relation answer(part_key: i64, minimum_cost: Option<i64>);
             answer(part_key, min(cost_units)) :-
                 Partsupp(part_key, supplier_key, cost),
@@ -133,13 +159,27 @@ crate::tpch_runtime::standalone_configs! { $;
         query! {
             plan(no_reduce, order(Part, BrassTypes, Partsupp, MinimumCost, Supplier, Nation, Region));
             struct Query;
-            relation Part(p_partkey: i64, p_mfgr: StringCode, p_size: i32, p_type: StringCode);
+            relation Part(
+                p_partkey: i64 where 1..=20_000_000, p_mfgr: StringCode, p_size: i32 where 1..=50,
+                p_type: StringCode
+            ) where key(p_partkey), rows <= 20_000_000;
             relation BrassTypes(name: StringCode);
-            relation Partsupp(ps_partkey: i64, ps_suppkey: i64, ps_supplycost: Decimal);
-            relation Supplier(s_suppkey: i64, s_nationkey: i32, s_acctbal: Decimal,
-                s_name: StringCode, s_address: StringCode, s_phone: StringCode, s_comment: StringCode);
-            relation Nation(n_nationkey: i32, n_regionkey: i32, n_name: StringCode);
-            relation Region(r_regionkey: i32, r_name: StringCode in (data.dictionaries.domain("r_name")));
+            relation Partsupp(
+                ps_partkey: i64 where 1..=20_000_000, ps_suppkey: i64 where 1..=1_000_000,
+                ps_supplycost: Decimal where 100..=100_000
+            ) where key(ps_partkey, ps_suppkey), degree(ps_partkey) <= 4, rows <= 80_000_000;
+            relation Supplier(
+                s_suppkey: i64 where 1..=1_000_000, s_nationkey: i32 where 0..=24,
+                s_acctbal: Decimal where -99_999..=999_999, s_name: StringCode,
+                s_address: StringCode, s_phone: StringCode, s_comment: StringCode
+            ) where key(s_suppkey), rows <= 1_000_000;
+            relation Nation(
+                n_nationkey: i32 where 0..=24, n_regionkey: i32 where 0..=4, n_name: StringCode
+            ) where key(n_nationkey), rows <= 25;
+            relation Region(
+                r_regionkey: i32 where 0..=4,
+                r_name: StringCode in (data.dictionaries.domain("r_name"))
+            ) where key(r_regionkey), rows <= 5;
             relation MinimumCost(part_key: i64, minimum_cost: Option<i64>);
             relation answer(balance: i64, supplier_name: StringCode, nation_name: StringCode,
                 part_key: i64, manufacturer: StringCode, address: StringCode, phone: StringCode, comment: StringCode);

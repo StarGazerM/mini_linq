@@ -30,13 +30,19 @@ pub const CONFIGS: &[&str] = &[
     "le_runs",
 ];
 
+// TPC-H 3.0.1 refinements at contract scope (SF <= 100), loaded by refined
+// entry points; derivations in features/workloads/tpch/numeric_contract.txt.
 ::cq_load::interned_relation_loaders! {
     relation Lineitem(
-        l_partkey: i64, l_orderkey: i64, l_linenumber: i64,
-        l_quantity: Decimal, l_extendedprice: Decimal, l_discount: Decimal,
+        l_partkey: i64 where 1..=20_000_000, l_orderkey: i64 where 1..=600_000_000,
+        l_linenumber: i64 where 1..=7, l_quantity: Decimal where 100..=5_000,
+        l_extendedprice: Decimal where 90_001..=10_494_950, l_discount: Decimal where 0..=10,
         l_shipmode: StringCode, l_shipinstruct: StringCode
-    );
-    relation Part(p_partkey: i64, p_brand: StringCode, p_container: StringCode, p_size: i32);
+    ) where key(l_orderkey, l_linenumber), degree(l_orderkey) <= 7, rows <= 1_050_000_000;
+    relation Part(
+        p_partkey: i64 where 1..=20_000_000, p_brand: StringCode, p_container: StringCode,
+        p_size: i32 where 1..=50
+    ) where key(p_partkey), rows <= 20_000_000;
 }
 
 type LineitemRow = (
@@ -61,16 +67,16 @@ pub type Answer = Option<i128>;
 pub fn load(root: &Path, _config: &str) -> Result<Data, Box<dyn Error>> {
     let mut dictionaries = cq_load::Dictionaries::default();
     Ok(Data {
-        lineitem: LineitemLoader::parquet_interned(
+        lineitem: LineitemLoader::parquet_interned_refined::<relation_refinement!(Lineitem)>(
             root.join("lineitem.parquet"),
             Default::default(),
             &mut dictionaries,
-        )?,
-        part: PartLoader::parquet_interned(
+        )?.into_inner(),
+        part: PartLoader::parquet_interned_refined::<relation_refinement!(Part)>(
             root.join("part.parquet"),
             Default::default(),
             &mut dictionaries,
-        )?,
+        )?.into_inner(),
         dictionaries,
     })
 }
@@ -91,13 +97,18 @@ macro_rules! query_body {
                 by (group); revenue = sum(amount);
                 struct Query19;
                 relation lineitem(
-                    partkey: i64, orderkey: i64, linenumber: i64,
-                    quantity: Decimal, price: Decimal, discount: Decimal,
+                    partkey: i64 where 1..=20_000_000, orderkey: i64 where 1..=600_000_000,
+                    linenumber: i64 where 1..=7, quantity: Decimal where 100..=5_000,
+                    price: Decimal where 90_001..=10_494_950, discount: Decimal where 0..=10,
                     shipmode: StringCode in (data.dictionaries.domain("l_shipmode")),
                     shipinstruct: StringCode in (data.dictionaries.domain("l_shipinstruct"))
-                );
-                relation part(partkey: i64, brand: StringCode in (data.dictionaries.domain("p_brand")),
-                    container: StringCode in (data.dictionaries.domain("p_container")), size: i32);
+                ) where key(orderkey, linenumber), degree(orderkey) <= 7, rows <= 1_050_000_000;
+                relation part(
+                    partkey: i64 where 1..=20_000_000,
+                    brand: StringCode in (data.dictionaries.domain("p_brand")),
+                    container: StringCode in (data.dictionaries.domain("p_container")),
+                    size: i32 where 1..=50
+                ) where key(partkey), rows <= 20_000_000;
                 rows(group, orderkey, linenumber, amount) :-
                     lineitem(partkey, orderkey, linenumber, quantity, price, discount, shipmode, shipinstruct),
                     part(partkey, brand, container, size),

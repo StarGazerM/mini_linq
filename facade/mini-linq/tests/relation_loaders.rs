@@ -247,6 +247,46 @@ fn schema_column_names_survive_parse_errors_and_header_reordering() {
     assert_eq!(error.value, "wrong");
 }
 
+mod refined {
+    use super::{CsvOptions, File};
+    use cq_load::{Date, Decimal, Violation};
+
+    cq_load::relation_loaders! {
+        relation Line(order: i64 where 1..=6_000_000, line: i64 where 1..=7,
+            price: Decimal where -100..1_000, ship: Date where 8036..=10561)
+            where key(order, line), degree(order) <= 2, rows <= 4;
+    }
+
+    fn load(text: &str) -> cq_load::Result<Vec<(i64, i64, Decimal, Date)>> {
+        let file = File::new(text);
+        <relation_loader!(Line)>::csv_refined::<relation_refinement!(Line)>(file.path(), CsvOptions::default())
+            .map(cq_load::Refined::into_inner)
+    }
+
+    /// The declaration's own refinement is what the refined entry point
+    /// establishes: every range, key, degree and row bound, with negative and
+    /// half-open endpoints in the stored integer unit.
+    #[test]
+    fn generated_refinements_are_established_by_refined_entry_points() {
+        let rows = load("2,1,-1.00,1992-01-02\n1,2,9.99,1998-12-01\n1,1,0.00,1995-01-01\n2,1,-1.00,1992-01-02\n").unwrap();
+        assert_eq!(rows.iter().map(|row| (row.0, row.1)).collect::<Vec<_>>(), [(1, 1), (1, 2), (2, 1)]);
+        for (text, violation) in [
+            ("0,1,0.00,1995-01-01\n", Violation::Range { row: 0, column: 0, value: 0, lo: 1, hi: 6_000_000 }),
+            ("1,1,10.00,1995-01-01\n", Violation::Range { row: 0, column: 2, value: 1000, lo: -100, hi: 999 }),
+            ("1,1,-1.01,1995-01-01\n", Violation::Range { row: 0, column: 2, value: -101, lo: -100, hi: 999 }),
+            ("1,1,0.00,1992-01-01\n", Violation::Range { row: 0, column: 3, value: 8035, lo: 8036, hi: 10561 }),
+            ("1,1,0.00,1995-01-01\n1,1,0.01,1995-01-01\n", Violation::Key { row: 0, columns: vec![0, 1] }),
+            ("1,1,0.00,1995-01-01\n1,2,0.00,1995-01-01\n1,3,0.00,1995-01-01\n",
+                Violation::Degree { row: 0, columns: vec![0], bound: 2 }),
+            ("1,1,0.00,1995-01-01\n2,1,0.00,1995-01-01\n3,1,0.00,1995-01-01\n4,1,0.00,1995-01-01\n5,1,0.00,1995-01-01\n",
+                Violation::Rows { rows: 5, bound: 4 }),
+        ] {
+            let error = load(text).unwrap_err();
+            assert_eq!(error.refinement.as_deref(), Some(&violation), "{text}");
+        }
+    }
+}
+
 mod names {
     use super::{CsvOptions, File};
 

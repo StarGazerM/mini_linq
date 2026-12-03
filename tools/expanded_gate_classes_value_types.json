@@ -1,0 +1,844 @@
+{
+ "version": 1,
+ "definitions": {
+  "ld-refine-loader": {
+   "kind": "intended",
+   "description": "Value-types step 5 (LD-Refine): TPC-H base relations load through refined entry points (Loader::parquet_refined / parquet_interned_refined) that check the declared refinement; loader schemas generate the Refinement markers. Query expansions are unchanged: refinements are read by no printer."
+  }
+ },
+ "rules": [
+  {
+   "target": "retail_d19",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "256db7fef50e1de475bdde08d6f3f0cc093e5ca87eea5c397557e75874da3a08",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_d19",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "c8d5cde0098824017f0c6cc3deb6be563be8548d56fadded447a35589cfaa024",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_d19",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "552ef422d0a2cf40aac44be6d6af65a611a273a58767d5ecbd2d8c355196b541",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_d19",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "d7610daaf65d9ad0839f046593c36ab11374b6f3011358e4dbf3c6ab8075e997",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_d19",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "bfe310088952ccd6855ec82fb611e4a4f8deb17df6de4f03855721fff82a99a3",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_d19",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "0f9f064b95a4f64da77dd65941bc55795f9a5e5cc86d636939b837b54f998901",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_d27",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "256db7fef50e1de475bdde08d6f3f0cc093e5ca87eea5c397557e75874da3a08",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_d27",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "b0bcee5c0fc266f5214aade68c3902c0593fe4cc92b95d8867a65d36cd5c40a8",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_d27",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "74328630cc1899753193a2527a8b8944361b40a4d1a2f8c5deeb00b045af1ce5",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_d27",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "9e8fc6a08552ce3ee8ae9be736f52f85e46c46d69e68e5f2f9c32f0bd4780477",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_d27",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "aeb7ceebe0d2e640b3d1c47f8d325e2e73e050107a1f2c3e8bce5c615dcb9e1b",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_d72_inner",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "d4289512ffd1a7dbf29da5238ba6af9f7b0faed262570a5efda1f3544a232804",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_d72_inner",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "0f25bc9ffe73e0eaf23bbedfcae5afa6fa23549a018b711ade9b9f15cab2696e",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_d72_inner",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "c3c12fc0b3977648b5fee80a0cfaeea97c4477a826d4c709d4e79bf4ae2d025d",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_d72_inner",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "9e8fc6a08552ce3ee8ae9be736f52f85e46c46d69e68e5f2f9c32f0bd4780477",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_d72_inner",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "552ef422d0a2cf40aac44be6d6af65a611a273a58767d5ecbd2d8c355196b541",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_d72_inner",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "d7610daaf65d9ad0839f046593c36ab11374b6f3011358e4dbf3c6ab8075e997",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_d72_inner",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "6375e4ded73982a0a63ad1d39a594a726325aee29aa0601dd97e3c951af6b915",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_d85",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "69f1f19d686ee85fb4d38b9dd80b1489eb5821b03ff1bd483e43df025ef08b8c",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_d85",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "c3c12fc0b3977648b5fee80a0cfaeea97c4477a826d4c709d4e79bf4ae2d025d",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_d85",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "552ef422d0a2cf40aac44be6d6af65a611a273a58767d5ecbd2d8c355196b541",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_d85",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "c8d5cde0098824017f0c6cc3deb6be563be8548d56fadded447a35589cfaa024",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_d85",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "d7610daaf65d9ad0839f046593c36ab11374b6f3011358e4dbf3c6ab8075e997",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_d85",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "9e8fc6a08552ce3ee8ae9be736f52f85e46c46d69e68e5f2f9c32f0bd4780477",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_d85",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "74743b18b910c134a1699989c933caaeaa07e919216d41674b8143c73f2ea48d",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h01",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "c1ff4bfec92adf8f8ceffda07389167b37c2782af55a84b34c0beef82df7f971",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h01",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "705b4280469d9525168f323dd7a7e7a021abc28839a2c660bd9b2ee267a29236",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h02",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "daadc54565f75c36b63a8582030c86e01f73d7fd165382832cf94b5206ed25e4",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h02",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "1355ca6300e5ee4bb05e0598e555fa4d66193d63e47ba5137f9c944798a0b089",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h02",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "945d4585200b1731c30c7bab99469dfb9560fde3532f8fb2918ba6e91e2321b7",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h02",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "5480a0935363ba32a7dcbb5c20a6e5118d19305a6c71ffe934f4247967fd409b",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h02",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "a9a50223a849531c0ccb13d69798392835c082c0938af5d047862c5afd1e3744",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h02",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "c9cd0840da3845080bdbd41d6389fce8d0e720e261829ae0f6030de43ff106b0",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h03",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "1d1bbd58a53830f03ac896227be7ed931800230ae9b1675aaa30dcaa40005e25",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h03",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "c8d5cde0098824017f0c6cc3deb6be563be8548d56fadded447a35589cfaa024",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h03",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "ba9dfbbb56074c1d3d0c7f768c4e3953cc5b71c42c568d5c17d7d008c92c2e15",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h04",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "b0bcee5c0fc266f5214aade68c3902c0593fe4cc92b95d8867a65d36cd5c40a8",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h04",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "3eeac8bdbe0099ae5e94c953e835330dc3300c9a180db1e6b34f80889ff8612f",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h04_not_exists",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "b0bcee5c0fc266f5214aade68c3902c0593fe4cc92b95d8867a65d36cd5c40a8",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h04_not_exists",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "3eeac8bdbe0099ae5e94c953e835330dc3300c9a180db1e6b34f80889ff8612f",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h05",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "d7610daaf65d9ad0839f046593c36ab11374b6f3011358e4dbf3c6ab8075e997",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h05",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "c8d5cde0098824017f0c6cc3deb6be563be8548d56fadded447a35589cfaa024",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h05",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "9d344a4c4dcc2f120a048c0867a6e9aa16a6afa70f2f7adb5ecdc08f468ffa3a",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h05",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "9e8fc6a08552ce3ee8ae9be736f52f85e46c46d69e68e5f2f9c32f0bd4780477",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h05",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "9c4ea26a033e96bdeabd297c87d09bb742bf8fbc5139cc46d6660f8cb246d6b8",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h05",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "dff75dbd0453e5b464d387e534688bb62179a8369b11f48f8ead2138cc630d61",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h06",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "43141f3ca1c913604e84c123e2d42a3cfbdd4b8a3adda85421daf9393e23a31a",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h06",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "d407c241cee32c0c3acc61c65cd14b69665f26e3c37eadb243596d12dd9d10ec",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h07",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "9e8fc6a08552ce3ee8ae9be736f52f85e46c46d69e68e5f2f9c32f0bd4780477",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h07",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "442cb1816406cab798ed913666826f26758698c92aadcee38e042dca9ee8c8de",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h07",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "0f25bc9ffe73e0eaf23bbedfcae5afa6fa23549a018b711ade9b9f15cab2696e",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h07",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "d7610daaf65d9ad0839f046593c36ab11374b6f3011358e4dbf3c6ab8075e997",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h07",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "6f2bdd7b284dee6b9218493b616ed37779217d30dd8a8834ffab5f13eee4c20a",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h07_block",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "9e8fc6a08552ce3ee8ae9be736f52f85e46c46d69e68e5f2f9c32f0bd4780477",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h07_block",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "442cb1816406cab798ed913666826f26758698c92aadcee38e042dca9ee8c8de",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h07_block",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "0f25bc9ffe73e0eaf23bbedfcae5afa6fa23549a018b711ade9b9f15cab2696e",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h07_block",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "d7610daaf65d9ad0839f046593c36ab11374b6f3011358e4dbf3c6ab8075e997",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h07_block",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "6f2bdd7b284dee6b9218493b616ed37779217d30dd8a8834ffab5f13eee4c20a",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h08",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "256db7fef50e1de475bdde08d6f3f0cc093e5ca87eea5c397557e75874da3a08",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h08",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "4269aa6c3533264b8afb065ee003a7ea59215ffbc21ad2e47c6f829cbeadf121",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h08",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "5e3c8a9b543806ee07eca65f6d3c10d1c2cb0615d65e5f627aa0fc0e3a6e6483",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h08",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "c8d5cde0098824017f0c6cc3deb6be563be8548d56fadded447a35589cfaa024",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h08",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "d7610daaf65d9ad0839f046593c36ab11374b6f3011358e4dbf3c6ab8075e997",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h08",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "9c4ea26a033e96bdeabd297c87d09bb742bf8fbc5139cc46d6660f8cb246d6b8",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h08",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "f69a1df2edfd61abf9a7adb297092633940bd72bf3eda99c07682c02176e190b",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h09",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "256db7fef50e1de475bdde08d6f3f0cc093e5ca87eea5c397557e75874da3a08",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h09",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "641f56dab8ce1e20b5b5c4d62e9f591982a153a4d44d42014464488de2b61b1f",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h09",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "fc4fdd37b2cfed8d928b6ec9ab50b584632611860a59960bc13fd7943f717ec8",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h09",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "9e8fc6a08552ce3ee8ae9be736f52f85e46c46d69e68e5f2f9c32f0bd4780477",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h09",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "9d89a830af815783ad924f48d949334fef6a99a0b2c769bffd960acab10bf8cc",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h09",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "2d175f0103aff667264ec9ca015f0cfe13a148099f0c449861a0542818d0b056",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h10",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "afe974cfcd499aac0fc8279b444b1da60ddd2f250900a4e261586d23555d57e8",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h10",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "bb27b63a4b9ad4284ce19860b4e857e04f2d114d583cbf3375ce4b8a9aec2ddb",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h10",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "19ed2dbf01fa858ca36dfac75cb2c4b684e6fd955092949dd541363446c274a1",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h10",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "95b00d4c9b23c34612401833920d8e77cbefead65b49b8e0c16d65c2adceb5fa",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h10",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "d45d0e174a556515a9af10226e17cf3c04a55bd03b9b3ac6ba5d5f27dd762513",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h11",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "c69007fd016114d5a0b4f8ceb9cae171ebf76a62ce559988827be6d023481753",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h11",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "9e8fc6a08552ce3ee8ae9be736f52f85e46c46d69e68e5f2f9c32f0bd4780477",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h11",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "95b00d4c9b23c34612401833920d8e77cbefead65b49b8e0c16d65c2adceb5fa",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h11",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "37634a96e68e0874ac3df1d393ef096f33feaffc01f5800eadb2bafa059de0c2",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h12",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "fe3d6f6b41b7c3212520438b1653e7f351ed7ced94fbf751551757fa9091cdc3",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h12",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "b068f44230b3af9d99e11e44c254baf47717174b2bb8265cd2294d7d300031d4",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h12",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "d144a096e06c6b83b83e4c4b783466c5bf2aec262b0e5a9cc787ad445cb02892",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h13",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "84483df035275e2689f8a9a9b564900d3d6b0fb8769531e6c23e250bc66785fe",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h13",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "31744f89bf87c7748e4f37a748a3f0e06f0c6653723d59e7f78b422430ae4819",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h13",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "019279a8484aa8e50806180cd5444872b03dce359dcd257eaf51349d003de819",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h14",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "52c64abbf3fb4abae7c9d62ac48ec78eacced7ec84faa109112750460197cc46",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h14",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "03499c34f63a26e5c713e6f264b8305fcc1d1342e5eea6f5faeb0a998fb2bcf8",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h14",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "71c4dc496ee987501b3bb5de91a40b65fdfa4436602ab28f7ba6a905b140b57e",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h15",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "1d44585f22d6842c878201447a4c1852af9e4a6834f1481dd37dcb6a79003d27",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h15",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "78c771693caaf7d657974bf7ab4e62230d2435ece814b1c693ec01163e6cebaf",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h15",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "a4b123694fd4a45eb6d9ad9e59a4d378650a8cc2bff89914b96534d321b35c50",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h16",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "884b9bf015885628ed9b8dac42b87871dcf2922bb6a78445f2050731640e7ef5",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h16",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "29dc05d6cdef23abb5d1877de7ba9f722b7f2bbd6fd19b3adb13c6addda439f8",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h16",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "b7fbc731be0ed74968ffeeff02376be44e33d9ec7662195959ebe6963b5b75d0",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h18",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "85a73dc8564e409ce6788f85ba54a5b11df2c53369b169135dae37039b02bdc3",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h18",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "f731a55454126548bc9f6474c0672517d81a4062898e18f9ccc101ea76cb0297",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h18",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "841e908ca10001788f29231a75c941984ccd5694b62166ba665b1fe74de2657d",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h18",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "a04e1b28c390bd92b3cf39760d3820d1f3938b8ad21c8836c67780538d19e4fa",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h19",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "9aeb14f7921d5e1aa0c17c4116fe9a7c1cf8c3b80821a029e83b9bb762f4443b",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h19",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "bb42631aa0930491a9d4a48ccc55ff4c994ff28d033016417fb90bbe114337f1",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h19",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "71c4dc496ee987501b3bb5de91a40b65fdfa4436602ab28f7ba6a905b140b57e",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h20",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "8f81b52592755a4a2980391fce99ad7ed61c5df74fd56af77f962a42a572c270",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h20",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "f501a59692685b5d140d9677b1e0bb0f1caf449dcb96eedd0af0172002cc815a",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h20",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "0662b2cb27b4942f30666677dfddcd279aa0381e8e4bbda14b262a8a143c26a8",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h20",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "41307da59c4ff6fad09185399bea687aba3e7467360fa6a7583daf36ac658205",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h20",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "95b00d4c9b23c34612401833920d8e77cbefead65b49b8e0c16d65c2adceb5fa",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h20",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "8fd591737aa71b0b758fe74c25fa1e2b3b42a0daaf63faf32ab5dcfdac5a4587",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h21_positive",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "9e8fc6a08552ce3ee8ae9be736f52f85e46c46d69e68e5f2f9c32f0bd4780477",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h21_positive",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "05ca21026e36476c5f7f055c1a7ba80cadce91764071bd10fea69966c8e4067f",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h21_positive",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "4270039b063efc4f56b3ef2a7a6feaadf61ea2a9b32668367017b873c2d6a4e1",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h21_positive",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "ce8213482d48b64f5b34d550a54d4425706a6c7518bf70258b93c40fa5463bb7",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h22",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "d7c37e076970ff54d3097536c848e640574f05b00b4a17912f936c4ff068f3b3",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "retail_h22",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "9ba4ad9d44b1de809efd13afb5b1bdc93d9681b276b047f0e7382c4e2e34576e",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "tpch_q06",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "46731b71722162de5e4b86103db0b502f48003fe978f6d3c50f654c528192ef7",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner; Q6 blocked scan tables encoded from the refined rows instead of the removed columnar loaders); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274;features/workloads/src/queries/tpch/tpch_q06.rs:125-166"
+  },
+  {
+   "target": "tpch_q06",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "9a469c3f918719eb17e4cdeb68fa66ea5af69c10de738cb601e0ede960c10825",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner; Q6 blocked scan tables encoded from the refined rows instead of the removed columnar loaders); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274;features/workloads/src/queries/tpch/tpch_q06.rs:125-166"
+  },
+  {
+   "target": "tpch_q19",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "13c67cd5052d18ebf4e864d4e0fbba6d57d2ca06f89934f76c0edec8acbd3e87",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "tpch_q19",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "bb42631aa0930491a9d4a48ccc55ff4c994ff28d033016417fb90bbe114337f1",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  },
+  {
+   "target": "tpch_q19",
+   "class": "ld-refine-loader",
+   "hunk_sha256": "01e6b5e9dd9faab0db6522bb63be31571bf80643d98ca2d3129bd3f35c3041c3",
+   "reason": "reviewed: loader items only (Refinement markers generated from refined loader schemas, refined entry-point calls with into_inner); no query expansion line changes",
+   "source": "io/cq-io-macros/src/load.rs:184-240;features/workloads/src/tpch_runtime.rs:269-274"
+  }
+ ]
+}

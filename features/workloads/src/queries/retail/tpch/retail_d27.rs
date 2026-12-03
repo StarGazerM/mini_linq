@@ -39,43 +39,56 @@ pub struct Data {
     pub dictionaries: cq_load::Dictionaries,
 }
 
+// TPC-H 3.0.1 refinements at contract scope (SF <= 100), loaded by refined
+// entry points; derivations in features/workloads/tpch/numeric_contract.txt.
 cq_load::interned_relation_loaders! {
-    relation Lineitem(l_orderkey: i64, l_partkey: i64, l_suppkey: i64);
-    relation Orders(o_orderkey: i64, o_orderdate: Date);
-    relation Part(p_partkey: i64, p_brand: cq_load::StringCode);
-    relation Supplier(s_suppkey: i64, s_nationkey: i32);
-    relation Nation(n_nationkey: i32, n_name: cq_load::StringCode);
+    relation Lineitem(
+        l_orderkey: i64 where 1..=600_000_000, l_partkey: i64 where 1..=20_000_000,
+        l_suppkey: i64 where 1..=1_000_000
+    ) where degree(l_orderkey) <= 7, rows <= 1_050_000_000;
+    relation Orders(
+        o_orderkey: i64 where 1..=600_000_000, o_orderdate: Date where 8_035..=10_440
+    ) where key(o_orderkey), rows <= 150_000_000;
+    relation Part(
+        p_partkey: i64 where 1..=20_000_000, p_brand: cq_load::StringCode
+    ) where key(p_partkey), rows <= 20_000_000;
+    relation Supplier(
+        s_suppkey: i64 where 1..=1_000_000, s_nationkey: i32 where 0..=24
+    ) where key(s_suppkey), rows <= 1_000_000;
+    relation Nation(
+        n_nationkey: i32 where 0..=24, n_name: cq_load::StringCode
+    ) where key(n_nationkey), rows <= 25;
 }
 
 pub fn load(root: &std::path::Path, config: &str) -> Result<Data, Box<dyn std::error::Error>> {
     let _ = config;
     let mut dictionaries = cq_load::Dictionaries::default();
     let data = Data {
-        lineitem: <relation_loader!(Lineitem)>::parquet_interned(
+        lineitem: <relation_loader!(Lineitem)>::parquet_interned_refined::<relation_refinement!(Lineitem)>(
             root.join("lineitem.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
-        orders: <relation_loader!(Orders)>::parquet_interned(
+        )?.into_inner(),
+        orders: <relation_loader!(Orders)>::parquet_interned_refined::<relation_refinement!(Orders)>(
             root.join("orders.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
-        part: <relation_loader!(Part)>::parquet_interned(
+        )?.into_inner(),
+        part: <relation_loader!(Part)>::parquet_interned_refined::<relation_refinement!(Part)>(
             root.join("part.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
-        supplier: <relation_loader!(Supplier)>::parquet_interned(
+        )?.into_inner(),
+        supplier: <relation_loader!(Supplier)>::parquet_interned_refined::<relation_refinement!(Supplier)>(
             root.join("supplier.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
-        nation: <relation_loader!(Nation)>::parquet_interned(
+        )?.into_inner(),
+        nation: <relation_loader!(Nation)>::parquet_interned_refined::<relation_refinement!(Nation)>(
             root.join("nation.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
+        )?.into_inner(),
         dictionaries,
     };
     Ok(data)
@@ -98,11 +111,25 @@ macro_rules! runner {
                 let start = date("1995-01-01"); let end = date("1995-04-01");
                 query! {
                     struct Query;
-                    relation Lineitem(l_orderkey: i64, l_partkey: i64, l_suppkey: i64);
-                    relation Orders(o_orderkey: i64, o_orderdate: Date);
-                    relation Part(p_partkey: i64, p_brand: cq_load::StringCode in (dictionaries.domain("p_brand")));
-                    relation Supplier(s_suppkey: i64, s_nationkey: i32);
-                    relation Nation(n_nationkey: i32, n_name: cq_load::StringCode in (dictionaries.domain("n_name")));
+                    relation Lineitem(
+                        l_orderkey: i64 where 1..=600_000_000, l_partkey: i64 where 1..=20_000_000,
+                        l_suppkey: i64 where 1..=1_000_000
+                    ) where degree(l_orderkey) <= 7, rows <= 1_050_000_000;
+                    relation Orders(
+                        o_orderkey: i64 where 1..=600_000_000,
+                        o_orderdate: Date where 8_035..=10_440
+                    ) where key(o_orderkey), rows <= 150_000_000;
+                    relation Part(
+                        p_partkey: i64 where 1..=20_000_000,
+                        p_brand: cq_load::StringCode in (dictionaries.domain("p_brand"))
+                    ) where key(p_partkey), rows <= 20_000_000;
+                    relation Supplier(
+                        s_suppkey: i64 where 1..=1_000_000, s_nationkey: i32 where 0..=24
+                    ) where key(s_suppkey), rows <= 1_000_000;
+                    relation Nation(
+                        n_nationkey: i32 where 0..=24,
+                        n_name: cq_load::StringCode in (dictionaries.domain("n_name"))
+                    ) where key(n_nationkey), rows <= 25;
                     relation answer(order_key: i64, part_key: i64, supplier_key: i64);
                     answer(order_key, part_key, supplier_key) :-
                         Lineitem(order_key, part_key, supplier_key),

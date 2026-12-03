@@ -26,14 +26,31 @@ AND l.l_quantity > 20.00 AND ps.ps_availqty > 0"#;
         let start = date("1995-01-01"); let end = date("1995-04-01");
         let minimum = Decimal::from_scaled(2000).expect("20.00");
     }
+    // TPC-H 3.0.1 refinements at contract scope (SF <= 100), loaded by refined
+    // entry points; derivations in features/workloads/tpch/numeric_contract.txt.
     relations {
-        relation Lineitem => lineitem(l_orderkey: i64, l_partkey: i64, l_suppkey: i64, l_shipdate: Date, l_quantity: Decimal);
-        relation Orders => orders(o_orderkey: i64, o_custkey: i64);
-        relation PartSupp => partsupp(ps_partkey: i64, ps_suppkey: i64, ps_availqty: i64);
-        relation Supplier => supplier(s_suppkey: i64, s_nationkey: i32);
-        relation Part => part(p_partkey: i64);
-        relation Customer => customer(c_custkey: i64, c_nationkey: i32);
-        relation Nation => nation(n_nationkey: i32);
+        relation Lineitem => lineitem(
+            l_orderkey: i64 where 1..=600_000_000, l_partkey: i64 where 1..=20_000_000,
+            l_suppkey: i64 where 1..=1_000_000, l_shipdate: Date where 8_036..=10_561,
+            l_quantity: Decimal where 100..=5_000
+        ) where degree(l_orderkey) <= 7, rows <= 1_050_000_000;
+        relation Orders => orders(
+            o_orderkey: i64 where 1..=600_000_000, o_custkey: i64 where 1..=15_000_000
+        ) where key(o_orderkey), rows <= 150_000_000;
+        relation PartSupp => partsupp(
+            ps_partkey: i64 where 1..=20_000_000, ps_suppkey: i64 where 1..=1_000_000,
+            ps_availqty: i64 where 1..=9_999
+        ) where key(ps_partkey, ps_suppkey), degree(ps_partkey) <= 4, rows <= 80_000_000;
+        relation Supplier => supplier(
+            s_suppkey: i64 where 1..=1_000_000, s_nationkey: i32 where 0..=24
+        ) where key(s_suppkey), rows <= 1_000_000;
+        relation Part => part(
+            p_partkey: i64 where 1..=20_000_000
+        ) where key(p_partkey), rows <= 20_000_000;
+        relation Customer => customer(
+            c_custkey: i64 where 1..=15_000_000, c_nationkey: i32 where 0..=24
+        ) where key(c_custkey), rows <= 15_000_000;
+        relation Nation => nation(n_nationkey: i32 where 0..=24) where key(n_nationkey), rows <= 25;
     }
     answer(order_key: i64, part_key: i64, supplier_key: i64, nation_key: i32) :-
         Orders(order_key, customer_key),

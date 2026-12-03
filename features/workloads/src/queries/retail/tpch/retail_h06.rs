@@ -21,19 +21,23 @@ pub struct Data {
     pub lineitem: Vec<Lineitem>,
 }
 
+// TPC-H 3.0.1 refinements at contract scope (SF <= 100), loaded by refined
+// entry points; derivations in features/workloads/tpch/numeric_contract.txt.
 cq_load::relation_loaders! {
-    relation Lineitem(l_orderkey: i64, l_linenumber: i64,
-        l_extendedprice: Decimal, l_discount: Decimal, l_quantity: Decimal,
-        l_shipdate: Date);
+    relation Lineitem(
+        l_orderkey: i64 where 1..=600_000_000, l_linenumber: i64 where 1..=7,
+        l_extendedprice: Decimal where 90_001..=10_494_950, l_discount: Decimal where 0..=10,
+        l_quantity: Decimal where 100..=5_000, l_shipdate: Date where 8_036..=10_561
+    ) where key(l_orderkey, l_linenumber), degree(l_orderkey) <= 7, rows <= 1_050_000_000;
 }
 
 pub fn load(root: &std::path::Path, config: &str) -> Result<Data, Box<dyn std::error::Error>> {
     assert!(CONFIGS.contains(&config), "unknown H06 configuration");
     Ok(Data {
-        lineitem: <relation_loader!(Lineitem)>::parquet(
+        lineitem: <relation_loader!(Lineitem)>::parquet_refined::<relation_refinement!(Lineitem)>(
             root.join("lineitem.parquet"),
             cq_load::ParquetOptions::default(),
-        )?,
+        )?.into_inner(),
     })
 }
 
@@ -46,9 +50,12 @@ crate::tpch_runtime::standalone_configs! { $;
         query! {
             plan(no_reduce, order(Lineitem));
             struct Query;
-            relation Lineitem(l_orderkey: i64, l_linenumber: i64,
-                l_extendedprice: Decimal, l_discount: Decimal, l_quantity: Decimal,
-                l_shipdate: Date);
+            relation Lineitem(
+                l_orderkey: i64 where 1..=600_000_000, l_linenumber: i64 where 1..=7,
+                l_extendedprice: Decimal where 90_001..=10_494_950,
+                l_discount: Decimal where 0..=10, l_quantity: Decimal where 100..=5_000,
+                l_shipdate: Date where 8_036..=10_561
+            ) where key(l_orderkey, l_linenumber), degree(l_orderkey) <= 7, rows <= 1_050_000_000;
             relation answer(revenue: i64);
             answer(sum(revenue_units)) :-
                 Lineitem(order_key, line_number, price, discount, quantity, shipdate),

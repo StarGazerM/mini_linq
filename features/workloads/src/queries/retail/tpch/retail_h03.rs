@@ -41,31 +41,40 @@ pub struct Data {
     pub dictionaries: cq_load::Dictionaries,
 }
 
+// TPC-H 3.0.1 refinements at contract scope (SF <= 100), loaded by refined
+// entry points; derivations in features/workloads/tpch/numeric_contract.txt.
 cq_load::interned_relation_loaders! {
-    relation Customer(c_custkey: i64, c_mktsegment: cq_load::StringCode);
-    relation Orders(o_orderkey: i64, o_custkey: i64, o_orderdate: Date);
-    relation Lineitem(l_orderkey: i64, l_shipdate: Date);
+    relation Customer(
+        c_custkey: i64 where 1..=15_000_000, c_mktsegment: cq_load::StringCode
+    ) where key(c_custkey), rows <= 15_000_000;
+    relation Orders(
+        o_orderkey: i64 where 1..=600_000_000, o_custkey: i64 where 1..=15_000_000,
+        o_orderdate: Date where 8_035..=10_440
+    ) where key(o_orderkey), rows <= 150_000_000;
+    relation Lineitem(
+        l_orderkey: i64 where 1..=600_000_000, l_shipdate: Date where 8_036..=10_561
+    ) where degree(l_orderkey) <= 7, rows <= 1_050_000_000;
 }
 
 pub fn load(root: &std::path::Path, config: &str) -> Result<Data, Box<dyn std::error::Error>> {
     let _ = config;
     let mut dictionaries = cq_load::Dictionaries::default();
     let data = Data {
-        customer: <relation_loader!(Customer)>::parquet_interned(
+        customer: <relation_loader!(Customer)>::parquet_interned_refined::<relation_refinement!(Customer)>(
             root.join("customer.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
-        orders: <relation_loader!(Orders)>::parquet_interned(
+        )?.into_inner(),
+        orders: <relation_loader!(Orders)>::parquet_interned_refined::<relation_refinement!(Orders)>(
             root.join("orders.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
-        lineitem: <relation_loader!(Lineitem)>::parquet_interned(
+        )?.into_inner(),
+        lineitem: <relation_loader!(Lineitem)>::parquet_interned_refined::<relation_refinement!(Lineitem)>(
             root.join("lineitem.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
+        )?.into_inner(),
         dictionaries,
     };
     Ok(data)
@@ -86,9 +95,17 @@ macro_rules! runner {
                 let cutoff = date("1995-03-15");
                 query! {
                     struct Query;
-                    relation Customer(c_custkey: i64, c_mktsegment: cq_load::StringCode in (dictionaries.domain("c_mktsegment")));
-                    relation Orders(o_orderkey: i64, o_custkey: i64, o_orderdate: Date);
-                    relation Lineitem(l_orderkey: i64, l_shipdate: Date);
+                    relation Customer(
+                        c_custkey: i64 where 1..=15_000_000,
+                        c_mktsegment: cq_load::StringCode in (dictionaries.domain("c_mktsegment"))
+                    ) where key(c_custkey), rows <= 15_000_000;
+                    relation Orders(
+                        o_orderkey: i64 where 1..=600_000_000, o_custkey: i64 where 1..=15_000_000,
+                        o_orderdate: Date where 8_035..=10_440
+                    ) where key(o_orderkey), rows <= 150_000_000;
+                    relation Lineitem(
+                        l_orderkey: i64 where 1..=600_000_000, l_shipdate: Date where 8_036..=10_561
+                    ) where degree(l_orderkey) <= 7, rows <= 1_050_000_000;
                     relation answer(order_key: i64, customer_key: i64);
                     answer(order_key, customer_key) :-
                         Lineitem(order_key, ship_date), where ship_date > cutoff,

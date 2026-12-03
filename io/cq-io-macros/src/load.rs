@@ -2,7 +2,7 @@ use proc_macro::TokenStream;
 use quote::{format_ident, quote};
 use syn::ext::IdentExt;
 
-use crate::schema::{Declarations, check_declarations};
+use crate::schema::{Declaration, Declarations, check_declarations};
 
 pub(crate) fn expand(input: TokenStream, interned: bool) -> TokenStream {
     syn::parse(input)
@@ -18,6 +18,7 @@ fn generate(
     check_declarations(&declarations, false)?;
     let mut output = proc_macro2::TokenStream::new();
     let mut selectors = Vec::new();
+    let mut refinements = Vec::new();
     for declaration in declarations {
         let relation = &declaration.name;
         let name = declaration.name.unraw().to_string();
@@ -34,6 +35,10 @@ fn generate(
             .iter()
             .map(|column| column.name.unraw().to_string())
             .collect();
+        let refinement = refinement_marker(&declaration, &name, &names)?.map(|(refine, tokens)| {
+            refinements.push(quote!((#relation) => { #refine };));
+            tokens
+        });
         let arity = types.len();
         let indices: Vec<_> = (0..arity).collect();
         let fields: Vec<_> = indices
@@ -154,6 +159,7 @@ fn generate(
             }
             #(#groups)*
             #interned_impl
+            #refinement
             #[doc = "Typed CSV and Parquet readers generated from the authored relation."]
             #[allow(non_camel_case_types, private_interfaces)]
             pub type #loader = ::cq_load::Loader<#marker #generic_types>;
@@ -163,7 +169,74 @@ fn generate(
         #[allow(unused_macros)]
         macro_rules! relation_loader { #(#selectors)* }
     });
+    if !refinements.is_empty() {
+        output.extend(quote! {
+            #[allow(unused_macros)]
+            macro_rules! relation_refinement { #(#refinements)* }
+        });
+    }
     Ok(output)
+}
+
+/// LD-Refine marker for a declaration that states refinements: the
+/// `cq_load::Refinement` its refined entry points check, named by
+/// `relation_refinement!(Name)`.
+fn refinement_marker(
+    declaration: &Declaration,
+    name: &str,
+    names: &[String],
+) -> syn::Result<Option<(syn::Ident, proc_macro2::TokenStream)>> {
+    let Some(sigma) = declaration.sigma()? else {
+        return Ok(None);
+    };
+    let marker = format_ident!("__MiniLinqRefine{}", name);
+    let types = declaration.columns.iter().map(|column| &column.ty);
+    let ranges = sigma.ranges.iter().map(|&(column, lo, hi)| {
+        let index = syn::Index::from(column);
+        let (lo, hi) = (
+            proc_macro2::Literal::i128_unsuffixed(lo),
+            proc_macro2::Literal::i128_unsuffixed(hi),
+        );
+        quote! {
+            ::cq_load::ColumnRange {
+                column: #column, lo: #lo, hi: #hi,
+                value: |row| ::cq_load::IntegerView::integer(&row.#index),
+            }
+        }
+    });
+    let projection = |columns: &[usize]| {
+        let indices: Vec<_> = columns.iter().map(|&column| syn::Index::from(column)).collect();
+        quote! {
+            ::cq_load::Projection {
+                columns: &[#(#columns),*],
+                compare: |left, right| (#(&left.#indices,)*).cmp(&(#(&right.#indices,)*)),
+            }
+        }
+    };
+    let keys = sigma.keys.iter().map(|key| projection(key));
+    let degrees = sigma.degrees.iter().map(|(columns, bound)| {
+        let projection = projection(columns);
+        quote!((#projection, #bound))
+    });
+    let rows = match sigma.rows {
+        Some(rows) => quote!(::core::option::Option::Some(#rows)),
+        None => quote!(::core::option::Option::None),
+    };
+    let tokens = quote! {
+        #[allow(non_camel_case_types)]
+        pub struct #marker;
+        impl ::cq_load::Refinement for #marker {
+            type Row = (#(#types,)*);
+            const SIGMA: ::cq_load::Sigma<'static, Self::Row> = ::cq_load::Sigma {
+                columns: &[#(#names,)*],
+                ranges: &[#(#ranges,)*],
+                keys: &[#(#keys,)*],
+                degrees: &[#(#degrees,)*],
+                rows: #rows,
+            };
+        }
+    };
+    Ok(Some((marker, tokens)))
 }
 
 #[cfg(test)]
@@ -178,12 +251,41 @@ mod tests {
             "relation R(a: i32, a: i64);",
             "relation R(a: i32); relation R(a: i32);",
             "relation R(a: i32 @ plain);",
+            "relation R(a: i32) where key(b);",
         ] {
             for interned in [false, true] {
                 let declarations = syn::parse_str::<Declarations>(source).unwrap();
                 assert!(generate(declarations, interned).is_err(), "{source}");
             }
         }
+    }
+
+    #[test]
+    fn only_refined_schemas_generate_their_refinement() {
+        let source = "relation R(id: i64 where 1..=7, day: Date) where key(id), rows <= 7;
+            relation S(id: i64);";
+        let output = generate(syn::parse_str(source).unwrap(), true).unwrap();
+        let file: syn::File = syn::parse2(output).unwrap();
+        let refinements: Vec<_> = file.items.iter().filter_map(|item| match item {
+            syn::Item::Impl(implementation)
+                if implementation.trait_.as_ref().is_some_and(|(_, path, _)|
+                    path.segments.last().is_some_and(|segment| segment.ident == "Refinement")) =>
+            {
+                let target = &implementation.self_ty;
+                Some(quote::quote!(#target).to_string())
+            }
+            _ => None,
+        }).collect();
+        assert_eq!(refinements, ["__MiniLinqRefineR"]);
+        let selector = file.items.iter().find_map(|item| match item {
+            syn::Item::Macro(item) if item.ident.as_ref().is_some_and(|ident| ident == "relation_refinement") => {
+                Some(item.mac.tokens.to_string())
+            }
+            _ => None,
+        }).unwrap();
+        assert!(selector.contains("(R) => { __MiniLinqRefineR }") && !selector.contains("(S)"), "{selector}");
+        let unrefined = generate(syn::parse_str("relation S(id: i64);").unwrap(), false).unwrap().to_string();
+        assert!(!unrefined.contains("relation_refinement") && !unrefined.contains("Refinement"));
     }
 
     #[test]

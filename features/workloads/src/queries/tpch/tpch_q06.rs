@@ -30,24 +30,14 @@ pub const CONFIGS: &[&str] = &[
     "blocks-bytes-par",
 ];
 
+// TPC-H 3.0.1 refinements at contract scope (SF <= 100), loaded by refined
+// entry points; derivations in features/workloads/tpch/numeric_contract.txt.
 ::cq_load::relation_loaders! {
     relation Lineitem(
-        l_orderkey: i64, l_linenumber: i64, l_quantity: Decimal,
-        l_extendedprice: Decimal, l_discount: Decimal, l_shipdate: Date
-    );
-}
-
-::cq_load::columnar_relation_loaders! {
-    relation PlainLineitem(
-        l_orderkey: i64 @ plain, l_linenumber: i64 @ plain,
-        l_quantity: Decimal @ plain, l_extendedprice: Decimal @ plain,
-        l_discount: Decimal @ plain, l_shipdate: Date @ plain
-    );
-    relation BytesLineitem(
-        l_orderkey: i64 @ plain, l_linenumber: i64 @ plain,
-        l_quantity: Decimal @ bytes, l_extendedprice: Decimal @ plain,
-        l_discount: Decimal @ bytes, l_shipdate: Date @ bytes
-    );
+        l_orderkey: i64 where 1..=600_000_000, l_linenumber: i64 where 1..=7,
+        l_quantity: Decimal where 100..=5_000, l_extendedprice: Decimal where 90_001..=10_494_950,
+        l_discount: Decimal where 0..=10, l_shipdate: Date where 8_036..=10_561
+    ) where key(l_orderkey, l_linenumber), degree(l_orderkey) <= 7, rows <= 1_050_000_000;
 }
 
 type LineitemRow = (i64, i64, Decimal, Decimal, Decimal, Date);
@@ -133,20 +123,46 @@ fn scan_domains() -> [cq_storage::scan::format::Domain; 6] {
 }
 
 pub fn load(root: &Path, config: &str) -> Result<Data, Box<dyn Error>> {
-    let path = root.join("lineitem.parquet");
-    let blocks = cq_storage::scan::BlockRows::new(1024).unwrap();
-    let lineitem = match input_layout(config) {
+    let rows = LineitemLoader::parquet_refined::<relation_refinement!(Lineitem)>(
+        root.join("lineitem.parquet"),
+        Default::default(),
+    )?
+    .into_inner();
+    Ok(Data { lineitem: lineitem_input(rows, config)? })
+}
+
+/// The configuration's host over canonical rows. Blocked layouts encode the
+/// same set column by column in 1,024-row blocks; the rows are already a
+/// sorted set, so `into_set` keeps them unchanged.
+fn lineitem_input(rows: Vec<LineitemRow>, config: &str) -> Result<LineitemInput, Box<dyn Error>> {
+    fn column<T: cq_storage::scan::OrdinalDecode, F: cq_storage::scan::Family>(
+        rows: &[LineitemRow],
+        value: impl Fn(&LineitemRow) -> T,
+    ) -> cq_storage::scan::ScanColumn<T, F> {
+        let mut builder = cq_storage::scan::ScanColumnBuilder::new(
+            cq_storage::scan::BlockRows::new(1024).unwrap(),
+            false,
+        );
+        builder.extend(rows.iter().map(value));
+        builder.finish()
+    }
+    Ok(match input_layout(config) {
         InputLayout::Plain => LineitemInput::Plain(
-            PlainLineitemLoader::parquet(path, Default::default(), blocks, false)?
-                .bind_domains(&scan_domains())?,
+            cq_storage::scan::ScanTable::new((
+                column(&rows, |r| r.0), column(&rows, |r| r.1),
+                column(&rows, |r| r.2), column(&rows, |r| r.3),
+                column(&rows, |r| r.4), column(&rows, |r| r.5),
+            )).into_set().bind_domains(&scan_domains())?,
         ),
         InputLayout::Bytes => LineitemInput::Bytes(
-            BytesLineitemLoader::parquet(path, Default::default(), blocks, false)?
-                .bind_domains(&scan_domains())?,
+            cq_storage::scan::ScanTable::new((
+                column(&rows, |r| r.0), column(&rows, |r| r.1),
+                column(&rows, |r| r.2), column(&rows, |r| r.3),
+                column(&rows, |r| r.4), column(&rows, |r| r.5),
+            )).into_set().bind_domains(&scan_domains())?,
         ),
-        InputLayout::Rows => LineitemInput::Rows(LineitemLoader::parquet(path, Default::default())?),
-    };
-    Ok(Data { lineitem })
+        InputLayout::Rows => LineitemInput::Rows(rows),
+    })
 }
 
 macro_rules! query_body {
@@ -166,9 +182,11 @@ macro_rules! query_body {
                 by (group); revenue = sum(amount);
                 struct Query06;
                 relation lineitem(
-                    orderkey: i64 [0], linenumber: i64 [0], quantity: Decimal [1],
-                    price: Decimal [1], discount: Decimal [1], shipdate: Date [2]
-                );
+                    orderkey: i64 [0] where 1..=600_000_000, linenumber: i64 [0] where 1..=7,
+                    quantity: Decimal [1] where 100..=5_000,
+                    price: Decimal [1] where 90_001..=10_494_950,
+                    discount: Decimal [1] where 0..=10, shipdate: Date [2] where 8_036..=10_561
+                ) where key(orderkey, linenumber), degree(orderkey) <= 7, rows <= 1_050_000_000;
                 rows(group, orderkey, linenumber, amount) :-
                     lineitem(orderkey, linenumber, quantity, price, discount, shipdate),
                     where shipdate >= first && shipdate < after,
@@ -293,39 +311,9 @@ mod tests {
     use super::*;
 
     fn input(rows: &[LineitemRow], config: &str) -> Data {
-        fn column<T: cq_storage::scan::OrdinalDecode, F: cq_storage::scan::Family>(
-            rows: &[LineitemRow],
-            value: impl Fn(&LineitemRow) -> T,
-        ) -> cq_storage::scan::ScanColumn<T, F> {
-            let mut builder = cq_storage::scan::ScanColumnBuilder::new(
-                cq_storage::scan::BlockRows::new(1024).unwrap(),
-                false,
-            );
-            builder.extend(rows.iter().map(value));
-            builder.finish()
-        }
-        let lineitem = match input_layout(config) {
-            InputLayout::Plain => LineitemInput::Plain(
-                cq_storage::scan::ScanTable::new((
-                    column(rows, |r| r.0), column(rows, |r| r.1),
-                    column(rows, |r| r.2), column(rows, |r| r.3),
-                    column(rows, |r| r.4), column(rows, |r| r.5),
-                )).into_set().bind_domains(&scan_domains()).unwrap(),
-            ),
-            InputLayout::Bytes => LineitemInput::Bytes(
-                cq_storage::scan::ScanTable::new((
-                    column(rows, |r| r.0), column(rows, |r| r.1),
-                    column(rows, |r| r.2), column(rows, |r| r.3),
-                    column(rows, |r| r.4), column(rows, |r| r.5),
-                )).into_set().bind_domains(&scan_domains()).unwrap(),
-            ),
-            InputLayout::Rows => {
-                let mut rows = rows.to_vec();
-                cq_load::canonicalize(&mut rows);
-                LineitemInput::Rows(rows)
-            }
-        };
-        Data { lineitem }
+        let mut rows = rows.to_vec();
+        cq_load::canonicalize(&mut rows);
+        Data { lineitem: lineitem_input(rows, config).unwrap() }
     }
 
     #[test]

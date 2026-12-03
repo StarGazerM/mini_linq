@@ -234,6 +234,9 @@ pub(crate) use candidate;
 
 /// Declares each loading schema once, then reuses those exact declarations in
 /// both CQ configurations and in `relation_loaders!`.
+// Every relation is a TPC-H base table and states its refinement (column
+// ranges, `where key(..), rows <= n`), which the refined loader establishes
+// (LD-Refine).
 macro_rules! retail_kernel {
     (
         $d:tt;
@@ -245,8 +248,9 @@ macro_rules! retail_kernel {
         setup { $($setup:tt)* }
         relations {
             $(relation $relation:ident => $table:ident (
-                $first:ident : $first_ty:ty $(, $column:ident : $ty:ty)* $(,)?
-            );)*
+                $first:ident : $first_ty:ty $(where $first_lo:literal ..= $first_hi:literal)?
+                $(, $column:ident : $ty:ty $(where $lo:literal ..= $hi:literal)?)* $(,)?
+            ) where $($fact:ident $(($($fact_column:ident),+))? $(<= $bound:literal)?),+;)*
         }
         $(derived { $($derived:tt)* })?
         answer($($out:ident : $out_ty:ty),+ $(,)?) :- $($body:tt)*
@@ -260,13 +264,13 @@ macro_rules! retail_kernel {
         pub struct Data { $(pub $table: Vec<($first_ty, $($ty,)*)>,)* $($extra: Option<ZoneData>,)? }
         pub type Answer = ($($out_ty,)+);
         ::cq_load::relation_loaders! {
-            $(relation $relation($first: $first_ty $(, $column: $ty)*);)*
+            $(relation $relation($first: $first_ty $(where $first_lo..=$first_hi)? $(, $column: $ty $(where $lo..=$hi)?)*) where $($fact $(($($fact_column),+))? $(<= $bound)?),+;)*
         }
         pub fn load(root: &std::path::Path, config: &str) -> Result<Data, Box<dyn std::error::Error>> {
-            let data = Data { $($table: <relation_loader!($relation)>::parquet(
+            let data = Data { $($table: <relation_loader!($relation)>::parquet_refined::<relation_refinement!($relation)>(
                 root.join(concat!(stringify!($table), ".parquet")),
                 ::cq_load::ParquetOptions::default(),
-            )?,)* $($extra: None,)? };
+            )?.into_inner(),)* $($extra: None,)? };
             Ok(crate::tpch_runtime::extra_prepare!([$($extra)?]; data, config))
         }
         crate::tpch_runtime::configuration!(default, $d, { select = ::mini_linq::passes::select(positional($($relation),*)); }, {
@@ -276,7 +280,7 @@ macro_rules! retail_kernel {
                 $($setup)*
                 query! {
                     struct Query;
-                    $(relation $relation($first: $first_ty $(, $column: $ty)*);)*
+                    $(relation $relation($first: $first_ty $(where $first_lo..=$first_hi)? $(, $column: $ty $(where $lo..=$hi)?)*) where $($fact $(($($fact_column),+))? $(<= $bound)?),+;)*
                     $($($derived)*)?
                     answer($($out),+) :- $($body)*
                 }.map(|($($out,)+)| ($(::core::clone::Clone::clone($out),)+)).collect()
@@ -294,7 +298,7 @@ macro_rules! retail_kernel {
                 $($setup)*
                 query! {
                     struct Query;
-                    $(relation $relation($first: $first_ty $(, $column: $ty)*);)*
+                    $(relation $relation($first: $first_ty $(where $first_lo..=$first_hi)? $(, $column: $ty $(where $lo..=$hi)?)*) where $($fact $(($($fact_column),+))? $(<= $bound)?),+;)*
                     $($($derived)*)?
                     answer($($out),+) :- $($body)*
                 }.map(|($($out,)+)| ($(::core::clone::Clone::clone($out),)+)).collect()
@@ -310,7 +314,7 @@ macro_rules! retail_kernel {
                 $($setup)*
                 query! {
                     struct Query;
-                    $(relation $relation($first: $first_ty $(, $column: $ty)*);)*
+                    $(relation $relation($first: $first_ty $(where $first_lo..=$first_hi)? $(, $column: $ty $(where $lo..=$hi)?)*) where $($fact $(($($fact_column),+))? $(<= $bound)?),+;)*
                     $($($derived)*)?
                     answer($($out),+) :- $($body)*
                 }.map(|($($out,)+)| ($(::core::clone::Clone::clone($out),)+)).collect()
@@ -329,7 +333,7 @@ macro_rules! retail_kernel {
                 $($setup)*
                 query! {
                     struct Query;
-                    $(relation $relation($first: $first_ty $(, $column: $ty)*);)*
+                    $(relation $relation($first: $first_ty $(where $first_lo..=$first_hi)? $(, $column: $ty $(where $lo..=$hi)?)*) where $($fact $(($($fact_column),+))? $(<= $bound)?),+;)*
                     $($($derived)*)?
                     answer($($out),+) :- $($body)*
                 }.map(|($($out,)+)| ($(::core::clone::Clone::clone($out),)+)).collect()
@@ -343,7 +347,7 @@ macro_rules! retail_kernel {
                 $($setup)*
                 query! {
                     struct Query;
-                    $(relation $relation($first: $first_ty $(, $column: $ty)*);)*
+                    $(relation $relation($first: $first_ty $(where $first_lo..=$first_hi)? $(, $column: $ty $(where $lo..=$hi)?)*) where $($fact $(($($fact_column),+))? $(<= $bound)?),+;)*
                     $($($derived)*)?
                     answer($($out),+) :- $($body)*
                 }.map(|($($out,)+)| ($(::core::clone::Clone::clone($out),)+)).collect()
@@ -356,7 +360,7 @@ macro_rules! retail_kernel {
                 $($setup)*
                 query! {
                     struct Query;
-                    $(relation $relation($first: $first_ty $(, $column: $ty)*);)*
+                    $(relation $relation($first: $first_ty $(where $first_lo..=$first_hi)? $(, $column: $ty $(where $lo..=$hi)?)*) where $($fact $(($($fact_column),+))? $(<= $bound)?),+;)*
                     $($($derived)*)?
                     answer($($out),+) :- $($body)*
                 }.map(|($($out,)+)| ($(::core::clone::Clone::clone($out),)+)).collect()
@@ -364,7 +368,7 @@ macro_rules! retail_kernel {
         );
         crate::tpch_runtime::extra_zone!([$($extra)?]; $d;
             setup { $($setup)* }
-            relations { $(relation $relation => $table ($first:$first_ty $(,$column:$ty)*);)* }
+            relations { $(relation $relation => $table ($first: $first_ty $(where $first_lo..=$first_hi)? $(, $column: $ty $(where $lo..=$hi)?)*) where $($fact $(($($fact_column),+))? $(<= $bound)?),+;)* }
             derived { $($($derived)*)? }
             answer($($out),+) :- $($body)*
         );
@@ -444,7 +448,10 @@ macro_rules! extra_zone {
     ([]; $($rest:tt)*) => {};
     ([hypergraph]; $d:tt;
      setup { $($setup:tt)* }
-     relations { $(relation $relation:ident => $table:ident ($first:ident:$first_ty:ty $(,$column:ident:$ty:ty)*);)* }
+     relations { $(relation $relation:ident => $table:ident (
+         $first:ident : $first_ty:ty $(where $first_lo:literal ..= $first_hi:literal)?
+         $(, $column:ident : $ty:ty $(where $lo:literal ..= $hi:literal)?)*
+     ) where $($fact:ident $(($($fact_column:ident),+))? $(<= $bound:literal)?),+;)* }
      derived { $($derived:tt)* }
      answer($($out:ident),+) :- $($body:tt)*
     ) => {
@@ -466,7 +473,7 @@ macro_rules! extra_zone {
                 $(let $relation = data.$table.as_slice();)*
                 $($setup)*
                 query! { struct Query;
-                    $(relation $relation($first:$first_ty $(,$column:$ty)*);)*
+                    $(relation $relation($first: $first_ty $(where $first_lo..=$first_hi)? $(, $column: $ty $(where $lo..=$hi)?)*) where $($fact $(($($fact_column),+))? $(<= $bound)?),+;)*
                     $($derived)*
                     answer($($out),+) :- $($body)*
                 }.map(|($($out,)+)| ($(::core::clone::Clone::clone($out),)+)).collect()
@@ -482,7 +489,7 @@ macro_rules! extra_zone {
                 $(let $relation = &data.$table;)*
                 $($setup)*
                 query! { struct Query;
-                    $(relation $relation($first:$first_ty $(,$column:$ty)*);)*
+                    $(relation $relation($first: $first_ty $(where $first_lo..=$first_hi)? $(, $column: $ty $(where $lo..=$hi)?)*) where $($fact $(($($fact_column),+))? $(<= $bound)?),+;)*
                     $($derived)*
                     answer($($out),+) :- $($body)*
                 }.map(|($($out,)+)| ($(::core::clone::Clone::clone($out),)+)).collect()

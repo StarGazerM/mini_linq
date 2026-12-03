@@ -17,9 +17,16 @@ AND l.l_commitdate < l.l_receiptdate)"#;
             .filter(|row| row.1 < row.2).map(|row| (row.0,)).collect();
         cq_load::canonicalize(&mut LateLineitem);
     }
+    // TPC-H 3.0.1 refinements at contract scope (SF <= 100), loaded by refined
+    // entry points; derivations in features/workloads/tpch/numeric_contract.txt.
     relations {
-        relation Orders => orders(o_orderkey: i64, o_orderdate: Date);
-        relation Lineitem => lineitem(l_orderkey: i64, l_commitdate: Date, l_receiptdate: Date);
+        relation Orders => orders(
+            o_orderkey: i64 where 1..=600_000_000, o_orderdate: Date where 8_035..=10_440
+        ) where key(o_orderkey), rows <= 150_000_000;
+        relation Lineitem => lineitem(
+            l_orderkey: i64 where 1..=600_000_000, l_commitdate: Date where 8_065..=10_530,
+            l_receiptdate: Date where 8_037..=10_591
+        ) where degree(l_orderkey) <= 7, rows <= 1_050_000_000;
     }
     derived { relation LateLineitem(order_key: i64); }
     answer(order_key: i64) :-

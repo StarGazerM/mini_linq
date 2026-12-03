@@ -50,11 +50,19 @@ pub struct Data {
     pub dictionaries: Dictionaries,
 }
 
+// TPC-H 3.0.1 refinements at contract scope (SF <= 100), loaded by refined
+// entry points; derivations in features/workloads/tpch/numeric_contract.txt.
 cq_load::interned_relation_loaders! {
-    relation Lineitem(l_orderkey: i64, l_linenumber: i64, l_partkey: i64,
-        l_quantity: Decimal, l_extendedprice: Decimal, l_discount: Decimal,
-        l_shipmode: StringCode, l_shipinstruct: StringCode);
-    relation Part(p_partkey: i64, p_brand: StringCode, p_container: StringCode, p_size: i32);
+    relation Lineitem(
+        l_orderkey: i64 where 1..=600_000_000, l_linenumber: i64 where 1..=7,
+        l_partkey: i64 where 1..=20_000_000, l_quantity: Decimal where 100..=5_000,
+        l_extendedprice: Decimal where 90_001..=10_494_950, l_discount: Decimal where 0..=10,
+        l_shipmode: StringCode, l_shipinstruct: StringCode
+    ) where key(l_orderkey, l_linenumber), degree(l_orderkey) <= 7, rows <= 1_050_000_000;
+    relation Part(
+        p_partkey: i64 where 1..=20_000_000, p_brand: StringCode, p_container: StringCode,
+        p_size: i32 where 1..=50
+    ) where key(p_partkey), rows <= 20_000_000;
 }
 
 impl Data {
@@ -75,16 +83,16 @@ pub fn load(root: &std::path::Path, config: &str) -> Result<Data, Box<dyn std::e
     assert!(CONFIGS.contains(&config), "unknown H19 configuration");
     let mut dictionaries = Dictionaries::default();
     Ok(Data {
-        lineitem: <relation_loader!(Lineitem)>::parquet_interned(
+        lineitem: <relation_loader!(Lineitem)>::parquet_interned_refined::<relation_refinement!(Lineitem)>(
             root.join("lineitem.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
-        part: <relation_loader!(Part)>::parquet_interned(
+        )?.into_inner(),
+        part: <relation_loader!(Part)>::parquet_interned_refined::<relation_refinement!(Part)>(
             root.join("part.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
+        )?.into_inner(),
         dictionaries,
     })
 }
@@ -103,12 +111,20 @@ crate::tpch_runtime::standalone_configs! { $;
         query! {
             plan(no_reduce, order(Lineitem, Part));
             struct Query;
-            relation Lineitem(l_orderkey: i64, l_linenumber: i64, l_partkey: i64,
-                l_quantity: Decimal, l_extendedprice: Decimal, l_discount: Decimal,
+            relation Lineitem(
+                l_orderkey: i64 where 1..=600_000_000, l_linenumber: i64 where 1..=7,
+                l_partkey: i64 where 1..=20_000_000, l_quantity: Decimal where 100..=5_000,
+                l_extendedprice: Decimal where 90_001..=10_494_950,
+                l_discount: Decimal where 0..=10,
                 l_shipmode: StringCode in (data.dictionaries.domain("l_shipmode")),
-                l_shipinstruct: StringCode in (data.dictionaries.domain("l_shipinstruct")));
-            relation Part(p_partkey: i64, p_brand: StringCode in (data.dictionaries.domain("p_brand")),
-                p_container: StringCode in (data.dictionaries.domain("p_container")), p_size: i32);
+                l_shipinstruct: StringCode in (data.dictionaries.domain("l_shipinstruct"))
+            ) where key(l_orderkey, l_linenumber), degree(l_orderkey) <= 7, rows <= 1_050_000_000;
+            relation Part(
+                p_partkey: i64 where 1..=20_000_000,
+                p_brand: StringCode in (data.dictionaries.domain("p_brand")),
+                p_container: StringCode in (data.dictionaries.domain("p_container")),
+                p_size: i32 where 1..=50
+            ) where key(p_partkey), rows <= 20_000_000;
             relation answer(revenue: i64);
             answer(sum(revenue_units)) :-
                 Lineitem(order_key, line_number, part_key, quantity, price, discount, ship_mode, ship_instruction),

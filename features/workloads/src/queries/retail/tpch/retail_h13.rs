@@ -29,24 +29,29 @@ pub struct Data {
     pub dictionaries: cq_load::Dictionaries,
 }
 
+// TPC-H 3.0.1 refinements at contract scope (SF <= 100), loaded by refined
+// entry points; derivations in features/workloads/tpch/numeric_contract.txt.
 cq_load::interned_relation_loaders! {
-    relation Customer(c_custkey: i64);
-    relation Orders(o_orderkey: i64, o_custkey: i64, o_comment: StringCode);
+    relation Customer(c_custkey: i64 where 1..=15_000_000) where key(c_custkey), rows <= 15_000_000;
+    relation Orders(
+        o_orderkey: i64 where 1..=600_000_000, o_custkey: i64 where 1..=15_000_000,
+        o_comment: StringCode
+    ) where key(o_orderkey), rows <= 150_000_000;
 }
 
 pub fn load(root: &std::path::Path, config: &str) -> Result<Data, Box<dyn std::error::Error>> {
     assert!(CONFIGS.contains(&config), "unknown H13 configuration");
     let mut dictionaries = cq_load::Dictionaries::default();
-    let customer = <relation_loader!(Customer)>::parquet_interned(
+    let customer = <relation_loader!(Customer)>::parquet_interned_refined::<relation_refinement!(Customer)>(
         root.join("customer.parquet"),
         cq_load::ParquetOptions::default(),
         &mut dictionaries,
-    )?;
-    let orders = <relation_loader!(Orders)>::parquet_interned(
+    )?.into_inner();
+    let orders = <relation_loader!(Orders)>::parquet_interned_refined::<relation_refinement!(Orders)>(
         root.join("orders.parquet"),
         cq_load::ParquetOptions::default(),
         &mut dictionaries,
-    )?;
+    )?.into_inner();
     Ok(Data {
         customer,
         orders,
@@ -76,7 +81,9 @@ crate::tpch_runtime::standalone_configs! { $;
         let counts: Vec<Answer> = query! {
             plan(no_reduce, order(Customer, QualifiedOrders));
             struct Counts;
-            relation Customer(c_custkey: i64);
+            relation Customer(
+                c_custkey: i64 where 1..=15_000_000
+            ) where key(c_custkey), rows <= 15_000_000;
             relation QualifiedOrders(o_orderkey: i64, o_custkey: i64);
             relation answer(customer_key: i64, order_count: usize);
             answer(customer_key, count()) :-
@@ -88,7 +95,9 @@ crate::tpch_runtime::standalone_configs! { $;
         let zeros: Vec<Answer> = query! {
             plan(no_reduce, order(Customer));
             struct Zeros;
-            relation Customer(c_custkey: i64);
+            relation Customer(
+                c_custkey: i64 where 1..=15_000_000
+            ) where key(c_custkey), rows <= 15_000_000;
             relation CountedCustomers(customer_key: i64, order_count: usize);
             relation answer(customer_key: i64);
             answer(customer_key) :- Customer(customer_key), !CountedCustomers(customer_key, _);

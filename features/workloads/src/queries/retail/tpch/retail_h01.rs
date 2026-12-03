@@ -29,21 +29,28 @@ pub struct Data {
     pub dictionaries: cq_load::Dictionaries,
 }
 
+// TPC-H 3.0.1 refinements at contract scope (SF <= 100), loaded by refined
+// entry points; derivations in features/workloads/tpch/numeric_contract.txt.
 cq_load::interned_relation_loaders! {
-    relation Lineitem(l_orderkey: i64, l_linenumber: i64,
-        l_returnflag: StringCode, l_linestatus: StringCode, l_quantity: Decimal,
-        l_extendedprice: Decimal, l_shipdate: Date);
+    relation Lineitem(
+        l_orderkey: i64 where 1..=600_000_000, l_linenumber: i64 where 1..=7,
+        l_returnflag: StringCode, l_linestatus: StringCode, l_quantity: Decimal where 100..=5_000,
+        l_extendedprice: Decimal where 90_001..=10_494_950, l_shipdate: Date where 8_036..=10_561
+    ) where key(l_orderkey, l_linenumber), degree(l_orderkey) <= 7, rows <= 1_050_000_000;
 }
 
 pub fn load(root: &std::path::Path, config: &str) -> Result<Data, Box<dyn std::error::Error>> {
     assert!(CONFIGS.contains(&config), "unknown H01 configuration");
     let mut dictionaries = cq_load::Dictionaries::default();
     Ok(Data {
-        lineitem: <relation_loader!(Lineitem)>::parquet_interned(
+        lineitem: <relation_loader!(Lineitem)>::parquet_interned_refined::<
+            relation_refinement!(Lineitem),
+        >(
             root.join("lineitem.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
+        )?
+        .into_inner(),
         dictionaries,
     })
 }
@@ -60,9 +67,13 @@ crate::tpch_runtime::standalone_configs! { $;
             // packed sorted run (PL-PackedCanon) instead of a comparison sort.
             canon(packed);
             struct Query;
-            relation Lineitem(l_orderkey: i64, l_linenumber: i64,
-                l_returnflag: StringCode, l_linestatus: StringCode, l_quantity: Decimal,
-                l_extendedprice: Decimal, l_shipdate: Date);
+            relation Lineitem(
+                l_orderkey: i64 where 1..=600_000_000, l_linenumber: i64 where 1..=7,
+                l_returnflag: StringCode, l_linestatus: StringCode,
+                l_quantity: Decimal where 100..=5_000,
+                l_extendedprice: Decimal where 90_001..=10_494_950,
+                l_shipdate: Date where 8_036..=10_561
+            ) where key(l_orderkey, l_linenumber), degree(l_orderkey) <= 7, rows <= 1_050_000_000;
             relation answer(returnflag: StringCode, linestatus: StringCode,
                 sum_quantity: i64, sum_price: i64, count_order: usize);
             answer(returnflag, linestatus, sum(quantity_units), sum(price_units), count()) :-

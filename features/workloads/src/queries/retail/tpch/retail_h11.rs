@@ -37,31 +37,40 @@ pub struct Data {
     pub dictionaries: cq_load::Dictionaries,
 }
 
+// TPC-H 3.0.1 refinements at contract scope (SF <= 100), loaded by refined
+// entry points; derivations in features/workloads/tpch/numeric_contract.txt.
 cq_load::interned_relation_loaders! {
-    relation Partsupp(ps_partkey: i64, ps_suppkey: i64, ps_availqty: i64, ps_supplycost: Decimal);
-    relation Supplier(s_suppkey: i64, s_nationkey: i32);
-    relation Nation(n_nationkey: i32, n_name: StringCode);
+    relation Partsupp(
+        ps_partkey: i64 where 1..=20_000_000, ps_suppkey: i64 where 1..=1_000_000,
+        ps_availqty: i64 where 1..=9_999, ps_supplycost: Decimal where 100..=100_000
+    ) where key(ps_partkey, ps_suppkey), degree(ps_partkey) <= 4, rows <= 80_000_000;
+    relation Supplier(
+        s_suppkey: i64 where 1..=1_000_000, s_nationkey: i32 where 0..=24
+    ) where key(s_suppkey), rows <= 1_000_000;
+    relation Nation(
+        n_nationkey: i32 where 0..=24, n_name: StringCode
+    ) where key(n_nationkey), rows <= 25;
 }
 
 pub fn load(root: &std::path::Path, config: &str) -> Result<Data, Box<dyn std::error::Error>> {
     assert!(CONFIGS.contains(&config), "unknown H11 configuration");
     let mut dictionaries = cq_load::Dictionaries::default();
     Ok(Data {
-        partsupp: <relation_loader!(Partsupp)>::parquet_interned(
+        partsupp: <relation_loader!(Partsupp)>::parquet_interned_refined::<relation_refinement!(Partsupp)>(
             root.join("partsupp.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
-        supplier: <relation_loader!(Supplier)>::parquet_interned(
+        )?.into_inner(),
+        supplier: <relation_loader!(Supplier)>::parquet_interned_refined::<relation_refinement!(Supplier)>(
             root.join("supplier.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
-        nation: <relation_loader!(Nation)>::parquet_interned(
+        )?.into_inner(),
+        nation: <relation_loader!(Nation)>::parquet_interned_refined::<relation_refinement!(Nation)>(
             root.join("nation.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
+        )?.into_inner(),
         dictionaries,
     })
 }
@@ -75,9 +84,17 @@ crate::tpch_runtime::standalone_configs! { $;
         let Stock: Vec<(i64, i64, i64, i64)> = query! {
             plan(no_reduce, order(Nation, Supplier, Partsupp));
             struct Matches;
-            relation Partsupp(ps_partkey: i64, ps_suppkey: i64, ps_availqty: i64, ps_supplycost: Decimal);
-            relation Supplier(s_suppkey: i64, s_nationkey: i32);
-            relation Nation(n_nationkey: i32, n_name: StringCode in (data.dictionaries.domain("n_name")));
+            relation Partsupp(
+                ps_partkey: i64 where 1..=20_000_000, ps_suppkey: i64 where 1..=1_000_000,
+                ps_availqty: i64 where 1..=9_999, ps_supplycost: Decimal where 100..=100_000
+            ) where key(ps_partkey, ps_suppkey), degree(ps_partkey) <= 4, rows <= 80_000_000;
+            relation Supplier(
+                s_suppkey: i64 where 1..=1_000_000, s_nationkey: i32 where 0..=24
+            ) where key(s_suppkey), rows <= 1_000_000;
+            relation Nation(
+                n_nationkey: i32 where 0..=24,
+                n_name: StringCode in (data.dictionaries.domain("n_name"))
+            ) where key(n_nationkey), rows <= 25;
             relation answer(part_key: i64, supplier_key: i64, quantity: i64, cost_units: i64);
             answer(*part_key, *supplier_key, *quantity, *cost_units) :-
                 Partsupp(part_key, supplier_key, quantity, cost),

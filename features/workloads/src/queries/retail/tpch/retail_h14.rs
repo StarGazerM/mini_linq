@@ -39,26 +39,33 @@ pub struct Data {
     pub dictionaries: cq_load::Dictionaries,
 }
 
+// TPC-H 3.0.1 refinements at contract scope (SF <= 100), loaded by refined
+// entry points; derivations in features/workloads/tpch/numeric_contract.txt.
 cq_load::interned_relation_loaders! {
-    relation Lineitem(l_orderkey: i64, l_linenumber: i64, l_partkey: i64,
-        l_extendedprice: Decimal, l_discount: Decimal, l_shipdate: Date);
-    relation Part(p_partkey: i64, p_type: StringCode);
+    relation Lineitem(
+        l_orderkey: i64 where 1..=600_000_000, l_linenumber: i64 where 1..=7,
+        l_partkey: i64 where 1..=20_000_000, l_extendedprice: Decimal where 90_001..=10_494_950,
+        l_discount: Decimal where 0..=10, l_shipdate: Date where 8_036..=10_561
+    ) where key(l_orderkey, l_linenumber), degree(l_orderkey) <= 7, rows <= 1_050_000_000;
+    relation Part(
+        p_partkey: i64 where 1..=20_000_000, p_type: StringCode
+    ) where key(p_partkey), rows <= 20_000_000;
 }
 
 pub fn load(root: &std::path::Path, config: &str) -> Result<Data, Box<dyn std::error::Error>> {
     assert!(CONFIGS.contains(&config), "unknown H14 configuration");
     let mut dictionaries = cq_load::Dictionaries::default();
     Ok(Data {
-        lineitem: <relation_loader!(Lineitem)>::parquet_interned(
+        lineitem: <relation_loader!(Lineitem)>::parquet_interned_refined::<relation_refinement!(Lineitem)>(
             root.join("lineitem.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
-        part: <relation_loader!(Part)>::parquet_interned(
+        )?.into_inner(),
+        part: <relation_loader!(Part)>::parquet_interned_refined::<relation_refinement!(Part)>(
             root.join("part.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
+        )?.into_inner(),
         promo_types: PromoTypes::from_dense_keys(
             cq_load::dictionary_where(&dictionaries, "p_type", |value: &str| {
                 value.starts_with("PROMO")
@@ -81,9 +88,15 @@ crate::tpch_runtime::standalone_configs! { $;
         query! {
             plan(no_reduce, order(Lineitem, Part));
             struct Query;
-            relation Lineitem(l_orderkey: i64, l_linenumber: i64, l_partkey: i64,
-                l_extendedprice: Decimal, l_discount: Decimal, l_shipdate: Date);
-            relation Part(p_partkey: i64, p_type: StringCode);
+            relation Lineitem(
+                l_orderkey: i64 where 1..=600_000_000, l_linenumber: i64 where 1..=7,
+                l_partkey: i64 where 1..=20_000_000,
+                l_extendedprice: Decimal where 90_001..=10_494_950,
+                l_discount: Decimal where 0..=10, l_shipdate: Date where 8_036..=10_561
+            ) where key(l_orderkey, l_linenumber), degree(l_orderkey) <= 7, rows <= 1_050_000_000;
+            relation Part(
+                p_partkey: i64 where 1..=20_000_000, p_type: StringCode
+            ) where key(p_partkey), rows <= 20_000_000;
             relation answer(promo_revenue: i64, total_revenue: i64);
             answer(sum(promo_units), sum(revenue_units)) :-
                 Lineitem(order_key, line_number, part_key, price, discount, ship_date),

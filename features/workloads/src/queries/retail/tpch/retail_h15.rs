@@ -33,26 +33,34 @@ pub struct Data {
     pub dictionaries: Dictionaries,
 }
 
+// TPC-H 3.0.1 refinements at contract scope (SF <= 100), loaded by refined
+// entry points; derivations in features/workloads/tpch/numeric_contract.txt.
 cq_load::interned_relation_loaders! {
-    relation Supplier(s_suppkey: i64, s_name: StringCode, s_address: StringCode, s_phone: StringCode);
-    relation Lineitem(l_orderkey: i64, l_linenumber: i64, l_suppkey: i64,
-        l_extendedprice: Decimal, l_discount: Decimal, l_shipdate: Date);
+    relation Supplier(
+        s_suppkey: i64 where 1..=1_000_000, s_name: StringCode, s_address: StringCode,
+        s_phone: StringCode
+    ) where key(s_suppkey), rows <= 1_000_000;
+    relation Lineitem(
+        l_orderkey: i64 where 1..=600_000_000, l_linenumber: i64 where 1..=7,
+        l_suppkey: i64 where 1..=1_000_000, l_extendedprice: Decimal where 90_001..=10_494_950,
+        l_discount: Decimal where 0..=10, l_shipdate: Date where 8_036..=10_561
+    ) where key(l_orderkey, l_linenumber), degree(l_orderkey) <= 7, rows <= 1_050_000_000;
 }
 
 pub fn load(root: &std::path::Path, config: &str) -> Result<Data, Box<dyn std::error::Error>> {
     assert!(CONFIGS.contains(&config), "unknown H15 configuration");
     let mut dictionaries = Dictionaries::default();
     Ok(Data {
-        supplier: <relation_loader!(Supplier)>::parquet_interned(
+        supplier: <relation_loader!(Supplier)>::parquet_interned_refined::<relation_refinement!(Supplier)>(
             root.join("supplier.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
-        lineitem: <relation_loader!(Lineitem)>::parquet_interned(
+        )?.into_inner(),
+        lineitem: <relation_loader!(Lineitem)>::parquet_interned_refined::<relation_refinement!(Lineitem)>(
             root.join("lineitem.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
+        )?.into_inner(),
         dictionaries,
     })
 }
@@ -67,8 +75,12 @@ crate::tpch_runtime::standalone_configs! { $;
         let Revenue: Vec<(i64, i64)> = query! {
             plan(no_reduce, order(Lineitem));
             struct RevenueBySupplier;
-            relation Lineitem(l_orderkey: i64, l_linenumber: i64, l_suppkey: i64,
-                l_extendedprice: Decimal, l_discount: Decimal, l_shipdate: Date);
+            relation Lineitem(
+                l_orderkey: i64 where 1..=600_000_000, l_linenumber: i64 where 1..=7,
+                l_suppkey: i64 where 1..=1_000_000,
+                l_extendedprice: Decimal where 90_001..=10_494_950,
+                l_discount: Decimal where 0..=10, l_shipdate: Date where 8_036..=10_561
+            ) where key(l_orderkey, l_linenumber), degree(l_orderkey) <= 7, rows <= 1_050_000_000;
             relation answer(supplier_key: i64, revenue: i64);
             answer(supplier_key, sum(revenue_units)) :-
                 Lineitem(order_key, line_number, supplier_key, price, discount, shipdate),
@@ -88,7 +100,10 @@ crate::tpch_runtime::standalone_configs! { $;
         query! {
             plan(no_reduce, order(Maximum, Revenue, Supplier));
             struct Query;
-            relation Supplier(s_suppkey: i64, s_name: StringCode, s_address: StringCode, s_phone: StringCode);
+            relation Supplier(
+                s_suppkey: i64 where 1..=1_000_000, s_name: StringCode, s_address: StringCode,
+                s_phone: StringCode
+            ) where key(s_suppkey), rows <= 1_000_000;
             relation Revenue(supplier_key: i64, revenue: i64);
             relation Maximum(maximum: Option<i64>);
             relation answer(supplier_key: i64, name: StringCode, address: StringCode, phone: StringCode, revenue: i64);

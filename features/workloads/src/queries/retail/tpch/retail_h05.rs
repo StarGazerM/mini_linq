@@ -41,49 +41,64 @@ pub struct Data {
     pub dictionaries: cq_load::Dictionaries,
 }
 
+// TPC-H 3.0.1 refinements at contract scope (SF <= 100), loaded by refined
+// entry points; derivations in features/workloads/tpch/numeric_contract.txt.
 cq_load::interned_relation_loaders! {
-    relation Customer(c_custkey: i64, c_nationkey: i32);
-    relation Orders(o_orderkey: i64, o_custkey: i64, o_orderdate: Date);
-    relation Lineitem(l_orderkey: i64, l_suppkey: i64);
-    relation Supplier(s_suppkey: i64, s_nationkey: i32);
-    relation Nation(n_nationkey: i32, n_regionkey: i32);
-    relation Region(r_regionkey: i32, r_name: cq_load::StringCode);
+    relation Customer(
+        c_custkey: i64 where 1..=15_000_000, c_nationkey: i32 where 0..=24
+    ) where key(c_custkey), rows <= 15_000_000;
+    relation Orders(
+        o_orderkey: i64 where 1..=600_000_000, o_custkey: i64 where 1..=15_000_000,
+        o_orderdate: Date where 8_035..=10_440
+    ) where key(o_orderkey), rows <= 150_000_000;
+    relation Lineitem(
+        l_orderkey: i64 where 1..=600_000_000, l_suppkey: i64 where 1..=1_000_000
+    ) where degree(l_orderkey) <= 7, rows <= 1_050_000_000;
+    relation Supplier(
+        s_suppkey: i64 where 1..=1_000_000, s_nationkey: i32 where 0..=24
+    ) where key(s_suppkey), rows <= 1_000_000;
+    relation Nation(
+        n_nationkey: i32 where 0..=24, n_regionkey: i32 where 0..=4
+    ) where key(n_nationkey), rows <= 25;
+    relation Region(
+        r_regionkey: i32 where 0..=4, r_name: cq_load::StringCode
+    ) where key(r_regionkey), rows <= 5;
 }
 
 pub fn load(root: &std::path::Path, config: &str) -> Result<Data, Box<dyn std::error::Error>> {
     let _ = config;
     let mut dictionaries = cq_load::Dictionaries::default();
     let data = Data {
-        customer: <relation_loader!(Customer)>::parquet_interned(
+        customer: <relation_loader!(Customer)>::parquet_interned_refined::<relation_refinement!(Customer)>(
             root.join("customer.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
-        orders: <relation_loader!(Orders)>::parquet_interned(
+        )?.into_inner(),
+        orders: <relation_loader!(Orders)>::parquet_interned_refined::<relation_refinement!(Orders)>(
             root.join("orders.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
-        lineitem: <relation_loader!(Lineitem)>::parquet_interned(
+        )?.into_inner(),
+        lineitem: <relation_loader!(Lineitem)>::parquet_interned_refined::<relation_refinement!(Lineitem)>(
             root.join("lineitem.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
-        supplier: <relation_loader!(Supplier)>::parquet_interned(
+        )?.into_inner(),
+        supplier: <relation_loader!(Supplier)>::parquet_interned_refined::<relation_refinement!(Supplier)>(
             root.join("supplier.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
-        nation: <relation_loader!(Nation)>::parquet_interned(
+        )?.into_inner(),
+        nation: <relation_loader!(Nation)>::parquet_interned_refined::<relation_refinement!(Nation)>(
             root.join("nation.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
-        region: <relation_loader!(Region)>::parquet_interned(
+        )?.into_inner(),
+        region: <relation_loader!(Region)>::parquet_interned_refined::<relation_refinement!(Region)>(
             root.join("region.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
+        )?.into_inner(),
         dictionaries,
     };
     Ok(data)
@@ -107,12 +122,26 @@ macro_rules! runner {
                 let start = date("1994-01-01"); let end = date("1995-01-01");
                 query! {
                     struct Query;
-                    relation Customer(c_custkey: i64, c_nationkey: i32);
-                    relation Orders(o_orderkey: i64, o_custkey: i64, o_orderdate: Date);
-                    relation Lineitem(l_orderkey: i64, l_suppkey: i64);
-                    relation Supplier(s_suppkey: i64, s_nationkey: i32);
-                    relation Nation(n_nationkey: i32, n_regionkey: i32);
-                    relation Region(r_regionkey: i32, r_name: cq_load::StringCode in (dictionaries.domain("r_name")));
+                    relation Customer(
+                        c_custkey: i64 where 1..=15_000_000, c_nationkey: i32 where 0..=24
+                    ) where key(c_custkey), rows <= 15_000_000;
+                    relation Orders(
+                        o_orderkey: i64 where 1..=600_000_000, o_custkey: i64 where 1..=15_000_000,
+                        o_orderdate: Date where 8_035..=10_440
+                    ) where key(o_orderkey), rows <= 150_000_000;
+                    relation Lineitem(
+                        l_orderkey: i64 where 1..=600_000_000, l_suppkey: i64 where 1..=1_000_000
+                    ) where degree(l_orderkey) <= 7, rows <= 1_050_000_000;
+                    relation Supplier(
+                        s_suppkey: i64 where 1..=1_000_000, s_nationkey: i32 where 0..=24
+                    ) where key(s_suppkey), rows <= 1_000_000;
+                    relation Nation(
+                        n_nationkey: i32 where 0..=24, n_regionkey: i32 where 0..=4
+                    ) where key(n_nationkey), rows <= 25;
+                    relation Region(
+                        r_regionkey: i32 where 0..=4,
+                        r_name: cq_load::StringCode in (dictionaries.domain("r_name"))
+                    ) where key(r_regionkey), rows <= 5;
                     relation answer(order_key: i64, supplier_key: i64, nation_key: i32);
                     answer(order_key, supplier_key, nation_key) :-
                         Lineitem(order_key, supplier_key),

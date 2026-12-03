@@ -35,30 +35,39 @@ pub struct Data {
     pub dictionaries: cq_load::Dictionaries,
 }
 
+// TPC-H 3.0.1 refinements at contract scope (SF <= 100), loaded by refined
+// entry points; derivations in features/workloads/tpch/numeric_contract.txt.
 cq_load::interned_relation_loaders! {
-    relation Part(p_partkey: i64, p_brand: StringCode, p_type: StringCode, p_size: i32);
-    relation Partsupp(ps_partkey: i64, ps_suppkey: i64);
-    relation Supplier(s_suppkey: i64, s_comment: StringCode);
+    relation Part(
+        p_partkey: i64 where 1..=20_000_000, p_brand: StringCode, p_type: StringCode,
+        p_size: i32 where 1..=50
+    ) where key(p_partkey), rows <= 20_000_000;
+    relation Partsupp(
+        ps_partkey: i64 where 1..=20_000_000, ps_suppkey: i64 where 1..=1_000_000
+    ) where key(ps_partkey, ps_suppkey), degree(ps_partkey) <= 4, rows <= 80_000_000;
+    relation Supplier(
+        s_suppkey: i64 where 1..=1_000_000, s_comment: StringCode
+    ) where key(s_suppkey), rows <= 1_000_000;
 }
 
 pub fn load(root: &std::path::Path, _config: &str) -> Result<Data, Box<dyn std::error::Error>> {
     let mut dictionaries = cq_load::Dictionaries::default();
     Ok(Data {
-        part: <relation_loader!(Part)>::parquet_interned(
+        part: <relation_loader!(Part)>::parquet_interned_refined::<relation_refinement!(Part)>(
             root.join("part.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
-        partsupp: <relation_loader!(Partsupp)>::parquet_interned(
+        )?.into_inner(),
+        partsupp: <relation_loader!(Partsupp)>::parquet_interned_refined::<relation_refinement!(Partsupp)>(
             root.join("partsupp.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
-        supplier: <relation_loader!(Supplier)>::parquet_interned(
+        )?.into_inner(),
+        supplier: <relation_loader!(Supplier)>::parquet_interned_refined::<relation_refinement!(Supplier)>(
             root.join("supplier.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
+        )?.into_inner(),
         allowed_kinds: cq_load::dictionary_where(
             &dictionaries, "p_type", |value: &str| !value.starts_with("MEDIUM POLISHED")),
         bad_comments: cq_load::dictionary_where(
@@ -79,7 +88,9 @@ macro_rules! query_body {
         let BadSupplier: Vec<(i64,)> = query! {
             plan(no_reduce, order(Supplier, BadComments));
             struct BadSuppliers;
-            relation Supplier(s_suppkey: i64, s_comment: StringCode);
+            relation Supplier(
+                s_suppkey: i64 where 1..=1_000_000, s_comment: StringCode
+            ) where key(s_suppkey), rows <= 1_000_000;
             relation BadComments(comment: StringCode);
             relation answer(suppkey: i64);
             answer(suppkey) :- Supplier(suppkey, comment), BadComments(comment);
@@ -88,9 +99,14 @@ macro_rules! query_body {
         query! {
             plan(no_reduce, order(Part, AllowedKinds, Partsupp));
             struct Query;
-            relation Part(p_partkey: i64, p_brand: StringCode in (data.dictionaries.domain("p_brand")),
-                p_type: StringCode, p_size: i32);
-            relation Partsupp(ps_partkey: i64, ps_suppkey: i64);
+            relation Part(
+                p_partkey: i64 where 1..=20_000_000,
+                p_brand: StringCode in (data.dictionaries.domain("p_brand")), p_type: StringCode,
+                p_size: i32 where 1..=50
+            ) where key(p_partkey), rows <= 20_000_000;
+            relation Partsupp(
+                ps_partkey: i64 where 1..=20_000_000, ps_suppkey: i64 where 1..=1_000_000
+            ) where key(ps_partkey, ps_suppkey), degree(ps_partkey) <= 4, rows <= 80_000_000;
             relation AllowedKinds(kind: StringCode);
             relation BadSupplier(suppkey: i64);
             relation answer(part_key: i64, suppkey: i64);

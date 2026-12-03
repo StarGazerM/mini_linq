@@ -109,6 +109,25 @@ fn keys_bound_joins_and_blocks_add_their_arms() {
     assert_eq!(rules(&cross), [(Rule::CountFit, "n".to_owned())]);
 }
 
+/// The bound is the least over chain orders: starting at the smallest
+/// relation (Nation) and walking unkeyed foreign keys would give
+/// 25 * 1_000 * 10_000 * 7, the key/degree chain from Orders gives 70_000.
+#[test]
+fn the_valuation_bound_takes_the_least_chain_order() {
+    let star = report(
+        "struct Q;
+         relation Nation(n: i32) where key(n), rows <= 25;
+         relation Customer(c: i64, n: i32) where key(c), rows <= 1_000;
+         relation Orders(o: i64, c: i64) where key(o), rows <= 10_000;
+         relation Lines(o: i64, line: i64, price: i64 where 0..=10_494_950)
+             where key(o, line), degree(o) <= 7, rows <= 70_000;
+         relation out(n: i32, total: i64);
+         out(n, sum(price)) :- Orders(o, c), Lines(o, line, price), Customer(c, n), Nation(n);",
+    );
+    assert_eq!(star.valuations, Some(70_000));
+    assert!(star.failures.is_empty(), "{:?}", star.failures);
+}
+
 #[test]
 fn named_semantics_are_not_exact_obligations() {
     let modular = report(

@@ -28,6 +28,20 @@ measurements use [planning progress](doc/PLANNING-REDESIGN.md#progress).
   overlapping and nested intervals. A parent-only set result stops at its
   first witness after checking the original predicates.
 
+- TPC-H input refinements (value-types step 5). `relation_loaders!` and
+  `interned_relation_loaders!` schemas accept the CQ refinement spelling
+  (`c: T where lo..=hi`, `relation R(..) where key(..), degree(..) <= d,
+  rows <= n`); a refined schema also generates the `cq_load::Refinement`
+  that `relation_refinement!(R)` names for the refined entry points.
+  Columnar schemas reject refinements. Every base relation of the TPC-H
+  kernels states the TPC-H 3.0.1 ranges, its primary key,
+  `degree(l_orderkey) <= 7`, `degree(ps_partkey) <= 4` and row bounds at the
+  declared maximum SF 100 (`features/workloads/tpch/numeric_contract.txt`),
+  in its loader schema and in each CQ declaration, and loads through a
+  refined entry point; Q6's blocked layouts encode the refined rows. Query
+  expansions are unchanged. The fit report's valuation bound is the least
+  product over chain orders (exhaustive up to 12 steps, else greedy).
+
 - Declaration refinements and the fit report (value-types steps 1, 2, 4).
   Input declarations may state `c: T where lo..=hi` (also `lo..hi`,
   `unordered`, `eq(Path)`) and `relation R(..) where key(..), degree(..) <= d,

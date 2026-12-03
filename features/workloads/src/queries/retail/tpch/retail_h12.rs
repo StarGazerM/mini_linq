@@ -38,26 +38,33 @@ pub struct Data {
     pub dictionaries: cq_load::Dictionaries,
 }
 
+// TPC-H 3.0.1 refinements at contract scope (SF <= 100), loaded by refined
+// entry points; derivations in features/workloads/tpch/numeric_contract.txt.
 cq_load::interned_relation_loaders! {
-    relation Orders(o_orderkey: i64, o_orderpriority: StringCode);
-    relation Lineitem(l_orderkey: i64, l_linenumber: i64, l_shipmode: StringCode,
-        l_commitdate: Date, l_receiptdate: Date, l_shipdate: Date);
+    relation Orders(
+        o_orderkey: i64 where 1..=600_000_000, o_orderpriority: StringCode
+    ) where key(o_orderkey), rows <= 150_000_000;
+    relation Lineitem(
+        l_orderkey: i64 where 1..=600_000_000, l_linenumber: i64 where 1..=7,
+        l_shipmode: StringCode, l_commitdate: Date where 8_065..=10_530,
+        l_receiptdate: Date where 8_037..=10_591, l_shipdate: Date where 8_036..=10_561
+    ) where key(l_orderkey, l_linenumber), degree(l_orderkey) <= 7, rows <= 1_050_000_000;
 }
 
 pub fn load(root: &std::path::Path, config: &str) -> Result<Data, Box<dyn std::error::Error>> {
     assert!(CONFIGS.contains(&config), "unknown H12 configuration");
     let mut dictionaries = cq_load::Dictionaries::default();
     Ok(Data {
-        orders: <relation_loader!(Orders)>::parquet_interned(
+        orders: <relation_loader!(Orders)>::parquet_interned_refined::<relation_refinement!(Orders)>(
             root.join("orders.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
-        lineitem: <relation_loader!(Lineitem)>::parquet_interned(
+        )?.into_inner(),
+        lineitem: <relation_loader!(Lineitem)>::parquet_interned_refined::<relation_refinement!(Lineitem)>(
             root.join("lineitem.parquet"),
             cq_load::ParquetOptions::default(),
             &mut dictionaries,
-        )?,
+        )?.into_inner(),
         high_priorities: cq_load::dictionary_where(
             &dictionaries,
             "o_orderpriority",
@@ -78,10 +85,15 @@ crate::tpch_runtime::standalone_configs! { $;
         let MatchingLines: Vec<(i64, i64, StringCode, Date, Date, Date, StringCode)> = query! {
             plan(no_reduce, order(Lineitem, Orders));
             struct Matches;
-            relation Orders(o_orderkey: i64, o_orderpriority: StringCode);
-            relation Lineitem(l_orderkey: i64, l_linenumber: i64,
+            relation Orders(
+                o_orderkey: i64 where 1..=600_000_000, o_orderpriority: StringCode
+            ) where key(o_orderkey), rows <= 150_000_000;
+            relation Lineitem(
+                l_orderkey: i64 where 1..=600_000_000, l_linenumber: i64 where 1..=7,
                 l_shipmode: StringCode in (data.dictionaries.domain("l_shipmode")),
-                l_commitdate: Date, l_receiptdate: Date, l_shipdate: Date);
+                l_commitdate: Date where 8_065..=10_530, l_receiptdate: Date where 8_037..=10_591,
+                l_shipdate: Date where 8_036..=10_561
+            ) where key(l_orderkey, l_linenumber), degree(l_orderkey) <= 7, rows <= 1_050_000_000;
             relation answer(order_key: i64, line_number: i64, shipmode: StringCode,
                 commitdate: Date, receiptdate: Date, shipdate: Date, priority: StringCode);
             answer(order_key, line_number, shipmode, commitdate, receiptdate, shipdate, priority) :-

@@ -13,8 +13,9 @@
 //!
 //! `N` bounds the distinct valuations of the body by a degree chain over
 //! declared facts only: a relation's `rows`, `key` and `degree` refinements
-//! and the full-row uniqueness of input sets. Atoms are chained greedily by
-//! their smallest factor; any chain order is sound. Blocks add their arms.
+//! and the full-row uniqueness of input sets. Any chain order is sound; the
+//! least product over all orders is taken for bodies of at most twelve
+//! steps, longer bodies chain greedily by smallest factor. Blocks add their arms.
 //! A relation without a `rows` bound reached without a key gives `⊤`.
 //!
 //! Bounds beyond `i128` are unbounded, and the range of `u128` is
@@ -505,6 +506,76 @@ pub fn check_with_measures(program: &Program, measures: &[Measure]) -> syn::Resu
 struct Checker<'a> {
     sigma: BTreeMap<String, (&'a RelationDecl, RelationSigma)>,
     failures: Vec<Failure>,
+}
+
+/// The most chain steps whose orders are searched exhaustively (`2^k`
+/// consumed-step sets); TPC-H bodies have at most eight atoms.
+const CHAIN_SEARCH: usize = 12;
+
+/// A body's items and its logical variables, for chain derivations.
+struct Body<'a> {
+    items: Vec<&'a BodyItem>,
+    logical: BTreeSet<String>,
+}
+
+impl Body<'_> {
+    /// Functional steps: a `let` whose expression reads only bound logical
+    /// variables binds its names; a variable equality binds both sides once
+    /// one side is bound.
+    fn close(&self, consumed: &mut [bool], bound: &mut BTreeSet<String>) {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (index, item) in self.items.iter().enumerate() {
+                if consumed[index] {
+                    continue;
+                }
+                match item {
+                    BodyItem::Let(binding) => {
+                        let free = rust::free_variables(&binding.expression);
+                        if !free.opaque
+                            && free
+                                .names
+                                .iter()
+                                .all(|name| !self.logical.contains(name) || bound.contains(name))
+                        {
+                            bound.extend(rust::bindings(&binding.pattern).iter().map(symbol_name));
+                            consumed[index] = true;
+                            changed = true;
+                        }
+                    }
+                    BodyItem::Equality(equality) => {
+                        if let EqualityValue::Variable(right) = &equality.right {
+                            let (l, r) = (symbol_name(&equality.left), symbol_name(right));
+                            if bound.contains(&l) != bound.contains(&r) {
+                                bound.insert(l);
+                                bound.insert(r);
+                                changed = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// A chain derivation of `N`: its bound, steps, and the variables bound after it.
+#[derive(Clone)]
+struct Chain {
+    n: Option<u128>,
+    steps: Vec<String>,
+    bound: BTreeSet<String>,
+}
+
+/// Whether bound `a` is strictly tighter than `b` (`None` is `⊤`).
+fn tighter(a: Option<u128>, b: Option<u128>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a < b,
+        (Some(_), None) => true,
+        _ => false,
+    }
 }
 
 type Gamma = BTreeMap<String, Value>;
@@ -1226,17 +1297,15 @@ impl Checker<'_> {
     }
 
     /// `N` for `body` given `bound`; extends `bound` with the body's binders.
+    /// Every chain order is sound, so the least product over all orders is
+    /// taken when the body has at most [`CHAIN_SEARCH`] chain steps; longer
+    /// bodies chain greedily, smallest factor first.
     fn card(
         &self,
         body: &CommaList<BodyItem>,
         bound: &mut BTreeSet<String>,
         derivation: &mut Vec<String>,
     ) -> Option<u128> {
-        let mut n = Some(1u128);
-        let multiply = |n: Option<u128>, factor: Option<u128>| {
-            n.zip(factor).and_then(|(a, b)| a.checked_mul(b))
-        };
-        let mut pending: Vec<&BodyItem> = body.iter().collect();
         // Variables equal to a literal or a closed value are determined.
         for item in body {
             match item {
@@ -1260,146 +1329,205 @@ impl Checker<'_> {
                 _ => {}
             }
         }
-        let logical: BTreeSet<String> = crate::blocks::bound(body).into_keys().collect();
-        loop {
-            // Functional steps: lets, aggregates and variable equalities.
-            let mut changed = true;
-            while changed {
-                changed = false;
-                pending.retain(|item| {
-                    let ready = |expression: &Expr| {
-                        let free = rust::free_variables(expression);
-                        !free.opaque
-                            && free
-                                .names
-                                .iter()
-                                .all(|name| !logical.contains(name) || bound.contains(name))
-                    };
-                    match item {
-                        BodyItem::Let(binding) if ready(&binding.expression) => {
-                            bound.extend(rust::bindings(&binding.pattern).iter().map(symbol_name));
-                            changed = true;
-                            false
-                        }
-                        BodyItem::Equality(equality) => {
-                            if let EqualityValue::Variable(right) = &equality.right {
-                                let (l, r) = (symbol_name(&equality.left), symbol_name(right));
-                                if bound.contains(&l) != bound.contains(&r) {
-                                    bound.insert(l);
-                                    bound.insert(r);
-                                    changed = true;
-                                }
-                            }
-                            true
-                        }
-                        _ => true,
-                    }
+        let body = Body {
+            items: body.iter().collect(),
+            logical: crate::blocks::bound(body).into_keys().collect(),
+        };
+        let steps = body
+            .items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item,
+                    BodyItem::Positive { .. }
+                        | BodyItem::For(_)
+                        | BodyItem::Block(_)
+                        | BodyItem::Aggregate(_)
+                        | BodyItem::Let(_)
+                )
+            })
+            .count();
+        let consumed = vec![false; body.items.len()];
+        let chain = if steps <= CHAIN_SEARCH {
+            self.least_chain(&body, consumed, bound.clone(), &mut BTreeMap::new())
+        } else {
+            self.greedy_chain(&body, consumed, bound.clone())
+        };
+        derivation.extend(chain.steps);
+        *bound = chain.bound;
+        chain.n
+    }
+
+    /// The least-`N` chain over the remaining steps of `body`.
+    fn least_chain(
+        &self,
+        body: &Body<'_>,
+        mut consumed: Vec<bool>,
+        mut bound: BTreeSet<String>,
+        memo: &mut BTreeMap<Vec<bool>, Chain>,
+    ) -> Chain {
+        body.close(&mut consumed, &mut bound);
+        if let Some(chain) = memo.get(&consumed) {
+            return chain.clone();
+        }
+        let mut best: Option<Chain> = None;
+        for (index, item) in body.items.iter().enumerate() {
+            if consumed[index] {
+                continue;
+            }
+            let Some((factor, step, names)) = self.step(item, &bound) else {
+                continue;
+            };
+            let mut next = consumed.clone();
+            next[index] = true;
+            let mut after = bound.clone();
+            after.extend(names);
+            let rest = self.least_chain(body, next, after, memo);
+            let n = factor.zip(rest.n).and_then(|(a, b)| a.checked_mul(b));
+            if best.as_ref().is_none_or(|current| tighter(n, current.n)) {
+                let mut steps = vec![step];
+                steps.extend(rest.steps);
+                best = Some(Chain {
+                    n,
+                    steps,
+                    bound: rest.bound,
                 });
             }
-            // The remaining relational and generating steps, smallest factor first.
+        }
+        let chain = best.unwrap_or(Chain {
+            n: Some(1),
+            steps: Vec::new(),
+            bound,
+        });
+        memo.insert(consumed, chain.clone());
+        chain
+    }
+
+    /// The chain that takes the smallest factor first at every step.
+    fn greedy_chain(
+        &self,
+        body: &Body<'_>,
+        mut consumed: Vec<bool>,
+        mut bound: BTreeSet<String>,
+    ) -> Chain {
+        let mut n = Some(1u128);
+        let mut steps = Vec::new();
+        loop {
+            body.close(&mut consumed, &mut bound);
             let mut best: Option<(usize, Option<u128>, String, Vec<String>)> = None;
-            for (index, item) in pending.iter().enumerate() {
-                let candidate = match item {
-                    BodyItem::Positive { atom } => {
-                        let (factor, step) = self.factor(atom, bound);
-                        (factor, step, atom.variables().map(symbol_name).collect())
-                    }
-                    BodyItem::For(generator) => {
-                        let length = match rust::unparen(&generator.expression) {
-                            Expr::Range(syn::ExprRange {
-                                start: Some(start),
-                                end: Some(end),
-                                limits,
-                                ..
-                            }) => integer(start).zip(integer(end)).map(|(a, b)| {
-                                let b = if matches!(limits, syn::RangeLimits::Closed(_)) {
-                                    b + 1
-                                } else {
-                                    b
-                                };
-                                u128::try_from((b - a).max(0)).unwrap_or(0)
-                            }),
-                            _ => None,
-                        };
-                        let step = match length {
-                            Some(length) => {
-                                format!("for {}: length {length}", tokens(&generator.pattern))
-                            }
-                            None => format!(
-                                "for {}: generator length unbounded",
-                                tokens(&generator.pattern)
-                            ),
-                        };
-                        (
-                            length,
-                            step,
-                            rust::bindings(&generator.pattern)
-                                .iter()
-                                .map(symbol_name)
-                                .collect(),
-                        )
-                    }
-                    BodyItem::Block(block) => {
-                        let mut total = Some(0u128);
-                        let mut names = Vec::new();
-                        let mut steps = Vec::new();
-                        for branch in &block.branches {
-                            let mut inner = bound.clone();
-                            let mut branch_steps = Vec::new();
-                            let arm = self.card(&branch.body, &mut inner, &mut branch_steps);
-                            total = total.zip(arm).and_then(|(a, b)| a.checked_add(b));
-                            names.extend(inner.difference(bound).cloned());
-                            steps.push(branch_steps.join("; "));
-                        }
-                        let kind = match block.kind {
-                            Kind::Union => "union",
-                            Kind::Fallback => "fallback",
-                        };
-                        (
-                            total,
-                            format!("{kind} block: sum of arms [{}]", steps.join(" | ")),
-                            names,
-                        )
-                    }
-                    BodyItem::Aggregate(aggregate) => (
-                        Some(1),
-                        "agg binding: one value".to_owned(),
-                        rust::bindings(&aggregate.pattern)
-                            .iter()
-                            .map(symbol_name)
-                            .collect(),
-                    ),
-                    BodyItem::Let(binding) => (
-                        Some(1),
-                        "let: functional".to_owned(),
-                        rust::bindings(&binding.pattern)
-                            .iter()
-                            .map(symbol_name)
-                            .collect(),
-                    ),
-                    _ => continue,
+            for (index, item) in body.items.iter().enumerate() {
+                if consumed[index] {
+                    continue;
+                }
+                let Some((factor, step, names)) = self.step(item, &bound) else {
+                    continue;
                 };
-                let better = match &best {
-                    None => true,
-                    Some((_, current, _, _)) => match (candidate.0, current) {
-                        (Some(a), Some(b)) => a < *b,
-                        (Some(_), None) => true,
-                        _ => false,
-                    },
-                };
-                if better {
-                    best = Some((index, candidate.0, candidate.1, candidate.2));
+                if best
+                    .as_ref()
+                    .is_none_or(|current| tighter(factor, current.1))
+                {
+                    best = Some((index, factor, step, names));
                 }
             }
             let Some((index, factor, step, names)) = best else {
                 break;
             };
-            pending.remove(index);
-            n = multiply(n, factor);
-            derivation.push(step);
+            consumed[index] = true;
+            n = n.zip(factor).and_then(|(a, b)| a.checked_mul(b));
+            steps.push(step);
             bound.extend(names);
         }
-        n
+        Chain { n, steps, bound }
+    }
+
+    /// One relational or generating step of a chain given the bound
+    /// variables: its factor (`None` is `⊤`), its derivation step and the
+    /// names it binds. `None` for items that are not chain steps.
+    fn step(
+        &self,
+        item: &BodyItem,
+        bound: &BTreeSet<String>,
+    ) -> Option<(Option<u128>, String, Vec<String>)> {
+        Some(match item {
+            BodyItem::Positive { atom } => {
+                let (factor, step) = self.factor(atom, bound);
+                (factor, step, atom.variables().map(symbol_name).collect())
+            }
+            BodyItem::For(generator) => {
+                let length = match rust::unparen(&generator.expression) {
+                    Expr::Range(syn::ExprRange {
+                        start: Some(start),
+                        end: Some(end),
+                        limits,
+                        ..
+                    }) => integer(start).zip(integer(end)).map(|(a, b)| {
+                        let b = if matches!(limits, syn::RangeLimits::Closed(_)) {
+                            b + 1
+                        } else {
+                            b
+                        };
+                        u128::try_from((b - a).max(0)).unwrap_or(0)
+                    }),
+                    _ => None,
+                };
+                let step = match length {
+                    Some(length) => {
+                        format!("for {}: length {length}", tokens(&generator.pattern))
+                    }
+                    None => format!(
+                        "for {}: generator length unbounded",
+                        tokens(&generator.pattern)
+                    ),
+                };
+                (
+                    length,
+                    step,
+                    rust::bindings(&generator.pattern)
+                        .iter()
+                        .map(symbol_name)
+                        .collect(),
+                )
+            }
+            BodyItem::Block(block) => {
+                let mut total = Some(0u128);
+                let mut names = Vec::new();
+                let mut steps = Vec::new();
+                for branch in &block.branches {
+                    let mut inner = bound.clone();
+                    let mut branch_steps = Vec::new();
+                    let arm = self.card(&branch.body, &mut inner, &mut branch_steps);
+                    total = total.zip(arm).and_then(|(a, b)| a.checked_add(b));
+                    names.extend(inner.difference(bound).cloned());
+                    steps.push(branch_steps.join("; "));
+                }
+                let kind = match block.kind {
+                    Kind::Union => "union",
+                    Kind::Fallback => "fallback",
+                };
+                (
+                    total,
+                    format!("{kind} block: sum of arms [{}]", steps.join(" | ")),
+                    names,
+                )
+            }
+            BodyItem::Aggregate(aggregate) => (
+                Some(1),
+                "agg binding: one value".to_owned(),
+                rust::bindings(&aggregate.pattern)
+                    .iter()
+                    .map(symbol_name)
+                    .collect(),
+            ),
+            BodyItem::Let(binding) => (
+                Some(1),
+                "let: functional".to_owned(),
+                rust::bindings(&binding.pattern)
+                    .iter()
+                    .map(symbol_name)
+                    .collect(),
+            ),
+            _ => return None,
+        })
     }
 
     /// Formal rule Sum-Fit: an exact sum's N times its argument interval, with 0, lies in the result type.
