@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use cq_lang_sequence::gpu::bindings::{
+use cq_lang_gpu::bindings::{
     DirectoryPolicy, ProviderAbi, ProviderLayout, UploadAdapter, UploadBounds, UploadCodec,
 };
-use cq_lang_sequence::gpu::realization::{
+use cq_lang_gpu::realization::{
     BaseBounds, BoundSource, DescriptorBounds, HostEvaluation, Interval, IntervalBound, Phase,
     ProviderBuild, Side, SourceAccess, SourceOrigin, TransferSource,
 };
-use cq_lang_sequence::{Analysis, Program};
+use cq_lang_gpu::Analysis;
+use cq_lang_sequence::Program;
 use cq_lang_structures::physical::{Definition, Operator, Row, symbol_name};
 use cq_lang_structures::syntax as cq_syntax;
 use cq_lang_structures::syntax::{
@@ -630,7 +631,7 @@ impl Rows {
             }
             if let Some(read) = run_binding {
                 let types = read.key_types.clone();
-                let cq_lang_sequence::gpu::bindings::RadixWordCapture::InputView { host } = &read.word_capture;
+                let cq_lang_gpu::bindings::RadixWordCapture::InputView { host } = &read.word_capture;
                 let word = format_ident!("__CqRadixWord_{host}");
                 let witness = format_ident!("__cq_radix_word_{host}");
                 type_witnesses.push((word.clone(), quote!(::gpu_datalog_runtime::Word), witness.clone()));
@@ -1011,7 +1012,7 @@ impl Rows {
                         .values()
                         .filter(|record| record.sides.iter().any(|side| side.provider == *name))
                         .map(|record| {
-                            let cq_lang_sequence::gpu::realization::ChoiceCarrier::PositionTag {
+                            let cq_lang_gpu::realization::ChoiceCarrier::PositionTag {
                                 choice_bits,
                             } = record.carrier;
                             31 - choice_bits
@@ -1709,7 +1710,7 @@ impl Rows {
                             #canonical.keys().clone(), #count, #canonical.lanes(), #fields[#field], #bounds)? }
                     }
                 } else {
-                    let cq_lang_sequence::gpu::publication::PublicationStorage::FlatRows(layout) =
+                    let cq_lang_gpu::publication::PublicationStorage::FlatRows(layout) =
                         &analysis.gpu_publications[publication].storage else {
                         unreachable!("checked flat provider publication");
                     };
@@ -1814,6 +1815,45 @@ impl Rows {
             .collect())
     }
 
+    /// BE-Alpha: the steps of a checked `map`/`compact` row path from
+    /// `input_result` to `name`, oldest first, as the lane executes them.
+    /// Maximal runs of row functions stay one map; a semi or anti is its
+    /// provider's membership test, exactly as the one-step decomposition
+    /// `compact s (lookup b [K] (map in(s) t))` executes it. A probe or merge
+    /// is rejected (see `expanding_path_step`).
+    pub(crate) fn map_steps(&self, name: &str, input_result: &str) -> syn::Result<Vec<PathStep>> {
+        let definitions = self.map_definitions(name, input_result)?;
+        let mut steps = Vec::new();
+        let mut start = input_result.to_owned();
+        for definition in definitions.into_iter().rev() {
+            let step = symbol_name(&definition.name);
+            let (keyed, negated) = match &definition.operator {
+                Operator::Semi(_, keyed) => (keyed, false),
+                Operator::Anti(_, keyed) => (keyed, true),
+                Operator::Probe(_, _) | Operator::Merge(_, _) => {
+                    return Err(expanding_path_step(definition));
+                }
+                _ => continue,
+            };
+            let left = symbol_name(&keyed.left);
+            if left != start {
+                steps.push(PathStep::Map(left.clone(), start));
+            }
+            let mut keys: Vec<_> = keyed.columns.iter().map(symbol_name).collect();
+            keys.sort();
+            steps.push(PathStep::Member {
+                provider: self.provider_name(&symbol_name(&keyed.right), &keys)?,
+                keys,
+                negated,
+            });
+            start = step;
+        }
+        if steps.is_empty() || start != name {
+            steps.push(PathStep::Map(name.to_owned(), start));
+        }
+        Ok(steps)
+    }
+
     /// Backward demand over the checked Physical operators. Bind/Guard reads
     /// are the recorded Rust dependencies; relational reads are structured
     /// Theta columns. Renames/projects do not execute a row assignment.
@@ -1842,9 +1882,9 @@ impl Rows {
                     live.extend(select.condition.columns().iter()
                         .filter_map(|column| self.columns.get(column)).copied());
                 }
-                Operator::Rename(_) | Operator::Project(_) | Operator::Unit(_)
-                | Operator::Semi(_, _) | Operator::Anti(_, _) | Operator::Probe(_, _)
-                | Operator::Merge(_, _) => {}
+                Operator::Rename(_) | Operator::Project(_) | Operator::Unit(_) => {}
+                Operator::Semi(_, _) | Operator::Anti(_, _) | Operator::Probe(_, _)
+                | Operator::Merge(_, _) => return Err(keyed_map_step(definition)),
                 Operator::Group(_) | Operator::Union(_) => {
                     return Err(error("GPU-KernelAbi: row demand requires a flat checked map"));
                 }
@@ -1909,9 +1949,7 @@ impl Rows {
                 Operator::Semi(_, _)
                 | Operator::Anti(_, _)
                 | Operator::Probe(_, _)
-                | Operator::Merge(_, _) => {
-                    // The Sequence Lookup constructor already executed the keyed operation.
-                }
+                | Operator::Merge(_, _) => return Err(keyed_map_step(definition)),
                 Operator::Bind(bind) => {
                     if let Some(source) = self.code_copies.get(&symbol_name(&definition.name)) {
                         let from = self.columns[source];
@@ -1978,6 +2016,41 @@ impl Rows {
         }
         Ok(output)
     }
+}
+
+/// One lane step of a checked row path (`Rows::map_steps`).
+pub(crate) enum PathStep {
+    /// Row functions from the second result's row to the first's.
+    Map(String, String),
+    /// The membership test of a semi (or, negated, an anti) step.
+    Member { provider: String, keys: Vec<String>, negated: bool },
+}
+
+/// BE-Alpha/T-Gpu: a probe or merge inside a `map`/`compact` row path.
+/// GPU expansion is a separate staged operation: its payload parents
+/// (BE-Resource), strips and offsets are recorded only for a Sequence
+/// `lookup b [K] t`, so the device has no checked resources to enumerate the
+/// bucket. Reject instead of printing a kernel that skips the join.
+pub(crate) fn expanding_path_step(definition: &Definition) -> syn::Error {
+    syn::Error::new_spanned(
+        &definition.name,
+        format!(
+            "T-Gpu: map/compact row path step `{}` is a probe or merge; the GPU expands buckets only for a Sequence lookup, so write the path as `flatten lookup b [K] (map ...)` around that step",
+            symbol_name(&definition.name)
+        ),
+    )
+}
+
+/// A keyed step reached by a single row map. `Rows::map_steps` splits checked
+/// paths at their keyed steps, so reaching one here would skip its test.
+fn keyed_map_step(definition: &Definition) -> syn::Error {
+    syn::Error::new_spanned(
+        &definition.name,
+        format!(
+            "T-Gpu: keyed step `{}` must execute as a lookup, not inside a row map",
+            symbol_name(&definition.name)
+        ),
+    )
 }
 
 /// Sources admitted by a dispatch, a native provider, a whole-relation
@@ -2112,7 +2185,7 @@ fn host_rows(
         let TransferSource::Resident(host) = &transfer.source else {
             continue;
         };
-        let cq_lang_sequence::gpu::realization::Granularity::CompleteRows = transfer.granularity;
+        let cq_lang_gpu::realization::Granularity::CompleteRows = transfer.granularity;
         let value = &context.hosts[host].value;
         let download = if let Some((types, fixed)) = run_host_types.get(host) {
             // DECODE V: P6 host fallback reconstructs the complete run layout, not only opaque-Rust rust_reads columns.
@@ -2752,7 +2825,7 @@ mod tests {
         };
         let program = crate::runs::record_representation(&physical, &structures, &program).unwrap();
         let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
-        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         let rows = Rows::new(&physical, &structures, &program, &structure_analysis, &analysis).unwrap();
         assert!(!analysis.gpu_bindings.realization.sources.contains_key("h"));
         assert!(!rows.build.to_string().contains("__cq_sequence_uploaded_h"));
@@ -2782,7 +2855,7 @@ mod tests {
         };
         let program = crate::runs::record_representation(&physical, &structures, &program).unwrap();
         let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
-        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         let rows = Rows::new(&physical, &structures, &program, &structure_analysis, &analysis).unwrap();
         assert!(rows.run_sources.contains_key("r"));
         assert!(!rows.run_providers.contains("r"));
@@ -2836,7 +2909,7 @@ mod tests {
         let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
         let error = crate::runs::record_representation(&physical, &structures, &program)
             .and_then(|program| {
-                let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine())?;
+                let analysis = crate::check_grading(&physical, &structures, &program, &Default::default())?;
                 Rows::new(&physical, &structures, &program, &structure_analysis, &analysis).map(|_| ())
             })
             .err().expect("a realized nonleading native lookup is rejected").to_string();
@@ -2848,7 +2921,7 @@ mod tests {
         let Stack { physical, structures, program } = native_lookup_stack("a");
         let program = crate::runs::record_representation(&physical, &structures, &program).unwrap();
         let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
-        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         let rows = Rows::new(&physical, &structures, &program, &structure_analysis, &analysis).unwrap();
         let provider = &rows.providers["r"];
         assert_eq!(provider.keys, ["a"]);
@@ -2859,7 +2932,7 @@ mod tests {
         assert_eq!(recorded.radix.fields, [0, 1]);
         assert_eq!(recorded.radix.key_types, vec![syn::parse_quote!(i32), syn::parse_quote!(i32)]);
         assert!(!rows.build.to_string().contains("permuted_provider"));
-        let check = |bindings: &cq_lang_sequence::gpu::bindings::Bindings| {
+        let check = |bindings: &cq_lang_gpu::bindings::Bindings| {
             crate::bindings::check(&physical, &structures, &program, &structure_analysis, &analysis, bindings)
         };
         let mut stale = analysis.gpu_bindings.clone();
@@ -2876,11 +2949,11 @@ mod tests {
         assert!(check(&wrong_offset).is_err());
         let mut wrong_capture = analysis.gpu_bindings.clone();
         wrong_capture.relation_inputs.values_mut().next().unwrap().word_capture =
-            cq_lang_sequence::gpu::bindings::RadixWordCapture::InputView { host: "absent".into() };
+            cq_lang_gpu::bindings::RadixWordCapture::InputView { host: "absent".into() };
         assert!(check(&wrong_capture).is_err());
         let mut wrong_lookup_capture = analysis.gpu_bindings.clone();
         wrong_lookup_capture.native.get_mut("r").unwrap().radix.word_capture =
-            cq_lang_sequence::gpu::bindings::RadixWordCapture::InputView { host: "absent".into() };
+            cq_lang_gpu::bindings::RadixWordCapture::InputView { host: "absent".into() };
         assert!(check(&wrong_lookup_capture).is_err());
         let mut missing = analysis.clone();
         missing.gpu_bindings.native.remove("r");
@@ -2915,7 +2988,7 @@ mod tests {
         let mut wrong_bounds = analysis.clone();
         wrong_bounds.gpu_bindings.bounds.insert(
             "a".into(),
-            cq_lang_sequence::gpu::bindings::ColumnBounds::Scalar {
+            cq_lang_gpu::bindings::ColumnBounds::Scalar {
                 ty: syn::parse_quote!(u8),
             },
         );
@@ -2949,7 +3022,7 @@ mod tests {
             }
         };
         assert!(crate::runs::Codecs::check(&physical, &structures, &BTreeMap::new()).is_err());
-        assert!(cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).is_err());
+        assert!(crate::check_grading(&physical, &structures, &program, &Default::default()).is_err());
     }
 
     #[test]
@@ -3008,7 +3081,7 @@ mod tests {
             }
         };
         let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
-        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         let definitions = physical
             .program
             .definitions

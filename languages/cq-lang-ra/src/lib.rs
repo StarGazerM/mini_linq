@@ -34,7 +34,7 @@
 //! Block origin records free/interface headings, ordered fallback, prefix correlation and optional finite context domain.
 //! Projections remove local witnesses; negative operands name unmodified original results.
 //!
-//! Core blocks denote `bottom + Set`: `{ B1 } | { B2 }` unions projected
+//! Core blocks denote finite sets (`denotation.tex`; a panic violates the totality premise and aborts, it is not a value): `{ B1 } | { B2 }` unions projected
 //! answers; `{ B1 } else { B2 }` selects the first nonempty arm. F is the free
 //! heading and I the common new interface; other binders remain branch-local.
 //! Join distributes over union; fallback is `B1 union (B2 anti_F B1)`.
@@ -72,7 +72,7 @@ pub mod kw {
 /// A complete named relational program.
 ///
 /// ```text
-/// Program ::= "relational" "{" RelationDecl* Definition* Output "}"
+/// Program ::= "relational" "{" Plan "}"
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, syn_derive::Parse, syn_derive::ToTokens)]
 pub struct Program {
@@ -120,7 +120,10 @@ pub struct Definition {
 /// One logical set operator.
 ///
 /// ```text
-/// Operator ::= Unit | Rename | NaturalJoin | Project | Semijoin | Select | Bind | Guard | Group
+/// Operator ::= Unit | Rename | NaturalJoin | Project | Semijoin | Select | Bind | Guard
+///            | Union | Anti | Group
+/// Group    ::= "group" RelationId "by" "[" Ident,* "]" "{" (Ident ":" Type "=" Agg "(" [Expr] ")" ";")* "}"
+/// Agg      ::= "count" | "sum" | "min" | "max"
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, syn_derive::Parse, syn_derive::ToTokens)]
 pub enum Operator {

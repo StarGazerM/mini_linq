@@ -27,6 +27,9 @@ pub fn compile(
     let mut publication_facts: Vec<crate::Publication> = Vec::new();
     let mut host_uploads = BTreeMap::new();
     let mut host_references = BTreeMap::new();
+    // Feature `certificates` only: one certified execution per stage.
+    let mut certify_steps = Vec::new();
+    let mut certify_chains = Vec::new();
     // An automatic transfer boundary depends on
     // every consumer, not just on the producer's target.
     let mut pipelines: Vec<_> = (0..program.stages.len()).map(|index| {
@@ -72,6 +75,10 @@ pub fn compile(
                 publications.insert(name, publication_facts[producer].clone());
                 dependencies.push(format_ident!("result_{producer}"));
                 sequential_dependencies.push(format_ident!("result_{producer}"));
+                let relation = input.name.to_string();
+                // The consumer reads a nullable column as its value and presence lanes.
+                let presence = &publication_facts[producer].presence;
+                certify_chains.push(quote!(certificate.chain(#index, #relation, #producer, &[#(#presence),*]);));
             } else {
                 let source = program.input(producer_name).map_err(&reject)?;
                 if !matches!(source.producer, stages::Producer::Table(_)) {
@@ -175,6 +182,24 @@ pub fn compile(
             measurement.add_stage(timing, #final_download);
         });
         sequential.push(quote!(let #result = #module::sequential(&#data, #(&#sequential_dependencies),*)?;));
+        if crate::certificates() {
+            // The graded Sequence stack this stage executes, as the `grade`
+            // observation prints it (facade/cq-stage/src/realization.rs).
+            let grade = format!(
+                "realization {{ physical {{ {} }} structures {{ {} }} sequence {{ {} }} }}",
+                artifacts[index]["physical_planned"].as_str().expect("planned Physical text"),
+                artifacts[index]["structures_planned"].as_str().expect("planned Structures text"),
+                artifacts[index]["sequence_planned"].as_str().expect("planned Sequence text"),
+            );
+            certify_steps.push(quote! {
+                let started = ::std::time::Instant::now();
+                let #result = #module::execute(&#data, #(&#dependencies),*)?;
+                let executed = started.elapsed().as_secs_f64() * 1000.0;
+                let started = ::std::time::Instant::now();
+                #module::certificate(&#data, #(&#dependencies,)* &#result, certificate.stage(#index, #grade)?)?;
+                certificate.timings.push((executed, started.elapsed().as_secs_f64() * 1000.0));
+            });
+        }
     }
     let mut device_terminal = Vec::new();
     let mut cpu_terminal = Vec::new();
@@ -261,6 +286,30 @@ pub fn compile(
     } else {
         "sum of stage phase timings; host-graded stages use elapsed host execution; NOTE: host-built input upload/normalization is load-side (host_input_upload_ms, separate from base domain_ms), unlike base e4e08c99 where host-built input upload occurred in execute; authored host preprocessing remains load-side; indexes remain timed"
     };
+    let certify = if crate::certificates() {
+        quote! {
+            /// One certified run (feature `certificates`): every stage's
+            /// unchanged `execute`, then its certificate.
+            #[inline(never)]
+            pub(super) fn certify(manifest: &crate::manifest::Manifest, directory: &::std::path::Path) -> crate::manifest::Result<Vec<(f64, f64)>> {
+                let pool = cq_gpu_runtime::Pool::new(0, 0, 0)?;
+                let mut loader = crate::loader::Loader::new(manifest, pool.clone());
+                loader.prepare(&[#(#bound_projections),*])?;
+                #preprocessing
+                #(#host_uploads)*
+                #(#loads)*
+                drop(loader);
+                pool.release_unused()?;
+                crate::loader::finish_load(&pool);
+                let mut certificate = crate::certificate::Run::new(directory)?;
+                #(#certify_steps)*
+                #(#certify_chains)*
+                certificate.finish()
+            }
+        }
+    } else {
+        TokenStream::new()
+    };
     let artifact = json!({"stages": artifacts, "terminal_stages": terminal_stages,
         "stage_source": program.to_token_stream().to_string(), "terminal_direct": terminal_direct,
         "timing": timing});
@@ -300,6 +349,7 @@ pub fn compile(
                 // DECODE P: terminal GPU answer rows resolve source dictionaries only when full or sampled validation requests their values.
                 }, |row| vec![#(#formatted_fields),*], reference, reference_seconds, conformance_only)
             }
+            #certify
         },
         artifact,
     ))

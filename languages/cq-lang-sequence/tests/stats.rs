@@ -173,7 +173,8 @@ fn host_statistic_read_cannot_enter_nonuniform_device_scope() {
         children,
     };
     let machine = sequence::Machine {
-        gpu: None,
+        refine: None,
+        root_partition: None,
         layout: None,
         name: syn::parse_quote!(target),
         items: 1,

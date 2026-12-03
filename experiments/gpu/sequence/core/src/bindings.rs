@@ -1,9 +1,10 @@
 //! Catalog-backed GPU provider realization; printers only consume these facts.
-use cq_lang_sequence::gpu::bindings::{
+use cq_lang_gpu::bindings::{
     Bindings, DirectoryPolicy, NativeLookup, ProviderAbi, ProviderLayout, RadixParams, RadixRead,
     RadixRealization, RadixRelationRead, RadixWordCapture,
 };
-use cq_lang_sequence::{Analysis, Program};
+use cq_lang_gpu::Analysis;
+use cq_lang_sequence::Program;
 use cq_lang_structures::provider::NativeAbi;
 use cq_lang_structures::{ReaderRef, Structure, physical::symbol_name};
 use std::collections::{BTreeMap, BTreeSet};

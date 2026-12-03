@@ -1,0 +1,9 @@
+(rule
+ (targets Grammar.v)
+ (deps Grammar.vy)
+ (action
+  (run menhir --coq --coq-no-version-check %{deps})))
+
+(coq.theory
+ (name MiniLinqParser)
+ (theories Stdlib MenhirLib MiniLinq))

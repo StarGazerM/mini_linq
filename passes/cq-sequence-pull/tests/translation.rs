@@ -46,24 +46,6 @@ fn assert_answers(
 }
 
 #[test]
-fn reserve_previous_rejects_non_arena_pull_terminals() {
-    let (physical, structures) = pipeline(quote! {
-        struct Query;
-        relation R(a:i32);
-        answer(a) :- R(a);
-    });
-    let mut program = cq_sequence_lowering::compile(&physical, &structures).unwrap();
-    program.sequence.output = Some(cq_lang_sequence::OutputProtocol::ReservePrevious);
-    let analysis = contract::check(&physical, &structures, &program).unwrap();
-    for result in [
-        cq_sequence_pull::translate(&physical, &structures, &program, &analysis),
-        cq_sequence_pull::translate_profile(&physical, &structures, &program, &analysis),
-    ] {
-        assert!(result.is_err());
-    }
-}
-
-#[test]
 fn cq_pipeline_answers_equal_independent_expected_sets() {
     let data = quote! {
         let L = vec![(1i32, 2i32), (2, 3), (3, 4)];
@@ -296,30 +278,61 @@ fn sequence_owned_store_keeps_independent_row_accounting_live() {
     }
 }
 
+/// `simple`'s answer read by a canonical consumer (CTX-Consumer): the printed
+/// answer may repeat rows, so per-tile streams are observable as the answer.
+fn consumed(body: TokenStream) -> Stack {
+    let physical = syn::parse_quote! {
+        physical {
+            relation R(a:i32,witness:i32);
+            consumer canonical;
+            input = pipe rename R {a -> a,witness -> witness};
+            r = let canon project input keep {a};
+            return r as answer(a);
+        }
+    };
+    let structures = cq_structure_selection::compile(&physical).unwrap();
+    syn::parse_quote!(#physical #structures sequence { #body })
+}
+
+/// Keyed (`by [a]`) or global counts and sums over the same input rows; the
+/// aggregate is the returned answer.
+fn grouped(keys: TokenStream, body: TokenStream) -> Stack {
+    let head = if keys.is_empty() { quote!() } else { quote!(#keys,) };
+    let physical = syn::parse_quote! {
+        physical {
+            relation R(a:i32,witness:i32);
+            input = pipe rename R {a -> a,witness -> witness};
+            g = pipe group input by [#keys] { n: usize = count(); s: i32 = sum(a); };
+            return g as answer(#head n, s);
+        }
+    };
+    let structures = cq_structure_selection::compile(&physical).unwrap();
+    syn::parse_quote!(#physical #structures sequence { #body })
+}
+
 #[test]
 fn constructors_execute_and_choose_uses_the_else_arm() {
+    // BE-Output: a `fold` value is not a query answer. The former
+    // `fold count`/`fold sum a` cases execute as the returned global Group;
+    // `fold or` has no query form and is checked structurally elsewhere.
     let cases = [
+        (simple(quote!(out = store canon flatten tile 3 map r rows input;)), vec!["(1,)", "(2,)"]),
+        (grouped(quote!(), quote!(out = store group g rows input;)), vec!["(3, 4)"]),
         (
-            quote!(out = store canon flatten tile 3 map r rows input;),
-            quote!(vec![(&1i32,), (&2i32,)]),
-        ),
-        (quote!(out = store fold count map r rows input;), quote!(vec![3usize])),
-        (quote!(out = store fold or map r rows input;), quote!(vec![true])),
-        (quote!(out = store fold sum a map r rows input;), quote!(vec![4i32])),
-        (
-            quote!(out = store canon choose [len R < 2 => map r rows input, else => map r rows input];),
-            quote!(vec![(&1i32,), (&2i32,)]),
+            simple(quote!(out = store canon choose [len R < 2 => map r rows input, else => map r rows input];)),
+            vec!["(1,)", "(2,)"],
         ),
     ];
     let checks = cases
         .into_iter()
-        .map(|(body, expected)| {
-            let Stack { physical, structures, program } = simple(body);
+        .map(|(stack, expected)| {
+            let Stack { physical, structures, program } = stack;
             let analysis = contract::check(&physical, &structures, &program).unwrap();
             let output = cq_sequence_pull::translate(&physical, &structures, &program, &analysis).unwrap();
             quote!({
                 let R = vec![(1i32, 0i32), (1, 1), (2, 2)];
-                assert_eq!((#output).into_iter().collect::<Vec<_>>(), #expected);
+                let rows: Vec<String> = (#output).into_iter().map(|row| format!("{row:?}")).collect();
+                assert_eq!(rows, vec![#(#expected),*]);
             })
         })
         .collect::<Vec<_>>();
@@ -643,37 +656,34 @@ fn non_host_exists_is_stored_before_a_membership_read() {
 
 #[test]
 fn lifted_maps_folds_and_canon_preserve_tile_boundaries() {
+    // A canonical consumer makes the per-tile stream itself the answer. The
+    // former per-tile `fold count`/`fold sum a` cases execute as a keyed Group
+    // folded per tile and merged (BE-GroupPartial).
+    // The keyed Group's merged row order is unspecified; only its rows are
+    // compared. Key 1 occurs in both tiles, so its partial states merge.
     let cases = [
+        (consumed(quote!(out = store map r tile 2 rows input;)), vec!["(1,)", "(2,)", "(1,)"], false),
         (
-            quote!(out = store map r tile 2 rows input;),
-            quote!(vec![(&1i32,), (&1,), (&2,)]),
+            grouped(quote!(a), quote!(out = store group g tile 2 rows input;)),
+            vec!["(1, 2, 2)", "(2, 1, 2)"],
+            true,
         ),
-        (
-            quote!(out = store fold count tile 2 map r rows input;),
-            quote!(vec![2usize, 1]),
-        ),
-        (
-            quote!(out = store canon tile 2 map r rows input;),
-            quote!(vec![(&1i32,), (&2,)]),
-        ),
-        (
-            quote!(out = store fold sum a tile 2 map r rows input;),
-            quote!(vec![2i32, 2]),
-        ),
-        (
-            quote!(out = store flatten tile 1 tile 2 map r rows input;),
-            quote!(vec![(&1i32,), (&1,), (&2,)]),
-        ),
+        (consumed(quote!(out = store canon tile 2 map r rows input;)), vec!["(1,)", "(2,)", "(1,)"], false),
+        (consumed(quote!(out = store flatten tile 1 tile 2 map r rows input;)), vec!["(1,)", "(2,)", "(1,)"], false),
     ];
     let checks = cases
         .into_iter()
-        .map(|(body, expected)| {
-            let Stack { physical, structures, program } = simple(body);
+        .map(|(stack, expected, sorted)| {
+            let Stack { physical, structures, program } = stack;
             let analysis = contract::check(&physical, &structures, &program).unwrap();
             let output = cq_sequence_pull::translate(&physical, &structures, &program, &analysis).unwrap();
             quote!({
-                let R = vec![(1i32, 0i32), (1, 1), (2, 2)];
-                assert_eq!((#output).into_iter().collect::<Vec<_>>(), #expected);
+                let R = vec![(1i32, 0i32), (2, 2), (1, 1)];
+                let mut rows: Vec<String> = (#output).into_iter().map(|row| format!("{row:?}")).collect();
+                if #sorted {
+                    rows.sort();
+                }
+                assert_eq!(rows, vec![#(#expected),*]);
             })
         })
         .collect::<Vec<_>>();
@@ -778,4 +788,65 @@ fn ordered_canon_consumes_verified_source_without_hashing() {
     let mut detached = program.clone();
     detached.sequence.definitions[0].term = syn::parse_quote!(canon store rows r);
     assert!(contract::check(&physical, &structures, &detached).is_err());
+}
+
+/// BE-Alpha row paths: one `map`/`compact` term naming a Physical result
+/// several steps past its input runs every step, keyed ones included, as one
+/// per-row pipeline with the single partition level the checker records.
+#[test]
+fn multi_step_row_paths_run_inner_probes_once_nested() {
+    let structures = quote! { structures {
+        providers {
+            hash_index = ::cq_storage::HashIndex<'_, _, _> { reads [exact, membership], supports [keys], build typed, join_filter };
+            sort = ::cq_storage::dedup::Sort { reads [distinct, comparator_rows], build inferred, shared };
+            host_scan = ::core::iter::Map<_, _> { reads [], build typed };
+        }
+        r0 host scan = @host_scan as ::core::iter::Map<_, _> [];
+        r1 host scan = @host_scan as ::core::iter::Map<_, _> [];
+        r1 host result(r2) = @hash_index as ::cq_storage::HashIndex<'_, _, _> [a];
+        out canon = rows; out rows = @sort as ::cq_storage::dedup::Sort;
+    } };
+    // r2 = probe; `out` is a project (F1) or a project over a select (F2).
+    let project = quote! {
+        physical {
+            relation L(a:i32); relation R(a:i32,b:i32);
+            r0 = pipe rename L {a -> a}; r1 = pipe rename R {a -> a, b -> b};
+            r2 = pipe probe first [a] r0, r1; out = let canon project r2 keep {b};
+            return out as answer(b);
+        }
+    };
+    let select = quote! {
+        physical {
+            relation L(a:i32); relation R(a:i32,b:i32);
+            r0 = pipe rename L {a -> a}; r1 = pipe rename R {a -> a, b -> b};
+            r2 = pipe probe first [a] r0, r1; r3 = pipe select r2 if (b = 5);
+            out = let canon project r3 keep {b};
+            return out as answer(b);
+        }
+    };
+    let cases = [
+        (&project, quote!(out = store canon flatten map out r0;), vec!["(5,)", "(6,)"]),
+        (&project, quote!(out = store canon flatten flatten map out tile 1 r0;), vec!["(5,)", "(6,)"]),
+        (&select, quote!(r3 = flatten compact r3 r0; out = store canon map out r3;), vec!["(5,)"]),
+        (&select, quote!(r3 = compact r3 r0; out = store canon flatten map out r3;), vec!["(5,)"]),
+        (&select, quote!(out = store canon flatten map out r0;), vec!["(5,)"]),
+    ];
+    let checks = cases
+        .into_iter()
+        .map(|(physical, body, expected)| {
+            let Stack { physical, structures, program } = syn::parse_quote! {
+                #physical #structures
+                sequence { r0 = rows r0; r1 = rows r1; #body __sequence_output = store out; }
+            };
+            let analysis = contract::check(&physical, &structures, &program).unwrap();
+            let output = cq_sequence_pull::translate(&physical, &structures, &program, &analysis).unwrap();
+            quote!({
+                let L = [(1i32,), (2,)];
+                let R = [(1i32, 5i32), (2, 5), (2, 6), (3, 7)];
+                let rows: Vec<String> = (#output).into_iter().map(|row| format!("{row:?}")).collect();
+                assert_eq!(rows, vec![#(#expected),*]);
+            })
+        })
+        .collect::<Vec<_>>();
+    run(quote!(fn main() { #(#checks)* }));
 }

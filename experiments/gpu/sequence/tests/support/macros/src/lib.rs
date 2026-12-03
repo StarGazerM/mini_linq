@@ -11,11 +11,36 @@ pub fn sequence(input: TokenStream) -> TokenStream {
     let result = cq_gpu_sequence_core::bind_structures(&physical, &structures)
         .and_then(|structures| {
             let program = cq_gpu_sequence_core::runs::record_representation(&physical, &structures, &program)?;
-            let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &cq_gpu_sequence::machine())?;
+            let analysis = cq_gpu_sequence::check_grading(&physical, &structures, &program, &Default::default())?;
             cq_gpu_sequence::translate(&physical, &structures, &program, &analysis)
         });
     match result {
         Ok(expression) => expression.into_token_stream().into(),
+        Err(error) => error.into_compile_error().into(),
+    }
+}
+
+/// `sequence!` that also returns the run's graded Sequence stack as the
+/// `grade` observation prints it (`realization { physical { .. } structures
+/// { .. } sequence { .. } }`, facade/cq-stage/src/realization.rs), for the
+/// per-run result certificates of tests/certificates.rs
+/// (certify/gpu-cert/README.md). The executed expression is `sequence!`'s.
+#[proc_macro]
+pub fn certified_sequence(input: TokenStream) -> TokenStream {
+    let Stack { physical, structures, program } = syn::parse_macro_input!(input as Stack);
+    let result = cq_gpu_sequence_core::bind_structures(&physical, &structures)
+        .and_then(|structures| {
+            let program = cq_gpu_sequence_core::runs::record_representation(&physical, &structures, &program)?;
+            let analysis = cq_gpu_sequence::check_grading(&physical, &structures, &program, &Default::default())?;
+            let expression = cq_gpu_sequence::translate(&physical, &structures, &program, &analysis)?;
+            let grade = quote::quote!(realization {
+                physical { #physical } structures { #structures } sequence { #program }
+            })
+            .to_string();
+            Ok(quote::quote!((#expression, #grade)))
+        });
+    match result {
+        Ok(expression) => expression.into(),
         Err(error) => error.into_compile_error().into(),
     }
 }
@@ -49,8 +74,8 @@ pub fn planned_h05(input: TokenStream) -> TokenStream {
         let source = cq_sequence_lowering::compile(&physical, &structures)?;
         let source = cq_gpu_sequence_core::runs::record_representation(&physical, &structures, &source)?;
         let machine = cq_gpu_sequence::machine();
-        let planned = cq_sequence_plan::decompose(&physical, &structures, &source, &machine, &cq_gpu_sequence::catalog())?;
-        let analysis = cq_lang_sequence::check_grading(&planned.physical, &planned.structures, &planned.program, &machine)?;
+        let planned = cq_gpu_sequence::plan::decompose(&physical, &structures, &source, &machine, &cq_gpu_sequence::catalog())?;
+        let analysis = cq_gpu_sequence::check_grading(&planned.physical, &planned.structures, &planned.program, &Default::default())?;
         cq_gpu_sequence::translate(&planned.physical, &planned.structures, &planned.program, &analysis)
     })();
     match result {
@@ -86,7 +111,7 @@ pub fn h05(input: TokenStream) -> TokenStream {
     let result = (|| {
         let Stack { physical, structures, program } = h05_program::program_with_capacity(capacity.base10_parse()?);
         let program = cq_gpu_sequence_core::runs::record_representation(&physical, &structures, &program)?;
-        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &cq_gpu_sequence::machine())?;
+        let analysis = cq_gpu_sequence::check_grading(&physical, &structures, &program, &Default::default())?;
         cq_gpu_sequence::translate(&physical, &structures, &program, &analysis)
     })();
     match result {
@@ -127,6 +152,7 @@ enum Terminal {
 fn arena_hole(
     name: &syn::Ident,
     output: cq_lang_sequence::OutputProtocol,
+    previous: bool,
     request: Terminal,
 ) -> syn::Result<syn::Expr> {
     let run_holes::StructuresStack { mut physical, mut structures } = run_holes::fixture(&name.to_string());
@@ -172,7 +198,7 @@ fn arena_hole(
     let source = cq_sequence_lowering::compile(&physical, &structures)?;
     let source = cq_gpu_sequence_core::runs::record_representation(&physical, &structures, &source)?;
     let machine = cq_gpu_sequence::machine();
-    let mut planned = cq_sequence_plan::decompose(&physical, &structures, &source, &machine, &cq_gpu_sequence::catalog())?;
+    let mut planned = cq_gpu_sequence::plan::decompose(&physical, &structures, &source, &machine, &cq_gpu_sequence::catalog())?;
     let terminal = planned.program.sequence.definitions.last_mut().unwrap();
     let cq_lang_sequence::Term::Store { capacity, .. } = &mut terminal.term else {
         return Err(syn::Error::new_spanned(
@@ -180,21 +206,22 @@ fn arena_hole(
             "expected a planned terminal store",
         ));
     };
-    if matches!(output, cq_lang_sequence::OutputProtocol::Reserve) {
+    if matches!(output, cq_lang_sequence::OutputProtocol::Reserve) && !previous {
         // Keep the fixed-reservation fixture deliberately under-sized so fanout
         // exercises metadata retry independently of previous-count reservation.
         *capacity = Some(1);
     }
     planned.program.sequence.output = Some(output);
+    let mut refinement = cq_lang_gpu::Program { previous, ..Default::default() };
     if matches!(request, Terminal::Head { .. }) {
         // Exercise the head request with the same root selection and shared
         // expansion that a spread arena dispatch uses without the request.
-        planned.program.sequence.roots = cq_lang_sequence::Roots::Spread;
+        refinement.roots = cq_lang_gpu::Roots::Spread;
     }
-    let mut analysis = cq_lang_sequence::check_grading(&planned.physical, &planned.structures, &planned.program, &machine)?;
+    let mut analysis = cq_gpu_sequence::check_grading(&planned.physical, &planned.structures, &planned.program, &refinement)?;
     if let Terminal::Head { frontier } = request {
         if frontier {
-            cq_lang_sequence::gpu::request_frontier(&planned.program, &mut analysis, 2)?;
+            cq_lang_gpu::request_frontier(&planned.program, &mut analysis, 2)?;
         }
         return cq_gpu_sequence_core::translate_arena_head(
             &planned.physical, &planned.structures, &planned.program, analysis, &syn::parse_quote!(&mut arena),
@@ -213,7 +240,7 @@ fn arena_hole(
 #[proc_macro]
 pub fn planned_arena_hole(input: TokenStream) -> TokenStream {
     let name = syn::parse_macro_input!(input as syn::Ident);
-    match arena_hole(&name, cq_lang_sequence::OutputProtocol::Reserve, Terminal::Arena) {
+    match arena_hole(&name, cq_lang_sequence::OutputProtocol::Reserve, false, Terminal::Arena) {
         Ok(expression) => expression.into_token_stream().into(),
         Err(error) => error.into_compile_error().into(),
     }
@@ -223,7 +250,7 @@ pub fn planned_arena_hole(input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn arena_hole_source(input: TokenStream) -> TokenStream {
     let name = syn::parse_macro_input!(input as syn::Ident);
-    match arena_hole(&name, cq_lang_sequence::OutputProtocol::Reserve, Terminal::Arena) {
+    match arena_hole(&name, cq_lang_sequence::OutputProtocol::Reserve, false, Terminal::Arena) {
         Ok(expression) => {
             syn::LitStr::new(&expression.into_token_stream().to_string(), name.span())
                 .into_token_stream()
@@ -237,7 +264,7 @@ pub fn arena_hole_source(input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn planned_arena_hole_previous(input: TokenStream) -> TokenStream {
     let name = syn::parse_macro_input!(input as syn::Ident);
-    match arena_hole(&name, cq_lang_sequence::OutputProtocol::ReservePrevious, Terminal::Arena) {
+    match arena_hole(&name, cq_lang_sequence::OutputProtocol::Reserve, true, Terminal::Arena) {
         Ok(expression) => expression.into_token_stream().into(),
         Err(error) => error.into_compile_error().into(),
     }
@@ -247,7 +274,7 @@ pub fn planned_arena_hole_previous(input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn arena_hole_previous_source(input: TokenStream) -> TokenStream {
     let name = syn::parse_macro_input!(input as syn::Ident);
-    match arena_hole(&name, cq_lang_sequence::OutputProtocol::ReservePrevious, Terminal::Arena) {
+    match arena_hole(&name, cq_lang_sequence::OutputProtocol::Reserve, true, Terminal::Arena) {
         Ok(expression) => {
             syn::LitStr::new(&expression.into_token_stream().to_string(), name.span())
                 .into_token_stream()
@@ -268,9 +295,16 @@ pub fn planned_head_hole(input: TokenStream) -> TokenStream {
             tokens.parse::<kw::frontier>()?;
             tokens.parse::<syn::Token![;]>()?;
         }
-        let output = tokens.parse::<cq_lang_sequence::OutputProtocol>()?;
+        mod previous { syn::custom_keyword!(reserve_previous); }
+        let previous = tokens.peek(previous::reserve_previous);
+        let output = if previous {
+            tokens.parse::<previous::reserve_previous>()?;
+            cq_lang_sequence::OutputProtocol::Reserve
+        } else {
+            tokens.parse::<cq_lang_sequence::OutputProtocol>()?
+        };
         let name = tokens.parse::<syn::Ident>()?;
-        arena_hole(&name, output, Terminal::Head { frontier })
+        arena_hole(&name, output, previous, Terminal::Head { frontier })
     };
     match parse.parse(input) {
         Ok(expression) => expression.into_token_stream().into(),

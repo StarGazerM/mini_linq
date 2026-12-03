@@ -8,7 +8,7 @@
 //! Capturing query-closed inputs does not authorize splitting Rust into relational predicates.
 //! Extraction runs once in GPU realization and records `realization::Captures`;
 //! printing consumes those records without re-extracting.
-use cq_lang_sequence::gpu::realization::Capture;
+use cq_lang_gpu::realization::Capture;
 use cq_lang_structures::syntax::{
     EqualityValue,
     algebra::Theta,
@@ -93,7 +93,7 @@ pub(crate) fn fixed_value(field: &cq_lang_structures::provider::FixedField,
 }
 
 /// Print recorded captures in parameter order.
-pub(crate) fn print(records: &cq_lang_sequence::gpu::realization::Captures,
+pub(crate) fn print(records: &cq_lang_gpu::realization::Captures,
     device_bindings: Option<&crate::DeviceCaptureBindings>, rule: Option<&crate::DatalogRule>,
 ) -> syn::Result<Printed> {
     let mut printed = Printed {
@@ -235,11 +235,11 @@ fn value_key(
 /// existing Value capture at the compared column's type, and its uses are
 /// exactly the captures those forms read.
 pub(crate) fn check(
-    records: &cq_lang_sequence::gpu::realization::Captures,
+    records: &cq_lang_gpu::realization::Captures,
     physical: &cq_lang_structures::physical::Program,
     definitions: &BTreeMap<String, cq_lang_structures::physical::Definition>,
     structure_analysis: &cq_lang_structures::Analysis,
-    analysis: &cq_lang_sequence::Analysis,
+    analysis: &cq_lang_gpu::Analysis,
     codecs: &crate::runs::Codecs,
 ) -> syn::Result<()> {
     use cq_lang_structures::physical::{Operator, symbol_name};
@@ -505,7 +505,7 @@ fn capture_reference(device: &Expr) -> Option<usize> {
 /// `output`, or a callable over exactly its row reads whose body, with the
 /// closed subexpressions restored, is `expression`.
 fn check_row_function(
-    records: &cq_lang_sequence::gpu::realization::Captures,
+    records: &cq_lang_gpu::realization::Captures,
     device: &Expr,
     expression: &Expr,
     row: &cq_lang_structures::physical::Row,
@@ -1114,7 +1114,7 @@ mod tests {
 
     #[test]
     fn encoded_bind_copies_require_matching_id_and_one_row_dereference() {
-        use cq_lang_sequence::gpu::realization::Captures as Records;
+        use cq_lang_gpu::realization::Captures as Records;
         let Stack { physical, structures, program } = syn::parse_quote! {
             physical {
                 relation R(a: Token [5], b: Token [6]) = (&data);
@@ -1146,7 +1146,7 @@ mod tests {
         };
         let program = crate::runs::record_representation(&physical, &structures, &program).unwrap();
         let facts = cq_lang_structures::contract::check(&physical, &structures).unwrap();
-        let analysis = cq_lang_sequence::contract::check(&physical, &structures, &program).unwrap();
+        let analysis = cq_lang_gpu::Analysis::from(cq_lang_sequence::contract::check(&physical, &structures, &program).unwrap());
         let codecs = crate::runs::Codecs::check(&physical, &structures, &facts.physical.rows).unwrap();
         let mut bound = physical.program.definitions[1].clone();
         assert!(!analysis.representation.requires_host(&facts.physical, &bound));
@@ -1299,7 +1299,7 @@ mod tests {
             Some("x"),
             &codecs,
         );
-        let records = cq_lang_sequence::gpu::realization::Captures {
+        let records = cq_lang_gpu::realization::Captures {
             captures: captures.records, ..Default::default()
         };
         let printed = print(&records, None, None).unwrap();
@@ -1405,7 +1405,7 @@ mod tests {
             Some("x"),
             &codecs,
         );
-        let records = cq_lang_sequence::gpu::realization::Captures {
+        let records = cq_lang_gpu::realization::Captures {
             captures: captures.records,
             ..Default::default()
         };
@@ -1432,7 +1432,7 @@ mod tests {
             }
         };
         let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
-        let analysis = cq_lang_sequence::contract::check(&physical, &structures, &program).unwrap();
+        let analysis = cq_lang_gpu::Analysis::from(cq_lang_sequence::contract::check(&physical, &structures, &program).unwrap());
         assert!(check(&records, &physical, &definitions, &structure_analysis, &analysis, &codecs).is_ok());
         for change_identity in [true, false] {
             let mut changed = records.clone();
@@ -1467,7 +1467,7 @@ mod tests {
             "result",
             &crate::runs::Codecs::default(),
         );
-        let printed = print(&cq_lang_sequence::gpu::realization::Captures {
+        let printed = print(&cq_lang_gpu::realization::Captures {
             captures: captures.records, ..Default::default()
         }, None, None).unwrap();
         let setup = printed.setup.to_string();

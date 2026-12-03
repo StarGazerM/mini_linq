@@ -1,5 +1,6 @@
 //! TPC-H-derived measurements over real dbgen projections. This is deliberately
 //! separate from the tiny synthetic workload/golden corpus.
+pub(crate) mod certify;
 mod comparison;
 mod compile;
 pub(crate) mod profile;

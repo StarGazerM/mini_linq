@@ -1,7 +1,7 @@
 //! Render the checked resident FOR tile refinement; storage and predicate
 //! decisions remain in GPU realization records.
 use std::collections::{BTreeMap, BTreeSet};
-use cq_lang_sequence::gpu::realization::{Side, SourceRealization, TileScan};
+use cq_lang_gpu::realization::{Side, SourceRealization, TileScan};
 use cq_lang_structures::physical::{Operator, symbol_name};
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};

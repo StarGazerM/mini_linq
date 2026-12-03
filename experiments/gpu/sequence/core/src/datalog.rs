@@ -1,6 +1,6 @@
 //! The GPU Datalog terminal carries source provenance and already encoded inputs.
 //! Neither is part of standalone Sequence grading or planning.
-use cq_lang_sequence::gpu::realization::{GroupInput, Realization, SourceOrigin, Step};
+use cq_lang_gpu::realization::{GroupInput, Realization, SourceOrigin, Step};
 use cq_lang_structures::syntax::{Capture, Captures};
 use syn::{Expr, Type, parse::{Parse, ParseStream}};
 
@@ -51,7 +51,7 @@ impl DatalogRule {
     /// `Step::Host` itself emits nothing; a host-scheduled union copies device
     /// buffers, and a HostOutput packs an already available source on device.
     pub(crate) fn check_rows(&self, physical: &cq_lang_structures::physical::Program,
-        analysis: &cq_lang_sequence::Analysis,
+        analysis: &cq_lang_gpu::Analysis,
     ) -> syn::Result<()> {
         use quote::ToTokens;
         let selected: &Realization = &analysis.gpu_bindings.realization;

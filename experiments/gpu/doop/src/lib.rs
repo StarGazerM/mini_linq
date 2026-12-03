@@ -69,8 +69,8 @@ macro_rules! engine {
                             levels: [[host], [host, device], [host, device, block], [host, device, block, lane]],
                         }
                     ]),
-                    ::cq_sequence_rewrites::output(reserve_previous),
-                    ::cq_sequence_rewrites::roots(spread),
+                    ::cq_gpu_sequence::output(reserve_previous),
+                    ::cq_gpu_sequence::roots(spread),
                 ];
                 stage = ::cq_gpu_sequence::stage;
                 grade = ::cq_gpu_sequence::machine_grade;

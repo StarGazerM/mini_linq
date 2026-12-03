@@ -523,6 +523,7 @@ dependencies = [
  "cq-gpu-sequence-macros",
  "cq-gpu-sequence-runtime",
  "cq-gpu-sequence-test-macros",
+ "cq-lang-gpu",
  "cq-lang-sequence",
  "cq-lang-structures",
  "cq-sequence-lowering",
@@ -547,10 +548,12 @@ name = "cq-gpu-sequence-core"
 version = "0.1.0"
 dependencies = [
  "cq-gpu-sequence-macros",
+ "cq-lang-gpu",
  "cq-lang-sequence",
  "cq-lang-structures",
  "cq-physical-realization",
  "cq-print",
+ "cq-sequence-plan",
  "cq-storage",
  "cq-syntax",
  "mini-linq",
@@ -564,6 +567,7 @@ name = "cq-gpu-sequence-macros"
 version = "0.1.0"
 dependencies = [
  "cq-gpu-sequence-core",
+ "cq-lang-gpu",
  "cq-lang-sequence",
  "cq-lang-structures",
  "cq-sequence-plan",
@@ -597,6 +601,7 @@ version = "0.1.0"
 dependencies = [
  "cq-gpu-sequence",
  "cq-gpu-sequence-core",
+ "cq-lang-gpu",
  "cq-lang-sequence",
  "cq-lang-structures",
  "cq-sequence-lowering",
@@ -618,6 +623,7 @@ dependencies = [
  "cq-gpu-sequence-runtime",
  "cq-index-policy",
  "cq-lang-cq",
+ "cq-lang-gpu",
  "cq-lang-physical",
  "cq-lang-sequence",
  "cq-lang-structures",
@@ -751,6 +757,19 @@ version = "0.0.0"
 dependencies = [
  "cq-datalog-support",
  "cq-lang-datalog-source",
+ "cq-stage",
+ "cq-syntax",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "cq-lang-gpu"
+version = "0.1.0"
+dependencies = [
+ "cq-lang-sequence",
+ "cq-lang-structures",
  "cq-stage",
  "cq-syntax",
  "proc-macro2",

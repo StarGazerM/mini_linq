@@ -865,7 +865,7 @@ fn compile_stage(
         "decompose(machine)",
         &authored.program,
         if pipeline.complete {
-            Ok(cq_sequence_plan::Planned {
+            Ok(cq_gpu_sequence::plan::Planned {
                 physical: authored.physical.clone(),
                 structures: authored.structures.clone(),
                 program: authored.program.clone(),
@@ -873,10 +873,11 @@ fn compile_stage(
             })
         } else if host {
             cq_sequence_plan::decompose(&authored.physical, &authored.structures, &authored.program, &machine, &catalog)
+                .map(Into::into)
         } else if let Some(schedule) = &recipe.schedule {
             advice::hand_schedule(&authored.physical, &authored.structures, &authored.program, schedule)
         } else {
-            cq_sequence_plan::decompose(
+            cq_gpu_sequence::plan::decompose(
                 &authored.physical,
                 &authored.structures,
                 &authored.program,
@@ -911,7 +912,12 @@ fn compile_stage(
     let analysis = checked(
         "machine_grade",
         &planned.program,
-        cq_lang_sequence::check_grading(&planned.physical, &planned.structures, &planned.program, &machine),
+        if host {
+            cq_lang_sequence::check_grading(&planned.physical, &planned.structures, &planned.program, &machine)
+                .map(cq_lang_gpu::Analysis::from)
+        } else {
+            cq_gpu_sequence::check_grading(&planned.physical, &planned.structures, &planned.program, &Default::default())
+        },
     )?;
     let device_captures = checked(
         "device handle bindings", &planned.program,
@@ -953,14 +959,14 @@ fn compile_stage(
         std::collections::BTreeMap::new();
     for record in analysis.gpu_publications.values() {
         match &record.storage {
-            cq_lang_sequence::gpu::publication::PublicationStorage::FlatRows(rows) => {
+            cq_lang_gpu::publication::PublicationStorage::FlatRows(rows) => {
                 for column in &rows.columns {
                     if computed_field(column) {
                         computed_fields.entry(column.clone()).or_default().insert("payload");
                     }
                 }
             }
-            cq_lang_sequence::gpu::publication::PublicationStorage::PackedKeys(keys) => {
+            cq_lang_gpu::publication::PublicationStorage::PackedKeys(keys) => {
                 for field in keys.codec.fields() {
                     if computed_field(&field.column) {
                         computed_fields.entry(field.column.clone()).or_default().insert("canonical identity");
@@ -1124,6 +1130,7 @@ fn compile_stage(
     let mut prepared_fields = Vec::new();
     let mut prepared_types = Vec::new();
     let mut prepared_values = Vec::new();
+    let mut domain_slots: Vec<(String, proc_macro2::Ident)> = Vec::new();
     let mut prepare_captures = TokenStream::new();
     let mut replacements = Vec::new();
     let mut needed_names = std::collections::BTreeSet::new();
@@ -1157,6 +1164,8 @@ fn compile_stage(
                 prepared_types.push(domain.ty.clone());
                 prepared_values.push(quote!(#value));
                 replacements.push((expression.clone(), syn::parse_quote!(data.#value)));
+                // RustFragment.dslot: the host name a domain capture's code is read from.
+                domain_slots.push((format!("domain {}", pattern.to_token_stream()), value.clone()));
             }
         }
     }
@@ -1329,6 +1338,52 @@ fn compile_stage(
                 .collect::<Vec<_>>()
         );
         let decode_fields: Vec<_> = (0..answer_types.len()).map(syn::Index::from).collect();
+        // Feature `certificates` (certify/gpu-cert/README.md): one more
+        // function per stage, never called by `execute`/`run`. Without the
+        // feature this is empty and the expansion is unchanged.
+        let certificate = if certificates() {
+            let operand_names: Vec<_> = kernel.operands.iter().map(|operand| operand.name.to_string()).collect();
+            let operand_idents: Vec<_> = kernel.operands.iter().map(|operand| &operand.name).collect();
+            let (slot_names, slot_values): (Vec<_>, Vec<_>) = domain_slots.iter().cloned().unzip();
+            let field_names: Vec<_> = fields.iter().map(|field| field.to_string()).collect();
+            let field_rows: Vec<_> = fields.iter().map(|field| if host {
+                quote!(data.#field.clone())
+            } else {
+                quote!(data.#field.to_host()?)
+            }).collect();
+            let published_names: Vec<_> = names.iter().map(|name| name.to_string()).collect();
+            let published_rows: Vec<_> = names.iter().map(|name| if publications[&name.to_string()].resident() {
+                quote!(#name.to_host()?)
+            } else {
+                quote!(#name.clone())
+            }).collect();
+            let answers = if !resident {
+                quote!(output.clone())
+            } else if publication.presence.is_empty() {
+                quote!(output.to_host()?)
+            } else {
+                let flags = publication.presence.iter().enumerate()
+                    .map(|(j, &i)| (i, answer_types.len() + j)).collect();
+                let unpack = nullable::unpack(&answer_types, &flags);
+                quote!(output.to_host()?.into_iter().map(|row| #unpack).collect::<Vec<_>>())
+            };
+            quote! {
+                /// The certificate of one run of this stage: what it read and published.
+                #[allow(unused_variables, non_snake_case, clippy::all)]
+                pub(super) fn certificate(data: &Inputs, #(#names: &#inputs,)* output: &Output, stage: crate::certificate::Stage) -> crate::manifest::Result<()> {
+                    let mut stage = stage;
+                    #setup_bindings
+                    #(stage.param(#operand_names, &#operand_idents)?;)*
+                    #(stage.param(#slot_names, &data.#slot_values)?;)*
+                    #(stage.relation(#field_names, &#field_rows)?;)*
+                    #(stage.relation(#published_names, &#published_rows)?;)*
+                    let answers: Vec<_> = #answers;
+                    stage.answers(&answers)
+                }
+            }
+        } else {
+            TokenStream::new()
+        };
         return Ok((
             quote! {
                 use cq_load::{Date, Load, StringCode};
@@ -1361,6 +1416,7 @@ fn compile_stage(
                     let decoders = decoders(data, manifest)?;
                     Ok(rows.iter().map(|row| vec![#((decoders.#decode_fields)(&row.#decode_fields)),*]).collect())
                 }
+                #certificate
             },
             artifact,
         ));
@@ -1838,6 +1894,13 @@ fn string_guard_regression(out: &Path) -> Result<TokenStream> {
     })
 }
 
+/// The `certificates` feature (certify/gpu-cert/README.md): generate one
+/// certificate writer per stage and a `certify` entry per query, in addition
+/// to the unchanged production code.
+fn certificates() -> bool {
+    env::var_os("CARGO_FEATURE_CERTIFICATES").is_some()
+}
+
 fn main() -> Result<()> {
     println!("cargo:rerun-if-env-changed=TPCH_GPU_DATA_ROOT");
     println!("cargo:rerun-if-env-changed=TPCH_GPU_ADVICE");
@@ -1875,6 +1938,7 @@ fn main() -> Result<()> {
         PathBuf::from(env::var("TPCH_GPU_DATA_ROOT").unwrap_or_else(|_| "/data/tpch-gpu".into()));
     let mut generated = TokenStream::new();
     let mut dispatch = Vec::new();
+    let mut certify_dispatch = Vec::new();
     let mut reports = Vec::new();
     for sf in [1, 10] {
         let directory = root.join(format!("sf{sf}"));
@@ -1949,6 +2013,7 @@ fn main() -> Result<()> {
                         let module = format_ident!("{name}_sf{sf}_{mode}");
                         generated.extend(quote! { #[allow(non_snake_case)] mod #module { use serde_json::Value; #code } });
                         dispatch.push(quote! { (#name, #sf, #mode) => #module::run(manifest, query, _conformance_only).map(Some), });
+                        certify_dispatch.push(quote! { (#name, #sf, #mode) => #module::certify(manifest, directory).map(Some), });
                         report
                             .as_object_mut()
                             .unwrap()
@@ -1992,6 +2057,14 @@ fn main() -> Result<()> {
         }
     };
     generated.extend(executor);
+    if certificates() {
+        generated.extend(quote! {
+            /// Run `query` once and write its certificate (feature `certificates`).
+            pub fn certify(query: &str, manifest: &crate::manifest::Manifest, mode: &str, directory: &::std::path::Path) -> crate::manifest::Result<Option<Vec<(f64, f64)>>> {
+                match (query, manifest.sf, mode) { #(#certify_dispatch)* _ => Ok(None) }
+            }
+        });
+    }
     let out = PathBuf::from(env::var_os("OUT_DIR").ok_or("OUT_DIR missing")?);
     generated.extend(string_guard_regression(&out)?);
     // Keep source-map lookups bounded by ordinary Rust line lengths, rather

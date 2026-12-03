@@ -5,7 +5,7 @@
 #[path = "support/h05_plans.rs"]
 mod h05_plans;
 
-use cq_lang_sequence::{check_grading, check_rewrite};
+use cq_lang_sequence::check_rewrite;
 include!("support/stack.rs");
 
 fn planned(authored: &Stack) -> Stack {
@@ -13,9 +13,9 @@ fn planned(authored: &Stack) -> Stack {
     let source = cq_sequence_lowering::compile(&authored.physical, &authored.structures).unwrap();
     let source = cq_gpu_sequence_core::runs::record_representation(&authored.physical, &authored.structures, &source).unwrap();
     let result =
-        cq_sequence_plan::decompose(&authored.physical, &authored.structures, &source, &machine, &cq_gpu_sequence::catalog()).unwrap();
+        cq_gpu_sequence::plan::decompose(&authored.physical, &authored.structures, &source, &machine, &cq_gpu_sequence::catalog()).unwrap();
     let repeated =
-        cq_sequence_plan::decompose(&authored.physical, &authored.structures, &source, &machine, &cq_gpu_sequence::catalog()).unwrap();
+        cq_gpu_sequence::plan::decompose(&authored.physical, &authored.structures, &source, &machine, &cq_gpu_sequence::catalog()).unwrap();
     assert_eq!(
         result, repeated,
         "PL-Det: repeated planning must be identical"
@@ -36,7 +36,7 @@ fn planned(authored: &Stack) -> Stack {
         result.structures, authored.structures,
         "decomposition must preserve the authored traversal and provider choices"
     );
-    let analysis = check_grading(&result.physical, &result.structures, &result.program, &machine).unwrap();
+    let analysis = cq_gpu_sequence::check_grading(&result.physical, &result.structures, &result.program, &Default::default()).unwrap();
     cq_gpu_sequence::translate(&result.physical, &result.structures, &result.program, &analysis).unwrap();
     Stack { physical: result.physical, structures: result.structures, program: result.program }
 }
@@ -130,7 +130,7 @@ fn evidence_without_partial_keys_skips_unbounded_prefix_retention() {
     });
     let (physical, structures, source) = evidence.apply(&physical, &structures, &source).unwrap();
     let result =
-        cq_sequence_plan::decompose(&physical, &structures, &source, &machine, &cq_gpu_sequence::catalog()).unwrap();
+        cq_gpu_sequence::plan::decompose(&physical, &structures, &source, &machine, &cq_gpu_sequence::catalog()).unwrap();
     let replayed = result
         .trace
         .iter()
@@ -147,26 +147,26 @@ fn evidence_without_partial_keys_skips_unbounded_prefix_retention() {
         !result
             .trace
             .iter()
-            .any(|advice| matches!(advice, cq_sequence_plan::Advice::Retain { .. }))
+            .any(|advice| matches!(advice, cq_gpu_sequence::plan::Advice::Retain { .. }))
     );
-    let analysis = check_grading(&result.physical, &result.structures, &result.program, &machine).unwrap();
+    let analysis = cq_gpu_sequence::check_grading(&result.physical, &result.structures, &result.program, &Default::default()).unwrap();
     assert_eq!(analysis.prefix_bounds["rn"].rows, None);
     assert_eq!(analysis.prefix_bounds["rnc"].rows, None);
     cq_gpu_sequence::translate(&result.physical, &result.structures, &result.program, &analysis).unwrap();
     // A recorded bound that the evidence does not establish is rejected.
-    let forged: cq_sequence_plan::Advice = syn::parse_quote!(retain(rnc, 150000, 256, 65536));
+    let forged: cq_gpu_sequence::plan::Advice = syn::parse_quote!(retain(rnc, 150000, 256, 65536));
     assert!(forged.apply(&physical, &structures, &source).is_err());
     // Without evidence the order keeps its single small root.
     let (physical, structures) = step_r();
     let plain = cq_sequence_lowering::compile(&physical, &structures).unwrap();
     let plain = cq_gpu_sequence_core::runs::record_representation(&physical, &structures, &plain).unwrap();
     let unadvised =
-        cq_sequence_plan::decompose(&physical, &structures, &plain, &machine, &cq_gpu_sequence::catalog()).unwrap();
+        cq_gpu_sequence::plan::decompose(&physical, &structures, &plain, &machine, &cq_gpu_sequence::catalog()).unwrap();
     assert!(
         !unadvised
             .trace
             .iter()
-            .any(|advice| matches!(advice, cq_sequence_plan::Advice::Retain { .. }))
+            .any(|advice| matches!(advice, cq_gpu_sequence::plan::Advice::Retain { .. }))
     );
 }
 
@@ -194,17 +194,17 @@ fn estimated_few_tile_root_is_cut_to_fill_the_device() {
         .unwrap();
         let (physical, structures, source) = evidence.apply(&physical, &structures, &source).unwrap();
         let result =
-            cq_sequence_plan::decompose(&physical, &structures, &source, &machine, &cq_gpu_sequence::catalog())
+            cq_gpu_sequence::plan::decompose(&physical, &structures, &source, &machine, &cq_gpu_sequence::catalog())
                 .unwrap();
-        let analysis = check_grading(&result.physical, &result.structures, &result.program, &machine).unwrap();
+        let analysis = cq_gpu_sequence::check_grading(&result.physical, &result.structures, &result.program, &Default::default()).unwrap();
         assert_eq!(analysis.prefix_bounds["region_base"].rows, Some(200000));
         assert_eq!(analysis.prefix_bounds["region_base"].estimate, Some(root_rows as u128));
-        assert!(!result.trace.iter().any(|advice| matches!(advice, cq_sequence_plan::Advice::Retain { .. })));
+        assert!(!result.trace.iter().any(|advice| matches!(advice, cq_gpu_sequence::plan::Advice::Retain { .. })));
         result
             .trace
             .iter()
             .filter_map(|advice| match advice {
-                cq_sequence_plan::Advice::Partition { n, .. } => Some(*n),
+                cq_gpu_sequence::plan::Advice::Plan(cq_sequence_plan::Advice::Partition { n, .. }) => Some(*n),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -217,7 +217,7 @@ fn estimated_few_tile_root_is_cut_to_fill_the_device() {
 fn assert_cost_acceptance(name: &str, mut authored: Stack) {
     let machine = cq_gpu_sequence::machine();
     authored.program = cq_gpu_sequence_core::runs::record_representation(&authored.physical, &authored.structures, &authored.program).unwrap();
-    check_grading(&authored.physical, &authored.structures, &authored.program, &machine).unwrap();
+    cq_gpu_sequence::check_grading(&authored.physical, &authored.structures, &authored.program, &Default::default()).unwrap();
     let generated = planned(&authored);
     let authored_cost = cq_sequence_plan::cost(&authored.physical, &authored.structures, &authored.program, &machine).unwrap();
     let planned_cost = cq_sequence_plan::cost(&generated.physical, &generated.structures, &generated.program, &machine).unwrap();

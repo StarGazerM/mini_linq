@@ -15,15 +15,15 @@ fn h05() -> (structures::physical::Program, structures::Program) {
     ).unwrap()
 }
 
-// Target tokens are data, not a dependency on a GPU implementation. These are
-// the provider tokens exported by the GPU Sequence target's catalog, including
+// Target tokens are data, not a dependency on a target implementation. These are
+// the provider tokens exported by a device target's catalog, including
 // its Distinct providers of canonical rows records.
-fn gpu_catalog() -> Catalog {
+fn device_catalog() -> Catalog {
     let declared: structures::Providers = syn::parse_quote!(providers {
-        range_provider = ::cq_gpu_sequence_runtime::RangeProvider {
+        range_provider = ::device_runtime::RangeProvider {
             reads [exact, range, membership], build inferred
         };
-        radix_set = ::gpu_datalog_runtime::RadixLayout<::gpu_datalog_runtime::radix_run::EncodedRow, (), ::gpu_datalog_runtime::radix_run::PackedRow, u64, ()> {
+        radix_set = ::device_runtime::RadixLayout<::device_runtime::radix_run::EncodedRow, (), ::device_runtime::radix_run::PackedRow, u64, ()> {
             reads [distinct], build inferred
         };
     });
@@ -59,12 +59,12 @@ fn provider(structure: &Structure) -> Option<&Provider> {
 }
 
 #[test]
-fn gpu_catalog_selects_h05_authored_provider_types_from_defaults() {
+fn device_catalog_selects_h05_authored_provider_types_from_defaults() {
     let (physical, authored) = h05();
     let defaults = cq_structure_selection::compile(&physical).unwrap();
     // No type-width guessing: the full-row set token accepts the recorded
     // packed row codec regardless of its eventual lane count.
-    let (selected_physical, selected) = select_from_catalog(&physical, &defaults, &gpu_catalog()).unwrap();
+    let (selected_physical, selected) = select_from_catalog(&physical, &defaults, &device_catalog()).unwrap();
     structures::check_rewrite(&physical, &defaults, &selected_physical, &selected).unwrap();
     assert_eq!(selected_physical, physical);
     let mut count = 0;
@@ -103,7 +103,7 @@ fn gpu_catalog_selects_h05_authored_provider_types_from_defaults() {
 fn selection_is_deterministic_and_uses_first_satisfying_token() {
     let (physical, _) = h05();
     let source = cq_structure_selection::compile(&physical).unwrap();
-    let mut catalog = gpu_catalog();
+    let mut catalog = device_catalog();
     insert(
         &mut catalog,
         0,
@@ -151,14 +151,14 @@ fn selection_is_deterministic_and_uses_first_satisfying_token() {
 fn unavailable_read_or_canonicalization_cannot_be_selected() {
     let (physical, _) = h05();
     let source = cq_structure_selection::compile(&physical).unwrap();
-    let mut missing_read = gpu_catalog();
+    let mut missing_read = device_catalog();
     declaration(&mut missing_read, "range_provider")
         .facts
         .reads
         .clear();
     assert!(select_from_catalog(&physical, &source, &missing_read).is_err());
-    let mut missing_canon = gpu_catalog();
-    let catalog = gpu_catalog();
+    let mut missing_canon = device_catalog();
+    let catalog = device_catalog();
     for entry in &mut missing_canon.providers {
         if catalog
             .facts(&entry.provider)
@@ -191,7 +191,7 @@ fn one_provider_must_satisfy_all_reads_not_separate_tokens() {
             answer canon = rows;
         }
     };
-    let mut catalog = gpu_catalog();
+    let mut catalog = device_catalog();
     declaration(&mut catalog, "range_provider").facts.reads =
         vec![Capability::Exact, Capability::Range];
     insert(
@@ -229,22 +229,22 @@ fn host_keyed_read() -> (structures::physical::Program, structures::Program) {
 #[test]
 fn integral_host_fallback_is_retained_with_a_catalog_range_index() {
     let (physical, source) = host_keyed_read();
-    let (selected_physical, selected) = select_from_catalog(&physical, &source, &gpu_catalog()).unwrap();
+    let (selected_physical, selected) = select_from_catalog(&physical, &source, &device_catalog()).unwrap();
     structures::physical::check_rewrite(&physical, &selected_physical).unwrap();
     assert_eq!(
         selected,
-        select_from_catalog(&physical, &source, &gpu_catalog()).unwrap().1
+        select_from_catalog(&physical, &source, &device_catalog()).unwrap().1
     );
     assert_eq!(
         selected,
-        select_from_catalog(&selected_physical, &selected, &gpu_catalog()).unwrap().1
+        select_from_catalog(&selected_physical, &selected, &device_catalog()).unwrap().1
     );
     let analysis = structures::contract::check(&selected_physical, &selected).unwrap();
     assert_eq!(
         analysis
             .built_on("r", &["a".into()])
             .map(|(provider, _)| provider),
-        Some(&gpu_catalog().providers[0].provider)
+        Some(&device_catalog().providers[0].provider)
     );
     for before in &source.structures.entries {
         if matches!(&before.structure, Structure::Host { reader, .. } if matches!(reader, cq_lang_sequence::structures::ReaderRef::Scan))
@@ -259,7 +259,7 @@ fn integral_host_fallback_is_retained_with_a_catalog_range_index() {
 
 #[test]
 fn unsupported_host_range_read_rejects_instead_of_skipping_the_obligation() {
-    let mut catalog = gpu_catalog();
+    let mut catalog = device_catalog();
     declaration(&mut catalog, "range_provider").facts.reads =
         vec![Capability::Exact, Capability::Membership];
     let (physical, source) = host_keyed_read();
@@ -268,7 +268,7 @@ fn unsupported_host_range_read_rejects_instead_of_skipping_the_obligation() {
 
 #[test]
 fn host_range_index_selection_does_not_pick_an_exact_only_token() {
-    let mut catalog = gpu_catalog();
+    let mut catalog = device_catalog();
     insert(
         &mut catalog,
         0,
@@ -303,7 +303,7 @@ fn unused_code_payload_is_projected_from_renamed_provider() {
                 structures::physical::Mode::Let(Default::default());
         }
         let source = cq_structure_selection::compile(&physical).unwrap();
-        let catalog = gpu_catalog();
+        let catalog = device_catalog();
         let (selected_physical, selected) = select_from_catalog(&physical, &source, &catalog).unwrap();
         let analysis = structures::contract::check(&selected_physical, &selected).unwrap();
         assert_eq!(analysis.layouts["r"], ["a"]);
@@ -347,7 +347,7 @@ fn canon_selection_requires_codec_bounds_not_type_width_guesses() {
                 }
             };
         }
-        let (selected_physical, selected) = select_from_catalog(&physical, &source, &gpu_catalog()).unwrap();
+        let (selected_physical, selected) = select_from_catalog(&physical, &source, &device_catalog()).unwrap();
         structures::check_rewrite(&physical, &source, &selected_physical, &selected).unwrap();
         let analysis = structures::contract::check(&selected_physical, &selected).unwrap();
         assert_eq!(
@@ -355,7 +355,7 @@ fn canon_selection_requires_codec_bounds_not_type_width_guesses() {
             expected
         );
         if third {
-            let mut catalog = gpu_catalog();
+            let mut catalog = device_catalog();
             catalog.providers.pop();
             assert!(select_from_catalog(&physical, &source, &catalog).is_err());
         }

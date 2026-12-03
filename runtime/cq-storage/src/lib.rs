@@ -203,6 +203,14 @@ pub fn relational_cmp<T: Ord + ?Sized>(left: &T, right: &T) -> std::cmp::Orderin
 /// code order is the value order (sorted dictionaries); for a present or absent
 /// value `v`: `x < v ⇔ code(x) < lower(v)`, `x >= v ⇔ code(x) >= lower(v)`,
 /// `x <= v ⇔ code(x) < upper(v)`, `x > v ⇔ code(x) >= upper(v)`.
+///
+/// Code order is value order only for an [`OrderedCodeDomain`]. Every compiled
+/// read of the code order requires one: an ordered comparison with a closed
+/// operand calls `lower`/`upper`, and an ordered `where` between two variables
+/// of the domain or a `min`/`max` over one compares or folds stored codes, so
+/// A-Domain records the witness [`domain::ordered`] for it. On a domain that
+/// implements only `CodeDomain` all of these are rejected by rustc; equality,
+/// `!=`, joins and memberships need `exact` alone.
 pub trait CodeDomain {
     type Value: ?Sized;
     type Code;
@@ -211,8 +219,10 @@ pub trait CodeDomain {
 }
 
 /// An order-preserving [`CodeDomain`]: codes sort exactly as their values.
-/// Unordered domains (first-sight interners) do not implement it, so ordered
-/// `where` comparisons on their columns are rejected by rustc.
+/// Law: for present values `x`, `y`, `x <= y ⇔ exact(x) <= exact(y)` (by
+/// `Ord` on `Value` and `Code`). Unordered domains (first-sight interners) do
+/// not implement it, so every compiled read of their code order (ordered
+/// `where` comparisons, `min`/`max`) is rejected by rustc.
 pub trait OrderedCodeDomain: CodeDomain {
     /// The least code whose value is not less than `value`.
     fn lower(&self, value: &Self::Value) -> Self::Code;
@@ -240,6 +250,19 @@ impl<T: OrderedCodeDomain + ?Sized> OrderedCodeDomain for &T {
 pub mod domain {
     use super::{CodeDomain, OrderedCodeDomain};
     use std::borrow::Borrow;
+
+    /// The zero-sized value of an A-Domain `ordered` capture: evidence that
+    /// the domain's code order is its value order.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct Ordered;
+
+    /// The A-Domain order requirement: an ordered comparison between two
+    /// codes of `domain`, or a `min`/`max` over its codes, compiles only for an
+    /// [`OrderedCodeDomain`]. No runtime work.
+    #[inline(always)]
+    pub fn ordered<D: OrderedCodeDomain + ?Sized>(_: &D) -> Ordered {
+        Ordered
+    }
 
     pub fn exact<D, V>(domain: &D, value: &V) -> D::Code
     where

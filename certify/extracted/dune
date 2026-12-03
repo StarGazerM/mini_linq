@@ -1,0 +1,9 @@
+(coq.extraction
+ (prelude Extract)
+ (extracted_modules certified)
+ (theories Stdlib MenhirLib MiniLinq MiniLinqParser))
+
+(library
+ (name certified)
+ (modules certified)
+ (flags (:standard -w -a)))

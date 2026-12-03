@@ -73,7 +73,7 @@ def check_rule_inventory():
     return labels
 
 
-STATUSES = {"exact", "weaker", "stronger", "unimplemented", "unverified", "no-rule"}
+STATUSES = {"exact", "weaker", "stronger", "unimplemented", "unverified", "no-rule", "failing"}
 
 
 def check_conformance(rules):

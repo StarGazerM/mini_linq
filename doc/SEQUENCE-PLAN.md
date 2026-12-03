@@ -388,7 +388,7 @@ the grading and recorded analysis. Recorded today: dispatch boundaries
 (`analysis.dispatches`), publication kinds (BE-Publication), output protocol
 (`output …`), distributed tile parts (`Dispatch::parts`), range access
 (`883d60f8`). The 2026-10-28 launch violations are now recorded in
-`Dispatch::gpu` by `languages/cq-lang-sequence/src/gpu.rs`, with launch
+`Dispatch::gpu` by `experiments/gpu/sequence/ir/src/launch.rs`, with launch
 preparation owned by the target's `gpu::realization::Realization.launches`:
 
 | Decision | Recorded fact / consumer | Status |

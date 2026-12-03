@@ -1,4 +1,3 @@
-use cq_lang_sequence::check_grading;
 include!("support/stack.rs");
 use quote::ToTokens;
 
@@ -36,12 +35,12 @@ fn triangle_retains_i64_payloads_and_its_recorded_plan() {
         graded gpu { Edges at host; ByB at host; ByA at host; result at device; }
     };
     let program = cq_gpu_sequence_core::runs::record_representation(&physical, &structures, &program).unwrap();
-    let analysis = check_grading(&physical, &structures, &program, &cq_gpu_sequence::machine()).unwrap();
+    let analysis = cq_gpu_sequence::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
     assert_eq!(analysis.dispatches.len(), 1);
     assert_eq!(
-        analysis.dispatches[0].gpu.as_ref().unwrap().capacity,
-        cq_lang_sequence::gpu::InitialCapacity::DispatchCount(
-            cq_lang_sequence::gpu::ReservationSeed::Zero
+        analysis.launches[0].capacity,
+        cq_lang_gpu::InitialCapacity::DispatchCount(
+            cq_lang_gpu::ReservationSeed::Zero
         )
     );
     let translated = cq_gpu_sequence::translate(&physical, &structures, &program, &analysis).unwrap();
@@ -80,7 +79,7 @@ fn triangle_retains_i64_payloads_and_its_recorded_plan() {
     smallest_structures.structures
         .declare(&cq_gpu_sequence::providers::declarations())
         .unwrap();
-    let analysis = check_grading(&smallest_physical, &smallest_structures, &program, &cq_gpu_sequence::machine()).unwrap();
+    let analysis = cq_gpu_sequence::check_grading(&smallest_physical, &smallest_structures, &program, &Default::default()).unwrap();
     let error = cq_gpu_sequence::translate(&smallest_physical, &smallest_structures, &program, &analysis).unwrap_err();
     assert!(
         error

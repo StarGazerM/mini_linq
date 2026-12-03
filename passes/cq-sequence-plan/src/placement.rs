@@ -897,8 +897,9 @@ mod tests {
             }
         }
         Machine {
-            gpu: None,
-            name: syn::parse_quote!(gpu),
+            refine: None,
+            root_partition: None,
+            name: syn::parse_quote!(target),
             items: 1,
             key_partition_threshold: 65536,
             key_partition_cache_threshold: 6 * 1024 * 1024,
@@ -1143,7 +1144,7 @@ mod tests {
     fn unsupported_authored_provider_read_grade_is_not_replaced() {
         let (physical, structures, source) = membership();
         let source =
-            crate::rewrites::grade(&physical, &structures, &source, quote::quote!(gpu, answer at host)).unwrap();
+            crate::rewrites::grade(&physical, &structures, &source, quote::quote!(target, answer at host)).unwrap();
         let facts = cq_lang_sequence::contract::check(&physical, &structures, &source).unwrap();
             let structures_analysis = cq_lang_sequence::structures::contract::check(&physical, &structures).unwrap();
         let available = catalog(vec![
@@ -1199,7 +1200,7 @@ mod tests {
         (physical, structures, source)
     }
 
-    // GPU-NativeAbi: nativeness of the scanned host provider is its token's
+    // Native ABI: nativeness of the scanned host provider is its token's
     // declared `abi` fact. Catalog read levels are consumption facts only.
     #[test]
     fn rebuilding_a_declared_native_provider_publishes_device_rows() {

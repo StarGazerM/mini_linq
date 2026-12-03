@@ -54,14 +54,27 @@ pub fn check_grading(physical: &crate::structures::physical::Program, structures
     crate::contract::Checker::default().check_grading(physical, structures, program, machine)
 }
 
-pub(crate) fn check_grading_in(
+/// Grade like [`check_grading`], with `refine` in place of the machine's own
+/// refinement; the caller keeps the refinement's records.
+pub fn check_refined<R>(
+    physical: &crate::structures::physical::Program,
+    structures: &crate::structures::Program,
+    program: &Program,
+    machine: &Machine,
+    refine: impl FnOnce(&crate::Refining<'_>) -> syn::Result<(R, crate::RangePublications)>,
+) -> syn::Result<(Analysis, R)> {
+    crate::contract::Checker::default().check_refined(physical, structures, program, machine, refine)
+}
+
+pub(crate) fn check_grading_in<R>(
     physical: &crate::structures::physical::Program,
     structures: &crate::structures::Program,
     program: &Program,
     machine: &Machine,
     mut analysis: Analysis,
     structure_analysis: &crate::structures::Analysis,
-) -> syn::Result<Analysis> {
+    refine: impl FnOnce(&crate::Refining<'_>) -> syn::Result<(R, crate::RangePublications)>,
+) -> syn::Result<(Analysis, R)> {
     // Formal rule BE-Abort: every below-host dispatch records a channel to the
     // distinguished host root, to be discharged by the target's emitter/runtime.
     if symbol_name(&machine.root.name) != "host" {
@@ -255,20 +268,17 @@ pub(crate) fn check_grading_in(
             channel: unit.failure_channel.clone(),
         });
     }
-    if let Some(gpu) = &machine.gpu {
-        let executions = crate::gpu::derive(physical, structure_analysis, program, &analysis, gpu)?;
-        for (dispatch, execution) in analysis.dispatches.iter_mut().zip(executions) {
-            dispatch.gpu = Some(execution);
-        }
-        crate::gpu::check(program, &analysis)?;
-        // Publication codecs copy the column bounds sources recorded by bindings.
-        analysis.gpu_bindings = (gpu.bindings)(physical, structures, program, structure_analysis, &analysis)?;
-        analysis.gpu_publications = crate::gpu::publication::derive(physical, program, structure_analysis, &analysis)?;
-        crate::gpu::publication::check(physical, program, structure_analysis, &analysis, &analysis.gpu_publications)?;
-        analysis.gpu_bindings.realization = (gpu.realize)(physical, structures, program, structure_analysis, &analysis)?;
-    }
+    // Formal rule ST-Refine: a target refinement is derived and checked from
+    // these facts; it reports its range publications to BE-Resource.
+    let (refined, ranges) = refine(&crate::Refining {
+        physical,
+        structures,
+        program,
+        structure_analysis,
+        analysis: &analysis,
+    })?;
     // Check the target layout of the recorded resource demands against capacity.
-    for dispatch in &analysis.dispatches {
+    for (index, dispatch) in analysis.dispatches.iter().enumerate() {
         let Some(level) = checker
             .levels
             .iter()
@@ -285,7 +295,7 @@ pub(crate) fn check_grading_in(
                 "BE-Resource: a bounded machine resource needs a target layout model",
             )
         })?;
-        let shape = crate::resources::dispatch_shape(physical, structures, structure_analysis, program, &analysis, dispatch, machine)?;
+        let shape = crate::resources::dispatch_shape(physical, structures, structure_analysis, program, &analysis, dispatch, ranges.contains(&index), machine)?;
         let required_bytes = layout(&shape).map_err(|errors| {
             let mut annotated = None;
             for error in errors {
@@ -322,7 +332,7 @@ pub(crate) fn check_grading_in(
     }
     analysis.task_execution = crate::task_execution::analyze(physical, structure_analysis, program, &analysis);
     crate::blocks::check_task_covers(physical, structures, program, structure_analysis, &analysis)?;
-    Ok(analysis)
+    Ok((analysis, refined))
 }
 
 fn add_level<'a>(
@@ -1092,7 +1102,6 @@ impl<'a> Checker<'a> {
                 .iter()
                 .find_map(|&owner| self.parts.get(&self.name(owner)).copied().flatten());
             result.push(Dispatch {
-                gpu: None,
                 outer_store: domains.into_iter().next().expect("one domain was checked"),
                 members: owners.into_iter().map(|owner| self.name(owner)).collect(),
                 inner_stores: stores.into_iter().map(|owner| self.name(owner)).collect(),

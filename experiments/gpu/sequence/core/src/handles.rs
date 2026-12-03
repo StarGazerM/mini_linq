@@ -1,6 +1,6 @@
 //! Target-owned transport for host handles captured by device Rust callables.
 //! This is checked seam data, not parsed or printed query grammar.
-use cq_lang_sequence::gpu::realization::Capture;
+use cq_lang_gpu::realization::Capture;
 use quote::quote;
 use std::collections::{BTreeMap, BTreeSet};
 use syn::{Expr, Ident, Type};
@@ -166,7 +166,7 @@ mod tests {
     fn no_handles_preserve_capture_code_byte_for_byte() {
         let (records, _) = fixture();
         let bindings = DeviceCaptureBindings::bind(&records, Vec::new()).unwrap();
-        let captures = cq_lang_sequence::gpu::realization::Captures {
+        let captures = cq_lang_gpu::realization::Captures {
             captures: records, ..Default::default()
         };
         let before = crate::capture::print(&captures, None, None).unwrap();

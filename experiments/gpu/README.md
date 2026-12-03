@@ -588,8 +588,8 @@ pipeline {
         sequence = ::mini_linq::passes::sequence;
         decompose = [
             ::cq_gpu_sequence::decompose,
-            ::cq_sequence_rewrites::output(reserve_previous),
-            ::cq_sequence_rewrites::roots(spread),
+            ::cq_gpu_sequence::output(reserve_previous),
+            ::cq_gpu_sequence::roots(spread),
         ];
         grade = ::cq_gpu_sequence::machine_grade;
         print = ::cq_gpu_sequence::translate_arena;
@@ -770,7 +770,7 @@ Inline won the scattered, high-duplication case, but used 32 rather than
 second key publication: readers can inspect the immutable representative
 immediately after the slot CAS.
 
-Under GPU-HeadCursor, eligible rules writing the same head share one buffer,
+Under GPU-CallerOwned, eligible rules writing the same head share one buffer,
 a cursor and a sticky failure flag. Heads publishing together validate in
 one readback. A short head replays before any of those publications. For a
 retry and for the next hint in that phase, reserve 1.5 times the observed
@@ -1031,8 +1031,8 @@ and variants with a delta beyond such a barrier retain written order. This is
 explicit program advice, not a GPU-specific Datalog compiler or printer rule;
 the default incremental policy remains written order.
 
-DOOP also explicitly selects the checked Sequence
-`::cq_sequence_rewrites::output(reserve_previous)` advice after GPU decomposition.
+DOOP also explicitly selects the checked GPU refinement
+`::cq_gpu_sequence::output(reserve_previous)` advice after GPU decomposition.
 This changes only the recorded terminal capacity protocol; it does not alter
 the rule order, dispatch geometry, candidate bag, or admitted tuple sets.
 

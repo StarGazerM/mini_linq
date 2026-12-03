@@ -303,6 +303,30 @@ fn closed_lets_and_guards_are_captures_in_dependency_order() {
 }
 
 #[test]
+fn a_closed_let_whose_binder_a_branch_atom_uses_stays_in_the_body() {
+    // WF-Capture: Q includes branch-local binders. As a capture, `k` would
+    // become a fresh binder of `R(x, k)` instead of restricting it to 5.
+    for source in [
+        quote! { struct Q; relation R(a:i32,b:i32); relation S(a:i32);
+            answer(x,k) :- let k:i32 = 5, { R(x,k) } | { S(x) }; },
+        quote! { struct Q; relation P(a:i32); relation R(a:i32,b:i32); relation S(a:i32);
+            answer(x,k) :- P(x), let k:i32 = 5, { R(x,k) } else { S(x) }; },
+        quote! { struct Q; relation R(a:i32,b:i32); relation S(a:i32); relation T(a:i32);
+            answer(x) :- let k:i32 = 5, { { R(x,k) } | { S(x) } } | { T(x) }; },
+    ] {
+        let normal = cq::normal::normalize(&cq(source)).unwrap();
+        assert!(normal.query.captures.is_empty(), "{}", normal.to_token_stream());
+        assert!(matches!(&normal.query.body[normal.query.body.len() - 2], cq::BodyItem::Let(_)));
+        cq::normal::check(&normal).unwrap();
+    }
+    let hoisted = cq(quote! {
+        struct Q; relation R(a:i32,b:i32); relation S(a:i32);
+        answer(x,k) :- { R(x,k) } | { S(x) } capture { let k:i32 = 5; };
+    });
+    assert!(cq::contract::check(&hoisted).is_err());
+}
+
+#[test]
 fn closed_let_where_equality_becomes_a_closed_relational_restriction() {
     let source = cq(quote! {
         struct CaptureLiteral;

@@ -2,7 +2,6 @@
 mod support;
 use cq_lang_sequence::structures::{Program as Structures, physical::Program as Physical};
 use cq_lang_sequence::{Program, bounds, contract};
-use cq_sequence_plan::Advice;
 
 fn program() -> (Physical, Structures, Program) {
     fixture! {
@@ -63,48 +62,6 @@ fn prefix_bound_checker_accepts_weaker_records_and_rejects_missing_premises() {
     let mut unsupported = analysis.prefix_bounds.clone();
     unsupported.get_mut("r").unwrap().keys.clear();
     assert!(bounds::check(&physical, &source, &unsupported).is_err());
-}
-
-#[test]
-fn retention_checks_policy_and_chain_premises_without_replaying_advice() {
-    let (physical, structures, source) = program();
-    // Independent policy records are legal; neither is required to equal a
-    // producer's preferred machine geometry.
-    for (tile, minimum) in [(32, 50), (64, 100)] {
-        Advice::Retain {
-            name: syn::parse_quote!(joined),
-            rows: 100,
-            tile,
-            minimum,
-        }
-        .apply(&physical, &structures, &source)
-        .unwrap();
-    }
-    for (rows, tile, minimum) in [(99, 32, 50), (100, 1, 50), (100, 32, 101)] {
-        assert!(
-            Advice::Retain {
-                name: syn::parse_quote!(joined),
-                rows,
-                tile,
-                minimum
-            }
-            .apply(&physical, &structures, &source)
-            .is_err()
-        );
-    }
-    let mut no_follower = source.clone();
-    no_follower.sequence.definitions[4].term = syn::parse_quote!(store flatten lookup t [b] joined);
-    contract::check(&physical, &structures, &no_follower).unwrap();
-    assert!(
-        Advice::Retain {
-            name: syn::parse_quote!(joined),
-            rows: 100,
-            tile: 32,
-            minimum: 50,
-        }
-        .apply(&physical, &structures, &no_follower)
-        .is_err()
-    );
 }
 
 /// BE-PrefixEstimate: a measured filtered count for a result changes only the

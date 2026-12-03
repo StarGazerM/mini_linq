@@ -174,7 +174,8 @@ domains. Atom literals and normalization identities remain occurrence facts.
 
 \paragraph{Normal form.}
 CQ$_{\rm NF}$ restricts the same \code{cq::Program}: every positive atom argument is a
-distinct bare variable or a literal, every head argument a variable. Negated
+distinct bare variable or a literal, every head argument a bound variable or a
+capture name (WF-NF). Negated
 atoms retain bound variables, constants and wildcards and never bind names.
 Shared names across atoms are natural-join variables. Literals remain in their atom: they
 restrict the corresponding declared columns and drop those columns from the
@@ -204,6 +205,10 @@ capture value is evaluated once without recognizing or rewriting Rust.
 A-Domain records a distinct typed capture
 \code{domain k:T in [id] (D) = f(t)}, with $f\in\{\mathsf{exact},\mathsf{lower},\mathsf{upper}\}$.
 Only its Rust realization prints \code{::cq\_storage::domain::f(\&(D), \&(t))}.
+A-DomainOrder records the operand-free requirement
+\code{domain k: ::cq\_storage::domain::Ordered in [id] (D) = ordered(\_)}, realized as
+the zero-sized witness \code{::cq\_storage::domain::ordered(\&(D))}, which needs
+\code{OrderedCodeDomain}; no clause reads it.
 An authored \code{let} containing that identical Rust call remains opaque.
 Normalization and WF-Domain inspect only the typed record, allowed function
 and recorded domain id, never Rust expression equality or the generated call.
@@ -244,7 +249,10 @@ names and have query-closed Rust operands; types are checked only by rustc.
 \Rule{WF-Domain}{\forall x.\ \text{all positive occurrences of }x\text{ sit at columns with one recorded domain id }d_x\ (\text{or none})\\
  \text{every closed operand compared with }x,\ d_x\ne\bot,\text{ names a typed capture }\mathsf{Domain}(k,T,f,d_x,D,t)\\
  \text{every positive-atom literal }t\text{ at a column of domain id }d\text{ has a capture }\mathsf{Domain}(k,T,\mathsf{exact},d,D,t)\\
- f=\mathsf{exact}\text{ for }=,\ne;\quad f\in\{\mathsf{lower},\mathsf{upper}\}\text{ for }<,\geq\quad
+ f=\mathsf{exact}\text{ for }=,\ne;\quad f\in\{\mathsf{lower},\mathsf{upper}\}\text{ for }<,\geq\\
+ \text{an ordered comparison of two variables of domain id }d\text{, and a head }\mathsf{min}/\mathsf{max}\text{ over one, have a capture }\mathsf{Domain}(k,\mathsf{Ordered},\mathsf{ordered},d,D,\_)\\
+ \text{no head }\mathsf{sum}(x)\text{ has }d_x\ne\bot\text{ (a domain has no decode; codes do not sum to the sum of values)}\\
+ \text{variables are the query binders visible at each clause (enclosing and the branch's own)}\quad
  \text{a declared answer domain id equals its head variable's }d_x}
  {\mathsf{WF}_{Dom}(s)\Downarrow\ok}
 \end{mathpar}

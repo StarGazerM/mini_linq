@@ -518,15 +518,15 @@ pub fn apply_sequence(
     structures: &cq_lang_structures::Program,
     source: &cq_lang_sequence::Program,
     invocations: &[String],
-) -> syn::Result<cq_sequence_plan::Planned> {
-    let mut planned = cq_sequence_plan::Planned {
+) -> syn::Result<cq_gpu_sequence::plan::Planned> {
+    let mut planned = cq_gpu_sequence::plan::Planned {
         physical: physical.clone(),
         structures: structures.clone(),
         program: source.clone(),
         trace: Vec::new(),
     };
     for invocation in invocations {
-        let step: cq_sequence_plan::Advice = syn::parse_str(invocation)?;
+        let step: cq_gpu_sequence::plan::Advice = syn::parse_str(invocation)?;
         (planned.physical, planned.structures, planned.program) =
             step.apply(&planned.physical, &planned.structures, &planned.program)?;
         planned.trace.push(step);
@@ -534,7 +534,7 @@ pub fn apply_sequence(
     Ok(planned)
 }
 
-pub fn trace_tokens(trace: &[cq_sequence_plan::Advice]) -> String {
+pub fn trace_tokens(trace: &[cq_gpu_sequence::plan::Advice]) -> String {
     quote!(#(#trace);*).to_token_stream().to_string()
 }
 
@@ -630,16 +630,16 @@ pub fn hand_schedule(
     structures: &cq_lang_structures::Program,
     source: &cq_lang_sequence::Program,
     recipe: &Schedule,
-) -> syn::Result<cq_sequence_plan::Planned> {
+) -> syn::Result<cq_gpu_sequence::plan::Planned> {
     use cq_sequence_plan::Advice;
-    let suggested = cq_sequence_plan::decompose(
+    let suggested = cq_gpu_sequence::plan::decompose(
         physical,
         structures,
         source,
         &cq_gpu_sequence::machine(),
         &cq_gpu_sequence::catalog(),
     )?;
-    let mut planned = cq_sequence_plan::Planned {
+    let mut planned = cq_gpu_sequence::plan::Planned {
         physical: physical.clone(),
         structures: structures.clone(),
         program: source.clone(),
@@ -654,8 +654,10 @@ pub fn hand_schedule(
     }
     let mut geometry = Vec::new();
     for step in suggested.trace {
-        if geometry_target(&step).is_some() {
-            geometry.push(step);
+        if let cq_gpu_sequence::plan::Advice::Plan(plan) = &step
+            && geometry_target(plan).is_some()
+        {
+            geometry.push(plan.clone());
             continue;
         }
         (planned.physical, planned.structures, planned.program) =
@@ -672,13 +674,11 @@ pub fn hand_schedule(
         .clone();
     // GR-RootTile: the recipe's partition is the width; the planner's root
     // estimate cuts a few-tile root into enough tiles to fill the device.
-    let machine = cq_gpu_sequence::machine();
-    let root_tile = |planned: &cq_sequence_plan::Planned, store: &syn::Ident| {
-        cq_sequence_plan::authored_tile(
+    let root_tile = |planned: &cq_gpu_sequence::plan::Planned, store: &syn::Ident| {
+        cq_gpu_sequence::plan::authored_tile(
             &planned.physical,
             &planned.structures,
             &planned.program,
-            &machine,
             store,
             recipe.partition,
         )
@@ -698,7 +698,7 @@ pub fn hand_schedule(
     {
         let device = planned.trace.iter().any(|step| {
             matches!(step,
-            Advice::Grade { name, level, .. }
+            cq_gpu_sequence::plan::Advice::Plan(Advice::Grade { name, level, .. })
                 if *name == definition.name && level.iter().any(|level| level == "device"))
         });
         if device
@@ -806,7 +806,7 @@ pub fn hand_schedule(
     for step in schedule {
         (planned.physical, planned.structures, planned.program) =
             step.apply(&planned.physical, &planned.structures, &planned.program)?;
-        planned.trace.push(step);
+        planned.trace.push(cq_gpu_sequence::plan::Advice::Plan(step));
     }
     Ok(planned)
 }
