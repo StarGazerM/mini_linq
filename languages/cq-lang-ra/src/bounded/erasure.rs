@@ -31,7 +31,18 @@ pub fn erase_bounded(program: &Program) -> syn::Result<Cow<'_, Program>> {
             emit(Operator::NaturalJoin(Box::new(NaturalJoin {natural_join_token:Default::default(), left:left.clone(), with_token:Default::default(),right:read.right.clone()})))
         } else { read.right.clone() };
         for (_, test) in read.stream_predicates() {
-            cursor = emit(test.into_owned().into_operator(cursor).expect("stream predicate"));
+            cursor = emit(match test.into_owned() {
+                crate::ReadTest::Restrict(..) => unreachable!("preselection is not a stream test"),
+                crate::ReadTest::Select(condition) => Operator::Select(Box::new(crate::Select {
+                    select_token: Default::default(), input:cursor, if_token: Default::default(),
+                    condition_paren: Default::default(), condition,
+                })),
+                crate::ReadTest::Guard(g) => Operator::Guard(Box::new(crate::Guard {
+                    guard_token: Default::default(), input:cursor, if_token: Default::default(),
+                    capture: g.capture, condition_paren: Default::default(),
+                    condition: g.condition, environment: g.environment,
+                })),
+            });
         }
         // A restriction-only first read still needs a named alias. A full
         // heading projection is exactly that alias under RA's set semantics.

@@ -56,6 +56,8 @@ impl Cost {
         analysis: &Analysis,
     ) -> syn::Result<Self> {
         let structures_analysis = structures::contract::check(physical, structures)?;
+        // Sequence results and Structures facts name the executable graph.
+        let physical = structures_analysis.executable(physical);
         let mut evaluator = Evaluator {
             physical,
             structures_analysis: &structures_analysis,
@@ -774,6 +776,9 @@ impl Evaluator<'_> {
                 let mut current = result.clone();
                 let mut changes_length = false;
                 let mut nested = false;
+                // A PH-Witness probe searches for one witness per parent; it
+                // yields each parent at most once and never expands.
+                let witness = self.structures_analysis.bounded_witnesses.contains_key(&result);
                 while current != fact.result {
                     let Some(definition) = self
                         .physical
@@ -788,7 +793,7 @@ impl Evaluator<'_> {
                         definition.operator,
                         Operator::Rename(_) | Operator::Project(_) | Operator::Unit(_)
                     );
-                    nested |= matches!(
+                    nested |= !witness && matches!(
                         definition.operator,
                         Operator::Probe(_, _) | Operator::Merge(_, _)
                     );

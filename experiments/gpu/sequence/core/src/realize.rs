@@ -180,16 +180,13 @@ fn eligible_cuts(
     facts: &Facts, sources: &BTreeMap<String, SourceRealization>,
     definition: &Definition, mut visit: impl FnMut(RangeCut),
 ) {
-    let select = match &definition.operator {
-        Operator::Select(s) | Operator::Point(_, s) | Operator::Range(_, s) => s,
-        _ => return,
-    };
+    let Some(select) = cq_lang_structures::executable::selection(&definition.operator) else { return };
     let mut input = symbol_name(&select.input);
     let keyed = loop {
         let Some(definition) = facts.definitions.get(&input) else { return };
         match &definition.operator {
             Operator::Probe(_, join) if join.columns.is_empty() => break join,
-            Operator::Select(s) | Operator::Range(_, s) | Operator::Point(_, s) => input = symbol_name(&s.input),
+            op if cq_lang_structures::executable::selection(op).is_some() => input = symbol_name(op.input().unwrap()),
             Operator::Guard(g) => input = symbol_name(&g.input),
             Operator::Project(p) => input = symbol_name(&p.input),
             _ => return,
@@ -216,28 +213,6 @@ fn eligible_cuts(
     }
 }
 
-/// Witness elimination is not a bag law. The result must be canonical and
-/// parent-only, reached through nothing but pure filters and projections.
-fn existence_suffix(facts: &Facts, probe: &str) -> Option<BTreeSet<String>> {
-    let body = &facts.physical.program;
-    if body.consumer_canonical.is_none() && !body.head_dedup() { return None; }
-    let Operator::Probe(_, join) = &facts.definitions[probe].operator else { return None };
-    let headings = &facts.structure_analysis.physical.headings;
-    let mut name = symbol_name(&body.returned);
-    let parent = &headings[&symbol_name(&join.left)];
-    if !headings[&name].iter().all(|c| parent.contains(c)) { return None; }
-    let mut suffix = BTreeSet::new();
-    while name != probe {
-        suffix.insert(name.clone());
-        match &facts.definitions.get(&name)?.operator {
-            Operator::Select(s) | Operator::Point(_, s) | Operator::Range(_, s) => name = symbol_name(&s.input),
-            Operator::Guard(g) => name = symbol_name(&g.input),
-            Operator::Project(p) => name = symbol_name(&p.input),
-            _ => return None,
-        }
-    }
-    Some(suffix)
-}
 
 /// Pair comparisons at the very same Physical probe. A selection is a
 /// witness only on a row-preserving continuation, and printing still needs
@@ -245,16 +220,13 @@ fn existence_suffix(facts: &Facts, probe: &str) -> Option<BTreeSet<String>> {
 fn stab_witnesses(facts: &Facts, sources: &BTreeMap<String, SourceRealization>) -> Vec<StabProbe> {
     let mut ends = BTreeMap::<_, (Vec<_>, Vec<_>)>::new();
     for (name, definition) in &facts.definitions {
-        let select = match &definition.operator {
-            Operator::Select(s) | Operator::Point(_, s) | Operator::Range(_, s) => s,
-            _ => continue,
-        };
+        let Some(select) = cq_lang_structures::executable::selection(&definition.operator) else { continue };
         let mut input = symbol_name(&select.input);
         let Some(join) = (loop {
             match facts.definitions.get(&input).map(|d| &d.operator) {
                 Some(Operator::Probe(_, j)) if j.columns.is_empty() => break Some(j),
-                Some(Operator::Select(s) | Operator::Point(_, s) | Operator::Range(_, s)) =>
-                    input = symbol_name(&s.input),
+                Some(op) if cq_lang_structures::executable::selection(op).is_some() =>
+                    input = symbol_name(op.input().unwrap()),
                 Some(Operator::Guard(g)) => input = symbol_name(&g.input),
                 Some(Operator::Project(p)) => input = symbol_name(&p.input),
                 _ => break None,
@@ -285,15 +257,13 @@ fn stab_witnesses(facts: &Facts, sources: &BTreeMap<String, SourceRealization>) 
         }
     }
     let mut probes = Vec::new();
-    for ((probe, provider, point), (starts, ends)) in ends {
-        let existence = existence_suffix(facts, &probe);
+    for ((_probe, provider, point), (starts, ends)) in ends {
         for (start_predicate, start_inclusive) in starts {
             for (end_predicate, end_field, end_inclusive) in &ends {
                 probes.push(StabProbe {
                     provider: provider.clone(), point: point.clone(),
                     start_predicate: start_predicate.clone(), start_inclusive,
                     end_predicate: end_predicate.clone(), end_field: *end_field, end_inclusive: *end_inclusive,
-                    existence: existence.clone(),
                 });
             }
         }
@@ -478,6 +448,7 @@ impl<'a> Facts<'a> {
         structure_analysis: &'a cq_lang_structures::Analysis,
         analysis: &'a Analysis,
     ) -> syn::Result<Self> {
+        let physical = structure_analysis.executable(physical);
         let definitions: BTreeMap<_, _> = physical
             .program
             .definitions
@@ -742,7 +713,8 @@ fn captures(facts: &Facts) -> syn::Result<Captures> {
                     &facts.codecs,
                 )
             }
-            Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) => {
+            op @ (Operator::Select(_) | Operator::Point(..) | Operator::Bounded(_)) => {
+                let select = cq_lang_structures::executable::selection(op).expect("executable selection");
                 let types = &structure_analysis.physical.rows[&symbol_name(&select.input)].types;
                 captures.relational(&select.condition, types, &facts.codecs)?
             }
@@ -752,8 +724,7 @@ fn captures(facts: &Facts) -> syn::Result<Captures> {
         records.device.insert(name.clone(), expression);
     }
     for (name, definition) in &facts.definitions {
-        if let Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) =
-            &definition.operator
+        if let Some(select) = cq_lang_structures::executable::selection(&definition.operator)
         {
             let types = &structure_analysis.physical.rows[&symbol_name(&select.input)].types;
             let mut condition = select.condition.clone();
@@ -809,7 +780,13 @@ pub(crate) fn host_bound(
             continue;
         };
         match &mut definition.operator {
-            Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) => {
+            Operator::Bounded(_) => {
+                let mut select = cq_lang_structures::executable::selection(&definition.operator)
+                    .expect("closed executable window").into_owned();
+                select.condition = condition.clone();
+                definition.operator = Operator::Select(Box::new(select));
+            }
+            Operator::Select(select) | Operator::Point(_, select) => {
                 select.condition = condition.clone();
             }
             Operator::Rename(rename) => {
@@ -1045,7 +1022,7 @@ fn tile_spine<'a>(
         spine.push(definition);
         match &definition.operator {
             Operator::Rename(rename) if rename.constants.is_none() => break,
-            Operator::Select(_) | Operator::Point(_, _) | Operator::Range(_, _)
+            Operator::Select(_) | Operator::Point(_, _) | Operator::Bounded(_)
             | Operator::Guard(_) | Operator::Project(_) => {}
             Operator::Bind(bind) if bind.for_token.is_none() => {}
             _ => return None,
@@ -1065,8 +1042,8 @@ fn tile_spine<'a>(
     for definition in &spine {
         match &definition.operator {
             Operator::Rename(_) | Operator::Project(_) => {}
-            Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select)
-                if tile_condition_column(&select.condition, &columns).is_some() => {}
+            op if cq_lang_structures::executable::selection(op).is_some_and(|s|
+                tile_condition_column(&s.condition, &columns).is_some()) => {}
             _ => return None,
         }
         if symbol_name(&definition.name) == source {
@@ -1125,7 +1102,7 @@ fn tile_predicate_definitions(
 ) -> BTreeMap<String, Definition> {
     let mut predicate = predicate.clone();
     match &mut predicate.operator {
-        Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) => {
+        Operator::Select(select) | Operator::Point(_, select) => {
             select.input = rename.name.clone();
         }
         _ => unreachable!("tile predicate is a relational selection"),
@@ -1160,8 +1137,7 @@ fn select_tiles(
         let mut loaded = BTreeSet::new();
         for definition in &spine {
             let consumer = symbol_name(&definition.name);
-            if let Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) =
-                &bound[&consumer].operator
+            if let Some(select) = cq_lang_structures::executable::selection(&bound[&consumer].operator)
                 && tile_condition_column(&select.condition, &source.columns).is_some()
             {
                 let isolated = tile_predicate_definitions(spine[0], &bound[&consumer]);
@@ -1173,8 +1149,7 @@ fn select_tiles(
                     column: interval.column,
                     bounds: interval.bounds,
                 });
-            } else if let Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) =
-                &definition.operator
+            } else if let Some(select) = cq_lang_structures::executable::selection(&definition.operator)
             {
                 loaded.extend(select.condition.columns().into_iter().filter(|field| source.columns.contains_key(field)));
             }
@@ -1230,8 +1205,7 @@ fn check_tiles(
     let mut loaded = BTreeSet::new();
     for definition in spine {
         let consumer = symbol_name(&definition.name);
-        if let Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) =
-            &bound[&consumer].operator
+        if let Some(select) = cq_lang_structures::executable::selection(&bound[&consumer].operator)
             && let Some(column) = tile_condition_column(&select.condition, &source.columns)
         {
             let test = tests.next().ok_or_else(fail)?;
@@ -1243,8 +1217,7 @@ fn check_tiles(
                 &consumer, host, &source.columns,
                 Some(&Interval { column: test.column.clone(), bounds: test.bounds.clone() }),
             )?;
-        } else if let Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) =
-            &definition.operator
+        } else if let Some(select) = cq_lang_structures::executable::selection(&definition.operator)
         {
             loaded.extend(select.condition.columns().into_iter().filter(|field| source.columns.contains_key(field)));
         }
@@ -2743,8 +2716,9 @@ fn check_resident_chain(
             .ok_or_else(|| error("resident source chain names an unknown definition"))?;
         match &definition.operator {
             Operator::Rename(rename) => break rename,
-            Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) => {
-                selections.push((current.clone(), &select.condition));
+            op @ (Operator::Select(_) | Operator::Point(..) | Operator::Bounded(_)) => {
+                let select = cq_lang_structures::executable::selection(op).expect("executable selection");
+                selections.push((current.clone(), select.condition.clone()));
                 current = symbol_name(&select.input);
             }
             Operator::Project(project) => current = symbol_name(&project.input),
@@ -2941,7 +2915,6 @@ mod tests {
             &|r| r.stab_probes[0].point = "lo".into(),
             &|r| r.stab_probes[0].end_inclusive = false,
             &|r| r.stab_probes[0].start_predicate = "a".into(),
-            &|r| r.stab_probes[0].existence = Some(BTreeSet::new()),
         ]);
     }
 

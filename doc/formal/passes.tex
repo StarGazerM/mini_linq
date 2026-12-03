@@ -1118,46 +1118,43 @@ recorded requirement; repeated reads may share that entry. Local WF-IX permits
 missing entries, while CK-Index requires complete coverage.
 
 \subsection{Physical lowering: IX $\to$ Physical}
-Before choosing modes, expand bounded reads into the current Physical
-vocabulary ($E(s)$). A non-root read becomes its named natural join on the
-equality key of its checked IX ordered demand. A root read starts at its
-right operand. Replay its stream comparisons and guards in order, including
-exact sources; already enforced right restrictions are not repeated. Grouped
-closed source comparisons on the ordered search column become one range
-selection. Ordinary selections may request a point through IX-Const but never
-acquire a range from their syntax. The membership projection can be deferred
-to an existing projection only while the hidden columns remain unobserved:
-they cannot affect a join key, binding, Rust scope, grouping, block schema
-or returned tuple. Defaults are first probes, eager semis and anti, and the
-union defaults of Section~\ref{sec:physical}.
+Each bounded read names its covering IX-Ordered descriptor. The producer
+copies its right result, key, fields, bound terms, comparison provenance and
+read protocol. Only residual stream predicates are executable tests; a
+source wholly discharged by exact bounds is not retested. Neither demand
+coverage nor membership must be rediscovered from a selection or a later
+projection. An absent left input denotes a unit parent, including consecutive
+closed windows on different columns. Ordinary defaults are first probes,
+eager semis and anti, and the union defaults of Section~\ref{sec:physical}.
 An occurrence's literal bindings remain on its rename, not a select operator.
 Such a rename is retained (\code{let}, or \code{exists} for an empty heading):
 every chosen index is built over the filtered, projected occurrence, and a
 stream source retains filtered rows rather than filtering a reusable host scan.
 \begin{mathpar}
 \Rule{PH-Lower}{\mathsf{WF}_{IX}(s)\quad\mathsf{WF}_{Physical}(t)\\
- \mathsf{erase}(t)=E(s).ra\quad\mathsf{demands}(s,t)\Downarrow\ok\\
+ \mathsf{erase}(t)\equiv_{\mathsf{exact}}s.ra\quad\mathsf{demands}(s,t)\Downarrow\ok\\
  t.host\_sets=A.host\_sets\quad
  t.consumer\_canonical=A.consumer\_canonical\quad
  \mathsf{check}_{physical}(s,t)\Downarrow\ok}
  {\mathsf{lower}_{physical}(s,A,t)}
 
-\Rule{PH-Range}{\theta\text{ constant order bounds on one column }c}
- {\mathsf{reads}(range\ select\ r\ if\ (\theta))=(r,\{c\},range)}
+\Rule{PH-Bounded}{s.read(j)=i\quad i=@r[K]\ \mathsf{ordered}\ c\ [\mathsf{summary}\ d]\quad
+ j=\mathsf{bounded}(p,r;K;c,B;d,A;\rho,\pi)}
+ {\mathsf{lower}(j)=@i\ \mathsf{bounded}(p,r;K;c,B;d,A;\rho\setminus\mathsf{whollyExact},\pi)}
 
 \Rule{CK-Demands}{\mathsf{WF}_{Physical}(t)\quad
  \forall(j,r,C,supply)\in\mathsf{keyedReads}(t)\text{ (excluding merge-left)}.\\
- E(s).\mathsf{read}(j)=(r,C,supply)}
+ s.\mathsf{read}(j)=(r,C,supply)\quad\text{and each bounded read names its covering ordered demand}}
  {\mathsf{demands}(s,t)\Downarrow\ok}
 
 \Rule{CK-Physical}{\mathsf{WF}_{IX}(s)\quad\mathsf{WF}_{Physical}(t)\\
- \mathsf{erase}(t)=E(s).ra\quad\mathsf{demands}(s,t)\quad
+ \mathsf{erase}(t)\equiv_{\mathsf{exact}}s.ra\quad\mathsf{demands}(s,t)\quad
  \mathsf{canonicalBoundaries}(t)\quad\textsc{CK-Return}(t,\Gamma)}
  {\mathsf{check}_{physical}(s,t)\Downarrow\ok}
 \end{mathpar}
 No missing demand is synthesized; merge has its own ordering premise; the check
-accepts any admissible recorded decisions. \emph{Refinement:} erasure equals
-the expansion of the source RA; the expansion preserves answers as sets.
+accepts any admissible recorded decisions. Erasure restores the named RA
+graph, modulo removal of whole-source residuals justified by exact bounds.
 In PH-Lower, $A$ is the parsed fact packet passed to
 \code{cq_physical_lowering::compile_with}; fields of the Physical body are
 written directly on $t$. The relation constrains successful producer outputs,

@@ -303,7 +303,7 @@ impl<'a> Context<'a> {
                 | cq_lang_structures::ReaderRef::Membership => continue,
                 cq_lang_structures::ReaderRef::Result(reader) => {
                     match &self.physical[reader].operator {
-                        Operator::Merge(..) | Operator::Point(..) | Operator::Range(..) => continue,
+                        Operator::Merge(..) | Operator::Point(..) | Operator::Bounded(..) => continue,
                         Operator::Probe(..) => true,
                         _ => false,
                     }

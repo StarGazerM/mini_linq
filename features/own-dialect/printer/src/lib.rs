@@ -159,6 +159,7 @@ fn compile(physical: &physical::Program, module: &structures::Program, consumer:
         }
     };
     let context = cq_physical_realization::sources_with(physical, module, &analysis, prepared)?;
+    let physical = analysis.executable(physical);
     let chunked = analysis
         .stages
         .keys()
@@ -264,7 +265,7 @@ fn selection_chain(
         match &definition.operator {
             Operator::Rename(_) => return Some(()),
             Operator::Project(project) => current = symbol_name(&project.input),
-            Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) => {
+            Operator::Select(select) | Operator::Point(_, select) => {
                 current = symbol_name(&select.input);
             }
             _ => return None,
@@ -328,6 +329,8 @@ impl Push<'_> {
                 continue;
             }
             if matches!(&definition.operator,Operator::Union(u) if u.fused.is_some())
+                || matches!(definition.operator, Operator::Bounded(_))
+                || self.analysis.bounded_witnesses.contains_key(&name)
                 || matches!(&definition.operator, Operator::Probe(_, keyed)
                     if self.analysis.stages.contains_key(&symbol_name(&keyed.left)))
             {
@@ -347,7 +350,7 @@ impl Push<'_> {
 
     fn emit(&mut self, result: &str, sink: Tokens) -> syn::Result<Tokens> {
         let definition = self.context.physical[result];
-        if self.streamed(result) && self.prepared_dependency(result) {
+        if matches!(self.reprs.get(result), Some(Repr::Pipe(_))) && self.prepared_dependency(result) {
             if !self.consumed.insert(result.to_owned()) {
                 return error(&definition.name, "own_push: prepared pipe is read twice");
             }
@@ -484,7 +487,10 @@ impl Push<'_> {
                 Ok(quote!(#[allow(unused_variables)] for #pattern in #rows { #sink }))
             }
             Operator::Project(project) => self.emit(&symbol_name(&project.input), sink),
-            Operator::Point(_, select) | Operator::Range(_, select) => {
+            // Positional, retained and streamed bounded reads use the shared
+            // prepared execution above; do not lower their tests again here.
+            Operator::Bounded(_) => unreachable!("bounded stream consumed through its prepared read"),
+            Operator::Point(_, select) => {
                 let input_name = symbol_name(&select.input);
                 let hidden = self.context.idents[&input_name].clone();
                 let output_hidden = self.context.idents[result].clone();
@@ -494,11 +500,7 @@ impl Push<'_> {
                 self.context
                     .idents
                     .insert(input_name.clone(), self.infos[&input_name].bindings.clone());
-                let rows = if matches!(definition.operator, Operator::Point(..)) {
-                    self.host_point(result, select)
-                } else {
-                    self.host_range(result, select)
-                };
+                let rows = self.host_point(result, select);
                 self.context.idents.insert(input_name.clone(), hidden);
                 self.context.idents.insert(result.to_owned(), output_hidden);
                 if let Some(rows) = rows {
@@ -649,8 +651,7 @@ impl Push<'_> {
                 Operator::Rename(_) => break,
                 Operator::Project(project) => current = symbol_name(&project.input),
                 Operator::Select(select)
-                | Operator::Point(_, select)
-                | Operator::Range(_, select) => current = symbol_name(&select.input),
+                | Operator::Point(_, select) => current = symbol_name(&select.input),
                 _ => unreachable!("chunked stages are plain selection chains"),
             }
         }
@@ -660,8 +661,7 @@ impl Push<'_> {
         let mut predicates = Vec::new();
         for definition in chain.iter().rev() {
             if let Operator::Select(select)
-            | Operator::Point(_, select)
-            | Operator::Range(_, select) = &definition.operator
+            | Operator::Point(_, select) = &definition.operator
             {
                 let input = symbol_name(&select.input);
                 let pattern = self.positional_pattern(&input);

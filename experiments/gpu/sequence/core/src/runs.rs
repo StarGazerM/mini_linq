@@ -116,7 +116,7 @@ pub(crate) fn scalar(ty: &Type) -> proc_macro2::TokenStream {
 // lookup uses a leading packed prefix and every physical run remains visible.
 pub fn bind(physical: &cq_lang_structures::physical::Program, source: &Program) -> syn::Result<Program> {
     let analysis = cq_lang_structures::contract::check(physical, source)?;
-    let definitions = physical
+    let definitions = analysis.executable(physical)
         .program
         .definitions
         .iter()

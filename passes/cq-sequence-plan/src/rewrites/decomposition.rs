@@ -12,8 +12,10 @@ pub fn partition_in(checker: &mut cq_lang_sequence::contract::Checker, physical:
 let index = definition(source, &name)?;
 let analysis = checker.check_shared(physical, structures, source)?;
 positive(&name, n, items)?;
+// Map names resolve in the executable graph Structures checked.
+let facts = cq_lang_sequence::structures::contract::check(physical, structures)?;
 let Some((index, depth)) = boundary(
-    physical,
+    facts.executable(physical),
     &analysis,
     source,
     index,

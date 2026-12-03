@@ -159,9 +159,9 @@ macro_rules! filtered_join {
                 relation H(e:i64,f:i64) = ([(2_i64,7_i64),(2,8),(4,9)]);
                 l = pipe rename L {a -> x,b -> y};
                 projected = pipe project l keep {x,y};
-                window = pipe range select projected if (y >= 10);
+                window = pipe @window_idx bounded [] with projected as [] key [] ordered y identity [0 >= 10 exact] rows where [0 discharged as [window] select (y >= 10)];
                 r = pipe rename R {c -> x,d -> z};
-                s = pipe range select r if (z > 1);
+                s = pipe @s_idx bounded [] with r as [] key [] ordered z identity [0 > 1 exact] rows where [0 discharged as [s] select (z > 1)];
                 $($build)*
                 j = pipe probe first [x] window,b;
                 out = let canon project j keep {x,y,z}; return out as answer(x,y,z);

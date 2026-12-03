@@ -306,6 +306,8 @@ pub(crate) fn select(
     structure_analysis: &cq_lang_structures::Analysis,
     analysis: &Analysis,
 ) -> syn::Result<Bindings> {
+    let original = physical;
+    let physical = structure_analysis.executable(original);
     let mut result = Bindings::default();
     let catalog = crate::catalog();
     let scanned: BTreeSet<_> = analysis
@@ -517,7 +519,7 @@ pub(crate) fn select(
         }
     }
     crate::domains::select(physical, structures, structure_analysis, &mut result)?;
-    check(physical, structures, program, structure_analysis, analysis, &result)?;
+    check(original, structures, program, structure_analysis, analysis, &result)?;
     Ok(result)
 }
 
@@ -530,6 +532,8 @@ pub(crate) fn check(
     analysis: &Analysis,
     records: &Bindings,
 ) -> syn::Result<()> {
+    let original = physical;
+    let physical = structure_analysis.executable(original);
     let catalog = crate::catalog();
     crate::domains::check(physical, structures, structure_analysis, records)?;
     let context = cq_print::Context::new(physical, structures, structure_analysis);
@@ -783,8 +787,8 @@ pub(crate) fn check(
         return Err(error("GPU-HostMaterialization: adapter names no device collection"));
     }
     let host = host_structures(structures, records)?;
-    cq_lang_structures::check_rewrite(physical, structures, physical, &host)?;
-    cq_lang_structures::contract::check(physical, &host)?;
+    cq_lang_structures::check_rewrite(original, structures, original, &host)?;
+    cq_lang_structures::contract::check(original, &host)?;
     Ok(())
 }
 

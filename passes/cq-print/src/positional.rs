@@ -196,10 +196,8 @@ impl Context<'_> {
                 }
             }
             ReadPredicate::Physical(_) => {
-                let (Operator::Point(_, s) | Operator::Range(_, s)) = &self.physical[name].operator
-                else {
-                    unreachable!()
-                };
+                let s = structures::executable::selection(&self.physical[name].operator)
+                    .expect("checked physical read");
                 let column = structures::condition_column(&self.physical[name].operator)
                     .expect("checked physical read");
                 let value = |term: &structures::syntax::constraint::Term| {
@@ -237,7 +235,7 @@ impl Context<'_> {
                 } else {
                     // Constant extraction is checked by selection. Conjuncts on
                     // the same column still run: an inconsistent point is empty.
-                    let constants = structures::selection_constants(s);
+                    let constants = structures::selection_constants(&s);
                     let v = value(&constants[&column]);
                     quote!(::cq_storage::Point(#v))
                 }
@@ -273,7 +271,8 @@ impl Context<'_> {
         let marker = &read.marker;
         let marker = quote!(<#marker>::default());
         let input = match &self.physical[name].operator {
-            Operator::Point(_, s) | Operator::Range(_, s) => symbol_name(&s.input),
+            Operator::Point(_, s) => symbol_name(&s.input),
+            Operator::Bounded(b) => symbol_name(&b.read.right),
             Operator::Semi(_, k) => symbol_name(&k.left),
             _ => unreachable!(),
         };
@@ -350,7 +349,8 @@ impl Context<'_> {
         let host = Self::positional_host(&symbol_name(&read.origin.base));
         let marker = read.marker.clone();
         let input = match &self.physical[name].operator {
-            Operator::Point(_, s) | Operator::Range(_, s) => symbol_name(&s.input),
+            Operator::Point(_, s) => symbol_name(&s.input),
+            Operator::Bounded(b) => symbol_name(&b.read.right),
             Operator::Semi(_, k) => symbol_name(&k.left),
             _ => return error(&self.physical[name].name, "unsupported selection spine"),
         };

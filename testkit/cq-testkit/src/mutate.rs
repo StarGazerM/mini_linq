@@ -458,13 +458,17 @@ pub fn physical(
                     Op::Semi(Default::default(), k.clone()),
                 );
             }
-            Op::Select(s) | Op::Point(_, s) | Op::Range(_, s) => {
+            Op::Bounded(b) => {
+                let mut changed = b.clone();
+                changed.read.search.bounds.pop();
+                with(Operator::DropConstraint, "drop search endpoint", Op::Bounded(changed));
+            }
+            Op::Select(s) | Op::Point(_, s) => {
                 for (operator, what, theta) in theta_variants(&s.condition) {
                     let mut s = s.clone();
                     s.condition = theta;
                     let op = match &definition.operator {
                         Op::Point(t, _) => Op::Point(*t, s),
-                        Op::Range(t, _) => Op::Range(*t, s),
                         _ => Op::Select(s),
                     };
                     with(operator, &what, op);

@@ -547,6 +547,7 @@ enum Operation {
         keys: Vec<String>,
         membership: bool,
         negated: bool,
+        witness: Option<String>,
         /// The PH-Smallest probe this range read realizes (GPU-Smallest).
         smallest: Option<String>,
     },
@@ -624,10 +625,33 @@ struct RangeProbe {
     bounds: TokenStream,
     payload: TokenStream,
     view: syn::Ident,
-    existence: bool,
+    /// Row inequalities actually enforced by partitions (never by a block summary).
+    covered: BTreeSet<(usize, usize, bool)>,
+
+}
+
+/// Module symbols depend on the execution ABI, not the spelling of its IX
+/// provenance. Preserve the established fingerprint of unary window kernels.
+/// This is a hash input only; the diagnostic stack always prints source IR.
+fn kernel_body_tokens(physical: &cq_lang_structures::physical::Program) -> TokenStream {
+    let b = &physical.program;
+    if !b.definitions.iter().any(|d| matches!(d.operator, Operator::Bounded(_))) {
+        return quote!(#physical);
+    }
+    let (decls, captures, consumer) = (&b.declarations, &b.captures, &b.consumer_canonical);
+    let defs = b.definitions.iter().map(|d| {
+        if let Operator::Bounded(_) = &d.operator {
+            let s = cq_lang_structures::executable::selection(&d.operator).expect("executable window");
+            let (id, mode, canon) = (&d.name, &d.mode, &d.canon);
+            quote!(#id = #mode #canon range #s ;)
+        } else { quote!(#d) }
+    });
+    let (canon,dedup,returned,head) = (&b.return_canon,&b.return_dedup,&b.returned,&b.head);
+    quote!(physical { #(#decls)* #captures #consumer #(#defs)* return #canon #dedup #returned as #head ; })
 }
 
 struct Compiler<'a> {
+    original: &'a cq_lang_structures::physical::Program,
     physical: &'a cq_lang_structures::physical::Program,
     structures: &'a cq_lang_structures::Program,
     structure_analysis: &'a cq_lang_structures::Analysis,
@@ -740,6 +764,7 @@ impl<'a> Compiler<'a> {
                         keys: keys.clone(),
                         membership: true,
                         negated,
+                        witness: self.structure_analysis.bounded_witnesses.contains_key(&result).then(|| result.clone()),
                         smallest: None,
                     });
                     chain.result = result.clone();
@@ -818,6 +843,7 @@ impl<'a> Compiler<'a> {
                         keys: keys.clone(),
                         membership,
                         negated: false,
+                        witness: None,
                         smallest,
                     });
                 }
@@ -1255,7 +1281,7 @@ impl<'a> Compiler<'a> {
         Ok(quote!(#(#copy)*))
     }
 
-    fn stab_probe(&self, provider: &str, rest: &[Operation], parent: &DeviceRow)
+    fn stab_probe(&self, provider: &str, rest: &[Operation], parent: &DeviceRow, witness: bool)
         -> syn::Result<Option<RangeProbe>>
     {
         let records = &self.analysis.gpu_bindings.realization.stab_probes;
@@ -1275,13 +1301,16 @@ impl<'a> Compiler<'a> {
             }
         }
         let mut cuts = TokenStream::new();
-        let mut existence = false;
+        let mut covered = BTreeSet::new();
         let Some((field, view, extent)) = self.rows.ordered_source(source) else { return Ok(None) };
         for probe in records.iter().filter(|p| &p.provider == source &&
             predicates.contains(&p.start_predicate) && predicates.contains(&p.end_predicate)) {
             let point = self.slot(&probe.point)?;
             if !parent.0.contains_key(&point) { continue; }
-            existence |= probe.existence.as_ref() == Some(&predicates);
+            if witness {
+                let &(slot, _) = self.rows.run_source_fields(source).unwrap().first().unwrap();
+                covered.insert((slot, point, probe.start_inclusive));
+            }
             let summary = Rows::stab_parameter(source, probe.end_field);
             self.rows.use_parameter(&summary);
             let (start, end) = (probe.start_inclusive, probe.end_inclusive);
@@ -1293,47 +1322,17 @@ impl<'a> Compiler<'a> {
             });
         }
         if cuts.is_empty() { return Ok(None); }
-        existence &= rest.iter().all(|op| !matches!(op, Operation::Lookup { .. } | Operation::Fold(_)));
-        let mut residual = TokenStream::new();
-        if existence {
-            // The complete, checked suffix is pure and parent-projecting.
-            // Evaluate its actual predicates (including opaque guards) on
-            // each candidate, without publishing or counting rejected rows.
-            let mut candidate = parent.clone();
-            for &(slot, physical) in self.rows.run_source_fields(source).expect("ordered run") {
-                let physical = physical as u32;
-                candidate.0.insert(slot, quote!(::gpu_datalog_runtime::radix_run::device::decode_key(
-                    #view, __range_run, lo, #physical)));
-            }
-            let mut checks = TokenStream::new();
-            for op in rest {
-                if let Operation::Map(name, input) = op {
-                    checks.extend(self.rows.map(name, input, quote!(__row), quote!(__matches))?);
-                }
-            }
-            let checks = candidate.rewrite(checks)?;
-            residual = quote! {
-                while lo < hi {
-                    let mut __matches = true;
-                    #checks
-                    if __matches { __stab_found = true; hi = lo + 1; break; }
-                    lo += 1;
-                }
-            };
-        }
-        let unmatched = existence.then(|| quote!(&& !__stab_found));
         if std::env::var_os("CQ_GPU_SEQUENCE_DUMP").is_some() {
-            eprintln!("gpu_interval_stab\t{}\t{}\texistence={existence}", self.physical.program.head.relation, source);
+            eprintln!("gpu_interval_stab\t{}\t{}\texistence={witness}", self.physical.program.head.relation, source);
         }
         Ok(Some(RangeProbe {
-            existence,
-            payload: if existence { TokenStream::new() } else { self.rows.run_payload(source) },
+            covered,
+            payload: self.rows.run_payload(source),
             bounds: quote! {
                 let (mut __begin, mut __end) = (0u32, 0u32);
-                if __live #unmatched {
+                if __live {
                     let (mut lo, mut hi) = #extent;
                     #cuts
-                    #residual
                     if hi > u32::MAX as u64 {
                         ::cq_gpu_sequence_runtime::device::flag_overflow(__meta.add(2));
                     } else {
@@ -1348,7 +1347,7 @@ impl<'a> Compiler<'a> {
     /// Fuse conjunctive column bounds from this particular continuation into
     /// its empty-key expansion. Keep every predicate at its original site:
     /// conditions on other fields and opaque guards remain residuals.
-    fn range_probe(&self, provider: &str, rest: &[Operation], parent: &DeviceRow)
+    fn range_probe(&self, provider: &str, rest: &[Operation], parent: &DeviceRow, witness: bool)
         -> syn::Result<Option<RangeProbe>>
     {
         let records = &self.analysis.gpu_bindings.realization.range_probes;
@@ -1358,6 +1357,7 @@ impl<'a> Compiler<'a> {
             return Ok(None); // Flat publications do not advertise radix order.
         }
         let mut bounds = Vec::new();
+        let mut covered = BTreeSet::new();
         for op in rest {
             match op {
                 Operation::Tile | Operation::Flatten => {}
@@ -1369,6 +1369,10 @@ impl<'a> Compiler<'a> {
                                 let lower = cut.side == cq_lang_sequence::gpu::realization::Side::Lower;
                                 if parent.0.contains_key(&other) {
                                     bounds.push((lower, other, lower != cut.inclusive));
+                                    if witness {
+                                        let field = self.slot(&cut.field)?;
+                                        covered.insert(if lower { (other,field,cut.inclusive) } else { (field,other,cut.inclusive) });
+                                    }
                                 }
                             }
                         }
@@ -1385,7 +1389,7 @@ impl<'a> Compiler<'a> {
                 #view, __range_run, #field, lo, hi, __row[#other] as i64, #after_equal);)
         });
         Ok(Some(RangeProbe {
-            existence: false,
+            covered,
             payload: self.rows.run_payload(source),
             bounds: quote! {
                 let (mut __begin, mut __end) = (0u32, 0u32);
@@ -1401,6 +1405,108 @@ impl<'a> Compiler<'a> {
             },
             view,
         }))
+    }
+
+    /// PH-Witness is a per-parent read, not a test on bucket cardinality:
+    /// apply all of its local row functions to the same RHS candidate.
+    fn witness_lookup(&self, name: &str, provider: &str, keys: &[String], parent: &DeviceRow)
+        -> syn::Result<TokenStream>
+    {
+        let w = &self.structure_analysis.bounded_witnesses[name];
+        let Some(last) = w.predicates.last() else {
+            return self.lookup(provider, keys, true).and_then(|t| parent.rewrite(t));
+        };
+        let tests = [Operation::Map(last.clone(), w.probe.clone())];
+        let range = if keys.is_empty() {
+            match self.stab_probe(provider, &tests, parent, true)? {
+                Some(probe) => Some(probe),
+                None => self.range_probe(provider, &tests, parent, true)?,
+            }
+        } else { None };
+        let (bounds, load, runs, covered) = if let Some(range) = range {
+            let view = range.view;
+            let bounds = parent.rewrite(range.bounds)?;
+            (bounds, range.payload, Some((format_ident!("__range_run"),view)), range.covered)
+        } else {
+            let bounds = parent.rewrite(self.lookup(provider, keys, false)?)?;
+            let load = self.payload(provider, keys, quote!(__child_position))?;
+            let runs = if self.rows.radix_provider(provider).is_some() || self.rows.run_provider(provider) {
+                Some((format_ident!("__cq_run_{provider}"), self.rows.provider(provider)?.0))
+            } else { None };
+            (bounds, load, runs, BTreeSet::new())
+        };
+        let mut checks = TokenStream::new();
+        let mut prior = w.probe.as_str();
+        for predicate in &w.predicates {
+            // Discharge requires the source's exactness proof and an actual
+            // partition covering every comparison in that source.
+            let skip = !covered.is_empty() && w.discharged.contains(predicate) && {
+                let ds = self.rows.map_definitions(predicate, prior)?;
+                matches!(&ds[0].operator, Operator::Select(s) if s.condition.equalities.is_empty() &&
+                    s.condition.constraints.iter().all(|c| self.covered_constraint(c, &covered)))
+            };
+            if !skip {
+                checks.extend(self.rows.map(predicate, prior, quote!(__row), quote!(__matches))?);
+            }
+            prior = predicate;
+        }
+        let used = DeviceRow::uses(checks.clone())?;
+        let mut child = parent.clone();
+        let mut locals = TokenStream::new();
+        let writes = DeviceRow::writes(load.clone())?;
+        for slot in writes.intersection(&used) {
+            let id = format_ident!("__witness_field_{slot}");
+            locals.extend(quote!(let mut #id: i64 = 0;));
+            child.0.insert(*slot, quote!(#id));
+        }
+        let dead = writes.difference(&used).copied().collect();
+        let load = child.rewrite_with_dead(load, &dead)?;
+        let checks = child.rewrite(checks)?;
+        let scan = quote! {
+            #bounds
+            for __child_position in __begin..__end {
+                #locals #load
+                let mut __matches = true;
+                #checks
+                if __matches { __witness_found = true; break; }
+            }
+        };
+        let scan = match runs {
+            Some((run,view)) => quote!(for #run in 0..#view.keys.run_count { #scan if __witness_found { break; } }),
+            None => scan,
+        };
+        Ok(quote!(let mut __witness_found = false; if __live { #scan } let __member_found = __witness_found;))
+    }
+
+    fn covered_constraint(&self, c: &cq_syntax::Constraint, covered: &BTreeSet<(usize, usize, bool)>) -> bool {
+        use cq_syntax::constraint::{Constraint, Term::Variable};
+        let expected = match c {
+            Constraint::Compare { left: Variable(_), right: Variable(_), comparison } if comparison.ordered() => 1,
+            Constraint::Between { term: Variable(_), low: Variable(_), high: Variable(_) } => 2,
+            Constraint::Or(arms) if arms.len() == 1 => return arms[0].iter().all(|c| self.covered_constraint(c, covered)),
+            _ => return false,
+        };
+        let mut proven = 0;
+        c.column_bounds(&mut |lo, hi, inclusive| {
+            if let (Some(&lo), Some(&hi)) = (self.rows.columns.get(&symbol_name(lo)), self.rows.columns.get(&symbol_name(hi))) {
+                proven += usize::from(covered.contains(&(lo, hi, inclusive)));
+            }
+        });
+        proven == expected
+    }
+
+    fn witness_parent_slots(&self, name: &str, live: &mut BTreeSet<usize>) -> syn::Result<()> {
+        let w = &self.structure_analysis.bounded_witnesses[name];
+        if let Some(last) = w.predicates.last() {
+            let mut used = BTreeSet::new();
+            self.rows.map_live_columns(last, &w.probe, &mut used)?;
+            for column in &self.structure_analysis.physical.headings[&symbol_name(&w.left)] {
+                if let Some(slot) = self.rows.columns.get(column) {
+                    if used.contains(slot) { live.insert(*slot); }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn lookup(
@@ -1824,6 +1930,7 @@ impl Kernel<'_, '_> {
                     keys,
                     membership,
                     smallest,
+                    witness,
                     ..
                 } => {
                     if !membership {
@@ -1831,6 +1938,7 @@ impl Kernel<'_, '_> {
                             live.remove(&self.compiler.slot(&column)?);
                         }
                     }
+                    if let Some(w) = witness { self.compiler.witness_parent_slots(w, &mut live)?; }
                     for column in keys {
                         live.insert(self.compiler.slot(column)?);
                     }
@@ -2064,7 +2172,7 @@ impl Kernel<'_, '_> {
     /// The row planner records the test's parameter uses (the caller scopes them).
     fn root_select(&mut self, operations: &[Operation], source: &str) -> syn::Result<Option<TokenStream>> {
         // The root strip's own tile and flatten come first.
-        let Some(Operation::Lookup { provider, keys, membership: false, negated: false, smallest: None }) =
+        let Some(Operation::Lookup { provider, keys, membership: false, negated: false, smallest: None, .. }) =
             operations.iter().find(|operation| !matches!(operation, Operation::Tile | Operation::Flatten))
         else {
             return Ok(None);
@@ -2127,7 +2235,8 @@ impl Kernel<'_, '_> {
         let mut reads = BTreeSet::new();
         for operation in operations {
             match operation {
-                Operation::Lookup { keys, smallest, .. } => {
+                Operation::Lookup { keys, smallest, witness, .. } => {
+                    if let Some(w) = witness { self.compiler.witness_parent_slots(w, &mut reads)?; }
                     for key in keys {
                         reads.insert(self.compiler.slot(key)?);
                     }
@@ -2251,11 +2360,17 @@ impl Kernel<'_, '_> {
                 membership,
                 negated,
                 smallest,
+                witness,
             } => {
+                if let Some(w) = witness {
+                    let lookup = self.compiler.witness_lookup(w, provider, keys, row)?;
+                    let rest = self.scalar_operations(rest, row)?;
+                    return Ok(quote!(#lookup __live = __live && __member_found; #rest));
+                }
                 let range = if keys.is_empty() && !membership && smallest.is_none() {
-                    match self.compiler.stab_probe(provider, rest, row)? {
+                    match self.compiler.stab_probe(provider, rest, row, false)? {
                         some @ Some(_) => some,
-                        None => self.compiler.range_probe(provider, rest, row)?,
+                        None => self.compiler.range_probe(provider, rest, row, false)?,
                     }
                 } else { None };
                 let lookup = match (smallest, &range) {
@@ -2370,12 +2485,6 @@ impl Kernel<'_, '_> {
                         .compiler
                         .payload(provider, keys, quote!(__child_position))?,
                 };
-                let existence = range.as_ref().is_some_and(|r| r.existence);
-                let after_witness;
-                let rest = if existence {
-                    after_witness = rest.iter().filter(|op| !matches!(op, Operation::Map(_, _))).cloned().collect::<Vec<_>>();
-                    after_witness.as_slice()
-                } else { rest };
                 let (_, partition, _, _) = self.partition_rows(rest, &strip, StripeInput {
                         items: strip.items,
                         inherited: child,
@@ -2650,8 +2759,7 @@ impl Kernel<'_, '_> {
                         },
                         None => quote!(0..#view.keys.run_count),
                     };
-                    let found = existence.then(|| quote!(let mut __stab_found = false;));
-                    Ok(quote! { #found for #run in #range { #expansion } })
+                    Ok(quote! { for #run in #range { #expansion } })
                 } else {
                     Ok(expansion)
                 }
@@ -3008,7 +3116,7 @@ fn publish_host(
     launches.push(
         compiler
             .rows
-            .publish_host(compiler.physical, compiler.structures, program, structure_analysis, analysis, result, evaluation, &bindings)?,
+            .publish_host(compiler.original, compiler.structures, program, structure_analysis, analysis, result, evaluation, &bindings)?,
     );
     Ok(())
 }
@@ -3112,6 +3220,8 @@ pub(crate) fn translate_with_metadata(
         ));
     }
     let structure_analysis = &cq_lang_structures::contract::check(physical, structures)?;
+    let original = physical;
+    let physical = structure_analysis.executable(physical);
     let mut packing_sources = PackingSources::new(physical, structure_analysis, analysis, computed_inputs);
     // The target-owned Structures stage and terminal enforce the same boundary.
     crate::check_structures(physical, structures, structure_analysis)?;
@@ -3130,12 +3240,13 @@ pub(crate) fn translate_with_metadata(
     if let Some(directory) = std::env::var_os("CQ_GPU_SEQUENCE_DUMP") {
         // Dump before row translation so an unrealizable program is still visible.
         let mut fingerprint = std::collections::hash_map::DefaultHasher::new();
-        std::hash::Hash::hash(&quote!(#physical #structures #program).to_string(), &mut fingerprint);
+        let dump = quote!(#original #structures #program).to_string();
+        std::hash::Hash::hash(&dump, &mut fingerprint);
         let path = std::path::PathBuf::from(directory).join(format!(
             "{:016x}.input.sequence",
             std::hash::Hasher::finish(&fingerprint)
         ));
-        std::fs::write(&path, quote!(#physical #structures #program).to_string()).map_err(|err| {
+        std::fs::write(&path, dump).map_err(|err| {
             error(format!(
                 "cannot dump Sequence program to {}: {err}",
                 path.display()
@@ -3145,10 +3256,11 @@ pub(crate) fn translate_with_metadata(
     if let Some(rule) = rule {
         rule.check_rows(physical, analysis)?;
     }
-    let rows = Rows::with_capture_bindings(physical, structures, program, structure_analysis, analysis, device_captures, rule)?;
+    let rows = Rows::with_capture_bindings(original, structures, program, structure_analysis, analysis, device_captures, rule)?;
     let codecs =
         crate::runs::Codecs::check(physical, structures, &structure_analysis.physical.rows)?;
     let mut compiler = Compiler {
+        original,
         physical,
         structures,
         structure_analysis,
@@ -3232,7 +3344,11 @@ pub(crate) fn translate_with_metadata(
     // each expansion its own module, including repeated identical programs.
     static NEXT_MODULE: AtomicUsize = AtomicUsize::new(0);
     let mut fingerprint = std::collections::hash_map::DefaultHasher::new();
-    quote!(#physical #structures #program).to_string().hash(&mut fingerprint);
+    let body = kernel_body_tokens(physical);
+    quote!(#body #structures #program).to_string().hash(&mut fingerprint);
+    if !structure_analysis.bounded_witnesses.is_empty() {
+        quote!(#original).to_string().hash(&mut fingerprint);
+    }
     let expansion = NEXT_MODULE.fetch_add(1, Ordering::Relaxed);
     let module_name = format_ident!(
         "__cq_sequence_kernels_{:016x}_{}",
@@ -3246,7 +3362,7 @@ pub(crate) fn translate_with_metadata(
     let partition = format_ident!("partition_{}", expansion % 16);
     if let Some(directory) = std::env::var_os("CQ_GPU_SEQUENCE_DUMP") {
         let path = std::path::PathBuf::from(directory).join(format!("{module_name}.sequence"));
-        std::fs::write(&path, quote!(#physical #structures #program).to_string()).map_err(|err| {
+        std::fs::write(&path, quote!(#original #structures #program).to_string()).map_err(|err| {
             error(format!(
                 "cannot dump Sequence program to {}: {err}",
                 path.display()
@@ -6278,6 +6394,7 @@ mod tests {
         let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
         let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
         let compiler = Compiler {
+            original: &physical,
             physical: &physical,
             structures: &structures,
             structure_analysis: &structure_analysis,
@@ -7548,6 +7665,7 @@ mod tests {
         let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
         let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
         let mut compiler = Compiler {
+            original: &physical,
             physical: &physical,
             structures: &structures,
             structure_analysis: &structure_analysis,
@@ -7842,6 +7960,7 @@ mod tests {
             let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
             let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
             let compiler = Compiler {
+                original: &physical,
                 physical: &physical,
                 structures: &structures,
                 structure_analysis: &structure_analysis,

@@ -312,3 +312,34 @@ fn a_host_consumer_requires_expanded_rows_instead_of_virtual_ranges() {
     assert_eq!(chain.len(), 1);
     assert_eq!(parents(&chain[0]), ["a"]);
 }
+
+#[test]
+fn witness_tests_keep_their_parent_columns_live_across_an_earlier_payload() {
+    // `x` is read only by the PH-Witness test `y < x` of `w`; its parent
+    // slot must survive the earlier expansion of `j`.
+    let program: Program = syn::parse_quote! {
+        physical {
+            relation L(a:u32,x:i64); relation R(a:u32,b:u32); relation S(b:u32,y:i64);
+            l = pipe rename L {a -> a,x -> x};
+            r = let rename R {a -> a,b -> b};
+            s = let rename S {b -> b,y -> y};
+            j = pipe probe first [a] l,r;
+            w = pipe @w_idx bounded [j] with s as [wj] key [b] ordered y identity [0 < x exact] membership where [0 discharged as [wt] select (y < x)];
+            projected = let canon project w keep {b};
+            return projected as answer(b);
+        } structures { providers { reader = Reader { reads [exact, range, membership], build inferred }; provider = Provider { reads [exact, range, membership], build inferred }; sort = ::cq_storage::dedup::Sort { reads [distinct, comparator_rows], build inferred, shared }; }
+            l host scan = @reader as Reader [];
+            r host scan = @reader as Reader [];
+            s host scan = @reader as Reader [];
+            r = @provider as Provider [a];
+            s = @provider as Provider [b];
+            projected rows = @sort as ::cq_storage::dedup::Sort; projected canon = rows;
+        } sequence {
+            result = store map projected compact w lookup s [b] flatten lookup r [a] rows l;
+        } graded target { result at engine; }
+    };
+    let analysis = common::check_grading(&program, &machine()).unwrap();
+    let chain = &shape(&analysis, "result").chains[0];
+    assert_eq!(chain.len(), 1);
+    assert_eq!(parents(&chain[0]), ["x"]);
+}

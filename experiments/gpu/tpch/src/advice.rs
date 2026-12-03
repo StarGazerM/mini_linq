@@ -427,10 +427,12 @@ pub(crate) fn relation_of<'a>(
         cq_lang_physical::Operator::Rename(rename) => Some(&rename.relation),
         cq_lang_physical::Operator::Select(_)
         | cq_lang_physical::Operator::Point(_, _)
-        | cq_lang_physical::Operator::Range(_, _)
         | cq_lang_physical::Operator::Project(_)
         | cq_lang_physical::Operator::Guard(_) => {
             relation_of(program, definition.operator.input()?)
+        }
+        cq_lang_physical::Operator::Bounded(b) if b.read.left.is_none() && !b.read.membership => {
+            relation_of(program, &b.read.right)
         }
         cq_lang_physical::Operator::Semi(_, key) | cq_lang_physical::Operator::Anti(_, key) => {
             relation_of(program, &key.left)
@@ -723,7 +725,8 @@ pub fn hand_schedule(
         // and availability are checked map predicates, not host index bounds.
         for definition in &physical.program.definitions {
             if matches!(definition.mode, cq_lang_physical::Mode::Let(_))
-                && matches!(definition.operator, cq_lang_physical::Operator::Range(..))
+                && matches!(&definition.operator, cq_lang_physical::Operator::Bounded(b)
+                    if b.read.left.is_none() && !b.read.membership)
             {
                 let name = &definition.name;
                 let mut input = definition.operator.input().unwrap();

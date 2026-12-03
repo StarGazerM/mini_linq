@@ -24,6 +24,7 @@ pub(crate) fn boundaries(
     catalog: &cq_lang_sequence::Catalog,
 ) -> syn::Result<Vec<Advice>> {
     let structures_analysis = structures::contract::check(physical, structures)?;
+    let physical = structures_analysis.executable(physical);
     let Some(child) = machine.root.children.first() else {
         return Ok(Vec::new());
     };
@@ -209,6 +210,8 @@ pub(crate) fn advise(
     catalog: &cq_lang_sequence::Catalog,
 ) -> syn::Result<Vec<Advice>> {
     let structures_analysis = structures::contract::check(physical, structures)?;
+    // Sequence names resolve in the executable graph Structures checked.
+    let physical = structures_analysis.executable(physical);
     let host = vec![machine.root.name.clone()];
     let publication = if parallel {
         machine
@@ -600,7 +603,8 @@ fn rebuilds_native_provider(
                 });
             }
             Operator::Project(project) => source = symbol_name(&project.input),
-            Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) => {
+            op @ (Operator::Select(_) | Operator::Point(..) | Operator::Bounded(_)) => {
+                let select = structures::executable::selection(op).expect("executable selection");
                 selected = true;
                 source = symbol_name(&select.input)
             }
@@ -850,7 +854,8 @@ fn row_predicate(operator: &Operator) -> bool {
 
     match operator {
         Operator::Guard(_) => true,
-        Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) => {
+        op @ (Operator::Select(_) | Operator::Point(..) | Operator::Bounded(_)) => {
+            let select = structures::executable::selection(op).expect("executable selection");
             select
                 .condition
                 .equalities
@@ -862,18 +867,33 @@ fn row_predicate(operator: &Operator) -> bool {
     }
 }
 
+/// Results whose operations must run at host. A PH-Witness read has no
+/// Sequence term for its probe or tests: its membership projection, the only
+/// named Sequence step, runs where every one of its virtual operations can.
 fn host_operations(
     physical: &physical::Program,
     structures_analysis: &structures::Analysis,
     facts: &cq_lang_sequence::Analysis,
 ) -> BTreeSet<String> {
-    physical
+    let mut host: BTreeSet<_> = physical
         .program
         .definitions
         .iter()
         .filter(|definition| facts.representation.requires_host(&structures_analysis.physical, definition))
         .map(|definition| symbol_name(&definition.name))
-        .collect()
+        .collect();
+    let witnesses: Vec<_> = structures_analysis
+        .bounded_witnesses
+        .iter()
+        .filter(|(_, witness)| {
+            std::iter::once(&witness.probe)
+                .chain(&witness.predicates)
+                .any(|operation| host.contains(operation))
+        })
+        .map(|(name, _)| name.clone())
+        .collect();
+    host.extend(witnesses);
+    host
 }
 
 #[cfg(test)]

@@ -249,7 +249,11 @@ fn check(steps: &[Step], facts: &Analysis, k: usize, atom: &Subatom, a: &Access,
         if a.refused && summary { return Err(bad("refused read requests a summary")); }
         for b in &field.bounds {
             let Some((_, Some(c))) = sources.get(&b.source) else { return Err(bad("bound source is not placed at this read")) };
-            if matches!(&b.term, Term::Variable(v) if !parent.contains(&symbol_name(v))) { return Err(bad("term is not supplied by prefix")); }
+            if let Term::Variable(probe) = &b.term {
+                if !parent.contains(&symbol_name(probe)) || visible.iter().any(|(_, rhs)| *rhs == probe) {
+                    return Err(bad("probe term must be supplied by the prefix and absent from the right heading"));
+                }
+            }
             let mut matches = false;
             comparisons(c, &mut |l, op, r| matches |= equivalent(v, b, l, op, r));
             if !matches || b.exact == summary { return Err(bad("source comparison or quality mismatch")); }

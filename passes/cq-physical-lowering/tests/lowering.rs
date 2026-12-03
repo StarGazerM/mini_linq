@@ -530,7 +530,8 @@ fn recorded_requirements_distinguish_reads_of_the_same_result() {
     for definition in &target.program.definitions {
         match ix::symbol_name(&definition.name).as_str() {
             "point" => assert!(matches!(definition.operator, physical::Operator::Point(..))),
-            "window" => assert!(matches!(definition.operator, physical::Operator::Range(..))),
+            "window" => assert!(matches!(&definition.operator, physical::Operator::Bounded(b)
+                if b.demand == requirements["window"].name)),
             "equal" => assert!(matches!(
                 definition.operator,
                 physical::Operator::Select(..)
@@ -578,7 +579,7 @@ fn hidden_witness_does_not_become_a_key_of_a_later_join() {
 }
 
 #[test]
-fn historical_expansion_keeps_grouped_cuts_and_rechecks_before_projection() {
+fn grouped_searches_discharge_only_exact_sources_before_the_witness() {
     let ra: ix::ra::Program = syn::parse_quote! { relational {
         relation P(p:i32); relation R(x:i32,z:i32);
         p = rename P {p -> p}; r = rename R {x -> x,z -> z};
@@ -586,42 +587,44 @@ fn historical_expansion_keeps_grouped_cuts_and_rechecks_before_projection() {
             where [0 discharged as [range_x] select (x >= 1), 1 discharged as [range_x] select (x < 9)];
         member = bounded [p] with local as [pairs] key [] ordered x identity [2 <= p exact]
             summary z identity [3 > p lossy] membership
-            where [2 discharged as [start] select (x <= p), 3 residual as [end_test] select (z > p)];
+            where [2 residual as [start] select (x <= p), 3 residual as [end_test] select (z > p)];
         out_rows = project member keep {p}; output out_rows as answer(p);
     }};
     let indexed = cq_index_policy::compile(&ra).unwrap();
     let physical = compile(&indexed).unwrap();
-    let historical: ix::ra::Program = syn::parse_quote! { relational {
-        relation P(p:i32); relation R(x:i32,z:i32);
-        p = rename P {p -> p}; r = rename R {x -> x,z -> z};
-        range_x = select r if (x >= 1, x < 9);
-        pairs = natural_join p with range_x;
-        start = select pairs if (x <= p); end_test = select start if (z > p);
-        out_rows = project end_test keep {p}; output out_rows as answer(p);
-    }};
-    assert_eq!(erase(&physical), historical);
-    assert!(matches!(physical.program.definitions[2].operator, physical::Operator::Range(..)));
+    check(&indexed, &physical).unwrap();
+    let physical::Operator::Bounded(local) = &physical.program.definitions[2].operator else { panic!() };
+    let physical::Operator::Bounded(member) = &physical.program.definitions[3].operator else { panic!() };
+    assert!(local.residuals().next().is_none());
+    assert!(member.read.membership);
+    assert_eq!(member.residuals().map(|p| p.source).collect::<Vec<_>>(), [3]);
     let db = values::Database::from([
         ("P".into(), values::Rows::from([vec![0], vec![3], vec![12]])),
         ("R".into(), values::Rows::from([vec![0, 99], vec![1, 2], vec![2, 4], vec![9, 20]])),
     ]);
-    assert_eq!(oracle::evaluate_ra(&historical, &db).output, values::Rows::from([vec![3]]));
+    let expected = values::Rows::from([vec![3]]);
+    assert_eq!(oracle::evaluate_ra(&ra, &db).output, expected);
+    let typed = db.iter().map(|(name, rows)| (name.clone(), values::typed(rows))).collect();
+    let actual = cq_testkit::physical_semantics::evaluate(&physical, &typed, &Default::default()).unwrap();
+    assert_eq!(actual.output, values::typed(&expected));
 }
 
 #[test]
-fn plain_filter_cannot_borrow_a_siblings_ordered_demand() {
+fn bounded_read_cannot_borrow_a_siblings_ordered_demand() {
     let ra = syn::parse_quote! { relational {
         relation R(x:i32); r = rename R {x -> x};
         ordered = bounded [] with r as [] key [] ordered x identity [0 <= 9 exact] rows
             where [0 discharged as [ordered] select (x <= 9)];
-        ordinary = select r if (x >= 2);
+        ordinary = bounded [] with ordered as [] key [] ordered x identity [1 >= 2 exact] rows
+            where [1 discharged as [ordinary] select (x >= 2)];
         result = union ordered,ordinary; output result as answer(x);
     }};
     let ix = cq_index_policy::compile(&ra).unwrap();
     let mut target = compile(&ix).unwrap();
-    let op = &mut target.program.definitions.iter_mut().find(|d| d.name == "ordinary").unwrap().operator;
-    let physical::Operator::Select(filter) = op else { panic!("ordinary range was not a filter"); };
-    *op = physical::Operator::Range(Default::default(), filter.clone());
+    let (first, second) = target.program.definitions.split_at_mut(2);
+    let physical::Operator::Bounded(b) = &first[1].operator else { panic!() };
+    let physical::Operator::Bounded(sibling) = &mut second[0].operator else { panic!() };
+    sibling.demand = b.demand.clone();
     physical::contract::check(&target).unwrap();
     assert!(check(&ix, &target).unwrap_err().to_string().contains("needs demand"));
 }

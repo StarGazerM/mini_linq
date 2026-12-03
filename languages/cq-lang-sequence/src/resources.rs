@@ -85,6 +85,8 @@ pub(crate) fn dispatch_shape(
     dispatch: &Dispatch,
     machine: &Machine,
 ) -> syn::Result<DispatchShape> {
+    // Sequence results name the executable graph that Structures checked.
+    let physical = structure_analysis.executable(physical);
     let mut node = &machine.root;
     let mut path = vec![symbol_name(&node.name)];
     let mut collective = node.collaborative.then(|| (path.clone(), node.width));
@@ -349,7 +351,12 @@ impl<'p> Builder<'p> {
                     unreachable!()
                 };
                 let mut chains = self.lookup(provider, keys, inner, true)?;
+                // PH-Witness: each candidate's tests re-read parent columns.
+                let reads = self.witness_reads(&symbol_name(name));
                 for chain in &mut chains {
+                    if let Some(Operation::Lookup { carried, .. }) = chain.operations.last_mut() {
+                        carried.extend(reads.iter().cloned());
+                    }
                     chain.result = symbol_name(name);
                 }
                 Ok(chains)
@@ -461,6 +468,21 @@ impl<'p> Builder<'p> {
                 _ => None,
             })
             .ok_or_else(|| error("BE-Resource: lookup has no checked Physical row provenance"))
+    }
+
+    /// Parent columns read by the virtual tests of the PH-Witness read whose
+    /// membership projection is `name`; empty for an ordinary membership.
+    fn witness_reads(&self, name: &str) -> Columns {
+        let Some(witness) = self.structure_analysis.bounded_witnesses.get(name) else {
+            return Columns::new();
+        };
+        let parent = &self.structure_analysis.physical.rows[&symbol_name(&witness.left)].bindings;
+        witness
+            .predicates
+            .iter()
+            .flat_map(|test| operator_columns(&self.physical[test].operator, self.structure_analysis))
+            .filter(|column| parent.contains_key(column))
+            .collect()
     }
 
     fn reference_result(&self, name: &str) -> syn::Result<String> {
@@ -790,7 +812,8 @@ fn fold_columns(monoid: &Monoid) -> Columns {
 fn operator_columns(operator: &Operator, structure_analysis: &cq_lang_structures::Analysis) -> Columns {
     let layouts = &structure_analysis.layouts;
     match operator {
-        Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) => {
+        op @ (Operator::Select(_) | Operator::Point(..) | Operator::Bounded(_)) => {
+            let select = cq_lang_structures::executable::selection(op).expect("executable selection");
             select.condition.columns()
         }
         Operator::Guard(guard) => rust_columns(

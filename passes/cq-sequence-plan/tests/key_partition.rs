@@ -191,14 +191,17 @@ fn replay(physical: &Physical, structures: &Structures, source: &Program, planne
 // Recorded q0 Physical/Structures/Sequence inputs from the retail corpus.
 // The fixture catalog admits the recorded providers at the three task levels;
 // it contains no provider-selection or workload-query implementation.
-fn retail_group_schedule(source: &str) -> cq_sequence_plan::Planned {
+fn recorded_stack(source: &str) -> (Physical, Structures, Program) {
     use syn::parse::Parser;
-    let (physical, structures, source) = (|input: syn::parse::ParseStream<'_>| {
+    (|input: syn::parse::ParseStream<'_>| {
         let physical: Physical = input.parse()?;
         let structures = Structures::parse(input, &physical)?;
         let source: Program = input.parse()?;
         Ok((physical, structures, source))
-    }).parse_str(source).unwrap();
+    }).parse_str(source).unwrap()
+}
+
+fn recorded_schedule(physical: &Physical, structures: &Structures, source: &Program) -> cq_sequence_plan::Planned {
     let levels = vec![
         vec!["host".into()],
         vec!["host".into(), "pool".into()],
@@ -226,7 +229,12 @@ fn retail_group_schedule(source: &str) -> cq_sequence_plan::Planned {
             }
         }
     }
-    decompose(&physical, &structures, &source, &machine(Some(64)), &available).unwrap()
+    decompose(physical, structures, source, &machine(Some(64)), &available).unwrap()
+}
+
+fn retail_group_schedule(source: &str) -> cq_sequence_plan::Planned {
+    let (physical, structures, source) = recorded_stack(source);
+    recorded_schedule(&physical, &structures, &source)
 }
 
 #[test]
@@ -241,6 +249,69 @@ fn retail_group_schedules_follow_physical_canon_boundaries() {
         let expected: Program = syn::parse_str(expected).unwrap();
         assert_eq!(planned.program.to_token_stream().to_string(), expected.to_token_stream().to_string());
     }
+}
+
+/// TPC-H h15/h20 ship-date windows are closed exact PH-Bounded reads. They
+/// plan as the unary window Sequence term `map r1 r0` on the source Physical
+/// program, which the planner returns unchanged and whose trace replays.
+#[test]
+fn retail_closed_windows_plan_on_their_bounded_source() {
+    for input in [
+        include_str!("fixtures/retail_h15.structures"),
+        include_str!("fixtures/retail_h20.structures"),
+    ] {
+        let (physical, structures, source) = recorded_stack(input);
+        let window = physical.program.definitions.iter().find(|d| d.name == "r1").unwrap();
+        assert!(matches!(&window.operator, structures::physical::Operator::Bounded(b) if b.closed_window()));
+        let facts = structures::contract::check(&physical, &structures).unwrap();
+        assert!(std::ptr::eq(facts.executable(&physical), &physical));
+        let planned = recorded_schedule(&physical, &structures, &source);
+        assert_eq!(planned.physical, physical);
+        replay(&physical, &structures, &source, &planned);
+    }
+}
+
+/// A PH-Witness read has no Sequence term for its virtual probe and test:
+/// planning resolves the membership compact in the executable graph, keeps
+/// the source Physical program, grades the compact, and replays.
+#[test]
+fn witness_membership_plans_on_the_executable_graph_and_replays() {
+    let (physical, structures, source) = recorded_stack(&quote! {
+        physical {
+            relation L(a:i64 [0],x:i64 [0]); relation S(a:i64 [0],y:i64 [0]);
+            relation answer(a:i64 [0],x:i64 [0]);
+            l = pipe rename L {a -> a,x -> x};
+            s = let rename S {a -> a,y -> y};
+            w = pipe @w_idx bounded [l] with s as [wj] key [a] ordered y identity [0 < x exact] membership where [0 discharged as [wt] select (y < x)];
+            answer = let canon project w keep {a,x};
+            return answer as answer(a,x);
+        }
+        structures {
+            providers {
+                host_scan = ::core::iter::Map<_, _> { reads [], build typed };
+                index = Index { reads [exact], build inferred };
+                sort = ::cq_storage::dedup::Sort { reads [distinct, comparator_rows], build inferred, shared };
+            }
+            l host scan = @host_scan as ::core::iter::Map<_, _> [];
+            s host scan = @host_scan as ::core::iter::Map<_, _> [];
+            s = @index as Index [a];
+            answer rows = @sort as ::cq_storage::dedup::Sort; answer canon = rows;
+        }
+        sequence {
+            l = rows l; s = store rows s;
+            w = compact w lookup s [a] l;
+            result = store canon map answer w;
+            output count;
+        }
+    }.to_string());
+    let facts = structures::contract::check(&physical, &structures).unwrap();
+    assert_eq!(facts.bounded_witnesses["w"].probe, "wj");
+    let planned = recorded_schedule(&physical, &structures, &source);
+    assert_eq!(planned.physical, physical);
+    let graded = planned.program.graded.as_ref().unwrap();
+    assert!(graded.grades.iter().any(|grade| grade.name == "w"));
+    assert!(!graded.grades.iter().any(|grade| grade.name == "wj" || grade.name == "wt"));
+    replay(&physical, &structures, &source, &planned);
 }
 
 #[test]
@@ -1994,7 +2065,7 @@ fn prefix_bounds_keep_the_empty_global_group_identity() {
         let mut forged = facts.prefix_bounds.clone();
         forged.get_mut("totals").unwrap().rows = Some(0);
         assert_eq!(
-            cq_lang_sequence::bounds::check(&physical, &source, &forged).is_err(),
+            cq_lang_sequence::bounds::check(&physical, &Default::default(), &source, &forged).is_err(),
             global
         );
     }

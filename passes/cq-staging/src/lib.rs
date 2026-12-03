@@ -41,7 +41,8 @@ fn decisions(
     batch: Option<usize>,
 ) -> syn::Result<BTreeMap<String, usize>> {
     let facts = structures::contract::check(physical, source)?;
-    let definitions: BTreeMap<_, _> = physical
+    let definitions: BTreeMap<_, _> = facts
+        .executable(physical)
         .program
         .definitions
         .iter()
@@ -62,9 +63,8 @@ fn decisions(
         loop {
             match &definitions[&name].operator {
                 Operator::Rename(rename) => return rename.constants.is_none(),
-                Operator::Select(s) | Operator::Point(_, s) | Operator::Range(_, s) => {
-                    name = symbol_name(&s.input)
-                }
+                Operator::Select(s) | Operator::Point(_, s) => name = symbol_name(&s.input),
+                Operator::Bounded(b) if b.closed_window() => name = symbol_name(&b.read.right),
                 Operator::Project(p) => name = symbol_name(&p.input),
                 _ => return false,
             }
@@ -138,7 +138,8 @@ pub fn compile_with(
     let policy: Policy = syn::parse2(arguments)?;
     let decisions = decisions(physical, source, policy.0)?;
     let mut target = source.clone();
-    for definition in &physical.program.definitions {
+    let executable = structures::executable::expand(physical)?;
+    for definition in &executable.program(physical).program.definitions {
         if let Some(&size) = decisions.get(&symbol_name(&definition.name)) {
             target
                 .structures

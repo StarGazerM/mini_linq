@@ -68,6 +68,12 @@ struct StructuresProof {
     )>,
 }
 
+impl StructuresProof {
+    fn execution(&self) -> &physical::Program {
+        self.analysis.executable(&self.physical_program)
+    }
+}
+
 struct CheckedProof {
     prefix: std::rc::Rc<StructuresProof>,
     sequence: crate::Sequence,
@@ -119,6 +125,9 @@ impl Checker {
         {
             return Ok(proof.clone());
         }
+        let source = physical;
+        let analysis = cq_lang_structures::contract::check(source, program)?;
+        let physical = analysis.executable(source);
         let mut lookups = LookupIndex::new();
         for (index, definition) in physical.program.definitions.iter().enumerate() {
             if let Operator::Probe(_, keyed) | Operator::Merge(_, keyed) = &definition.operator {
@@ -132,7 +141,6 @@ impl Checker {
                     .push((index, symbol_name(&keyed.left)));
             }
         }
-        let analysis = cq_lang_structures::contract::check(physical, program)?;
         let queries = self.support.queries(physical, &analysis.physical);
         // BE-Code obligations name a column's codec: the one its logical type's
         // input columns declare; differing declarations leave it ambiguous.
@@ -170,8 +178,7 @@ impl Checker {
         }
         let proof = std::rc::Rc::new(StructuresProof {
             program: program.clone(),
-            physical_program: physical.clone(),
-            analysis,
+            physical_program: source.clone(),
             physical: physical
                 .program
                 .definitions
@@ -182,6 +189,7 @@ impl Checker {
             lookups,
             queries,
             codecs,
+            analysis,
         });
         let mut cache = self.structures.borrow_mut();
         // Preserve the invocation's source and the two most recent prefixes.
@@ -289,7 +297,7 @@ fn analyze_in(
     if let Some(proof) = previous {
         return Ok(proof);
     }
-    crate::blocks::check(&prefix.physical_program, &prefix.program, program)?;
+    crate::blocks::check(prefix.execution(), &prefix.program, program)?;
     let representation = &program.representation;
     if !representation.identity.is_disjoint(&representation.encoded) {
         return fail(
@@ -328,7 +336,7 @@ fn analyze_in(
             shapes: BTreeMap::new(),
             tilings: BTreeMap::new(),
             partial_groups: BTreeMap::new(),
-            prefix_bounds: crate::bounds::record(&prefix.physical_program, program),
+            prefix_bounds: crate::bounds::record(prefix.execution(), &prefix.analysis.bounded_witnesses, program),
             views: BTreeSet::new(),
             stores: BTreeMap::new(),
             publications: BTreeMap::new(),
@@ -357,7 +365,7 @@ fn analyze_in(
         prefix: &prefix,
         support: &context.support,
     };
-    crate::bounds::check(&prefix.physical_program, program, &checker.analysis.prefix_bounds)?;
+    crate::bounds::check(prefix.execution(), &prefix.analysis.bounded_witnesses, program, &checker.analysis.prefix_bounds)?;
     let mut publication_facts = BTreeMap::new();
     for definition in &program.sequence.definitions {
         let name = symbol_name(&definition.name);
@@ -450,10 +458,10 @@ fn analyze_in(
             "output protocol requires a final store",
         );
     }
-    publication::derive(&prefix.physical_program, &prefix.analysis, program, &mut checker.analysis, &publication_facts)?;
-    checker.analysis.task_execution = crate::task_execution::analyze(&prefix.physical_program, &prefix.analysis, program, &checker.analysis);
-    crate::blocks::check_task_covers(&prefix.physical_program, &prefix.program, program, &prefix.analysis, &checker.analysis)?;
-    program.evidence.check(&prefix.physical_program, &prefix.analysis, &checker.analysis)?;
+    publication::derive(prefix.execution(), &prefix.analysis, program, &mut checker.analysis, &publication_facts)?;
+    checker.analysis.task_execution = crate::task_execution::analyze(prefix.execution(), &prefix.analysis, program, &checker.analysis);
+    crate::blocks::check_task_covers(prefix.execution(), &prefix.program, program, &prefix.analysis, &checker.analysis)?;
+    program.evidence.check(prefix.execution(), &prefix.analysis, &checker.analysis)?;
     Ok(context.remember(CheckedProof {
         prefix: prefix.clone(),
         sequence: program.sequence.clone(),
@@ -496,7 +504,7 @@ impl Checked<'_> {
         self.prefix
             .physical
             .get(&symbol_name(name))
-            .map(|&index| &self.prefix.physical_program.program.definitions[index])
+            .map(|&index| &self.prefix.execution().program.definitions[index])
             .ok_or_else(|| syn::Error::new_spanned(name, "BE-Alpha: unknown Physical result"))
     }
 
@@ -619,7 +627,7 @@ impl Checked<'_> {
                 if facts.iter().any(|fact| fact.max_depth != 0) {
                     return fail(term, "BE-Alpha", "union requires flat arms");
                 }
-                let definition = self.prefix.physical_program
+                let definition = self.prefix.execution()
                     .program
                     .definitions
                     .iter()
@@ -745,7 +753,11 @@ impl Checked<'_> {
                     } = inner.as_ref()
                 {
                     let definition = self.physical(name)?;
-                    let keyed = match &definition.operator {
+                    let witness = self.prefix.analysis.bounded_witnesses.get(&symbol_name(name));
+                    let (left, right, mut expected): (_, _, Vec<_>) = if let Some(w) = witness {
+                        (symbol_name(&w.left), symbol_name(&w.right), w.key.iter().map(symbol_name).collect())
+                    } else {
+                        let keyed = match &definition.operator {
                         Operator::Semi(_, keyed) | Operator::Anti(_, keyed) => keyed,
                         Operator::Probe(_, keyed)
                             if self.prefix.analysis.membership.contains(&(
@@ -766,10 +778,9 @@ impl Checked<'_> {
                                 "membership compact needs a membership operator",
                             );
                         }
+                        };
+                        (symbol_name(&keyed.left), symbol_name(&keyed.right), keyed.columns.iter().map(symbol_name).collect())
                     };
-                    let left = symbol_name(&keyed.left);
-                    let right = symbol_name(&keyed.right);
-                    let mut expected: Vec<_> = keyed.columns.iter().map(symbol_name).collect();
                     expected.sort();
                     let mut columns: Vec<_> = keys.iter().map(symbol_name).collect();
                     columns.sort();
@@ -784,7 +795,9 @@ impl Checked<'_> {
                             "membership lookup differs from its Physical read",
                         );
                     }
-                    self.provider(provider, &columns, Capability::Membership, Some(name))?;
+                    // A witness needs candidate payloads, not just a nonempty bucket.
+                    let reader = witness.map(|w| &self.prefix.execution().program.definitions[self.prefix.physical[&w.probe]].name).unwrap_or(name);
+                    self.provider(provider, &columns, if witness.is_some() { Capability::Exact } else { Capability::Membership }, Some(reader))?;
                     self.analysis
                         .provider_reads
                         .entry(owner.into())
@@ -812,11 +825,14 @@ impl Checked<'_> {
                     if self.same_meaning(&source, &Meaning::Result(current.clone())) {
                         break;
                     }
+                    if self.prefix.analysis.bounded_witnesses.contains_key(&current) {
+                        return fail(name, "BE-Alpha", "bounded membership requires a witness compact");
+                    }
                     let definition = self
                         .prefix
                         .physical
                         .get(&current)
-                        .map(|&index| &self.prefix.physical_program.program.definitions[index])
+                        .map(|&index| &self.prefix.execution().program.definitions[index])
                         .ok_or_else(|| {
                             syn::Error::new_spanned(
                                 name,
@@ -842,7 +858,7 @@ impl Checked<'_> {
                         Operator::Rename(_) | Operator::Project(_) | Operator::Unit(_)
                     );
                     nested |= matches!(operator, Operator::Probe(_, _) | Operator::Merge(_, _));
-                    ordered |= matches!(operator, Operator::Range(_, _) | Operator::Merge(_, _));
+                    ordered |= matches!(operator, Operator::Bounded(_) | Operator::Merge(_, _));
                     match operator {
                         Operator::Probe(_, keyed)
                         | Operator::Merge(_, keyed)
@@ -997,7 +1013,7 @@ impl Checked<'_> {
                     .flatten()
                     .filter_map(|(index, input)| {
                         let definition =
-                            &self.prefix.physical_program.program.definitions[*index];
+                            &self.prefix.execution().program.definitions[*index];
                         self.same_meaning(&fact.meaning, &Meaning::Result(input.clone()))
                             .then_some(definition)
                     })
@@ -1119,7 +1135,7 @@ impl Checked<'_> {
                             })
                         {
                             let definition =
-                                &self.prefix.physical_program.program.definitions[*index];
+                                &self.prefix.execution().program.definitions[*index];
                             fact.meaning = Meaning::Result(symbol_name(&definition.name));
                         }
                     }
@@ -1224,7 +1240,7 @@ impl Checked<'_> {
                     }
                     if !self.prefix.program.encoded.blocks.scans.is_empty() {
                         let origins = cq_lang_structures::representation_bases(
-                            &self.prefix.physical_program,
+                            self.prefix.execution(),
                             &self.prefix.program,
                             &self.prefix.analysis,
                         );
@@ -1512,7 +1528,7 @@ impl Checked<'_> {
             .map(|(ty, _)| ty.clone())
             .or_else(|| {
                 let operator = |consumer: &str| {
-                    self.prefix.physical_program
+                    self.prefix.execution()
                         .program
                         .definitions
                         .iter()
@@ -1531,7 +1547,7 @@ impl Checked<'_> {
                                     operator(consumer).is_some_and(|operator| {
                                         !matches!(
                                             operator,
-                                            Operator::Point(..) | Operator::Range(..)
+                                            Operator::Point(..) | Operator::Bounded(..)
                                         )
                                     })
                                 }

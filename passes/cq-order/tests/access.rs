@@ -37,6 +37,25 @@ fn stab_rechecks_lossy_source_and_returns_only_live_columns() {
     rejects(&cq, &p, |a| a.membership = true);
 }
 #[test]
+fn an_occurrence_key_is_not_a_parent_only_endpoint() {
+    let (cq, mut p) = plan(syn::parse_quote! {
+        struct Q; relation P(k:i32,p:i32); relation R(k:i32,s:i32);
+        answer(s) :- P(k,p), R(k,s), where s <= p, where s > k;
+    });
+    let a = access(&mut p);
+    let [bound] = &a.search.bounds[..] else { panic!("the shared key cannot tighten the window") };
+    assert_eq!(bound.term, syn::parse_quote!(p));
+    let [source] = a.residual[..] else { panic!("the key comparison must survive") };
+    let mut invalid = bound.clone();
+    invalid.source = source;
+    invalid.op = syn::parse_quote!(>);
+    invalid.term = syn::parse_quote!(k);
+    a.search.bounds.push(invalid);
+    a.residual.clear();
+    assert!(vo::contract::check(&cq, &p).unwrap_err().to_string().contains("absent from the right heading"));
+}
+
+#[test]
 fn duplicate_bounds_name_distinct_sources_after_reduction_insertion() {
     let (cq,mut p) = plan(syn::parse_quote! {struct Q; relation P(k:i32,p:i32); relation R(k:i32,s:i32); answer(s) :- P(k,p), R(k,s), where s <= p, where s <= p;});
     let a = access(&mut p);

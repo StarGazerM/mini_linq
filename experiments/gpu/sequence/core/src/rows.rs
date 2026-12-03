@@ -468,6 +468,8 @@ impl Rows {
             bindings.check(&analysis.gpu_bindings.realization.captures.captures)?;
         }
         crate::bindings::check(physical, structures, program, structure_analysis, analysis, &analysis.gpu_bindings)?;
+        let original = physical;
+        let physical = structure_analysis.executable(original);
         let provider_layouts = analysis.gpu_bindings.providers.clone();
         let definitions: BTreeMap<_, _> = physical
             .program
@@ -798,7 +800,7 @@ impl Rows {
                     .uploads
                     .get(name)
                     .ok_or_else(|| error("GPU-Upload: missing source upload adapter"))?;
-                let rows = host_rows(physical, structures, program, structure_analysis, analysis,
+                let rows = host_rows(original, structures, program, structure_analysis, analysis,
                     name,
                     &definitions,
                     evaluation,
@@ -1835,7 +1837,8 @@ impl Rows {
                     live.extend(analysis_reads(&self.rust_reads, definition)?.iter()
                         .filter_map(|column| self.columns.get(column)).copied());
                 }
-                Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) => {
+                op @ (Operator::Select(_) | Operator::Point(..) | Operator::Bounded(_)) => {
+                    let select = cq_lang_structures::executable::selection(op).expect("executable selection");
                     live.extend(select.condition.columns().iter()
                         .filter_map(|column| self.columns.get(column)).copied());
                 }
@@ -1866,9 +1869,8 @@ impl Rows {
             }
             match &definition.operator {
                 Operator::Rename(_) | Operator::Project(_) | Operator::Unit(_) => {}
-                Operator::Select(select)
-                | Operator::Point(_, select)
-                | Operator::Range(_, select) => {
+                op @ (Operator::Select(_) | Operator::Point(..) | Operator::Bounded(_)) => {
+                    let select = cq_lang_structures::executable::selection(op).expect("executable selection");
                     let input = symbol_name(&select.input);
                     let tokens = cq_print::expressions::relational_condition_with(
                         &select.condition,
@@ -2089,6 +2091,7 @@ fn host_rows(
         .expect("checked host materialization adapters");
     let host_analysis = cq_lang_structures::contract::check(physical, &host_structures)
         .expect("checked host Structures contract");
+    let physical = host_analysis.executable(physical);
     let inputs = physical
         .inputs()
         .map(|input| {
@@ -2138,12 +2141,15 @@ fn host_rows(
     }
     let mut emitter = cq_physical_realization::RowEmitter::new(context);
     let mut output = None;
+    let witness_locals: BTreeSet<&str> = host_analysis.bounded_witnesses.values()
+        .flat_map(|w| std::iter::once(w.probe.as_str()).chain(w.predicates.iter().map(String::as_str))).collect();
     for definition in &physical.program.definitions {
         let result = symbol_name(&definition.name);
         if !dependencies.contains(&result) {
             continue;
         }
         emitter.context_mut().register(&result);
+        if witness_locals.contains(result.as_str()) { continue; }
         let rename = matches!(definition.operator, Operator::Rename(_));
         let rows = if let Some(binding) = bindings.get(&result) {
             let values = emitter.context().carried(&result).iter().map(|column| {
@@ -2333,7 +2339,8 @@ pub(crate) fn origin(
             }
             Ok(Some(result))
         }
-        Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) => {
+        op @ (Operator::Select(_) | Operator::Point(..) | Operator::Bounded(_)) => {
+            let select = cq_lang_structures::executable::selection(op).expect("executable selection");
             let Some(mut result) = origin(&symbol_name(&select.input), definitions)? else {
                 return Ok(None);
             };

@@ -103,7 +103,9 @@ pub(super) fn choose(physical: &structures::physical::Program, target: &mut stru
         let input = definition.operator.input().map(symbol_name);
         let inherited = input.as_ref().is_some_and(|i| active.contains(i));
         if !target.encoded.blocks.scans.contains_key(&name) && !inherited { continue; }
-        if matches!(definition.operator, Operator::Rename(_) | Operator::Select(_) | Operator::Point(..) | Operator::Range(..) | Operator::Project(_) | Operator::Bind(_) | Operator::Guard(_)) {
+        if matches!(definition.operator, Operator::Rename(_) | Operator::Project(_) | Operator::Bind(_) | Operator::Guard(_))
+            || structures::executable::selection(&definition.operator).is_some()
+        {
             if facts.physical.modes[&name] != ModeKind::Pipe && !(facts.physical.modes[&name] == ModeKind::Let && definition.canon.is_some()) { return Err(syn::Error::new_spanned(&definition.name, "blocked spine requires a pipe or canonical retained binding")); }
             let bases = origins.get(&name).ok_or_else(|| syn::Error::new_spanned(&definition.name, "blocked binding cannot enter a fused scope"))?.iter().map(|origin| {
                 let base = syn::Ident::new(&origin.base, proc_macro2::Span::call_site());
@@ -119,7 +121,7 @@ pub(super) fn choose(physical: &structures::physical::Program, target: &mut stru
             entries.push(syn::parse2(quote!(#ident repr = positions { #(#bases),* } owned [#(#owned),*];))?);
             active.insert(name.clone());
         }
-        if let Operator::Select(s) | Operator::Point(_, s) | Operator::Range(_, s) = &definition.operator {
+        if let Some(s) = structures::executable::selection(&definition.operator) {
             b::check_predicate_operands(&s.condition)?;
             let origin = origins[&name].first().ok_or_else(|| syn::Error::new_spanned(&definition.name, "blocked predicate lacks source lineage"))?;
             let scan = &target.encoded.blocks.scans[&origin.occurrence];
@@ -128,7 +130,7 @@ pub(super) fn choose(physical: &structures::physical::Program, target: &mut stru
                 let base = origin.columns.get(&logical).ok_or_else(|| syn::Error::new_spanned(&definition.name, "blocked predicate requires retained source columns"))?;
                 columns.insert(logical, scan.columns[base]);
             }
-            let strategy = if s.condition.range_bounds().is_some() { b::Strategy::Window } else if columns.len() == 1 && s.condition.equalities.len() + s.condition.constraints.len() == 1 && columns.keys().all(|c| structures::selection_constants(s).contains_key(c)) { b::Strategy::Point } else { b::Strategy::Formula };
+            let strategy = if s.condition.range_bounds().is_some() { b::Strategy::Window } else if columns.len() == 1 && s.condition.equalities.len() + s.condition.constraints.len() == 1 && columns.keys().all(|c| structures::selection_constants(&s).contains_key(c)) { b::Strategy::Point } else { b::Strategy::Formula };
             let prune = match (target.encoded.blocks.sources[&scan.source].summary, strategy) {
                 (_, b::Strategy::Formula) | (b::Summary::None, _) => b::Prune::None,
                 (b::Summary::BlockMinMax, _) => b::Prune::BlockMinMax,

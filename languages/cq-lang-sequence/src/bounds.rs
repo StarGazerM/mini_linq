@@ -14,6 +14,9 @@ use crate::structures::physical::Operator;
 use crate::Program;
 use cq_syntax::symbol_name;
 
+/// PH-Witness reads keyed by their membership projection.
+pub type Witnesses = BTreeMap<String, cq_lang_structures::executable::WitnessRead>;
+
 /// Conditional size advice and independently derived uniqueness facts.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Bound {
@@ -52,7 +55,8 @@ fn estimate(
             .evidence
             .count(&symbol_name(&rename.relation))
             .map(|rows| rows as u128),
-        Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) => {
+        op @ (Operator::Select(_) | Operator::Point(..) | Operator::Bounded(_)) => {
+            let select = cq_lang_structures::executable::selection(op).expect("executable selection");
             get(&select.input).estimate
         }
         Operator::Guard(guard) => get(&guard.input).estimate,
@@ -80,8 +84,15 @@ fn covers_keyed(bound: &Bound, keyed: &crate::structures::physical::Keyed) -> bo
     bound.keys.iter().any(|key| key.is_subset(&columns))
 }
 
+/// BE-PrefixEstimate for a PH-Witness projection: its recorded count, else its parent's estimate.
+fn witness_estimate(definition: &crate::structures::physical::Definition, program: &Program, parent: &Bound) -> Option<u128> {
+    program.evidence.count(&symbol_name(&definition.name)).map(|rows| rows as u128).or(parent.estimate)
+}
+
 /// Formal rule BE-PrefixBound: Record count estimates and full-heading input keys through Unit, Rename, filters, scalar Bind, Project, Group, Semi/Anti and keyed Probe/Merge; generators and Union have no bound.
-pub(crate) fn record(physical: &crate::structures::physical::Program, program: &Program) -> BTreeMap<String, Bound> {
+/// A PH-Witness projection yields each parent at most once: like Semi, it
+/// keeps its parent's bound, keys and estimate, not its virtual probe's.
+pub(crate) fn record(physical: &crate::structures::physical::Program, witnesses: &Witnesses, program: &Program) -> BTreeMap<String, Bound> {
     let mut bounds: BTreeMap<String, Bound> = BTreeMap::new();
     let get = |bounds: &BTreeMap<String, Bound>, name: &syn::Ident| {
         bounds.get(&symbol_name(name)).cloned().unwrap_or_default()
@@ -90,6 +101,12 @@ pub(crate) fn record(physical: &crate::structures::physical::Program, program: &
         bound.keys.iter().any(|key| key.is_subset(columns))
     };
     for definition in &physical.program.definitions {
+        if let Some(witness) = witnesses.get(&symbol_name(&definition.name)) {
+            let mut bound = get(&bounds, &witness.left);
+            bound.estimate = witness_estimate(definition, program, &bound);
+            bounds.insert(symbol_name(&definition.name), bound);
+            continue;
+        }
         let mut bound = match &definition.operator {
             Operator::Unit(_) => Bound {
                 rows: Some(1),
@@ -104,7 +121,8 @@ pub(crate) fn record(physical: &crate::structures::physical::Program, program: &
                     estimate: None,
                 }
             }
-            Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) => {
+            op @ (Operator::Select(_) | Operator::Point(..) | Operator::Bounded(_)) => {
+                let select = cq_lang_structures::executable::selection(op).expect("executable selection");
                 get(&bounds, &select.input)
             }
             Operator::Guard(guard) => get(&bounds, &guard.input),
@@ -159,7 +177,7 @@ pub(crate) fn record(physical: &crate::structures::physical::Program, program: &
 /// Check BE-PrefixBound locally against evidence and preceding recorded facts.
 /// A record may omit keys or weaken an upper bound. At a keyed join either
 /// justified side is legal; this does not replay `record`'s preferred side.
-pub fn check(physical: &crate::structures::physical::Program, program: &Program, bounds: &BTreeMap<String, Bound>) -> syn::Result<()> {
+pub fn check(physical: &crate::structures::physical::Program, witnesses: &Witnesses, program: &Program, bounds: &BTreeMap<String, Bound>) -> syn::Result<()> {
     fn weakens(recorded: &Bound, premise: &Bound) -> bool {
         recorded
             .rows
@@ -199,7 +217,10 @@ pub fn check(physical: &crate::structures::physical::Program, program: &Program,
                     })
                 })
             };
-        let legal = match &definition.operator {
+        let witness = witnesses.get(&name);
+        let legal = if let Some(witness) = witness {
+            weakens(bound, get(&witness.left))
+        } else { match &definition.operator {
             Operator::Unit(_) => weakens(
                 bound,
                 &Bound {
@@ -219,7 +240,8 @@ pub fn check(physical: &crate::structures::physical::Program, program: &Program,
                     *key == rename.mapping.iter().map(|column| symbol_name(&column.target)).collect()
                 })
             }
-            Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) => {
+            op @ (Operator::Select(_) | Operator::Point(..) | Operator::Bounded(_)) => {
+                let select = cq_lang_structures::executable::selection(op).expect("executable selection");
                 weakens(bound, get(&select.input))
             }
             Operator::Guard(guard) => weakens(bound, get(&guard.input)),
@@ -255,7 +277,7 @@ pub fn check(physical: &crate::structures::physical::Program, program: &Program,
                     || (covers(left, &keyed.columns) && weakens(bound, right))
             }
             Operator::Bind(_) | Operator::Union(_) => weakens(bound, &unknown),
-        };
+        } };
         if !legal {
             return Err(syn::Error::new_spanned(
                 &definition.name,
@@ -265,7 +287,10 @@ pub fn check(physical: &crate::structures::physical::Program, program: &Program,
         // BE-PrefixEstimate: unknown, or exactly the transfer of the preceding records.
         if bound.estimate.is_some()
             && bound.estimate
-                != estimate(definition, program, &|name| get(name).clone(), &covers_keyed)
+                != match witness {
+                    Some(witness) => witness_estimate(definition, program, get(&witness.left)),
+                    None => estimate(definition, program, &|name| get(name).clone(), &covers_keyed),
+                }
         {
             return Err(syn::Error::new_spanned(
                 &definition.name,

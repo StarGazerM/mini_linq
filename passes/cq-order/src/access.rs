@@ -78,7 +78,11 @@ fn choose(steps: &[Step], facts: &Analysis, k: usize, atom: &Subatom, inputs: &a
             count += 1;
             for (x, op, e) in [(l,op,r), (r,access::reverse(op),l)] {
                 let Term::Variable(v) = x else { continue };
-                if parent.contains(&symbol_name(v)) || matches!(e, Term::Variable(probe) if !parent.contains(&symbol_name(probe))) { continue; }
+                if parent.contains(&symbol_name(v)) || matches!(e, Term::Variable(probe)
+                    if !parent.contains(&symbol_name(probe)) || visible.iter().any(|(_, rhs)| *rhs == probe))
+                {
+                    continue;
+                }
                 let Some(&(i,_)) = visible.iter().find(|(_,name)| *name == v) else { continue };
                 if !inputs.ordered(declaration, i) { continue; }
                 by_field.entry(i).or_default().push(Bound { source, op, term: e.clone(), exact: true });

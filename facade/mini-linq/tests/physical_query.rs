@@ -438,7 +438,7 @@ fn key_only_filtered_index_preserves_existential_answers_without_primary_keys() 
             relation l(a:i64); relation r(a:i64,b:i64);
             left = pipe rename l {a -> x};
             right = pipe rename r {a -> x,b -> y};
-            selected = let range select right if (y > 1);
+            selected = let @selected_idx bounded [] with right as [] key [] ordered y identity [0 > 1 exact] rows where [0 discharged as [selected] select (y > 1)];
             joined = pipe probe first [x] left,selected;
             result = let canon project joined keep {x}; return result as answer(x);
         }

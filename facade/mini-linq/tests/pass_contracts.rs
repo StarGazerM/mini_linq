@@ -72,14 +72,13 @@ fn range_filters_cross_all_stages_and_new_obligations_reject_mutations() {
     assert!(cq_index_policy::check(&ra, &wrong).is_err());
     let physical = cq_physical_lowering::compile(&ix).unwrap();
     cq_physical_lowering::check(&ix, &physical).unwrap();
-    let select = physical.program.definitions.iter()
-        .position(|d| matches!(d.operator, physical::Operator::Range(..))).unwrap();
     let mut changed = physical.clone();
-    let physical::Operator::Range(_, s) = &changed.program.definitions[select].operator else {
+    let physical::Operator::Bounded(b) = &mut changed.program.definitions[bounded].operator else {
         panic!()
     };
-    changed.program.definitions[select].operator = physical::Operator::Select(s.clone());
-    cq_physical_lowering::check(&ix, &changed).unwrap();
+    assert_eq!(b.demand, ix.indexes[0].name);
+    b.demand = syn::parse_quote!(another);
+    assert!(cq_physical_lowering::check(&ix, &changed).is_err());
     assert!(cq_physical_lowering::check(&missing, &physical).is_err());
     for tokens in [
         normal.to_token_stream(),

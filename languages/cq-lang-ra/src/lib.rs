@@ -55,7 +55,8 @@ pub use cq_syntax::algebra::{
 pub use cq_syntax::{Equality, EqualityValue};
 
 mod bounded;
-pub use bounded::{BoundField, BoundedJoin, GuardTest, ReadBound, ReadPredicate, ReadTest, erase_bounded};
+pub use bounded::erase_bounded;
+pub use cq_syntax::bounded::{BoundField, BoundedJoin, GuardTest, ReadBound, ReadPredicate, ReadTest};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -66,18 +67,7 @@ pub use cq_syntax::{CommaList, symbol_name};
 /// Keywords owned only by the relational-plan language.
 pub mod kw {
     pub use cq_syntax::algebra::kw::*;
-    syn::custom_keyword!(bounded);
-    syn::custom_keyword!(key);
-    syn::custom_keyword!(ordered);
-    syn::custom_keyword!(identity);
-    syn::custom_keyword!(summary);
-    syn::custom_keyword!(exact);
-    syn::custom_keyword!(lossy);
-    syn::custom_keyword!(rows);
-    syn::custom_keyword!(membership);
-    syn::custom_keyword!(discharged);
-    syn::custom_keyword!(residual);
-    syn::custom_keyword!(restrict);
+    pub use cq_syntax::bounded::kw::*;
     syn::custom_keyword!(natural_join);
     syn::custom_keyword!(output);
     syn::custom_keyword!(relational);
@@ -409,7 +399,7 @@ fn check_in<'a>(
             }
             Operator::Bounded(read) => {
                 let definitions = bound_definitions.get_or_init(|| plan.definitions.iter().map(|d| (symbol_name(&d.result), &d.operator)).collect());
-                read.check(&relations, definitions, &logical, &plan.captures)?
+                bounded::check(read, &relations, definitions, &logical, &plan.captures)?
             }
             Operator::Project(project) => {
                 let (input_name, input) = earlier_relation(&project.input, &relations)?;

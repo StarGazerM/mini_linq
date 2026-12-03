@@ -108,9 +108,8 @@ pub fn lineages(
                     .map(|m| (symbol_name(&m.target), symbol_name(&m.source)))
                     .collect(),
             }),
-            Operator::Select(s) | Operator::Point(_, s) | Operator::Range(_, s) => {
-                result.get(&symbol_name(&s.input)).cloned()
-            }
+            Operator::Select(s) | Operator::Point(_, s) => result.get(&symbol_name(&s.input)).cloned(),
+            Operator::Bounded(b) if b.closed_window() => result.get(&symbol_name(&b.read.right)).cloned(),
             Operator::Project(p) => result.get(&symbol_name(&p.input)).cloned().map(|mut l| {
                 l.columns.retain(|c, _| facts.headings[&name].contains(c));
                 l
@@ -273,14 +272,14 @@ pub(crate) fn entry(program: &Program, entry: &Entry, facts: &mut Analysis) -> s
     Ok(true)
 }
 
-/// First physical point/range column. Residual conjuncts remain authoritative.
+/// First physical point/window column. Residual conjuncts remain authoritative.
 pub fn condition_column(op: &Operator) -> Option<String> {
     match op {
         Operator::Point(_, s) => s
             .condition
             .point_columns()
             .and_then(|terms| terms.into_iter().next()),
-        Operator::Range(_, s) => s.condition.range_bounds().map(|(c, _)| c),
+        Operator::Bounded(_) => crate::executable::selection(op)?.condition.range_bounds().map(|(c, _)| c),
         _ => None,
     }
 }
@@ -295,10 +294,10 @@ pub(crate) fn check(physical: &crate::physical::Program, program: &Program, fact
         .collect();
     // Formal rule STR-E-Selection: Require exact reads throughout each retained positional selection spine.
     for (name, s) in &facts.selections {
-        if !matches!(
-            defs[name].1.operator,
-            Operator::Point(..) | Operator::Range(..) | Operator::Semi(..)
-        ) {
+        let op = &defs[name].1.operator;
+        if !matches!(op, Operator::Point(..) | Operator::Semi(..))
+            && !matches!(op, Operator::Bounded(b) if b.closed_window())
+        {
             return error(
                 &s.provider,
                 "selection constructor requires a physical condition or semi reduction",
@@ -327,14 +326,19 @@ pub(crate) fn check(physical: &crate::physical::Program, program: &Program, fact
             current = match &d.operator {
                 Operator::Rename(_) => break,
                 Operator::Project(p) => symbol_name(&p.input),
-                Operator::Point(_, s) | Operator::Range(_, s)
+                Operator::Point(_, s)
                     if facts.reads.contains_key(&current)
                         && s.condition.columns().len() == 1
-                        && (!matches!(d.operator, Operator::Point(..))
-                            || s.condition.equalities.len() + s.condition.constraints.len()
-                                == 1) =>
+                        && s.condition.equalities.len() + s.condition.constraints.len() == 1 =>
                 {
                     symbol_name(&s.input)
+                }
+                Operator::Bounded(b)
+                    if facts.reads.contains_key(&current)
+                        && crate::executable::selection(&d.operator)
+                            .is_some_and(|s| s.condition.columns().len() == 1) =>
+                {
+                    symbol_name(&b.read.right)
                 }
                 Operator::Semi(_, k) if facts.reads.contains_key(&current) => symbol_name(&k.left),
                 _ => {
@@ -385,7 +389,8 @@ pub(crate) fn check(physical: &crate::physical::Program, program: &Program, fact
             );
         }
         let mut input = match &d.operator {
-            Operator::Point(_, s) | Operator::Range(_, s) => Some(symbol_name(&s.input)),
+            Operator::Point(_, s) => Some(symbol_name(&s.input)),
+            Operator::Bounded(b) if b.closed_window() => Some(symbol_name(&b.read.right)),
             Operator::Semi(_, k) => Some(symbol_name(&k.left)),
             _ => None,
         };
@@ -419,7 +424,7 @@ pub(crate) fn check(physical: &crate::physical::Program, program: &Program, fact
             .find(|c| symbol_name(&c.column) == read.column)
             .expect("checked column");
         match (&read.predicate, &d.operator) {
-            (ReadPredicate::Physical(_), op @ (Operator::Point(..) | Operator::Range(..)))
+            (ReadPredicate::Physical(_), op @ (Operator::Point(..) | Operator::Bounded(_)))
                 if condition_column(op) == Some(symbol_name(&logical.logical))
                     && match op {
                         Operator::Point(_, s) => {

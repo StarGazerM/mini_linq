@@ -16,10 +16,9 @@ pub(crate) fn forwarding(operator: &Operator) -> bool {
             | Operator::Project(_)
             | Operator::Select(_)
             | Operator::Point(_, _)
-            | Operator::Range(_, _)
             | Operator::Semi(_, _)
             | Operator::Anti(_, _)
-    )
+    ) || matches!(operator, Operator::Bounded(b) if b.closed_window())
 }
 
 /// The retained read of a host reader on `keys`: its recorded fallback

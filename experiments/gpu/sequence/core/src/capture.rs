@@ -344,7 +344,8 @@ pub(crate) fn check(
                 }
                 expected_device.insert(name.clone());
             }
-            Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) => {
+            op @ (Operator::Select(_) | Operator::Point(..) | Operator::Bounded(_)) => {
+                let select = cq_lang_structures::executable::selection(op).expect("executable selection");
                 let types = &rows[&symbol_name(&select.input)].types;
                 check_range_contexts(&select.condition, types, codecs, &records.captures)
                     .map_err(|message| error(message))?;
@@ -370,7 +371,7 @@ pub(crate) fn check(
         }
     }
     for (name, definition) in definitions {
-        if let Operator::Select(_) | Operator::Point(..) | Operator::Range(..) =
+        if let Operator::Select(_) | Operator::Point(..) | Operator::Bounded(..) =
             &definition.operator
         {
             expected_host.insert(name.clone());

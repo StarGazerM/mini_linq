@@ -32,9 +32,8 @@ pub(super) fn carried_witnesses(
                 break;
             }
             current = match &definitions[&current].operator {
-                Operator::Select(s) | Operator::Point(_, s) | Operator::Range(_, s) => {
-                    symbol_name(&s.input)
-                }
+                Operator::Select(s) | Operator::Point(_, s) => symbol_name(&s.input),
+                Operator::Bounded(b) => symbol_name(&b.read.right),
                 Operator::Project(p) => symbol_name(&p.input),
                 Operator::Semi(_, k) | Operator::Anti(_, k) => symbol_name(&k.left),
                 Operator::Bind(b) => symbol_name(&b.input),
@@ -74,6 +73,7 @@ impl Context<'_> {
         used.get_mut(result)
             .expect("checked publication demand")
             .extend(columns.iter().cloned());
+        let physical = self.analysis.executable(physical);
         self.carried_columns = propagate_columns(physical, module, self.analysis, used);
         Ok(())
     }
@@ -119,9 +119,15 @@ impl Context<'_> {
         let mut occurrence = result;
         loop {
             occurrence = match &self.physical[occurrence].operator {
-                Operator::Select(s) | Operator::Point(_, s) | Operator::Range(_, s) => {
+                Operator::Select(s) | Operator::Point(_, s) => {
                     self.physical
                         .get_key_value(&symbol_name(&s.input))
+                        .unwrap()
+                        .0
+                }
+                Operator::Bounded(b) => {
+                    self.physical
+                        .get_key_value(&symbol_name(&b.read.right))
                         .unwrap()
                         .0
                 }

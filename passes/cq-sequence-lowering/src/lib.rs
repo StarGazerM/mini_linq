@@ -28,17 +28,29 @@
 use cq_lang_sequence::{Definition, OutputProtocol, Program, Sequence, Term};
 use cq_lang_structures::physical::{ModeKind, Operator, symbol_name};
 
+fn predicate_locals(facts: &cq_lang_structures::Analysis) -> std::collections::BTreeSet<&str> {
+    facts.bounded_witnesses.values()
+        .flat_map(|w| std::iter::once(w.probe.as_str()).chain(w.predicates.iter().map(String::as_str))).collect()
+}
+
 /// Lower separate Physical and Structures programs, retaining only stores selected by Physical modes.
 pub fn compile(physical: &cq_lang_structures::physical::Program, source: &cq_lang_structures::Program) -> syn::Result<Program> {
-    let analysis = cq_lang_structures::contract::check(physical, source)?;
-    let physical_program = physical;
-    let physical = &physical.program;
+    let original = physical;
+    let analysis = cq_lang_structures::contract::check(original, source)?;
+    let physical_program = analysis.executable(original);
+    let physical = &physical_program.program;
+    let witness_plumbing = predicate_locals(&analysis);
     let mut definitions = Vec::with_capacity(physical.definitions.len() + 1);
     // Formal rule L-Sequence: One part, Physical retention, explicit lookup expansion and final count store.
     for definition in &physical.definitions {
         let name = &definition.name;
         let key = symbol_name(name);
-        let mut term = if analysis.physical.hosts.contains_key(&key) {
+        if witness_plumbing.contains(key.as_str()) { continue; }
+        let mut term = if let Some(w) = analysis.bounded_witnesses.get(&key) {
+            Term::Compact(name.clone(), Box::new(Term::Lookup {
+                provider: w.right.clone(), keys: w.key.clone(), inner: Box::new(Term::Ref(w.left.clone())),
+            }))
+        } else if analysis.physical.hosts.contains_key(&key) {
             Term::Rows(name.clone())
         } else {
             match &definition.operator {
@@ -125,7 +137,7 @@ pub fn compile(physical: &cq_lang_structures::physical::Program, source: &cq_lan
             ..Default::default()
         },
     };
-    cq_lang_sequence::contract::check(physical_program, source, &program)?;
+    cq_lang_sequence::contract::check(original, source, &program)?;
     Ok(program)
 }
 
@@ -140,11 +152,12 @@ pub fn check(physical: &cq_lang_structures::physical::Program, source: &cq_lang_
             "L-Sequence: target violates default lowering obligations",
         )
     };
-    let physical = &physical.program;
+    let physical = &analysis.executable(physical).program;
+    let locals = predicate_locals(&analysis);
     if target.graded.is_some()
         || target.evidence != Default::default()
         || target.sequence.output != Some(OutputProtocol::Count)
-        || target.sequence.definitions.len() != physical.definitions.len() + 1
+        || target.sequence.definitions.len() + locals.len() != physical.definitions.len() + 1
     {
         return Err(invalid());
     }
@@ -153,6 +166,7 @@ pub fn check(physical: &cq_lang_structures::physical::Program, source: &cq_lang_
     for (definition, lowered) in physical
         .definitions
         .iter()
+        .filter(|d| !locals.contains(symbol_name(&d.name).as_str()))
         .zip(&target.sequence.definitions)
     {
         if definition.name != lowered.name {
@@ -165,7 +179,10 @@ pub fn check(physical: &cq_lang_structures::physical::Program, source: &cq_lang_
         )
         .ok_or_else(invalid)?;
         let name = &definition.name;
-        let valid = if analysis.physical.hosts.contains_key(&symbol_name(name))
+        let valid = if let Some(w) = analysis.bounded_witnesses.get(&symbol_name(name)) {
+            matches!(term, Term::Compact(result, lookup) if result == name && matches!(lookup.as_ref(),
+                Term::Lookup { provider, keys, inner } if provider == &w.right && *keys == w.key && is_ref(inner,&w.left)))
+        } else if analysis.physical.hosts.contains_key(&symbol_name(name))
             || matches!(definition.operator, Operator::Unit(_))
         {
             matches!(term, Term::Rows(result) if result == name)

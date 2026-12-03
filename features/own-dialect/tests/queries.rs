@@ -54,6 +54,40 @@ fn both_printers_follow_whole_relation_access_for_empty_keys() {
 }
 
 #[test]
+fn bounded_membership_yields_each_parent_once_after_all_witness_tests() {
+    let parents = [(1, 3), (2, 3), (3, 3), (4, 3)];
+    let intervals = [
+        (1, 1, 5, 1), (1, 2, 4, 1), // two witnesses, one parent
+        (2, 1, 2, 1), (2, 4, 5, 1), // opposite bounds on different rows
+        (3, 0, 9, 0),               // passes both bounds, not the guard
+    ];
+    macro_rules! run {
+        ($($pass:path),+) => {
+            mini_linq::passes::select! {
+                context { consumer = canonical };
+                pipeline { $($pass),+ };
+                physical {
+                    relation parents(k:i32,p:i32); relation intervals(k:i32,lo:i32,hi:i32,ok:i32);
+                    consumer canonical;
+                    l = pipe rename parents {k -> k,p -> p};
+                    r = pipe rename intervals {k -> k,lo -> lo,hi -> hi,ok -> ok};
+                    matched = pipe @window bounded [l] with r as [pairs] key [k]
+                        ordered lo identity [0 <= p exact] summary hi identity [1 >= p lossy] membership
+                        where [0 discharged as [starts] select (lo <= p),
+                            1 residual as [ends] select (hi >= p), 2 residual as [guarded] guard (*ok != 0)];
+                    suffix = pipe bind matched with n:i32 = (*p + 1);
+                    result = pipe project suffix keep {k,n};
+                    return result as answer(k,n);
+                }
+            }.map(|(k,n)| (*k,n)).collect::<Vec<_>>()
+        };
+    }
+    assert_eq!(run!(own_push::push), [(1, 4)]);
+    assert_eq!(run!(mini_linq::passes::sequence, mini_linq::passes::sequential,
+        mini_linq::passes::translate_pull), [(1, 4)]);
+}
+
+#[test]
 #[allow(non_snake_case)]
 fn consumer_form_matches_pull_with_borrowed_and_owned_columns() {
     // The endpoint declaration, not this misleading alias, selects Structures.

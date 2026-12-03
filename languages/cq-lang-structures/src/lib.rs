@@ -63,6 +63,8 @@ pub use cq_lang_physical as physical;
 
 pub mod blocks;
 pub mod encoded;
+pub mod executable;
+pub use executable::WitnessRead;
 pub mod provider;
 pub use provider::{Capability, CodecId, Declaration, Facts, LogicalTypeId, Provider, Providers};
 pub mod stats;
@@ -757,10 +759,15 @@ impl Program {
 
 pub mod contract {
     /// Formal rule STR-Entries: Check Physical and the concrete entry obligations before returning analysis.
+    /// Formal rule STR-Executable: entries annotate the executable graph of the source Physical program.
     pub fn check(physical: &super::physical::Program, program: &super::Program) -> syn::Result<super::Analysis> {
-        let facts = super::analyze(physical, program)?;
-        super::Program::check_consumer(physical, program, &facts)?;
-        super::encoded::check(physical, program, &facts)?;
+        let executable = super::executable::expand(physical)?;
+        let graph = executable.program(physical);
+        let mut facts = super::analyze(graph, program)?;
+        super::Program::check_consumer(graph, program, &facts)?;
+        super::encoded::check(graph, program, &facts)?;
+        facts.executable = executable.program;
+        facts.bounded_witnesses = executable.bounded_witnesses;
         Ok(facts)
     }
 }
@@ -838,9 +845,20 @@ pub struct Analysis {
     /// Duplicate-free results and their keys from the shared Physical analysis.
     /// Recorded canon boundaries contribute their full heading when needed.
     pub unique: BTreeMap<String, Vec<String>>,
+    /// The executable graph these structures annotate when it differs from
+    /// the source Physical program (STR-Executable).
+    executable: Option<physical::Program>,
+    /// PH-Witness reads of the executable graph, by final projection.
+    pub bounded_witnesses: BTreeMap<String, WitnessRead>,
 }
 
 impl Analysis {
+    /// The executable Physical graph of `original`, the program these
+    /// structures were checked against (STR-Executable).
+    pub fn executable<'a>(&'a self, original: &'a physical::Program) -> &'a physical::Program {
+        self.executable.as_ref().unwrap_or(original)
+    }
+
     /// Declared facts of a recorded instance (STR-Provider, STR-Routed).
     pub fn facts(&self, provider: &Provider) -> Facts {
         self.providers
@@ -1044,6 +1062,8 @@ fn analyze(physical: &crate::physical::Program, program: &Program) -> syn::Resul
         membership: BTreeSet::new(),
         layouts: BTreeMap::new(),
         unique,
+        executable: None,
+        bounded_witnesses: BTreeMap::new(),
     };
     analysis.lineage = lineages(physical, &analysis.physical);
     let candidates = physical::candidate_prefixes(physical, &analysis.physical);
@@ -1409,7 +1429,7 @@ fn analyze(physical: &crate::physical::Program, program: &Program) -> syn::Resul
         if matches!(reader, ReaderRef::Scan)
             || physical.program.definitions.iter().any(|d| {
                 matches!(reader, ReaderRef::Result(result) if symbol_name(&d.name) == *result)
-                    && matches!(d.operator, Operator::Point(..) | Operator::Range(..))
+                    && (matches!(d.operator, Operator::Point(..)) || matches!(&d.operator, Operator::Bounded(b) if b.closed_window()))
             })
         {
             continue;

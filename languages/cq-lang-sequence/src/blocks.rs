@@ -310,7 +310,8 @@ fn routing_sites(program: &Program) -> Vec<(String, Vec<String>)> {
 pub fn record_routing(physical: &structures::physical::Program, structures: &structures::Program, program: &mut Program) -> syn::Result<()> {
     if program.representation.blocks.scans.is_empty() { return Ok(()); }
     let facts = structures::contract::check(physical, structures)?;
-    let origins = structures::representation_bases(physical, structures, &facts);
+    // Routing sites name executable results.
+    let origins = structures::representation_bases(facts.executable(physical), structures, &facts);
     let mut routing = BTreeMap::<String, BTreeMap<String, structures::encoded::RepresentationId>>::new();
     for (result, keys) in routing_sites(program) {
         for column in keys {

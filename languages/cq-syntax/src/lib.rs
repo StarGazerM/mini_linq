@@ -503,6 +503,7 @@ pub fn check_input_declarations<'a>(
 }
 
 pub mod algebra;
+pub mod bounded;
 pub mod occurrence;
 pub use occurrence::Occurrence;
 

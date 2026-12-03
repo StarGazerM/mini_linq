@@ -159,3 +159,48 @@ fn membership_case(span: i64) -> cq_gpu_sequence_runtime::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn bounded_witness_filters_a_bag_before_its_continuation() -> cq_gpu_sequence_runtime::Result<()> {
+    use cq_gpu_runtime::{Codec, DeviceColumns, Dictionary, Pool};
+    let pool = Pool::new(0, 0, 0)?;
+    let parents = DeviceColumns::from_rows(pool.clone(), &[(1i32,), (2,), (3,)],
+        &mut Dictionary::default(), &[Codec::For])?;
+    // For p=1 different rows pass each conjunct, but none passes both.
+    // For p=3 two rows satisfy both; its bind must still run just once.
+    let candidates = DeviceColumns::from_rows(pool, &[(0i32,1i32), (2,2), (3,3)],
+        &mut Dictionary::default(), &[Codec::For, Codec::For])?;
+    let output = cq_gpu_sequence_test_macros::sequence! {
+        physical {
+            relation Parents(p:i32) = (&parents);
+            relation Candidates(v:i32, tag:i32) = (&candidates);
+            consumer canonical;
+            l = pipe rename Parents {p -> p};
+            r = pipe rename Candidates {v -> v, tag -> tag};
+            yes = pipe @i0 bounded [l] with r as [j] key [] ordered v identity [0 <= p exact]
+                membership where [0 discharged as [limit] select (v <= p),
+                    1 residual as [valid] guard (*v == *tag)];
+            decorated = pipe bind yes with n:i32 = (p.wrapping_add(10));
+            return decorated as answer(p,n);
+        }
+        structures {
+            providers { device_columns = ::cq_gpu_runtime::DeviceColumns<_>
+                { reads [], build typed, abi columns, bounds resident_columns }; }
+            l host scan = @device_columns input { keys 0; columns [i32 => i32] }
+                as ::cq_gpu_runtime::DeviceColumns<'static,(i32,)> [];
+            r host scan = @device_columns input { keys 0; columns [i32 => i32, i32 => i32] }
+                as ::cq_gpu_runtime::DeviceColumns<'static,(i32,i32)> [];
+        }
+        sequence {
+            parents = store rows l; candidates = rows r;
+            accepted = compact yes lookup r [] flatten tile 256 parents;
+            output_rows = store map decorated accepted; output count;
+        }
+        graded gpu { parents at host; candidates at host;
+            accepted at host.device.block; output_rows at host.device; }
+    };
+    let mut rows: Vec<(i32,i32)> = output.to_host()?;
+    rows.sort_unstable();
+    assert_eq!(rows, [(2,12), (3,13)]);
+    Ok(())
+}

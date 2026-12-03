@@ -60,7 +60,7 @@ fn membership_plan() -> (cq_lang_structures::physical::Program, cq_lang_structur
         relation L(a: ::opaque::KeyAlias); relation R(a: ::opaque::KeyAlias,b:i64);
         l = pipe rename L {a -> x};
         r = pipe rename R {a -> x,b -> y};
-        selected = let range select r if (y > 1);
+        selected = let @selected_order bounded [] with r as [] key [] ordered y identity [0 > 1 exact] rows where [0 discharged as [selected] select (y > 1)];
         joined = pipe probe first [x] l,selected;
         result = let canon project joined keep {x};
         return result as answer(x);
@@ -213,7 +213,7 @@ fn join_filters_emit_dense_builds_and_provider_independent_identity_predicates()
         relation L(a:i64); relation R(a:i64,b:i64);
         l = pipe rename L {a -> x};
         r = pipe rename R {a -> x,b -> y};
-        selected = let range select r if (y > 1);
+        selected = let @selected_order bounded [] with r as [] key [] ordered y identity [0 > 1 exact] rows where [0 discharged as [selected] select (y > 1)];
         joined = pipe probe first [x] l,selected;
         result = let canon project joined keep {x,y};
         return result as answer(x,y);

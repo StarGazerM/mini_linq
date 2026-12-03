@@ -191,6 +191,7 @@ pub struct ReprBase {
 /// and carry computed values alongside their positions. Do not relax `lineages`:
 /// selection/keyset/read still require its original single-base proof.
 pub fn representation_bases(physical: &crate::physical::Program, _program: &Program, facts: &Analysis) -> BTreeMap<String, Vec<Lineage>> {
+    let physical = facts.executable(physical);
     let mut result: BTreeMap<String, Vec<Lineage>> = BTreeMap::new();
     let scoped: BTreeSet<_> = facts
         .physical
@@ -226,14 +227,13 @@ pub fn representation_bases(physical: &crate::physical::Program, _program: &Prog
                 }
                 origins
             }
-            Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) => {
-                of(&select.input)
-            }
+            Operator::Select(select) | Operator::Point(_, select) => of(&select.input),
+            Operator::Bounded(b) if b.closed_window() => of(&b.read.right),
             Operator::Project(project) => of(&project.input),
             Operator::Bind(bind) => of(&bind.input),
             Operator::Guard(guard) => of(&guard.input),
             Operator::Anti(_, keyed) => of(&keyed.left),
-            Operator::Unit(_) | Operator::Union(_) | Operator::Group(_) => Vec::new(),
+            Operator::Unit(_) | Operator::Union(_) | Operator::Group(_) | Operator::Bounded(_) => Vec::new(),
         };
         for origin in &mut origins {
             origin.columns.retain(|column, _| {

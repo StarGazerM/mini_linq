@@ -42,7 +42,7 @@ pub(crate) fn print(
         .chain(tiles.reads.iter().map(|read| read.column.clone())).collect();
     let mut slots = terminal.clone();
     for definition in &definitions {
-        if let Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) = &definition.operator {
+        if let Some(select) = cq_lang_structures::executable::selection(&definition.operator) {
             slots.extend(select.condition.columns().iter().filter_map(|field| rows.columns.get(field)).copied());
         }
     }
@@ -157,7 +157,7 @@ pub(crate) fn print(
             load.extend(read(slot, &frames[&demand.column]));
             loaded.insert(slot);
         }
-        if let Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) = &definition.operator {
+        if let Some(select) = cq_lang_structures::executable::selection(&definition.operator) {
             for field in select.condition.columns() {
                 if let Some(&slot) = rows.columns.get(&field)
                     && let Some(frame) = field_frames.get(&slot)

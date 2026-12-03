@@ -62,6 +62,9 @@ pub(crate) fn check_grading_in(
     mut analysis: Analysis,
     structure_analysis: &crate::structures::Analysis,
 ) -> syn::Result<Analysis> {
+    // Grades name executable results; PH-Witness tests stay reachable from
+    // their membership projection, so BE-RustRepresentation still visits them.
+    let physical = structure_analysis.executable(physical);
     // Formal rule BE-Abort: every below-host dispatch records a channel to the
     // distinguished host root, to be discharged by the target's emitter/runtime.
     if symbol_name(&machine.root.name) != "host" {
