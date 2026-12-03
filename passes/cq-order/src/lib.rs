@@ -32,6 +32,7 @@ use proc_macro2::Span;
 use syn::LitInt;
 
 pub mod evidence;
+pub mod access;
 pub mod known;
 pub mod le;
 mod restrict;
@@ -88,12 +89,21 @@ struct Clause<'a> {
     /// makes of the written prefix, or the columns of an atom that some
     /// binding supplies.
     requires: BTreeSet<String>,
+    /// Probe dependencies of eligible ordered constraints, by searched variable.
+    windows: Vec<(String, Option<String>)>,
 }
 
 impl Clause<'_> {
     /// Formal rule S-BlockOccurrence: A Rust-free block ranks as an occurrence, not as a nonatom.
     fn is_atom(&self) -> bool {
         self.atom.is_some() && !self.rust
+    }
+    fn window(&self, bound: &BTreeSet<String>, field: Option<&String>) -> bool {
+        !bound.is_empty() && self.windows.iter().any(|(v,p)| field.is_none_or(|f| f == v)
+            && !bound.contains(v) && p.as_ref().is_none_or(|p| bound.contains(p)))
+    }
+    fn connected(&self, bound: &BTreeSet<String>) -> bool {
+        self.provides.iter().any(|v| bound.contains(v)) || self.window(bound, None)
     }
 }
 
@@ -232,6 +242,7 @@ fn clauses<'a>(body: &'a cq::CommaList<BodyItem>, context: &BTreeSet<String>) ->
                 item,
                 provides,
                 requires,
+                windows: Vec::new(),
             }
         })
         .collect()
@@ -270,7 +281,7 @@ fn placeable(clauses: &[Clause<'_>], seed: &BTreeSet<String>) -> bool {
 }
 
 /// Structural rank for heuristics whose ready checks are drained afterwards.
-type Rank = (bool, bool, usize, usize);
+type Rank = (bool, u8, usize, usize);
 
 /// Choose introducing order by structural rank, then drain ready checks once.
 /// Readiness and connectivity see only what the seed and earlier clauses
@@ -295,11 +306,11 @@ fn schedule<R: Ord>(
     {
         if connect_written && clauses[choice].is_atom()
             && !clauses[choice].provides.is_empty()
-            && clauses[choice].provides.iter().all(|name| !provided.contains(name))
+            && !clauses[choice].connected(&provided)
         {
             if let Some(connected) = pending.iter().copied().find(|&clause| {
                 clauses[clause].is_atom() && ready(clauses, &provided, clause)
-                    && clauses[clause].provides.iter().any(|name| provided.contains(name))
+                    && clauses[clause].connected(&provided)
             }) {
                 choice = connected;
             }
@@ -321,7 +332,7 @@ fn schedule<R: Ord>(
 fn prefix_rank<'a>(
     clauses: &'a [Clause<'a>],
     ranking: Ranking,
-) -> impl Fn(usize, &BTreeSet<String>) -> (bool, bool, bool, usize, usize) + 'a {
+) -> impl Fn(usize, &BTreeSet<String>) -> (bool, bool, u8, usize, usize) + 'a {
     move |clause, bound| {
         let facts = &clauses[clause];
         let introduces = facts.provides.iter().any(|name| !bound.contains(name));
@@ -330,14 +341,14 @@ fn prefix_rank<'a>(
                 facts.item,
                 BodyItem::Constraint(_) | BodyItem::Negation(_)
             ));
-            return (introduces, false, false, priority, clause);
+            return (introduces, false, 0, priority, clause);
         }
         let shared = facts.provides.iter().filter(|name| bound.contains(*name)).count();
         let width = match ranking {
             Ranking::Connected => 0,
             Ranking::GreedyWidth => bound.len() + facts.provides.len() - shared,
         };
-        (introduces, true, shared == 0, width, clause)
+        (introduces, true, if shared != 0 { 0 } else if facts.window(bound, None) { 1 } else { 2 }, width, clause)
     }
 }
 
@@ -351,7 +362,7 @@ fn filtered_rank<'a>(
         if !facts.is_atom() {
             return (
                 false,
-                false,
+                0,
                 usize::from(!matches!(
                     facts.item,
                     BodyItem::Constraint(_) | BodyItem::Negation(_)
@@ -359,10 +370,10 @@ fn filtered_rank<'a>(
                 clause,
             );
         }
-        let connected = facts.provides.iter().any(|name| bound.contains(name));
+        let shared = facts.provides.iter().any(|v| bound.contains(v));
         (
             true,
-            !connected,
+            if shared { 0 } else if facts.window(bound,None) { 1 } else { 2 },
             usize::from(filters.get(&clause).copied().unwrap_or(3)),
             clause,
         )
@@ -392,12 +403,13 @@ fn elimination(
         .collect();
     let sequence = schedule(clauses, seed, |clause, bound| {
         if clauses[clause].is_atom() {
-            let connected = clauses[clause].provides.iter().any(|name| bound.contains(name));
-            (true, !connected, earliest[clause], clause)
+            let facts = &clauses[clause];
+            let shared = facts.provides.iter().any(|v| bound.contains(v));
+            (true, if shared { 0 } else if facts.window(bound,None) { 1 } else { 2 }, earliest[clause], clause)
         } else {
             (
                 false,
-                false,
+                0,
                 usize::from(!matches!(
                     clauses[clause].item,
                     BodyItem::Constraint(_) | BodyItem::Negation(_)
@@ -439,6 +451,7 @@ fn subatom(clause: usize, atom: &cq::Atom, keep: impl Fn(&str) -> bool) -> valua
             at: Default::default(),
             clause: LitInt::new(&clause.to_string(), Span::call_site()).into(),
             paren: Default::default(),
+            access: None,
             columns,
         },
         Default::default(),
@@ -612,7 +625,8 @@ fn fine(
             let connected = atoms.iter().any(|&clause| {
                 clauses[clause].provides.contains(*v)
                     && ready(clauses, &plan.provided, clause)
-                    && clauses[clause].provides.iter().any(|name| plan.provided.contains(name))
+                    && (clauses[clause].provides.iter().any(|name| plan.provided.contains(name))
+                        || clauses[clause].window(&plan.provided, Some(v)))
             });
             (!connected, *position)
         }).map(|(position, _)| position) else {
@@ -631,7 +645,8 @@ fn fine(
                 .iter()
                 .copied()
                 .filter(|&c| ready(clauses, &plan.provided, c))
-                .min_by_key(|&c| !clauses[c].provides.iter().any(|name| plan.provided.contains(name)))
+                .min_by_key(|&c| !(clauses[c].provides.iter().any(|name| plan.provided.contains(name))
+                    || clauses[c].window(&plan.provided, Some(variable))))
         };
         if let Some(binder) = binder {
             plan.bound.insert(variable.clone());
@@ -707,8 +722,10 @@ pub fn compile(source: &cq::Program, options: &Options) -> syn::Result<valuation
 /// (WF-VO, VO-Order, CK-Order).
 /// Formal rule S-Written: Written retains introducing body order and drains ready checks; VO-Order, not the producer, refuses an I1/I3 violation.
 pub fn order(source: Normal<'_>, options: &Options) -> valuation::Program {
-    let mut program = order_unrestricted(source, options);
+    let mut program = assemble(source, options);
+    drain(source.0, &mut program);
     restrict::restrict(source.0, &mut program);
+    access::finish(source.0, &mut program);
     program
 }
 
@@ -725,6 +742,7 @@ pub fn compile_unrestricted(
 pub fn order_unrestricted(source: Normal<'_>, options: &Options) -> valuation::Program {
     let mut program = assemble(source, options);
     drain(source.0, &mut program);
+    access::finish(source.0, &mut program);
     program
 }
 
@@ -748,7 +766,7 @@ fn assemble(source: Normal<'_>, options: &Options) -> valuation::Program {
 pub fn drain_ready_checks(cq: &cq::Program, program: &mut valuation::Program) -> syn::Result<()> {
     let analysis = valuation::order::analyze(cq, program)?;
     drain_with(program, &analysis);
-    Ok(())
+    access::attach(cq, program)
 }
 
 /// Drain a schedule this crate assembled. Drainage is defined on schedules
@@ -814,7 +832,7 @@ fn drain_with(program: &mut valuation::Program, analysis: &valuation::Analysis) 
 pub fn restrict(cq: &cq::Program, program: &mut valuation::Program) -> syn::Result<()> {
     valuation::contract::check(cq, program)?;
     restrict::restrict(cq, program);
-    Ok(())
+    access::attach(cq, program)
 }
 
 /// Front: check WF-NF, then [`order_written`] (total).
@@ -836,9 +854,10 @@ pub fn order_written(source: Normal<'_>) -> valuation::Program {
             }
         }
     }
-    let mut program = order_unrestricted(source, &Options::default());
+    let mut program = assemble(source, &Options::default());
     correlate(&mut program.valuation.steps);
     drain(source.0, &mut program);
+    access::finish(source.0, &mut program);
     program
 }
 
@@ -1105,6 +1124,7 @@ pub fn order_advised(source: Normal<'_>, advice: &Advice) -> valuation::Program 
     program.valuation.steps = steps;
     drain(source.0, &mut program);
     restrict::restrict(source.0, &mut program);
+    access::finish(source.0, &mut program);
     program
 }
 
@@ -1203,7 +1223,25 @@ fn compile_body(
     parent: Option<(valuation::Occurrence, usize)>,
 ) -> Vec<valuation::Step> {
     let query = &source.query;
-    let clauses = clauses(&query.body, context);
+    let mut clauses = clauses(&query.body, context);
+    for item in &query.body {
+        let BodyItem::Constraint(c) = item else { continue };
+        valuation::access::comparisons(c, &mut |l, _, r| {
+            use cq_syntax::constraint::Term;
+            for (x,e) in [(l,r),(r,l)] {
+                let Term::Variable(v) = x else { continue };
+                let name = symbol_name(v);
+                let probe = if let Term::Variable(p) = e { Some(symbol_name(p)) } else { None };
+                for clause in &mut clauses {
+                    let BodyItem::Positive { atom } = clause.item else { continue };
+                    let Some(i) = atom.args.iter().position(|arg| rust::variable(arg) == Some(v)) else { continue };
+                    if source.inputs().find(|r| r.name == atom.relation).is_some_and(|r| r.columns[i].domain.is_none()) {
+                        clause.windows.push((name.clone(), probe.clone()));
+                    }
+                }
+            }
+        });
+    }
     let hypergraph = cq::hypergraph::Analysis::of_body(&query.body, context);
     let (sequence, mut variables) = match options.heuristic {
         Heuristic::Filtered => {

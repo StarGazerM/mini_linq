@@ -1337,8 +1337,10 @@ fn upstream_ordering_facts_survive_both_driver_policies_and_cq_planning() {
                     quote!(#delta)
                 });
                 let permutation = variant.order.iter().copied().map(syn::Index::from);
+                let origins = facts.origins.iter().map(|o| &o.0);
+                let label = &variant.query.head.relation;
                 let expected = syn::parse2(quote!(ordering(seed = #seed, delta = #delta,
-                    driver = #driver, permutation = [#(#permutation),*], shared_demand = none)))
+                    driver = #driver, permutation = [#(#permutation),*], shared_demand = none, origins = [#(#origins),*] #label)))
                     .unwrap();
                 let vo = planned(hole);
                 assert_eq!(vo.valuation.ordering, Some(expected));
@@ -1347,6 +1349,7 @@ fn upstream_ordering_facts_survive_both_driver_policies_and_cq_planning() {
                 let changes: &[fn(&mut cq_lang_datalog_round::Planning)] = &[
                     |f| f.delta = Some(99),
                     |f| f.permutation.clear(),
+                    |f| f.origins[0].0.recursive = !f.origins[0].0.recursive,
                     |f| {
                         f.driver = if f.driver == DriverPolicy::WrittenOrder {
                             DriverPolicy::DeltaFirst

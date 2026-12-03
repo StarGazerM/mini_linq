@@ -437,6 +437,7 @@ fn reference_steps(
                 vo::Step::Atom(vo::Subatom {
                     relation: atom.relation.clone(), at: Default::default(),
                     clause: path, paren: Default::default(),
+                    access: None,
                     columns: atom.variables().cloned().map(vo::Column::Variable).collect(),
                 }, Default::default())
             }
@@ -455,6 +456,7 @@ fn reference_steps(
                     source: vo::Subatom {
                         relation: syn::Ident::new("block", proc_macro2::Span::call_site()),
                         at: Default::default(), clause: path, paren: Default::default(),
+                        access: None,
                         columns: facts.free.values().chain(facts.interface.values())
                             .cloned().map(vo::Column::Variable).collect(),
                     },

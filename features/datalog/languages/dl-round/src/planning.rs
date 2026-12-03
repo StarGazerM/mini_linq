@@ -140,7 +140,9 @@ impl Planning {
             .shared_demand
             .as_ref()
             .map_or_else(|| quote!(none), |demands| quote!([#(#demands),*]));
+        let origins = self.origins.iter().map(|origin| &origin.0);
+        let rule = &self.rule;
         quote!(ordering(seed = #seed, delta = #delta, driver = #driver,
-            permutation = [#(#permutation),*], shared_demand = #shared_demand))
+            permutation = [#(#permutation),*], shared_demand = #shared_demand, origins = [#(#origins),*] #rule))
     }
 }

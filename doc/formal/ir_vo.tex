@@ -7,8 +7,11 @@ CQ$_{\rm NF}$ program $q$; it neither embeds nor prints that program.
 VO   ::= valuation [OrderingInputs] { Step* }
 OrderingInputs ::= ordering(seed = Bool, delta = none | Index,
     driver = WrittenOrder | DeltaFirst, permutation = [Index, ...],
-    shared_demand = none | [Relation(ColumnIndex, ...), ...])
-Step ::= R@path(x, _, ...); | !R(Arg, ...); | x = y; | where Constraint;
+    shared_demand = none | [Relation(ColumnIndex, ...), ...]
+    [, origins = [ReadOrigin, ...]] [RuleLabel])
+ReadOrigin ::= Alias = Relation [ColumnName, ...] [UnorderedOrdinal, ...]
+               RecursiveBool [[OrderOrdinal, ...], ...]
+Step ::= R@path(x, _, ...) [Access]; | !R(Arg, ...); | x = y; | where Constraint;
        | if Expr; | let Pat [: Type] = Expr;
        | for Pat [: Type] in Expr;
        | reduce R@path with S@path(...);
@@ -16,6 +19,10 @@ Step ::= R@path(x, _, ...); | !R(Arg, ...); | x = y; | where Constraint;
        | block @path(columns) Placement { Step* } (| { Step* })+;
        | block @path(columns) Placement { Step* } (else { Step* })+;
 Placement ::= hoisted | correlated
+Access ::= access [KeyIndices] Field [summary Field] [ResidualSources]
+           (membership | payload) [new_recursive_layout_without_evidence]
+Field ::= ColumnIndex identity [Bound, ...]
+Bound ::= NFClause Comparison Term (exact | lossy)
 \end{lstlisting}
 Number all NF body clauses $0,\ldots,m-1$; a path \code{R@c.j.k} names the fixed
 occurrence of clause $c$, extended by branch/clause pairs per nesting level.
@@ -24,6 +31,11 @@ Equalities and constraints use internal relational syntax: \code{where} prefixes
 Optional ordering inputs are planner inputs: the \code{ordering(...)} plan
 option (Plan-Prefix) is recorded here unchanged and printed as recorded; CQ has
 no ordering syntax. VO-OrderingInputs checks the record on its own.
+Read origins map input aliases and projected column names back to source
+declarations. An origin identifies unordered columns and orders maintained
+independently of this read. A Datalog rule label, when present, names the
+diagnostic version together with the delta. Fork checks these facts against
+the incoming Storage and round context; a label never selects a plan.
 Delta and permutation use original Datalog body identities, not positions
 renumbered by CQ normalization. Shared demand is checked input only in step 1,
 not a ranking or index-reuse claim. The executable VO contract independently
@@ -53,7 +65,8 @@ maintained-view exception. Bounds put the searched field on the left;
 comma-separated tests are conjunctive. Rank names refer to the baseline
 generator; the two decoded comparisons of L0654 and L0664 remain residual.
 
-The bounded-read dump is specified independently of its future VO producer:
+The \code{CQ_VO_ACCESS_DUMP} diagnostic writes the checked VO and its
+bounded-read projection, sharded by producing invocation:
 UTF-8 JSON Lines, LF terminated, one object per bounded read in
 $(\text{route},\text{version},\text{occurrence path},\text{read step})$
 order (paths and steps compared numerically). Object keys in order:
@@ -73,6 +86,13 @@ lossy bound retains its source in the residual. A summary test is always
 lossy. Protocol is \code{payload} or \code{membership}. Emit compact JSON,
 no optional whitespace. The census compares resolved field/operand names,
 not printer module hashes, physical slot numbers or dictionary ranks.
+The schedule stores source \emph{clause} indices, relative to its enclosing
+occurrence scope. They distinguish equal written conjuncts and survive
+reduction insertion; the dump resolves them to current step indices.
+For a Datalog hole the recorded input correspondence resolves input aliases
+and column ordinals to those of the source relation. Refused demands and
+maintained-view reads remain visible in the VO text, not in the stream of
+selected bounded reads.
 
 \paragraph{Contract.}
 The six judgments below define $\mathsf{Schedule}$, scope by scope.
@@ -255,6 +275,23 @@ Every step extends $P$ by its provided columns.
  \text{no non-restriction step precedes it in its scope}}
  {\mathsf{Restriction}(t,i,P)\Downarrow\ok}
 
+\Rule{VO-Access}{
+ K=\{i\mid R_i\in P_k\}\quad c\notin K\quad
+ d\text{ present}\Rightarrow d\notin K\cup\{c\}\\
+ \forall (s,\theta,e,q)\in B\cup A.\quad
+ s\text{ placed on this read}\ \land\ \vars(e)\subseteq P_k\ \land\
+ (R_i\,\theta\,e)\text{ a conjunct of }s\text{ in the column family}\\
+ \rho=\{s\text{ placed here}\mid s\text{ not wholly discharged by exact }B\}
+ \quad A\text{ always lossy}\\
+ \pi=\mathsf{membership}\iff
+ \mathsf{intro}(k)\cap(\mathsf{output}\cup\mathsf{usesAfterAttached}(k))=\emptyset}
+ {\mathsf{Access}(k;K,c,B,d,A,\rho,\pi)\Downarrow\ok}
+
+\Rule{VO-BoundConnected}{
+ P\ne\emptyset\quad
+ K\cap P\ne\emptyset\ \lor\ \exists(c\,\theta\,e)\in B.\ \vars(e)\subseteq P}
+ {\mathsf{connected}(k,P)}
+
 \Rule{VO-OrderingInputs}{o=t.ordering\quad n=|o.permutation|\quad
  o.permutation:\{0,\ldots,n-1\}\to\{0,\ldots,n-1\}\text{ bijective}\\
  o.seed\Longleftrightarrow o.delta=\mathsf{none}\quad
@@ -266,6 +303,14 @@ Every step extends $P$ by its provided columns.
  v.ordering\ne\epsilon\Rightarrow\mathsf{OrderingInputs}(v)\Downarrow\ok}
  {\mathsf{WF}_{VO}(q,v)\Downarrow A}
 \end{mathpar}
+
+A selected read denotes the ordinary join followed by all of its source
+tests, including guards. An already placed occurrence restriction keeps its
+original pre-read selection. Existence may stop only after all attached
+tests pass. A read requiring a new order on a recursively maintained input
+without supporting evidence is recorded as refused, with all sources still
+residual. Neither the alternative order nor a summary is part of the
+VO meaning; these are later layout and provider obligations.
 
 \paragraph{Meaning.} Compose the steps in schedule order under
 Section~\ref{sec:denotation}: a subatom extends valuations with matching

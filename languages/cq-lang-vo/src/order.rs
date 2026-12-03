@@ -48,6 +48,15 @@ pub fn check(program: &Program, analysis: &Analysis) -> syn::Result<()> {
     check_steps(&program.valuation.steps, analysis)
 }
 
+/// Formal rule VO-BoundConnected: a ready read is connected to a prefix
+/// by its equality key or by a recorded window whose probe is already bound.
+fn connected(step: &Step, facts: &StepFacts, bound: &BTreeSet<String>) -> bool {
+    facts.connected(bound) || matches!(step, Step::Atom(atom, _) if !bound.is_empty() &&
+        atom.access.as_ref().is_some_and(|a| !a.refused && a.search.bounds.iter().any(|b| match &b.term {
+            cq_syntax::constraint::Term::Variable(v) => bound.contains(&crate::symbol_name(v)),
+            _ => true,
+        })))
+}
 fn check_steps(steps: &[Step], analysis: &Analysis) -> syn::Result<()> {
     for (index, (step, facts)) in steps.iter().zip(&analysis.order).enumerate() {
         let bound = &analysis.provided_before[index];
@@ -81,7 +90,7 @@ fn check_steps(steps: &[Step], analysis: &Analysis) -> syn::Result<()> {
                     );
                 }
                 // Formal rule VO-Order-I3: connected ready atoms precede disconnected atoms.
-                if facts.atom && !facts.connected(bound) && candidate.connected(bound) {
+                if facts.atom && !connected(step, facts, bound) && connected(&steps[later], candidate, bound) {
                     return crate::error(
                         step,
                         format!("VO-Order I3: disconnected atom precedes ready connected atom at step {later}"),

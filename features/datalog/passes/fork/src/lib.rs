@@ -659,6 +659,7 @@ fn build(
     let mut holes: Vec<round::cq::Program> = Vec::new();
     let mut unit_type_id = None;
     let mut planning = Vec::new();
+    let iterated = round::origins::iterated(source, &analysis);
     for (stratum_index, members) in analysis.components.iter().enumerate() {
         let mut stratum = Stratum {
             members: members.clone(),
@@ -912,6 +913,8 @@ fn build(
                 driver: source.incremental.driver,
                 permutation: variant.order.clone(),
                 shared_demand: shared_demand.as_ref().map(|demands| demands[stratum_index].clone()),
+                origins: round::origins::project(source, &context, &holes[hole], scan.as_ref(), &iterated),
+                rule: strata_source.labels[variant.rule].as_ref().unwrap_or(&variant.query.head.relation).clone(),
             }));
             context.relations[head].admit.push(hole);
             let rule = RuleHole {

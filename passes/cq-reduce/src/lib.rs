@@ -663,6 +663,7 @@ fn subatom(clause: usize, atom: &cq::Atom, keep: impl Fn(&str) -> bool) -> Subat
         at: Default::default(),
         clause: index(clause).into(),
         paren: Default::default(),
+        access: None,
         columns,
     }
 }

@@ -49,6 +49,7 @@ use syn::{Expr, Ident};
 mod correspondence;
 pub mod demands;
 pub mod evidence;
+pub mod origins;
 mod planning;
 pub use correspondence::check_storage;
 pub mod schedule;
@@ -422,6 +423,8 @@ pub struct Planning {
     pub driver: incremental::DriverPolicy,
     pub permutation: Vec<usize>,
     pub shared_demand: Option<Vec<SharedDemand>>,
+    pub origins: Vec<origins::Origin>,
+    pub rule: Ident,
 }
 /// A per-stratum index demand `Relation(column, ...)`, recorded only; it ranks nothing.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -496,6 +499,11 @@ impl Eq for Hole {}
 impl Hole {
     /// Rename relational evidence after a checked scan-input substitution.
     pub fn rename_host_evidence(&mut self, old: &Ident, new: &Ident) {
+        if let Some(planning) = &mut self.planning {
+            if let Some(o) = planning.origins.iter_mut().find(|o| &o.0.alias == old) {
+                o.0.alias = new.clone();
+            }
+        }
         if let Some(evidence) = &mut self.cq.declared_evidence {
             evidence.rename_relation(old, new);
         }
@@ -769,7 +777,7 @@ record!(Hole {
     binding: Option<usize>,
     answer: Vec<AnswerColumn>
 });
-record!(Planning { order: Vec<usize>, authored: bool, steps: Vec<PlanningStep>, smallest: Vec<Vec<usize>>, known: Option<usize>, delta: Option<usize>, driver: incremental::DriverPolicy, permutation: Vec<usize>, shared_demand: Option<Vec<SharedDemand>> });
+record!(Planning { order: Vec<usize>, authored: bool, steps: Vec<PlanningStep>, smallest: Vec<Vec<usize>>, known: Option<usize>, delta: Option<usize>, driver: incremental::DriverPolicy, permutation: Vec<usize>, shared_demand: Option<Vec<SharedDemand>>, origins: Vec<origins::Origin>, rule: Ident });
 record!(PlanningStep { occurrence: usize, columns: Option<Vec<Ident>> });
 record!(Execution {
     hole: usize,
