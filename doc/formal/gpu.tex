@@ -402,17 +402,17 @@ synchronization and no extra kernel, and tiles cover the concatenated interval
 lengths.
 
 \paragraph{Correlated range reads.}
-When an unkeyed occurrence compares a fresh column $c$ to an already
-bound variable, Storage may select $c$ as its first varying field; the
-equality key remains empty. In each full-key radix run, after any fixed
-prefix, $c$ is monotone in its scalar order. For a parent $p$ write $I_j$
-for its fixed-prefix interval in run $j$ (the entire run without a prefix).
+When an occurrence compares a fresh column $c$ to an already bound
+variable, Storage may select $c$ immediately after the equality columns
+$K$; the equality key is unchanged. In each full-key radix run, write
+$I_j(p,K)$ for the exact interval matching the fixed prefix followed by
+$p[K]$ (the entire run if both are empty). Within it, $c$ is monotone.
 \begin{mathpar}
-\Rule{GPU-RangeProbe}{\mathsf{flatten}(\mathsf{lookup}(R,[],p))\quad
- R\text{ sorted on }c\text{ in each }I_j\quad
+\Rule{GPU-RangeProbe}{\mathsf{flatten}(\mathsf{lookup}(R,K,p))\quad
+ R\text{ sorted on }c\text{ in each }I_j(p,K)\quad
  C(p,c)\text{ a conjunction of necessary, scalar-order-compatible bounds}}
- {\sigma_{C(p,c)}(p\times R)=
-   \biguplus_j\{p\}\times \rho_j[I_j\cap\mathrm{range}_c(C,p)]}
+ {\sigma_{C(p,c)}(\{p\}\bowtie_K R)=
+   \biguplus_j\{p\}\bowtie_K \rho_j[I_j(p,K)\cap\mathrm{range}_c(C,p)]}
 \end{mathpar}
 Intersect each lower (upper) bound by advancing the begin (reducing the
 end) with binary search. Use lower-bound for $\ge$ and $<$, upper-bound

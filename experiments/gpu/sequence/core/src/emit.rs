@@ -14,7 +14,7 @@ use cq_lang_gpu::Analysis;
 use cq_lang_sequence::{Guard, Len, Monoid, Program, Term};
 use cq_lang_structures::Capability;
 use cq_lang_structures::physical::{Operator, symbol_name};
-use proc_macro2::{Span, TokenStream};
+use proc_macro2::{Ident, Span, TokenStream};
 use quote::{format_ident, quote};
 
 use crate::realize::grouped_boundary;
@@ -1380,32 +1380,26 @@ impl<'a> Compiler<'a> {
         }))
     }
 
-    /// Fuse conjunctive column bounds from this particular continuation into
-    /// its empty-key expansion. Keep every predicate at its original site:
-    /// conditions on other fields and opaque guards remain residuals.
-    fn range_probe(&self, provider: &str, rest: &[Operation], parent: &DeviceRow, witness: bool)
-        -> syn::Result<Option<RangeProbe>>
+    /// Search only bounds witnessed on this continuation. Witness cursors may
+    /// omit precisely those scalar tests already covered by the searches.
+    fn range_bounds(&self, accepts: impl Fn(&str, &str) -> bool, rest: &[Operation],
+        parent: &DeviceRow, mut covered: Option<&mut BTreeSet<(usize, usize, bool)>>)
+        -> syn::Result<Vec<(bool, usize, bool)>>
     {
         let records = &self.analysis.gpu_bindings.realization.range_probes;
-        if records.is_empty() { return Ok(None); }
-        let Some(source) = self.rows.whole_lookups.get(provider) else { return Ok(None) };
-        if self.stored.iter().any(|s| s.result == *source || s.name == *source) {
-            return Ok(None); // Flat publications do not advertise radix order.
-        }
         let mut bounds = Vec::new();
-        let mut covered = BTreeSet::new();
         for op in rest {
             match op {
                 Operation::Tile | Operation::Flatten => {}
                 Operation::Map(name, input) => {
                     for definition in self.rows.map_definitions(name, input)?.iter().rev() {
                         if let Some(cuts) = records.get(&symbol_name(&definition.name)) {
-                            for cut in cuts.iter().filter(|cut| cut.provider == *source) {
+                            for cut in cuts.iter().filter(|c| accepts(&c.provider, &c.field)) {
                                 let other = self.slot(&cut.parent)?;
                                 let lower = cut.side == cq_lang_gpu::realization::Side::Lower;
                                 if parent.0.contains_key(&other) {
                                     bounds.push((lower, other, lower != cut.inclusive));
-                                    if witness {
+                                    if let Some(covered) = covered.as_deref_mut() {
                                         let field = self.slot(&cut.field)?;
                                         covered.insert(if lower { (other,field,cut.inclusive) } else { (field,other,cut.inclusive) });
                                     }
@@ -1417,13 +1411,60 @@ impl<'a> Compiler<'a> {
                 _ => break,
             }
         }
-        if bounds.is_empty() { return Ok(None); }
-        let Some((field, view, extent)) = self.rows.ordered_source(source) else { return Ok(None) };
+        Ok(bounds)
+    }
+
+    fn range_searches(bounds: &[(bool, usize, bool)], view: &Ident, run: &Ident, field: u32) -> TokenStream {
         let searches = bounds.iter().map(|&(lower, other, after_equal)| {
             let edge = if lower { quote!(lo) } else { quote!(hi) };
             quote!(#edge = ::gpu_datalog_runtime::radix_run::device::partition_field(
-                #view, __range_run, #field, lo, hi, __row[#other] as i64, #after_equal);)
+                #view, #run, #field, lo, hi, __row[#other] as i64, #after_equal);)
         });
+        quote!(#(#searches)*)
+    }
+
+    /// Narrow the native equality interval, never an occurrence index whose
+    /// payload positions refer to items rather than full radix keys.
+    fn keyed_range(&self, provider: &str, keys: &[String], rest: &[Operation], parent: &DeviceRow)
+        -> syn::Result<TokenStream>
+    {
+        use cq_lang_gpu::realization::SourceOrigin;
+        let bindings = &self.analysis.gpu_bindings;
+        if bindings.realization.range_probes.is_empty() { return Ok(TokenStream::new()); }
+        let Some(native) = bindings.native.get(provider) else { return Ok(TokenStream::new()) };
+        let depth = keys.len();
+        let Some(name) = native.source.get(depth) else { return Ok(TokenStream::new()) };
+        if native.radix.scalar(depth).order.is_none() { return Ok(TokenStream::new()); }
+        let bounds = self.range_bounds(|source, field| field == name && bindings.realization.sources
+            .get(source).is_some_and(|s| matches!(&s.origin, SourceOrigin::RadixRelation { providers, .. }
+                if providers.iter().any(|p| p == provider))), rest, parent, None)?;
+        if bounds.is_empty() { return Ok(TokenStream::new()); }
+        if std::env::var_os("CQ_GPU_SEQUENCE_DUMP").is_some() {
+            eprintln!("gpu_keyed_range\t{}\t{provider}\t{name}\t{}", self.physical.program.head.relation, bounds.len());
+        }
+        let (view, _, _) = self.rows.provider(provider)?;
+        let searches = Self::range_searches(&bounds, &view, &format_ident!("__cq_run_{provider}"),
+            native.radix.fields[depth] as u32);
+        Ok(quote! {
+            if __begin < __end {
+                let (mut lo, mut hi) = (__begin as u64, __end as u64);
+                #searches
+                (__begin, __end) = (lo as u32, hi as u32);
+            }
+        })
+    }
+
+    fn range_probe(&self, provider: &str, rest: &[Operation], parent: &DeviceRow, witness: bool)
+        -> syn::Result<Option<RangeProbe>>
+    {
+        if self.analysis.gpu_bindings.realization.range_probes.is_empty() { return Ok(None); }
+        let Some(source) = self.rows.whole_lookups.get(provider) else { return Ok(None) };
+        if self.stored.iter().any(|s| s.result == *source || s.name == *source) { return Ok(None); }
+        let mut covered = BTreeSet::new();
+        let bounds = self.range_bounds(|p, _| p == source, rest, parent, witness.then_some(&mut covered))?;
+        if bounds.is_empty() { return Ok(None); }
+        let Some((field, view, extent)) = self.rows.ordered_source(source) else { return Ok(None) };
+        let searches = Self::range_searches(&bounds, &view, &format_ident!("__range_run"), field);
         Ok(Some(RangeProbe {
             covered,
             payload: self.rows.run_payload(source),
@@ -1431,7 +1472,7 @@ impl<'a> Compiler<'a> {
                 let (mut __begin, mut __end) = (0u32, 0u32);
                 if __live {
                     let (mut lo, mut hi) = #extent;
-                    #(#searches)*
+                    #searches
                     if hi > u32::MAX as u64 {
                         ::cq_gpu_sequence_runtime::device::flag_overflow(__meta.add(2));
                     } else {
@@ -1462,7 +1503,12 @@ impl<'a> Compiler<'a> {
             let bounds = parent.rewrite(range.bounds)?;
             (bounds, range.payload, Some((format_ident!("__range_run"),view)), range.covered)
         } else {
-            let bounds = parent.rewrite(self.lookup(provider, keys, false)?)?;
+            let lookup = self.lookup(provider, keys, false)?;
+            let bounds = if keys.is_empty() { lookup } else {
+                let cuts = self.keyed_range(provider, keys, &tests, parent)?;
+                quote!(#lookup #cuts)
+            };
+            let bounds = parent.rewrite(bounds)?;
             let load = self.payload(provider, keys, quote!(__child_position))?;
             let runs = if self.rows.radix_provider(provider).is_some() || self.rows.run_provider(provider) {
                 Some((format_ident!("__cq_run_{provider}"), self.rows.provider(provider)?.0))
@@ -2407,6 +2453,11 @@ impl Kernel<'_, '_> {
                     row.rewrite(match (smallest, &range) {
                         (Some(probe), _) => self.compiler.smallest_lookup(probe)?,
                         (_, Some(range)) => range.bounds.clone(),
+                        (_, None) if !keys.is_empty() && !membership => {
+                            let lookup = self.compiler.lookup(provider, keys, false)?;
+                            let cuts = self.compiler.keyed_range(provider, keys, rest, row)?;
+                            quote!(#lookup #cuts)
+                        }
                         _ => self.compiler.lookup(provider, keys, *membership)?,
                     })?
                 };

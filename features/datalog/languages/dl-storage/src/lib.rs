@@ -482,11 +482,9 @@ pub fn read_columns(
         return (columns, 0, !direct);
     }
     let (mut columns, key) = key_columns(atom, bound);
-    if key == 0 && position != 0 {
-        // A scan still has no equality key. Give an ordered realization a
-        // layout whose first varying field is the correlated range column.
-        // Equality layout selection has its own (atom-only) policy. A
-        // previously computed scalar is also a possible range endpoint.
+    if position != 0 && key < columns.len() {
+        // Keep the equality prefix; order each matching group by the fresh
+        // field compared to a parent. Only the suffix may be permuted.
         let is_parent = |id: &proc_macro2::Ident| {
             bound.contains(&symbol_name(id)) || variant.query.body.iter().take(position).any(|item| {
                 let pattern = match item {
@@ -503,7 +501,8 @@ pub fn read_columns(
             condition.column_bounds(&mut |lo, hi, _| {
                 if first.is_some() { return; }
                 for (field, parent) in [(lo, hi), (hi, lo)] {
-                    if let Some(index) = atom.args.iter().position(|arg| cq_syntax::rust::variable(arg) == Some(field))
+                    if let Some(index) = columns[key..].iter().position(|&column|
+                        cq_syntax::rust::variable(&atom.args[column]) == Some(field))
                         && is_parent(parent)
                     {
                         first = Some(index);
@@ -512,7 +511,7 @@ pub fn read_columns(
                 }
             });
             if let Some(first) = first {
-                columns[..=first].rotate_right(1);
+                columns[key..=key + first].rotate_right(1);
                 break;
             }
         }

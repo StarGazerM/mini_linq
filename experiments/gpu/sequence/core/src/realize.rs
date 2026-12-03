@@ -174,7 +174,7 @@ pub(crate) fn select(
     Ok(realization)
 }
 
-/// Monotone bounds implied by this selection on an unkeyed radix read.
+/// Monotone bounds implied by this selection within a radix equality group.
 /// Opaque expressions are never interpreted. For a conjunct with endpoints
 /// on different RHS fields only the leading varying field is searchable.
 fn eligible_cuts(
@@ -186,7 +186,7 @@ fn eligible_cuts(
     let keyed = loop {
         let Some(definition) = facts.definitions.get(&input) else { return };
         match &definition.operator {
-            Operator::Probe(_, join) if join.columns.is_empty() => break join,
+            Operator::Probe(_, join) => break join,
             op if cq_lang_structures::executable::selection(op).is_some() => input = symbol_name(op.input().unwrap()),
             Operator::Guard(g) => input = symbol_name(&g.input),
             Operator::Project(p) => input = symbol_name(&p.input),
@@ -196,11 +196,17 @@ fn eligible_cuts(
     let provider = symbol_name(&keyed.right);
     let Some(source) = sources.get(&provider) else { return };
     let SourceOrigin::RadixRelation { host, .. } = &source.origin else { return };
-    let Some(leading) = facts.structure_analysis.host_layouts.get(host).and_then(|layout| layout.first()) else { return };
-    let Some((field, _)) = source.columns.iter().find(|(_, original)| *original == leading) else { return };
+    let Some(layout) = facts.structure_analysis.host_layouts.get(host) else { return };
+    let renamed = |original: &String| source.columns.iter()
+        .find(|(_, column)| *column == original).map(|(name, _)| name);
+    let depth = keyed.columns.len();
+    let Some(leading) = layout.get(depth) else { return };
+    if layout[..depth].iter().any(|column| !renamed(column).is_some_and(|name|
+        keyed.columns.iter().any(|key| symbol_name(key) == *name))) { return; }
+    let Some(field) = renamed(leading) else { return };
     let identity = &facts.analysis.representation.identity;
     let read = &facts.analysis.gpu_bindings.relation_inputs[host];
-    if !identity.contains(field) || read.scalar(0).order.is_none() { return; }
+    if !identity.contains(field) || read.scalar(depth).order.is_none() { return; }
     let lhs = &facts.structure_analysis.physical.headings[&symbol_name(&keyed.left)];
     for c in &select.condition.constraints {
         c.column_bounds(&mut |lo, hi, inclusive| {
@@ -2929,6 +2935,41 @@ mod tests {
             &|r| r.range_probes.get_mut("a").unwrap()[0].field = "id".into(),
             &|r| r.range_probes.get_mut("b").unwrap()[0].parent = "lo".into(),
         ]);
+    }
+
+    #[test]
+    fn keyed_range_rejects_cuts_on_the_equality_column() {
+        let stack = graded(syn::parse_quote! {
+            physical {
+                relation L(g:i32,lo:i32) = (&windows);
+                relation R(g:i32,x:i32) = (&hits);
+                l = pipe rename L {g -> g,lo -> lo};
+                r = pipe rename R {g -> g,x -> x};
+                j = pipe probe first [g] l,r;
+                a = pipe select j if (x > lo);
+                return a as answer(g,lo,x);
+            }
+            structures {
+                providers { radix_relation = ::gpu_datalog_runtime::RadixLayout<_, (), _, u64, ()>
+                    { reads [exact, range, membership, resident, distinct], build typed, abi radix_relation }; }
+                l host scan = @radix_relation input { keys 2; columns [i32 => i32,i32 => i32] }
+                    radix { word u64; offset u64; ratio 4; radix_bits 0; merge_tile 32 }
+                    as ::gpu_datalog_runtime::RadixLayout<(i32,i32),(),u64,u64,()> [];
+                r host scan = @radix_relation input { keys 2; columns [i32 => i32,i32 => i32] }
+                    radix { word u64; offset u64; ratio 4; radix_bits 0; merge_tile 32 }
+                    as ::gpu_datalog_runtime::RadixLayout<(i32,i32),(),u64,u64,()> [];
+                r host result(j) = @radix_relation input { keys 2; columns [i32 => i32,i32 => i32] }
+                    radix { word u64; offset u64; ratio 4; radix_bits 0; merge_tile 32 }
+                    as ::gpu_datalog_runtime::RadixLayout<(i32,i32),(),u64,u64,()> [g];
+            }
+            sequence {
+                l = store rows l; r = rows r; j = flatten lookup r [g] flatten tile 256 l;
+                a = compact a j; out = store a;
+            }
+            graded gpu { l at host; r at host; j at host.device.block;
+                a at host.device.block; out at host.device; }
+        });
+        rejects(stack, &[&|r| r.range_probes.get_mut("a").unwrap()[0].field = "g".into()]);
     }
 
     fn resident_fold(residual: bool, keyed: bool) -> (Stack, Analysis) {

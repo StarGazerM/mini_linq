@@ -4965,6 +4965,19 @@ mod fixed_prefix_tests {
             let values = [fixed];
             let rows = unsafe { device::prefix_rows(view, values.as_ptr(), 1) };
             assert_eq!(rows, expected.len() as u64, "prefix {fixed}");
+            // A bound on field 1 is monotone inside (never across) a group.
+            // Include a miss, signed endpoints and separate immutable runs.
+            let (low, high, fits) = unsafe { device::encode_prefix(view, values.as_ptr(), 1) };
+            let mut matches = Vec::new();
+            if fits {
+                for index in 0..view.keys.run_count {
+                    let (begin, end) = unsafe { device::interval(device::run(view.keys, index), low, high) };
+                    let begin = unsafe { device::partition_field(view, index, 1, begin, end, -1, false) };
+                    let end = unsafe { device::partition_field(view, index, 1, begin, end, 7, false) };
+                    matches.extend((begin..end).map(|p| (index, unsafe { device::decode_key(view, index, p, 1) })));
+                }
+            }
+            assert_eq!(matches, expected.iter().copied().filter(|&(_, x)| (-1..7).contains(&x)).collect::<Vec<_>>());
             for (position, &(run, second)) in expected.iter().enumerate() {
                 let (index, cursor) = unsafe { device::locate_prefix(view, values.as_ptr(), 1, position as u64) };
                 assert_eq!(index, run);

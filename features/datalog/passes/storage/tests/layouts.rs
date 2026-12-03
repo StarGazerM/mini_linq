@@ -142,6 +142,21 @@ fn correlated_bounds_order_the_rhs_without_claiming_an_equality_key() {
 }
 
 #[test]
+fn keyed_bounds_keep_the_entire_equality_prefix() {
+    let (_, plan) = scheduled(syn::parse_quote! {
+        struct Windows;
+        relation Windows(a:i64,b:i64,lo:i64,hi:i64) = (windows);
+        relation Hits(id:i64,b:i64,x:i64,a:i64) = (hits);
+        relation Out(id:i64);
+        output Out;
+        Out(*id) :- Windows(a,b,lo,hi), Hits(id,b,x,a), where x >= lo, where x < hi;
+    });
+    let read = &plan.reads[1];
+    assert_eq!(plan.layouts[read.index].key, 2);
+    assert_eq!(read.columns, [1, 3, 2, 0]);
+}
+
+#[test]
 fn independent_strata_and_empty_idbs_are_explicit() {
     let (strata, target) = scheduled(syn::parse_quote! {
         struct Empty;
