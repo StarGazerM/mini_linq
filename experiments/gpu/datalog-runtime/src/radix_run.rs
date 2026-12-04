@@ -1778,8 +1778,13 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
         threads: u32,
         portion: usize,
     ) -> Result<runs::SortedBatch<W>> {
+        // An empty run is sorted and unique in every order: no permute or sort launches
+        // (rounds that admit nothing still publish each extra admitted order).
+        if batch.is_empty() {
+            return Ok(batch.clone());
+        }
         let mut sorted: Option<runs::SortedBatch<W>> = None;
-        for start in (0..batch.len().max(1)).step_by(portion) {
+        for start in (0..batch.len()).step_by(portion) {
             let len = (batch.len() - start).min(portion);
             let rows = batch.shared_range(start, len)?;
             let permuted = packing.permute_device(&rows, len, permutation, threads)?;
