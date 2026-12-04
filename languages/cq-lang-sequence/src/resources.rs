@@ -29,6 +29,12 @@ enum Operation {
         /// its later uses: every PH-Smallest side's bound prefix, which each
         /// candidate's membership tests re-read.
         carried: Columns,
+        /// A cooperative PH-Witness: candidates expand as this level and each
+        /// parent position is yielded once (BE-WitnessSchedule).
+        witness: bool,
+        /// An expansion of a `WitnessParents::Direct` witness's parent path:
+        /// it carries the root ordinal (BE-WitnessSchedule).
+        ordinal: bool,
     },
     Flatten,
     Tile {
@@ -86,6 +92,8 @@ pub(crate) fn dispatch_shape(
     range_publication: bool,
     machine: &Machine,
 ) -> syn::Result<DispatchShape> {
+    // Sequence results name the executable graph that Structures checked.
+    let physical = structure_analysis.executable(physical);
     let mut node = &machine.root;
     let mut path = vec![symbol_name(&node.name)];
     let mut collective = node.collaborative.then(|| (path.clone(), node.width));
@@ -344,9 +352,36 @@ impl<'p> Builder<'p> {
                 else {
                     unreachable!()
                 };
-                let mut chains = self.lookup(provider, keys, inner, true)?;
+                // BE-WitnessSchedule: a cooperative witness expands its
+                // candidates as a payload level; a serial one is membership.
+                let witness = symbol_name(name);
+                let schedule = self.analysis.witness_schedules.get(&witness);
+                let cooperative = matches!(schedule, Some(crate::WitnessSchedule::Cooperative { .. }));
+                let direct = matches!(
+                    schedule,
+                    Some(crate::WitnessSchedule::Cooperative { parents: Some(crate::WitnessParents::Direct { .. }) })
+                );
+                let mut chains = self.lookup(provider, keys, inner, !cooperative)?;
+                // PH-Witness: each candidate's tests re-read parent columns.
+                let reads = self.witness_reads(&witness);
                 for chain in &mut chains {
-                    chain.result = symbol_name(name);
+                    if let Some((last, upstream)) = chain.operations.split_last_mut() {
+                        if let Operation::Lookup { carried, witness, .. } = last {
+                            carried.extend(reads.iter().cloned());
+                            *witness = cooperative;
+                        }
+                        // Every expansion between the root and a Direct witness
+                        // carries the root ordinal that identifies its parents.
+                        for operation in upstream.iter_mut().filter(|_| direct) {
+                            if let Operation::Lookup { membership: false, witness: false, ordinal, .. } = operation {
+                                *ordinal = true;
+                            }
+                        }
+                    }
+                    if cooperative {
+                        chain.operations.push(Operation::Flatten);
+                    }
+                    chain.result.clone_from(&witness);
                 }
                 Ok(chains)
             }
@@ -438,6 +473,8 @@ impl<'p> Builder<'p> {
                 payload: payload.clone(),
                 membership,
                 carried,
+                witness: false,
+                ordinal: false,
             });
         }
         Ok(chains)
@@ -457,6 +494,21 @@ impl<'p> Builder<'p> {
                 _ => None,
             })
             .ok_or_else(|| error("BE-Resource: lookup has no checked Physical row provenance"))
+    }
+
+    /// Parent columns read by the virtual tests of the PH-Witness read whose
+    /// membership projection is `name`; empty for an ordinary membership.
+    fn witness_reads(&self, name: &str) -> Columns {
+        let Some(witness) = self.structure_analysis.bounded_witnesses.get(name) else {
+            return Columns::new();
+        };
+        let parent = &self.structure_analysis.physical.rows[&symbol_name(&witness.left)].bindings;
+        witness
+            .predicates
+            .iter()
+            .flat_map(|test| operator_columns(&self.physical[test].operator, self.structure_analysis))
+            .filter(|column| parent.contains_key(column))
+            .collect()
     }
 
     fn reference_result(&self, name: &str) -> syn::Result<String> {
@@ -613,6 +665,7 @@ impl<'p> Builder<'p> {
                     payload,
                     membership,
                     carried,
+                    ..
                 } => {
                     if !membership {
                         live.retain(|column| !payload.contains(column));
@@ -713,9 +766,11 @@ impl<'p> Builder<'p> {
                     payload,
                     membership: false,
                     carried,
+                    witness,
+                    ordinal,
                     ..
                 } => {
-                    if virtual_range && terminal_range(rest) {
+                    if !witness && !ordinal && virtual_range && terminal_range(rest) {
                         return Ok(());
                     }
                     let mut live = self.live(rest, sink);
@@ -724,7 +779,13 @@ impl<'p> Builder<'p> {
                         .difference(payload)
                         .map(|name| self.column(name))
                         .collect::<syn::Result<_>>()?;
-                    demands.push(ResourceAllocation::Payload { parents });
+                    demands.push(if *witness {
+                        ResourceAllocation::WitnessPayload { parents }
+                    } else if *ordinal {
+                        ResourceAllocation::OrdinalPayload { parents }
+                    } else {
+                        ResourceAllocation::Payload { parents }
+                    });
                     return self.partition(rest, false, sink, virtual_range, demands);
                 }
                 Operation::Fold(_) => {
@@ -786,7 +847,8 @@ fn fold_columns(monoid: &Monoid) -> Columns {
 fn operator_columns(operator: &Operator, structure_analysis: &cq_lang_structures::Analysis) -> Columns {
     let layouts = &structure_analysis.layouts;
     match operator {
-        Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) => {
+        op @ (Operator::Select(_) | Operator::Point(..) | Operator::Bounded(_)) => {
+            let select = cq_lang_structures::executable::selection(op).expect("executable selection");
             select.condition.columns()
         }
         Operator::Guard(guard) => rust_columns(

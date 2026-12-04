@@ -1220,6 +1220,9 @@ construction-based support equality:
 \Rule{EXT-SeqOutput}{p\in\{\mathsf{count},\mathsf{reserve},\mathsf{bounded}\}\quad p=\mathsf{bounded}\Rightarrow\text{capacity declared}}{\mathsf{output}:=p}
 
 \Rule{EXT-SeqGrade}{\text{machine }M\text{ named}\quad\text{placements }d_i\ \mathsf{at}\ \ell_i}{\mathsf{graded}\ M\{\ldots\}\text{ extended; the construction is unchanged}}
+
+\Rule{EXT-SeqWitness}{w\text{ a PH-Witness compact of }d\quad d=\ldots\mathsf{compact}\ w\ \mathsf{lookup}\ R[\bar k]\ (\mathsf{tile}\mid\mathsf{flatten}\ \mathsf{tile})^{*}\ t\ldots}
+ {\mathsf{witness}\ w\ \mathsf{serial}\ \mathsf{window}\ N\text{ recorded, or }p:=\mathsf{store}\ t\text{ with }t\text{ replaced by }p\text{; the construction and its support are unchanged}}
 \end{mathpar}
 \code{grade} records advice only: the facade's grading phase checks the
 machine and BE-Scope through BE-Abort.
@@ -1276,6 +1279,11 @@ same mask. Unrequested accumulated scalars remain absent while cheap lengths
 remain available. Lazy demanded-initializer dispatch is outside the ordinary
 \code{OnceCell} closure, preserving its capture and hot-loop register shape.
 
+A Sequence program may record \code{witness w serial window N;} after
+its definitions and before \code{output}. Each such statement names a
+different PH-Witness compact; BE-WitnessSchedule checks its window.
+Omitting the statement leaves the read cooperative.
+
 \begin{mathpar}
 \Rule{PL-Evidence}{E\text{ is syntactically well-formed advice}\quad
  (t',\rho)=\mathsf{plan}(t,M,K,E)}
@@ -1304,6 +1312,28 @@ remain available. Lazy demanded-initializer dispatch is outside the ordinary
  \bot&\text{otherwise}\end{cases}}\quad
  f(z)=\varepsilon(z)/\beta(z).rows\text{ when both are known and }\beta(z).rows>0\text{, else }1}
  {\varepsilon(p)\text{ is a nonsemantic row estimate; }\beta\text{ stays the upper bound}}
+
+\Rule{BE-WitnessSchedule}{w\text{ a PH-Witness compact with right result }R\text{ and probe key }\bar k\\
+ \kappa(w)={\begin{cases}1&\exists K\in\beta(R).keys.\ K\subseteq\bar k\\
+ \beta(R).rows&\text{otherwise}\end{cases}}\quad
+ \mathsf{witness}\ w\ \mathsf{serial}\ \mathsf{window}\ N\Rightarrow 0<N\wedge\kappa(w)\ne\bot\wedge\kappa(w)\le N}
+ {\sigma(w)=\mathsf{serial}(N)\text{ if so recorded, else }\mathsf{cooperative}(c)\text{, }c=\mathsf{stored}(p)\text{ for the non-canonical store or host rows}\\
+ p\text{ read through tiles and flattens of tiles only; else }c=\mathsf{direct}(r)\text{ when every parent row is exactly one row of root }r\\
+ \text{(one-to-one Physical steps, semi/anti, membership and witness compacts, tiles, and flattened lookups whose keys cover}\\
+ \text{a BE-PrefixBound key of the provider over all runs); else }c=\mathsf{dynamic}(s)\text{ when the parent path is one fused chain}\\
+ \text{from its dispatch root (per-row steps, tiles and flattened expansions; no union, choose, fold, group, canon, partition or}\\
+ \text{inline store), }s\text{ the dense site of }w\text{ in name order, whose ordinal is minted once per parent row and attempt; else }c=\bot}
+
+\Rule{PL-WitnessSchedule}{\sigma(w)=\mathsf{cooperative}(c)\quad\kappa(w)\ne\bot\wedge\kappa(w)\le 32}
+ {\mathsf{plan}\text{ records }\mathsf{witness\_serial}(w,\max(1,\kappa(w)))\text{; without a certified small extent the witness stays cooperative}}
+
+\Rule{BE-WitnessCut}{\sigma(w)=\mathsf{cooperative}(p)\quad p=\mathsf{store}\ t\text{ not canonical, one row level}\\
+ p\text{ has exactly one reader: the parent slot of }w\text{ (no reference, length guard, statistic or output besides)}\\
+ t\text{ reads no }\mathsf{dynamic}\text{ witness in its own dispatch (its ordinal retry belongs to that dispatch boundary)}}
+ {\mathsf{cut}(p)={\begin{cases}\mathsf{rootBound}(r)&t\text{ reaches host rows }r\text{ through filters, one-to-one maps and tiles only}\\
+ \mathsf{capacity}(n)&\text{else, }p\text{ declares capacity }n\text{ (a reservation hint)}\\
+ \mathsf{device}&\text{otherwise}\end{cases}}\\
+ p\text{ is exempt from BE-Length's separated capacity premise; the host never reads its count}}
 \end{mathpar}
 
 Sequence Analysis records $\beta$ as \code{prefix\_bounds}, with explicit

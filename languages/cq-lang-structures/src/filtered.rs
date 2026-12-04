@@ -53,11 +53,16 @@ pub fn required_columns(
                 require(&keyed.left, columns.union(&keys).cloned().collect());
                 require(&keyed.right, keys);
             }
-            Operator::Select(s) | Operator::Point(_, s) | Operator::Range(_, s) => {
+            Operator::Select(s) | Operator::Point(_, s) => {
                 require(
                     &s.input,
                     columns.union(&s.condition.columns()).cloned().collect(),
                 );
+            }
+            Operator::Bounded(_) => {
+                let s = crate::executable::selection(&definition.operator)
+                    .expect("STR-Executable: an executable bounded read is a closed window");
+                require(&s.input, columns.union(&s.condition.columns()).cloned().collect());
             }
             Operator::Project(p) => require(&p.input, columns),
             Operator::Group(group) => {
@@ -157,7 +162,7 @@ pub(super) fn check(physical: &crate::physical::Program, program: &Program, anal
             .find(|d| symbol_name(&d.name) == *name)
             .unwrap();
         let select = match &definition.operator {
-            Operator::Select(s) | Operator::Point(_, s) | Operator::Range(_, s) => Some(s),
+            Operator::Select(_) | Operator::Point(..) | Operator::Bounded(_) => crate::executable::selection(&definition.operator),
             Operator::Union(_) => None,
             Operator::Rename(rename) if rename.constants.is_none() => None,
             _ => {
@@ -229,7 +234,7 @@ pub(super) fn check(physical: &crate::physical::Program, program: &Program, anal
             }
         }
         let expected = select
-            .map(|select| reconstructible_constants(select))
+            .map(|select| reconstructible_constants(&select))
             .unwrap_or_default();
         let mut constants = BTreeMap::new();
         for binding in &filtered.constants {
@@ -332,9 +337,8 @@ pub(super) fn layouts(physical: &crate::physical::Program, _program: &Program, a
                 columns
             }
             Operator::Semi(_, k) | Operator::Anti(_, k) => input_layout(&k.left),
-            Operator::Select(s) | Operator::Point(_, s) | Operator::Range(_, s) => {
-                input_layout(&s.input)
-            }
+            Operator::Select(s) | Operator::Point(_, s) => input_layout(&s.input),
+            Operator::Bounded(b) => input_layout(&b.read.right),
             Operator::Guard(g) => input_layout(&g.input),
             Operator::Project(p) => input_layout(&p.input),
             Operator::Bind(b) => {

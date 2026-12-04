@@ -185,8 +185,7 @@ pub fn evaluate(
                 }
             }
             physical::Operator::Select(s)
-            | physical::Operator::Point(_, s)
-            | physical::Operator::Range(_, s) => {
+            | physical::Operator::Point(_, s) => {
                 let input = get(&s.input)?;
                 let mut rows = BTreeSet::new();
                 for row in &input.rows {
@@ -199,6 +198,9 @@ pub fn evaluate(
                     rows,
                 }
             }
+            physical::Operator::Bounded(b) => bounded(
+                &b.read, b.read.left.as_ref().map(get).transpose()?, get(&b.read.right)?, &env,
+            )?,
             physical::Operator::Guard(g) => {
                 let input = get(&g.input)?;
                 let mut rows = BTreeSet::new();
@@ -380,6 +382,45 @@ pub fn evaluate(
     })
 }
 
+/// Interpret the written bounds and the remaining concrete-row tests. In
+/// particular, two different right rows cannot jointly satisfy a membership read.
+fn bounded(read: &cq_lang_ra::BoundedJoin, left: Option<&Relation>, right: &Relation, env: &Scope) -> Result<Relation> {
+    use cq_lang_ra::ReadTest;
+    let mut heading = left.map(|r| r.heading.clone()).unwrap_or_default();
+    if !read.membership { heading.extend(right.heading.iter().cloned()); }
+    let mut rows = BTreeSet::new();
+    let unit = Binding::new();
+    let parents = left.into_iter().flat_map(|l| &l.rows).chain(left.is_none().then_some(&unit));
+    for parent in parents {
+        'candidate: for child in &right.rows {
+            for key in &read.key {
+                let name = symbol_name(key);
+                if !column(parent, &name)?.equals(&column(child, &name)?)? { continue 'candidate; }
+            }
+            for field in std::iter::once(&read.search).chain(&read.summary) {
+                let value = column(child, &symbol_name(&field.column))?;
+                for cut in &field.bounds {
+                    let endpoint = operand(&cut.term, parent, env)?;
+                    if !compare(cut.op, value.compare(&endpoint)?) { continue 'candidate; }
+                }
+            }
+            let mut joined = child.clone();
+            joined.extend(parent.clone());
+            for p in read.predicates.iter().filter(|p| p.residual) {
+                let keep = match &p.test {
+                    ReadTest::Restrict(..) => true, // already enforced by the occurrence
+                    ReadTest::Select(t) => theta(t, &joined, env)?,
+                    ReadTest::Guard(g) => eval(&g.condition, &row_scope(env, &joined))?.truth()?,
+                };
+                if !keep { continue 'candidate; }
+            }
+            if read.membership { rows.insert(parent.clone()); break; }
+            rows.insert(joined);
+        }
+    }
+    Ok(Relation { heading, rows })
+}
+
 fn key_index<'a>(
     relation: &'a Relation,
     columns: &[String],
@@ -511,32 +552,34 @@ fn column(row: &Binding, name: &str) -> Result<Scalar> {
         .map_or_else(|| malformed(format!("unbound column `{name}`")), Ok)
 }
 
+fn operand(t: &cq_syntax::constraint::Term, row: &Binding, env: &Scope) -> Result<Scalar> {
+    use cq_syntax::constraint::Term;
+    match t {
+        Term::Variable(v) => column(row, &symbol_name(v)),
+        Term::Closed(e) => eval(e, env),
+        Term::Literal(l) => eval(l, env),
+    }
+}
+
+fn compare(op: cq_syntax::constraint::Comparison, ordering: std::cmp::Ordering) -> bool {
+    use cq_syntax::constraint::Comparison::*;
+    use std::cmp::Ordering::*;
+    match op {
+        Eq(_) => ordering == Equal, Ne(_) => ordering != Equal,
+        Lt(_) => ordering == Less, Le(_) => ordering != Greater,
+        Gt(_) => ordering == Greater, Ge(_) => ordering != Less,
+    }
+}
+
 fn relational(c: &cq_syntax::Constraint, row: &Binding, env: &Scope) -> Result<bool> {
-    use cq_syntax::constraint::{Comparison, Constraint, Term};
-    let value = |t: &Term| -> Result<Scalar> {
-        match t {
-            Term::Variable(v) => column(row, &symbol_name(v)),
-            Term::Closed(e) => eval(e, env),
-            Term::Literal(l) => eval(l, env),
-        }
-    };
+    use cq_syntax::constraint::Constraint;
+    let value = |t| operand(t, row, env);
     Ok(match c {
         Constraint::Compare {
             left,
             comparison,
             right,
-        } => {
-            let ordering = value(left)?.compare(&value(right)?)?;
-            use std::cmp::Ordering::*;
-            match comparison {
-                Comparison::Eq(_) => ordering == Equal,
-                Comparison::Ne(_) => ordering != Equal,
-                Comparison::Lt(_) => ordering == Less,
-                Comparison::Le(_) => ordering != Greater,
-                Comparison::Gt(_) => ordering == Greater,
-                Comparison::Ge(_) => ordering != Less,
-            }
-        }
+        } => compare(*comparison, value(left)?.compare(&value(right)?)?),
         Constraint::Between { term, low, high } => {
             let t = value(term)?;
             value(low)?.compare(&t)? != std::cmp::Ordering::Greater

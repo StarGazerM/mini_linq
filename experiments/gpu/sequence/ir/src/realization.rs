@@ -401,9 +401,6 @@ pub struct StabProbe {
     pub end_field: usize,
     pub start_inclusive: bool,
     pub end_inclusive: bool,
-    /// Complete filter/project suffix to a parent-only set consumer.
-    /// A partial continuation must still enumerate every matching row.
-    pub existence: Option<BTreeSet<String>>,
 }
 
 /// One PH-Smallest side: a radix provider (rows-provider name) read under

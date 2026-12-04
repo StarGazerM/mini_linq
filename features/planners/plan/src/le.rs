@@ -43,6 +43,7 @@ impl Scope {
                 at: Default::default(),
                 clause: atom.full.clause.clone(),
                 paren: Default::default(),
+                access: None,
                 columns: atom.full.columns.iter().map(|column| match column {
                     vo::Column::Variable(v) if self.bound.contains(&symbol_name(v)) => {
                         vo::Column::Variable(v.clone())
@@ -153,6 +154,7 @@ pub(super) fn compile(cq: &cq::Program, source: &vo::Program) -> syn::Result<vo:
                             at: Default::default(),
                             clause: atom.clause.clone(),
                             paren: Default::default(),
+                            access: None,
                             columns: occurrence.variables().cloned()
                                 .map(vo::Column::Variable).collect(),
                         },

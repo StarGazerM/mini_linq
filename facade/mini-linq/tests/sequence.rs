@@ -93,7 +93,7 @@ fn retained_positional_range_keeps_its_host_source() {
                     relation r0(c0:i32,c1:i32);
                     relation r1(c0:i32,c1:i32);
                     r2 = pipe rename r0 {c0 -> v0,c1 -> v1};
-                    r3 = let range select r2 if (2 <= v1);
+                    r3 = let @r3_idx bounded [] with r2 as [] key [] ordered v1 identity [0 >= 2 exact] rows where [0 discharged as [r3] select (2 <= v1)];
                     r4 = let canon project r3 keep {v0};
                     r5 = pipe probe first [v0] r4,r3;
                     r6 = pipe rename r1 {c0 -> v2,c1 -> v3};

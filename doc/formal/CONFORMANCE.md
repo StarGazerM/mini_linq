@@ -17,9 +17,9 @@ record pairs each rule's written premises with the code that implements it and
 marks the invariant the rule maintains. Per-area tables (rule | tex | code
 anchor | premises | code behaviour | status | invariant):
 
-- [front.md](conformance/front.md): CQ → VO → RA → IX → Physical → Structures.
-- [sequence.md](conformance/sequence.md): Sequence language, planner, grading.
-- [printers.md](conformance/printers.md): pull, Rayon, CUDA translations, including correlated radix range reads (GPU-RangeProbe) and point-in-interval reads (GPU-IntervalStab).
+- [front.md](conformance/front.md): CQ → VO → RA → IX → Physical → Structures, including bounded reads and their executable erasure.
+- [sequence.md](conformance/sequence.md): Sequence language, planner and grading, including target-neutral witness schedules and their GPU parent-position and election checks.
+- [printers.md](conformance/printers.md): pull, Rayon, CUDA translations, including native scalar order (ORD-Family), correlated radix range reads (GPU-RangeProbe) and point-in-interval reads (GPU-IntervalStab).
 - [datalog.md](conformance/datalog.md): Datalog languages, passes, printers, GPU.
 - [drivers.md](conformance/drivers.md): cq-stage, facade registry, GPU TPC-H drivers.
 - [separation.md](conformance/separation.md): DIA-Zero dialect separation; every row is `failing`.

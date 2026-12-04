@@ -217,7 +217,8 @@ impl Context<'_> {
         let predicate = &self.encoded.blocks.predicates[name];
         let source = &self.encoded.obligations.sources[&predicate.source];
         let host = Self::positional_host(&source.relation);
-        let (Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select)) = &self.physical[name].operator else { unreachable!("checked blocked predicate") };
+        let select = structures::executable::selection(&self.physical[name].operator).expect("checked blocked predicate");
+        let select = &*select;
         let prune = match predicate.prune {
             Prune::None => quote!(::cq_storage::scan::PruneMode::None),
             Prune::BlockMinMax => quote!(::cq_storage::scan::PruneMode::BlockMinMax),

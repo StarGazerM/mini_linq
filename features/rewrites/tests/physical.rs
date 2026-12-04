@@ -422,7 +422,7 @@ fn smallest_hoists_relational_dependency_chains_in_order() {
         candidate = pipe probe first [b] l,r;
         s0 = pipe rename S {a -> a,c -> c};
         s1 = pipe point select s0 if (a = 1);
-        s2 = pipe range select s1 if (c >= 0);
+        s2 = pipe @s2_idx bounded [] with s1 as [] key [] ordered c identity [0 >= 0 exact] rows where [0 discharged as [s2] select (c >= 0)];
         s = let project s2 keep {a,c};
         checked = let canon semi eager [a,c] candidate,s;
         return checked as answer(a,b,c);
@@ -433,7 +433,7 @@ fn smallest_hoists_relational_dependency_chains_in_order() {
         r = let rename R {b -> b,c -> c};
         s0 = pipe rename S {a -> a,c -> c};
         s1 = pipe point select s0 if (a = 1);
-        s2 = pipe range select s1 if (c >= 0);
+        s2 = pipe @s2_idx bounded [] with s1 as [] key [] ordered c identity [0 >= 0 exact] rows where [0 discharged as [s2] select (c >= 0)];
         s = let project s2 keep {a,c};
         candidate = pipe probe smallest [b] l,r;
         checked = let canon semi eager [a,c] candidate,s;

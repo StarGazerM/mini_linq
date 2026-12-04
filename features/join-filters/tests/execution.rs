@@ -53,7 +53,7 @@ fn selected_run_filter_borrows_nonclone_keys_and_ignores_unneeded_columns() {
             relation R(c:Key,d:i64,unused:Unused) = (&right);
             l = pipe rename L {a -> x,b -> y,unused -> ignored_left};
             r = pipe rename R {c -> x,d -> z,unused -> ignored_right};
-            s = pipe range select r if (z > 1);
+            s = pipe @s_idx bounded [] with r as [] key [] ordered z identity [0 > 1 exact] rows where [0 discharged as [s] select (z > 1)];
             b = let project s keep {x,z};
             j = pipe probe first [x] l,b;
             out = let canon project j keep {y,z}; return out as answer(y,z);
@@ -78,7 +78,7 @@ macro_rules! run {
                 relation R(c:i64,d:i64) = (&$right);
                 l = pipe rename L {a -> x,b -> y};
                 r = pipe rename R {c -> x,d -> z};
-                s = pipe range select r if (z > 1);
+                s = pipe @s_idx bounded [] with r as [] key [] ordered z identity [0 > 1 exact] rows where [0 discharged as [s] select (z > 1)];
                 b = let project s keep {x,z};
                 j = pipe probe first [x] l,b;
                 out = let canon project j keep {x,y,z}; return out as answer(x,y,z);
@@ -238,7 +238,7 @@ macro_rules! counted_plan {
                 relation R(c:i64,d:i64) = (&$right);
                 l = pipe rename L {a -> x,b -> y};
                 r = pipe rename R {c -> x,d -> z};
-                s = pipe range select r if (z > 1);
+                s = pipe @s_idx bounded [] with r as [] key [] ordered z identity [0 > 1 exact] rows where [0 discharged as [s] select (z > 1)];
                 b = let project s keep {x,z};
                 $($plan)*
                 return out as answer(x,y,z);

@@ -1,0 +1,319 @@
+mod common;
+use common::Stack;
+use cq_lang_sequence::{WitnessCutCapacity, WitnessParents, WitnessSchedule};
+use quote::quote;
+
+/// `w` accepts each `lx` row once iff one `s` row with its key `a` has `y < x`.
+/// `lx` is a bag stream; `s` has no key covered by `a`.
+fn stack(sequence: proc_macro2::TokenStream, evidence: proc_macro2::TokenStream) -> Stack {
+    syn::parse2(quote! {
+        physical {
+            relation L(a:u32,x:i64); relation S(a:u32,y:i64);
+            l = pipe rename L {a -> a,x -> x};
+            lx = pipe select l if (x > 0);
+            s = let rename S {a -> a,y -> y};
+            w = pipe @w_idx bounded [lx] with s as [wj] key [a] ordered y identity [0 < x exact] membership where [0 discharged as [wt] select (y < x)];
+            answer = let canon project w keep {a,x};
+            return answer as answer(a,x);
+        } structures { providers { reader = Reader { reads [exact, range, membership], build inferred }; provider = Provider { reads [exact, range, membership], build inferred }; sort = ::cq_storage::dedup::Sort { reads [distinct, comparator_rows], build inferred, shared }; }
+            l host scan = @reader as Reader [];
+            s host scan = @reader as Reader [];
+            s = @provider as Provider [a];
+            answer rows = @sort as ::cq_storage::dedup::Sort; answer canon = rows;
+        } sequence { #sequence }
+        #evidence
+    })
+    .unwrap()
+}
+
+fn cooperative(parent: proc_macro2::TokenStream, cut: proc_macro2::TokenStream) -> Stack {
+    stack(
+        quote! {
+            l = rows l; lx = map lx l; #cut
+            w = compact w lookup s [a] #parent;
+            result = store canon map answer w;
+        },
+        quote!(),
+    )
+}
+
+fn serial(statements: proc_macro2::TokenStream, evidence: proc_macro2::TokenStream) -> syn::Result<cq_lang_sequence::Analysis> {
+    common::check(&stack(
+        quote! {
+            l = rows l; lx = map lx l;
+            w = compact w lookup s [a] lx;
+            result = store canon map answer w;
+            #statements
+        },
+        evidence,
+    ))
+}
+
+fn counted(rows: usize) -> proc_macro2::TokenStream {
+    quote!(evidence from authored("witness schedule fixture") { count S = #rows; })
+}
+
+fn error(result: syn::Result<cq_lang_sequence::Analysis>) -> String {
+    result.expect_err("rejected schedule").to_string()
+}
+
+#[test]
+fn witnesses_default_to_cooperative_over_their_stable_parent_cut() {
+    let schedule = |stack: Stack| common::check(&stack).unwrap().witness_schedules["w"].clone();
+    let direct = WitnessSchedule::Cooperative { parents: Some(WitnessParents::Direct { root: "l".into() }) };
+    // A pipe filter keeps root positions; a stored bag stream and its tiles are a cut.
+    assert_eq!(schedule(cooperative(quote!(lx), quote!())), direct);
+    assert_eq!(
+        schedule(cooperative(quote!(flatten tile 8 cut), quote!(cut = store lx;))),
+        WitnessSchedule::Cooperative { parents: Some(WitnessParents::Stored("cut".into())) },
+    );
+    // Evidence alone never makes a witness serial: only a recorded statement does.
+    let analysis = serial(quote!(), counted(8)).unwrap();
+    assert_eq!(analysis.witness_schedules["w"], direct);
+}
+
+/// `w` reads `s` by `a` for each row of `l` expanded by `r` on `a`; with
+/// `unique`, `r` is keyed by `a` alone, so each `l` row matches at most one
+/// `r` row. `parent` is the witness's parent stream; `jx` filters the expansion.
+fn probed(unique: bool, parent: proc_macro2::TokenStream) -> Stack {
+    probed_sequence(unique, quote! {
+        l = rows l;
+        jx = map jx flatten lookup r [a] l;
+        w = compact w lookup s [a] #parent;
+        result = store canon map answer w;
+    })
+}
+
+fn probed_sequence(unique: bool, sequence: proc_macro2::TokenStream) -> Stack {
+    let (relation, rename) = if unique {
+        (quote!(relation R(a:u32);), quote!(r = let rename R {a -> a};))
+    } else {
+        (quote!(relation R(a:u32,b:u32);), quote!(r = let rename R {a -> a,b -> b};))
+    };
+    syn::parse2(quote! {
+        physical {
+            relation L(a:u32,x:i64); #relation relation S(a:u32,y:i64);
+            l = pipe rename L {a -> a,x -> x};
+            #rename
+            s = let rename S {a -> a,y -> y};
+            j = pipe probe first [a] l,r;
+            jx = pipe select j if (x > 0);
+            w = pipe @w_idx bounded [jx] with s as [wj] key [a] ordered y identity [0 < x exact] membership where [0 discharged as [wt] select (y < x)];
+            answer = let canon project w keep {a,x};
+            return answer as answer(a,x);
+        } structures { providers { reader = Reader { reads [exact, range, membership], build inferred }; provider = Provider { reads [exact, range, membership], build inferred }; sort = ::cq_storage::dedup::Sort { reads [distinct, comparator_rows], build inferred, shared }; }
+            l host scan = @reader as Reader [];
+            r host scan = @reader as Reader [];
+            s host scan = @reader as Reader [];
+            r = @provider as Provider [a];
+            s = @provider as Provider [a];
+            answer rows = @sort as ::cq_storage::dedup::Sort; answer canon = rows;
+        } sequence { #sequence }
+    })
+    .unwrap()
+}
+
+#[test]
+fn a_unique_expansion_keeps_direct_root_positions_and_a_fanout_mints_dynamic_ones() {
+    let parents = |stack: Stack| match common::check(&stack).unwrap().witness_schedules["w"].clone() {
+        WitnessSchedule::Cooperative { parents } => parents,
+        serial => panic!("{serial:?}"),
+    };
+    let direct = Some(WitnessParents::Direct { root: "l".into() });
+    // Each `jx` row is one `l` row: the probe matches one `r` row per run.
+    assert_eq!(parents(probed(true, quote!(jx))), direct);
+    assert_eq!(parents(probed(true, quote!(flatten tile 4 jx))), direct);
+    // Two `r` rows with the same `a` give one `l` position two parents: the
+    // fused chain mints an ordinal per parent row at the witness instead.
+    let dynamic = Some(WitnessParents::Dynamic { site: 0 });
+    assert_eq!(parents(probed(false, quote!(jx))), dynamic);
+    assert_eq!(parents(probed(false, quote!(flatten tile 4 jx))), dynamic);
+    // A choose has no single fused chain: no parent identity at all.
+    assert_eq!(parents(probed(false, quote!(choose [len l < 4 => jx, else => jx]))), None);
+}
+
+/// `v` tests each row `w` accepts from the fanout `jx`, through `parent`.
+fn chained(cut: proc_macro2::TokenStream, parent: proc_macro2::TokenStream) -> Stack {
+    syn::parse2(quote! {
+        physical {
+            relation L(a:u32,x:i64); relation R(a:u32,b:u32); relation S(a:u32,y:i64);
+            l = pipe rename L {a -> a,x -> x};
+            r = let rename R {a -> a,b -> b};
+            s = let rename S {a -> a,y -> y};
+            j = pipe probe first [a] l,r;
+            jx = pipe select j if (x > 0);
+            w = pipe @w_idx bounded [jx] with s as [wj] key [a] ordered y identity [0 < x exact] membership where [0 discharged as [wt] select (y < x)];
+            v = pipe @v_idx bounded [w] with s as [vj] key [a] ordered y identity [0 < x exact] membership where [0 discharged as [vt] select (y < x)];
+            answer = let canon project v keep {a,x};
+            return answer as answer(a,x);
+        } structures { providers { reader = Reader { reads [exact, range, membership], build inferred }; provider = Provider { reads [exact, range, membership], build inferred }; sort = ::cq_storage::dedup::Sort { reads [distinct, comparator_rows], build inferred, shared }; }
+            l host scan = @reader as Reader [];
+            r host scan = @reader as Reader [];
+            s host scan = @reader as Reader [];
+            r = @provider as Provider [a];
+            s = @provider as Provider [a];
+            answer rows = @sort as ::cq_storage::dedup::Sort; answer canon = rows;
+        } sequence {
+            l = rows l;
+            jx = map jx flatten lookup r [a] l;
+            w = compact w lookup s [a] jx;
+            #cut
+            v = compact v lookup s [a] #parent;
+            result = store canon map answer v;
+        }
+    })
+    .unwrap()
+}
+
+/// A witness compact on a witness compact is one fused chain, never a
+/// nested lookup.
+#[test]
+fn chained_witnesses_over_a_fanout_get_dense_dynamic_sites() {
+    let schedules = common::check(&chained(quote!(), quote!(w))).unwrap().witness_schedules;
+    let dynamic = |site| WitnessSchedule::Cooperative { parents: Some(WitnessParents::Dynamic { site }) };
+    // Sites are dense in witness name order.
+    assert_eq!(schedules["v"], dynamic(0));
+    assert_eq!(schedules["w"], dynamic(1));
+}
+
+/// A store whose producer mints Dynamic ordinals retries at its own dispatch
+/// boundary: a later witness reads it as Stored, but it is never a cut.
+#[test]
+fn a_store_produced_by_a_dynamic_witness_is_never_a_cut() {
+    let analysis = common::check(&chained(quote!(cut = store w;), quote!(cut))).unwrap();
+    assert_eq!(analysis.witness_schedules["w"], WitnessSchedule::Cooperative {
+        parents: Some(WitnessParents::Dynamic { site: 0 })
+    });
+    assert_eq!(analysis.witness_schedules["v"], WitnessSchedule::Cooperative {
+        parents: Some(WitnessParents::Stored("cut".into()))
+    });
+    assert!(analysis.witness_cut_publications.is_empty());
+}
+
+#[test]
+fn serial_witness_requires_evidence_bounding_its_candidate_extent() {
+    for window in [8u128, 9] {
+        let analysis = serial(quote!(witness w serial window #window;), counted(8)).unwrap();
+        assert_eq!(analysis.witness_schedules["w"], WitnessSchedule::Serial { window });
+    }
+    assert!(error(serial(quote!(witness w serial window 7;), counted(8))).contains("does not bound"));
+    assert!(error(serial(quote!(witness w serial window 8;), quote!())).contains("requires evidence"));
+    assert!(error(serial(quote!(witness w serial window 0;), counted(0))).contains("positive"));
+    assert!(error(serial(quote!(witness lx serial window 8;), counted(8))).contains("names no PH-Witness"));
+    assert!(error(serial(quote!(witness w serial window 8; witness w serial window 9;), counted(8))).contains("duplicate"));
+}
+
+#[test]
+fn serial_statements_follow_every_definition_and_roundtrip() {
+    let program: cq_lang_sequence::Program = syn::parse2(quote! {
+        sequence { l = rows l; witness w serial window 4; output count; }
+    })
+    .unwrap();
+    assert_eq!(program, syn::parse2(quote::ToTokens::to_token_stream(&program)).unwrap());
+    assert!(syn::parse2::<cq_lang_sequence::Program>(quote! {
+        sequence { witness w serial window 4; l = rows l; }
+    })
+    .is_err());
+}
+
+#[test]
+fn a_covered_prefix_key_bounds_the_extent_by_one_across_runs() {
+    let witness = cq_lang_sequence::structures::executable::WitnessRead {
+        probe: "wj".into(),
+        predicates: vec!["wt".into()],
+        left: syn::parse_quote!(lx),
+        right: syn::parse_quote!(s),
+        key: vec![syn::parse_quote!(a)],
+        discharged: ["wt".to_owned()].into(),
+    };
+    let bound = |keys: &[&str], rows| cq_lang_sequence::bounds::Bound {
+        rows,
+        keys: vec![keys.iter().map(|key| key.to_string()).collect()],
+        estimate: None,
+    };
+    let extent = |bound| cq_lang_sequence::witness_extent(&witness, &[("s".to_owned(), bound)].into());
+    assert_eq!(extent(bound(&["a"], None)), Some(1));
+    assert_eq!(extent(bound(&["a", "y"], Some(1000))), Some(1000));
+    assert_eq!(extent(bound(&["a", "y"], None)), None);
+}
+
+#[test]
+fn a_target_requiring_parent_identity_rejects_a_witness_without_one() {
+    let require = |stack: &Stack| {
+        let analysis = common::check(stack).unwrap();
+        let structure_analysis = cq_lang_sequence::structures::contract::check(&stack.physical, &stack.structures).unwrap();
+        cq_lang_sequence::require_witness_parents(&stack.physical, &structure_analysis, &stack.program, &analysis)
+    };
+    let message = require(&probed(false, quote!(choose [len l < 4 => jx, else => jx]))).unwrap_err().to_string();
+    assert!(
+        message.contains("BE-WitnessSchedule") && message.contains("a choose has no single fused chain"),
+        "{message}"
+    );
+    // Direct, Dynamic and Stored parents each have an identity.
+    require(&probed(true, quote!(jx))).unwrap();
+    require(&probed(false, quote!(jx))).unwrap();
+    require(&cooperative(quote!(flatten tile 8 cut), quote!(cut = store lx;))).unwrap();
+}
+
+fn cuts(stack: &Stack) -> std::collections::BTreeMap<String, WitnessCutCapacity> {
+    common::check(stack).unwrap().witness_cut_publications
+}
+
+#[test]
+fn a_dedicated_filter_only_cut_is_bounded_by_its_host_root() {
+    // `lx` filters host rows `l`: the cut never exceeds the host-known |l|.
+    let cut = cooperative(quote!(flatten tile 8 cut), quote!(cut = store lx;));
+    assert_eq!(cuts(&cut), [("cut".to_owned(), WitnessCutCapacity::RootBound { root: "l".into() })].into());
+    // An uncut pipe parent records no cut publication.
+    assert!(cuts(&cooperative(quote!(lx), quote!())).is_empty());
+    // Another reader or a length guard make it a shared publication, an alias.
+    for extra in [
+        quote!(cut = store lx; other = store cut;),
+        quote!(cut = store lx; other = store choose [len cut < 4 => lx, else => lx];),
+    ] {
+        let analysis = common::check(&cooperative(quote!(cut), extra.clone()));
+        assert!(analysis.as_ref().is_ok_and(|analysis| analysis.witness_cut_publications.is_empty()), "{extra}: {:?}", analysis.err());
+    }
+}
+
+/// `w` reads `s` for each row of the expansion `j` of `l` by `r`.
+fn expanded(cut: proc_macro2::TokenStream) -> Stack {
+    syn::parse2(quote! {
+        physical {
+            relation L(a:u32,x:i64); relation R(a:u32,b:u32); relation S(b:u32,y:i64);
+            l = pipe rename L {a -> a,x -> x};
+            r = let rename R {a -> a,b -> b};
+            s = let rename S {b -> b,y -> y};
+            j = pipe probe first [a] l,r;
+            w = pipe @w_idx bounded [j] with s as [wj] key [b] ordered y identity [0 < x exact] membership where [0 discharged as [wt] select (y < x)];
+            answer = let canon project w keep {b};
+            return answer as answer(b);
+        } structures { providers { reader = Reader { reads [exact, range, membership], build inferred }; provider = Provider { reads [exact, range, membership], build inferred }; sort = ::cq_storage::dedup::Sort { reads [distinct, comparator_rows], build inferred, shared }; }
+            l host scan = @reader as Reader [];
+            r host scan = @reader as Reader [];
+            s host scan = @reader as Reader [];
+            r = @provider as Provider [a];
+            s = @provider as Provider [b];
+            answer rows = @sort as ::cq_storage::dedup::Sort; answer canon = rows;
+        } sequence {
+            l = rows l;
+            #cut
+            w = compact w lookup s [b] cut;
+            result = store canon map answer w;
+        }
+    })
+    .unwrap()
+}
+
+#[test]
+fn an_expanded_cut_has_only_a_device_count_or_a_capacity_hint() {
+    assert_eq!(
+        cuts(&expanded(quote!(cut = store flatten lookup r [a] l;))),
+        [("cut".to_owned(), WitnessCutCapacity::Device)].into(),
+    );
+    // A declared capacity is a reservation hint, never a bound.
+    assert_eq!(
+        cuts(&expanded(quote!(cut = store capacity 64 flatten lookup r [a] l;))),
+        [("cut".to_owned(), WitnessCutCapacity::Capacity(64))].into(),
+    );
+}

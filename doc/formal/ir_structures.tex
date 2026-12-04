@@ -42,6 +42,30 @@ Support ::= retain | expand | keys
 Canon ::= rows | [K] | host
 \end{lstlisting}
 
+\paragraph{Executable read interface.} The supplied Physical program remains
+the source of access choices. Structures and its consumers share an executable
+graph $E$ and a map $W$ from each membership output to its witness operation.
+\[
+\Rule{STR-Executable}{\mathsf{WF}_{Physical}(p)\quad
+ (E,W)=\mathsf{expandRecordedReads}(p)}
+ {\operatorname{eval}(E,W)=\operatorname{eval}(p)}
+\]
+With no read requiring expansion, $E=p$ and $W=\emptyset$; no ordinary
+operator or result name changes. An executable closed exact identity window
+is a unit-parent read on its named input and ordered column. Its discharged
+comparisons supply the access itself, not a second stream filter.
+For a correlated payload read the graph exposes the recorded key probe and
+its tests; a preselection already enforced on the right is not emitted
+again. An exact comparison implemented by a fallback predicate implements
+the bound; it is not an additional residual. For membership the probe and
+ordered tests are \emph{virtual} operations of one $W$ entry. They describe
+candidate work for a single parent, not independent stream results to run
+before or after it. The terminal projection emits the parent once only
+after the same right row passes every bound and residual (PH-Witness).
+Fresh names avoid collisions; when a pipe read is entirely enforced on its
+input, subsequent references may use that input directly. Neither the graph
+nor the witness map decides which comparison to bound or when to use membership.
+
 \paragraph{Provider tokens.} A provider is a declared token, never a Rust type.
 The pass that selects a provider, or authored \code{retype} advice, records
 its token id $x$, the inner instance of a nested or routed token, and the Rust

@@ -234,7 +234,7 @@ fn join_filter_plan(branch: bool) -> (physical::Program, ir::Program) {
         relation L(a:i64,b:i64); relation R(c:i64,d:i64); relation H(e:i64,f:i64);
         l = pipe rename L {a -> x,b -> y};
         r = pipe rename R {c -> x,d -> z};
-        s = pipe range select r if (z > 1);
+        s = pipe @ix_s bounded [] with r as [] key [] ordered z identity [0 > 1 exact] rows where [0 discharged as [s] select (z > 1)];
         #build
         j = pipe probe first [x] l,b;
         out = let canon project j keep {x,y,z}; return out as answer(x,y,z);
@@ -407,7 +407,7 @@ fn membership_provider_selection_is_type_blind_and_has_no_redundant_filter() {
             relation L(a:#key_type); relation R(a:#key_type,b:i64);
             l = pipe rename L {a -> x};
             r = pipe rename R {a -> x,b -> y};
-            selected = let range select r if (y > 1);
+            selected = let @ix_selected bounded [] with r as [] key [] ordered y identity [0 > 1 exact] rows where [0 discharged as [selected] select (y > 1)];
             joined = pipe probe first [x] l,selected;
             result = let canon project joined keep {x};
             return result as answer(x);
@@ -475,10 +475,10 @@ fn join_filters_cross_probes_only_on_scan_key_columns() {
             relation L(a:i64,b:i64); relation R(c:i64,d:i64); relation H(e:i64,f:i64);
             l = pipe rename L {a -> x,b -> y};
             h = pipe rename H {e -> y,f -> w};
-            m = let range select h if (w > 1);
+            m = let @ix_m bounded [] with h as [] key [] ordered w identity [0 > 1 exact] rows where [0 discharged as [m] select (w > 1)];
             p = pipe probe first [y] l,m;
             r = pipe rename R {c -> #key,d -> z};
-            s = pipe range select r if (z > 1);
+            s = pipe @ix_s bounded [] with r as [] key [] ordered z identity [0 > 1 exact] rows where [0 discharged as [s] select (z > 1)];
             b = let project s keep {#key,z};
             j = pipe probe first [#key] p,b;
             out = let canon project j keep {x,y,z}; return out as answer(x,y,z);
@@ -519,7 +519,7 @@ fn repeated_filter_plan(distinct_build: bool, distinct_layout: bool) -> (physica
         relation L(a:i64,b:i64); relation R(c:i64,d:i64);
         l = pipe rename L {a -> x,b -> y};
         r = pipe rename R {c -> x,d -> z};
-        s = pipe range select r if (z > 1);
+        s = pipe @ix_s bounded [] with r as [] key [] ordered z identity [0 > 1 exact] rows where [0 discharged as [s] select (z > 1)];
         b = let project s keep {x,z};
         #version
         q = pipe #first [x] l,b;
@@ -612,7 +612,7 @@ fn filters_do_not_share_across_occurrences_of_one_host() {
         l = pipe rename L {a -> x,b -> y};
         m = pipe rename L {a -> x,b -> y};
         r = pipe rename R {c -> x,d -> z};
-        b = let range select r if (z > 1);
+        b = let @ix_b bounded [] with r as [] key [] ordered z identity [0 > 1 exact] rows where [0 discharged as [b] select (z > 1)];
         p = pipe probe first [x] l,b;
         q = pipe probe first [x] m,b;
         out = let canon union p,q; return out as answer(x,y,z);
@@ -630,7 +630,7 @@ fn filters_preserve_distinct_scalar_key_mappings_and_markers() {
         relation L(a:i64,b:i64); relation R(c:i64,d:i64,e:i64);
         l = pipe rename L {a -> x,b -> y};
         r = pipe rename R {c -> x,d -> y,e -> z};
-        b = let range select r if (y > 1);
+        b = let @ix_b bounded [] with r as [] key [] ordered y identity [0 > 1 exact] rows where [0 discharged as [b] select (y > 1)];
         q = pipe semi eager [x,y] l,b;
         j = pipe probe first [x,y] q,b;
         out = let canon project j keep {x,y,z}; return out as answer(x,y,z);
@@ -649,7 +649,7 @@ fn block_source() -> physical::Program {
     syn::parse_quote! { physical {
         relation R(a: OpaqueAlias [17], b: OtherSpelling [17]);
         r = pipe rename R { a -> x, b -> y };
-        p = pipe range select r if (x >= 3);
+        p = pipe @ix_p bounded [] with r as [] key [] ordered x identity [0 >= 3 exact] rows where [0 discharged as [p] select (x >= 3)];
         g = pipe guard p if (opaque(y));
         v = pipe bind g with value: u64 = (compute(x));
         out = let canon project v keep {x, value};

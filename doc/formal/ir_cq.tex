@@ -51,6 +51,31 @@ Rust type spelling, so a refinement never changes representation sharing.
 Recorded IR prints \code{where [id] ...}; refinements ride verbatim in every IR
 carrying declarations, and no printer reads them.
 
+\paragraph{Scalar order families.}
+A family supplies a total preorder for a declared view. Its registered
+comparisons (including any cross-type comparisons) must agree with that
+order; a cast within the family must preserve it. A family-changing cast
+can be part of the probe expression, never of the searched column.
+\begin{mathpar}
+\Rule{ORD-View}{\operatorname{view}(x)=\operatorname{view}(y)=v
+ \quad\theta\in\{<,\le,>,\ge\}}
+ {x\mathrel{\theta}y\text{ compares logical values in }v}
+
+\Rule{ORD-Family}{T\text{ has identity order in its native scalar ABI}
+ \quad x,y:T \quad \theta\in\{<,\le,>,\ge\}}
+ {x\mathrel{\theta}y\ \Longleftrightarrow\
+  \operatorname{ordinal}_T(x)\mathrel{\theta}\operatorname{ordinal}_T(y)}
+\end{mathpar}
+Native integers (including pointer-width integers), booleans, epoch-day
+dates and fixed-scale decimal coefficients implement this rule. The ordinal
+uses the field's signedness; decimal comparisons here are at the same scale.
+Each identity scalar bound therefore denotes one exact ordinal window.
+A symbol dictionary supplies equality only. Neither its integer carrier nor
+a comparison over decoded Rust expressions establishes an order family.
+A radix schema records the family alongside the field carrier, or no family;
+Rust checks the identity-order trait at the schema boundary, including
+through type aliases. No code-domain certificate for W31B is asserted here.
+
 \paragraph{Lexical dependencies.}
 $\fv_S(e)=(F,o)$ returns visible value names and an opacity bit; with logical
 environment $B$, $\uses(e,B)=B$ if $o$ else $F\cap B$, and the diagnostic

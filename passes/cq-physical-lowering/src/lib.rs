@@ -33,8 +33,8 @@ use syn::Ident;
 struct Reads {
     /// Operand references, the return counted once.
     count: usize,
-    /// Key columns of every `probe`/`semi` read of the result.
-    keyed: Vec<Vec<String>>,
+    /// Whether any reader needs this result as a keyed provider.
+    keyed: bool,
 }
 
 /// Lower IX to Physical with deterministic defaults, then check the Physical contract.
@@ -57,20 +57,15 @@ pub fn compile_with(
     let consumer_canonical = packet.consumer_canonical.is_some();
     ix::contract::check(source)?;
     let info = ix::ra::contract::check(&source.ra)?;
-    let operations: Vec<_> = source
-        .ra
-        .plan
-        .definitions
-        .iter()
-        .map(|d| (d.result.clone(), d.operator.clone()))
-        .collect();
+    let requirements = ix::read_requirements(source, &info)?;
+    let operations = &source.ra.plan.definitions;
     let returned = source.ra.plan.output.input.clone();
-    let (operators, reads) = operators(source, &info, &operations)?;
-    let mut modes = modes(&operations, &reads);
-    fuse_modes(&operations, &operators, &reads, &mut modes);
+    let (operators, reads) = operators(&source.ra, &info, &requirements);
+    let mut modes = modes(operations, &reads);
+    fuse_modes(operations, &operators, &reads, &mut modes);
     let group_inputs: BTreeSet<_> = operations
         .iter()
-        .filter_map(|(_, op)| match op {
+        .filter_map(|d| match &d.operator {
             Op::Group(group) => Some(symbol_name(&group.input)),
             _ => None,
         })
@@ -79,20 +74,21 @@ pub fn compile_with(
         .iter()
         .zip(modes)
         .zip(operators)
-        .map(|(((name, _), mode), operator)| {
+        .map(|((d, mode), operator)| {
+            let name = &d.result;
             physical::Definition {
-            name: name.clone(),
-            eq_token: Default::default(),
-            mode: if matches!(mode, physical::Mode::Let(_))
-                && info[&symbol_name(name)].heading.is_empty()
-            {
-                physical::Mode::Exists(Default::default())
-            } else {
-                mode
-            },
-            canon: None,
-            operator,
-            semi_token: Default::default(),
+                name: name.clone(),
+                eq_token: Default::default(),
+                mode: if matches!(mode, physical::Mode::Let(_))
+                    && info[&symbol_name(name)].heading.is_empty()
+                {
+                    physical::Mode::Exists(Default::default())
+                } else {
+                    mode
+                },
+                canon: None,
+                operator,
+                semi_token: Default::default(),
             }
         })
         .collect();
@@ -157,23 +153,25 @@ pub fn compile_with(
             info[&symbol_name(&target.program.returned)].bindings.keys(),
         ))
     .then(Default::default);
-    physical::contract::check(&target)?;
-    check(source, &target)?;
+    correspondence::check_indexed(&source.ra, &info, &requirements, &target)?;
     Ok(target)
 }
 
+type Requirements<'a> = BTreeMap<String, &'a ix::IndexDefinition>;
+
 fn operators(
-    source: &ix::Program,
+    ra: &ix::ra::Program,
     info: &ix::ra::Analysis,
-    operations: &[(Ident, Op)],
-) -> syn::Result<(Vec<physical::Operator>, BTreeMap<String, Reads>)> {
-    let requirements = ix::read_requirements(source, info)?;
+    requirements: &Requirements<'_>,
+) -> (Vec<physical::Operator>, BTreeMap<String, Reads>) {
+    let operations = &ra.plan.definitions;
     let mut reads: BTreeMap<String, Reads> = operations
         .iter()
-        .map(|(id, _)| (symbol_name(id), Reads::default()))
+        .map(|d| (symbol_name(&d.result), Reads::default()))
         .collect();
-    let mut operators = Vec::new();
-    for (name, op) in operations {
+    let mut operators = Vec::with_capacity(operations.len());
+    for d in operations {
+        let (name, op) = (&d.result, &d.operator);
         let operator = match op {
             Op::Union(union) => {
                 for operand in &union.operands {
@@ -197,8 +195,7 @@ fn operators(
             }
             Op::Anti(anti) => {
                 scan(&mut reads, &anti.left);
-                let columns = anti.columns.iter().map(symbol_name).collect();
-                probe(&mut reads, &anti.right, columns);
+                probe(&mut reads, &anti.right);
                 physical::Operator::Anti(
                     Default::default(),
                     physical::Keyed {
@@ -221,19 +218,9 @@ fn operators(
                     _ => unreachable!(),
                 };
                 let lh = &info[&symbol_name(left)];
-                let rh = &info[&symbol_name(right)];
-                let requirement = &requirements[&symbol_name(name)].requirement;
-                let mut ordinals = requirement.columns.iter().peekable();
-                let columns: Vec<String> = rh
-                    .heading
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(ordinal, column)| {
-                        ordinals
-                            .next_if(|recorded| recorded.index as usize == ordinal)
-                            .map(|_| column.clone())
-                    })
-                    .collect();
+                let heading = &info[&symbol_name(right)].heading;
+                let columns = requirements[&symbol_name(name)].requirement.columns.iter()
+                    .map(|c| &lh.bindings[heading.iter().nth(c.index as usize).expect("checked IX ordinal")]);
                 scan(&mut reads, left);
                 let keyed = physical::Keyed {
                     choice: Some(if matches!(op, Op::Semijoin(_)) {
@@ -242,33 +229,24 @@ fn operators(
                         physical::Choice::First(Default::default())
                     }),
                     bracket: Default::default(),
-                    columns: columns.iter().map(|c| lh.bindings[c].clone()).collect(),
+                    columns: columns.cloned().collect(),
                     left: left.clone(),
                     comma: Default::default(),
                     right: right.clone(),
                 };
+                probe(&mut reads, right);
                 if matches!(op, Op::Semijoin(_)) {
-                    probe(&mut reads, right, columns);
                     physical::Operator::Semi(Default::default(), keyed)
                 } else {
-                    probe(&mut reads, right, columns);
                     physical::Operator::Probe(Default::default(), keyed)
                 }
             }
             Op::Select(s) => {
                 scan(&mut reads, &s.input);
-                match requirements
-                    .get(&symbol_name(name))
-                    .map(|index| &index.requirement.supply)
-                {
-                    Some(ix::Supply::Const(_)) => {
-                        physical::Operator::Point(Default::default(), s.clone())
-                    }
-                    Some(ix::Supply::Range(_)) => {
-                        physical::Operator::Range(Default::default(), s.clone())
-                    }
-                    None => physical::Operator::Select(s.clone()),
-                    Some(ix::Supply::Stream(_)) => unreachable!("checked selection supply"),
+                if requirements.contains_key(&symbol_name(name)) {
+                    physical::Operator::Point(Default::default(), s.clone())
+                } else {
+                    physical::Operator::Select(s.clone())
                 }
             }
             Op::Bind(b) => {
@@ -283,6 +261,24 @@ fn operators(
                 scan(&mut reads, &p.input);
                 physical::Operator::Project(p.clone())
             }
+            Op::Bounded(read) => {
+                if let Some(left) = &read.left {
+                    scan(&mut reads, left);
+                    probe(&mut reads, &read.right);
+                } else {
+                    scan(&mut reads, &read.right);
+                }
+                let mut bounded = (**read).clone();
+                for (source, copied) in read.predicates.iter().zip(&mut bounded.predicates) {
+                    if source.residual && read.discharges(source) {
+                        copied.residual = false;
+                    }
+                }
+                physical::Operator::Bounded(Box::new(physical::Bounded {
+                    demand: requirements[&symbol_name(name)].name.clone(),
+                    read: bounded,
+                }))
+            }
             Op::Group(group) => {
                 scan(&mut reads, &group.input);
                 physical::Operator::Group(group.clone())
@@ -290,22 +286,21 @@ fn operators(
         };
         operators.push(operator);
     }
-    scan(&mut reads, &source.ra.plan.output.input);
-    Ok((operators, reads))
+    scan(&mut reads, &ra.plan.output.input);
+    (operators, reads)
 }
 
-fn modes(operations: &[(Ident, Op)], reads: &BTreeMap<String, Reads>) -> Vec<physical::Mode> {
+fn modes(operations: &[ix::ra::Definition], reads: &BTreeMap<String, Reads>) -> Vec<physical::Mode> {
     operations
         .iter()
-        .map(|(name, op)| {
-            let name = symbol_name(name);
-            let result = &reads[&name];
-            match op {
+        .map(|d| {
+            let result = &reads[&symbol_name(&d.result)];
+            match &d.operator {
                 Op::Rename(rename) if rename.constants.is_some() => {
                     physical::Mode::Let(Default::default())
                 }
                 Op::Rename(_) => physical::Mode::Pipe(Default::default()),
-                _ if !result.keyed.is_empty() || result.count >= 2 => {
+                _ if result.keyed || result.count >= 2 => {
                     physical::Mode::Let(Default::default())
                 }
                 _ => physical::Mode::Pipe(Default::default()),
@@ -314,25 +309,11 @@ fn modes(operations: &[(Ident, Op)], reads: &BTreeMap<String, Reads>) -> Vec<phy
         .collect()
 }
 
-fn operands(operator: &physical::Operator) -> Vec<String> {
-    let mut result = Vec::new();
-    if let Some(input) = operator.input() {
-        result.push(symbol_name(input));
-    }
-    if let physical::Operator::Probe(_, k)
-    | physical::Operator::Merge(_, k)
-    | physical::Operator::Semi(_, k)
-    | physical::Operator::Anti(_, k) = operator
-    {
-        result.push(symbol_name(&k.right));
-    }
-    if let physical::Operator::Union(union) = operator {
-        result.extend(union.operands.iter().map(symbol_name));
-    }
-    result
+fn operands(operator: &physical::Operator) -> impl Iterator<Item = String> {
+    operator.operands().into_iter().map(symbol_name)
 }
 fn fuse_modes(
-    operations: &[(Ident, Op)],
+    operations: &[ix::ra::Definition],
     operators: &[physical::Operator],
     reads: &BTreeMap<String, Reads>,
     modes: &mut [physical::Mode],
@@ -356,19 +337,19 @@ fn fuse_modes(
         );
         let mut members = BTreeSet::from([prefix.clone()]);
         for (i, op) in operators.iter().take(position).enumerate() {
-            if operands(op).iter().any(|operand| members.contains(operand)) {
-                members.insert(symbol_name(&operations[i].0));
+            if operands(op).any(|operand| members.contains(&operand)) {
+                members.insert(symbol_name(&operations[i].result));
             }
         }
         let all_local = operators.iter().enumerate().all(|(i, op)| {
-            !operands(op).contains(&prefix) || members.contains(&symbol_name(&operations[i].0))
+            !operands(op).any(|operand| operand == prefix) || members.contains(&symbol_name(&operations[i].result))
         });
-        if all_local && reads[&prefix].keyed.is_empty() {
+        if all_local && !reads[&prefix].keyed {
             if let Some(i) = operations
                 .iter()
-                .position(|(id, _)| symbol_name(id) == prefix)
+                .position(|d| symbol_name(&d.result) == prefix)
             {
-                if !matches!(&operations[i].1, Op::Rename(rename) if rename.constants.is_some()) {
+                if !matches!(&operations[i].operator, Op::Rename(rename) if rename.constants.is_some()) {
                     modes[i] = physical::Mode::Pipe(Default::default());
                 }
             }
@@ -384,12 +365,12 @@ fn scan(reads: &mut BTreeMap<String, Reads>, operand: &Ident) {
         .count += 1;
 }
 
-fn probe(reads: &mut BTreeMap<String, Reads>, right: &Ident, columns: Vec<String>) {
+fn probe(reads: &mut BTreeMap<String, Reads>, right: &Ident) {
     let right = reads
         .get_mut(&symbol_name(right))
         .expect("operand is a result");
     right.count += 1;
-    right.keyed.push(columns);
+    right.keyed = true;
 }
 
 /// Erase physical choices to the relational program they implement.
@@ -423,8 +404,8 @@ pub fn erase(target: &physical::Program) -> ix::ra::Program {
                         physical::Operator::Unit(u) => Op::Unit(u.clone()),
                         physical::Operator::Rename(r) => Op::Rename(r.clone()),
                         physical::Operator::Select(s)
-                        | physical::Operator::Point(_, s)
-                        | physical::Operator::Range(_, s) => Op::Select(s.clone()),
+                        | physical::Operator::Point(_, s) => Op::Select(s.clone()),
+                        physical::Operator::Bounded(b) => Op::Bounded(Box::new(b.read.clone())),
                         physical::Operator::Bind(b) => Op::Bind(b.clone()),
                         physical::Operator::Guard(g) => Op::Guard(g.clone()),
                         physical::Operator::Project(p) => Op::Project(p.clone()),
@@ -457,14 +438,18 @@ pub fn erase(target: &physical::Program) -> ix::ra::Program {
     }
 }
 
-/// Formal rule CK-Demands: Require each stream/const/range keyed-read descriptor in source IX.
-fn check_demands(source: &ix::Program, target: &physical::Program) -> syn::Result<()> {
+/// Formal rule CK-Demands: Verify each Physical read against the actual IX descriptor of its RA reader.
+fn check_demands(info: &ix::ra::Analysis, requirements: &Requirements<'_>, target: &physical::Program) -> syn::Result<()> {
     let analysis = physical::contract::check(target)?;
-    let demands: BTreeSet<_> = source
-        .indexes
-        .iter()
-        .map(|i| ix::signature(&i.requirement))
-        .collect();
+    for d in &target.program.definitions {
+        if let physical::Operator::Bounded(b) = &d.operator {
+            let index = requirements[&symbol_name(&d.name)];
+            if b.demand != index.name {
+                return Err(syn::Error::new_spanned(&b.demand,
+                    format!("bounded read `{}` needs demand `{}`", d.name, index.name)));
+            }
+        }
+    }
     for (input, reads) in &analysis.keyed_reads {
         for (reader, columns, supply) in reads {
             let definition = target
@@ -477,19 +462,22 @@ fn check_demands(source: &ix::Program, target: &physical::Program) -> syn::Resul
             {
                 continue;
             }
-            if !demands.contains(&(
-                input.clone(),
-                physical::ordinals(&analysis, input, columns),
-                *supply,
-            )) {
+            if matches!(definition.operator, physical::Operator::Bounded(_)) {
+                // Its complete field/protocol record was compared by erasure;
+                // its name was checked above even when the equality key is empty.
+                continue;
+            }
+            if !requirements.get(reader).is_some_and(|index| {
+                let r = &index.requirement;
+                let heading = &info[input].heading;
+                symbol_name(&r.relation) == *input
+                    && r.columns.iter().filter_map(|c| heading.iter().nth(c.index as usize)).eq(columns)
+                    && matches!((r.supply.kind(), supply),
+                        (ix::SupplyKind::Const, ix::syntax::SupplyKind::Const)
+                        | (ix::SupplyKind::Stream, ix::syntax::SupplyKind::Stream))
+            }) {
                 return Err(syn::Error::new_spanned(
-                    &target
-                        .program
-                        .definitions
-                        .iter()
-                        .find(|d| symbol_name(&d.name) == *reader)
-                        .expect("reader exists")
-                        .name,
+                    &definition.name,
                     format!(
                         "read `{reader}` needs demand `@{input}[{}] {supply:?}`",
                         columns.join(",")

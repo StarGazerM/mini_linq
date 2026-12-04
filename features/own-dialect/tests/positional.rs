@@ -188,10 +188,10 @@ fn pipe_read_spines_allocate_only_the_retained_snapshot() {
                     relation R(a:i64,b:i64,witness:i64) = ($source);
                     consumer canonical;
                     r = pipe rename R {a -> x,b -> y,witness -> witness};
-                    first = $mode range select r if (x >= 1);
+                    first = $mode @first_idx bounded [] with r as [] key [] ordered x identity [0 >= 1 exact] rows where [0 discharged as [first] select (x >= 1)];
                     projected = pipe project first keep {x,y};
-                    second = pipe range select projected if (y < 20);
-                    last = let range select second if (x < 4);
+                    second = pipe @second_idx bounded [] with projected as [] key [] ordered y identity [0 < 20 exact] rows where [0 discharged as [second] select (y < 20)];
+                    last = let @last_idx bounded [] with second as [] key [] ordered x identity [0 < 4 exact] rows where [0 discharged as [last] select (x < 4)];
                     return last as answer(x,y);
                 }
                 structures { providers { host_scan = ::core::iter::Map<_, _> { reads [], build typed }; selection = ::cq_storage::Selection<_> { reads [positions], build typed, shared }; }

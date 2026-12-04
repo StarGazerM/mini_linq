@@ -169,7 +169,12 @@ fn chain(reads: &[(&Vec<String>, &BTreeSet<Need>)]) -> Option<Vec<Vec<String>>> 
     Some(levels)
 }
 
+/// Formal rule STR-Executable (selection): providers are chosen for the
+/// executable graph of `source`, the graph its Structures annotate.
 pub fn compile(source: &physical::Program) -> syn::Result<structures::Program> {
+    let original = source;
+    let executable = structures::executable::expand(original)?;
+    let source = executable.program(original);
     let analysis = physical::contract::check(source)?;
     let program = &source.program;
     let operators: BTreeMap<String, &Operator> = program
@@ -446,9 +451,9 @@ pub fn compile(source: &physical::Program) -> syn::Result<structures::Program> {
                         .and_then(|_| {
                             native_read(source, &analysis, &name, columns, &[HostRead::Exact])
                         }),
-                    (SupplyKind::Range, Operator::Range(_, select)) => select
-                        .condition
-                        .range_bounds()
+                    (SupplyKind::Range, Operator::Bounded(_)) => structures::executable::selection(operators[reader])
+                        .filter(|_| matches!(operators[reader], Operator::Bounded(b) if b.closed_window()))
+                        .and_then(|select| select.condition.range_bounds())
                         .filter(|(column, _)| [column.clone()] == *columns.as_slice())
                         .and_then(|_| {
                             native_read(
@@ -638,11 +643,11 @@ pub fn compile(source: &physical::Program) -> syn::Result<structures::Program> {
             }
         }
         let select = match &definition.operator {
-            Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select)
+            Operator::Select(_) | Operator::Point(..) | Operator::Bounded(_)
                 if built.len() == 1
                     && matches!(&selected.entries[built[0]].structure,structures::Structure::Built {keyed,..} if keyed.levels.len()==1) =>
             {
-                Some(Some(select))
+                structures::executable::selection(&definition.operator).map(Some)
             }
             Operator::Union(_) => Some(None),
             Operator::Rename(rename)
@@ -668,7 +673,7 @@ pub fn compile(source: &physical::Program) -> syn::Result<structures::Program> {
             });
             if supported {
                 let constants = select
-                    .map(|select| structures::reconstructible_constants(select))
+                    .map(|select| structures::reconstructible_constants(&select))
                     .unwrap_or_default();
                 let payload = required[&name]
                     .iter()
@@ -786,7 +791,7 @@ pub fn compile(source: &physical::Program) -> syn::Result<structures::Program> {
         encoded: Default::default(),
         consumer: None,
     };
-    check(source, &target)?;
+    check(original, &target)?;
     Ok(target)
 }
 
@@ -829,11 +834,13 @@ pub fn compile_with_consumer(
     arguments.facts.apply(&mut recorded)?;
     let mut target = compile(&recorded)?;
     target.consumer = consumer.cloned();
+    let executable = structures::executable::expand(&recorded)?;
+    let graph = executable.program(&recorded);
     if let Some(hosts) = arguments.hosts {
-        positional::choose(&recorded, &mut target, &hosts)?;
+        positional::choose(graph, &mut target, &hosts)?;
     }
     if let Some(blocks) = arguments.blocks {
-        blocks::choose(&recorded, &mut target, &blocks)?;
+        blocks::choose(graph, &mut target, &blocks)?;
     }
     check(&recorded, &target)?;
     Ok((recorded, target))

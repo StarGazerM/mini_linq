@@ -243,6 +243,11 @@ pub fn plan(input: TokenStream) -> TokenStream {
     cq_stage::pass_with_planning::<cq_lang_cq::Program, cq_lang_ra::Program>(input, |source, args, planning| {
         let args: PlanOptions = syn::parse2(args)?;
         let (target, cq, valuation, steps) = cq_planning::compile_prefix_with_steps(source, &args)?;
+        if let Some(dir) = std::env::var_os("CQ_VO_ACCESS_DUMP") {
+            let directory = std::path::Path::new(&dir);
+            let route = directory.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            cq_lang_vo::dump::write(directory, route, &cq, &valuation)?;
+        }
         let reads = cq_planning::first_reads(&cq, &valuation);
         *planning = Some(cq_stage::planning::Planning { reads, steps: steps.0 });
         Ok(target)

@@ -331,6 +331,7 @@ macro_rules! record_enum {
 }
 
 record_enum! {
+    cq_syntax::OrderFamily { unit Identity; }
     Partition { named One { max_rows }; named Tiles { rows }; named Fanout { rows }; named Spread { max_rows }; }
     Publication { unit Rows; named DeferredRange { provider, keys }; }
     OffsetScan { unit None; unit DeviceExclusive; }
@@ -382,7 +383,8 @@ record_struct! {
     RadixParams { ratio, radix_bits, merge_tile_rows, block_threads }
     RadixRealization { key_types, lanes, word, offset, params, reads }
     NativeLookup { host, source, keys, radix }
-    RadixRelationRead { provider, key_types, word, word_capture, offset, params, fields }
+    RadixScalar { storage, order }
+    RadixRelationRead { provider, scalars, word, word_capture, offset, params, fields }
     UploadColumn { codec, bounds }
     Bindings { providers, native, relation_inputs, downloads, host_materializations, carriers, bounds, uploads, realization }
     Interval { column, bounds }
@@ -403,7 +405,7 @@ record_struct! {
     Auxiliary { selection, offsets, range, canon, group, group_reduce, bounds }
     Realization { rejection, sources, whole_lookups, range_probes, stab_probes, steps, output, captures, smallest, auxiliary, launches }
     RangeCut { provider, field, parent, side, inclusive }
-    StabProbe { provider, point, start_predicate, end_predicate, end_field, start_inclusive, end_inclusive, existence }
+    StabProbe { provider, point, start_predicate, end_predicate, end_field, start_inclusive, end_inclusive }
     SmallestSide { provider, prefix }
     SmallestRealization { column, sides, count, ties, carrier }
     KeyField { column, bounds }
@@ -465,6 +467,7 @@ impl Records {
     ) -> syn::Result<crate::Analysis> {
         let cq_lang_sequence::Refining { physical, program, structure_analysis, analysis, .. } = *refining;
         refinement.check_base(program)?;
+        cq_lang_sequence::require_witness_parents(physical, structure_analysis, program, analysis)?;
         let refined = crate::Analysis {
             sequence: analysis.clone(),
             refinement: refinement.clone(),

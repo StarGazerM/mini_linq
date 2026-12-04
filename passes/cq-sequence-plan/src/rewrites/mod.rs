@@ -24,6 +24,9 @@ pub use evidence::{evidence, record_evidence, record_evidence_in};
 mod key_partition;
 pub use key_partition::{KeyPartition, key_partition, key_partition_in};
 
+mod witness;
+pub use witness::{witness_cut_in, witness_serial_in};
+
 mod kw {
     syn::custom_keyword!(items);
     syn::custom_keyword!(at);

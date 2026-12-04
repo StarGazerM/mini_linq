@@ -25,7 +25,7 @@ fn source() -> (physical::Program, ir::Program) {
         relation L(a:i64,b:i64); relation R(c:i64,d:i64);
         l = pipe rename L {a -> x,b -> y};
         r = pipe rename R {c -> x,d -> z};
-        s = pipe range select r if (z > 1);
+        s = pipe @s_idx bounded [] with r as [] key [] ordered z identity [0 > 1 exact] rows where [0 discharged as [s] select (z > 1)];
         b = let project s keep {x,z};
         j = pipe probe first [x] l,b;
         out = let canon project j keep {x,y,z}; return out as answer(x,y,z);
@@ -263,7 +263,7 @@ fn advice_keeps_all_witnesses_and_is_idempotent_after_coalescing() {
         relation L(a:i64,b:i64); relation R(c:i64,d:i64);
         l = pipe rename L {a -> x,b -> y};
         r = pipe rename R {c -> x,d -> z};
-        s = pipe range select r if (z > 1);
+        s = pipe @s_idx bounded [] with r as [] key [] ordered z identity [0 > 1 exact] rows where [0 discharged as [s] select (z > 1)];
         b = let project s keep {x,z};
         q = pipe semi eager [x] l,b;
         j = pipe probe first [x] q,b;

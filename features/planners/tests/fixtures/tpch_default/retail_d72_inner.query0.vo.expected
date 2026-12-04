@@ -12,13 +12,17 @@
 struct Query ; relation Lineitem (l_orderkey : i64 [0] , l_partkey : i64 [0] , l_suppkey : i64 [0] , l_shipdate : Date [1] , l_quantity : Decimal [2]) ; relation Orders (o_orderkey : i64 [0] , o_custkey : i64 [0]) ; relation PartSupp (ps_partkey : i64 [0] , ps_suppkey : i64 [0] , ps_availqty : i64 [0]) ; relation Supplier (s_suppkey : i64 [0] , s_nationkey : i32 [3]) ; relation Part (p_partkey : i64 [0]) ; relation Customer (c_custkey : i64 [0] , c_nationkey : i32 [3]) ; relation Nation (n_nationkey : i32 [3]) ; answer (order_key , part_key , supplier_key , nation_key) : - Orders (order_key , customer_key) , Lineitem (order_key , part_key , supplier_key , ship_date , quantity) , where ship_date >= (start) , where ship_date < (end) , where quantity > (minimum) , PartSupp (part_key , supplier_key , available) , where available > 0 , Supplier (supplier_key , nation_key) , Part (part_key) , Customer (customer_key , nation_key) , Nation (nation_key) ;
 valuation {
     // O-Restrict/H-Local: restriction of clause 2 on Lineitem@1 heads the scope (H-Local order)
-    restrict Lineitem @ 1 where ship_date >= @ (start) ;
+    // VO-UnaryAccess: c2/c3 bound ship_date to a half-open window (column 3); filter rows before projection, not membership.
+    // Lineitem dates and quantity filter different fields; neither is a lossy summary.
+    restrict Lineitem @ 1 ordered 3 identity [2 >= @ (start) exact , 3 < @ (end) exact] where ship_date >= @ (start) ;
     // O-Restrict/H-Local: restriction of clause 3 on Lineitem@1 heads the scope (H-Local order)
     restrict Lineitem @ 1 where ship_date < @ (end) ;
     // O-Restrict/H-Local: restriction of clause 4 on Lineitem@1 heads the scope (H-Local order)
-    restrict Lineitem @ 1 where quantity > @ (minimum) ;
+    // VO-UnaryAccess: c4 gives the single cut quantity > minimum (column 4); filter rows before projection, not membership.
+    restrict Lineitem @ 1 ordered 4 identity [4 > @ (minimum) exact] where quantity > @ (minimum) ;
     // O-Restrict/H-Local: restriction of clause 6 on PartSupp@5 heads the scope (H-Local order)
-    restrict PartSupp @ 5 where available > 0 ;
+    // VO-UnaryAccess: c6 gives the single cut available > 0 (column 2); filter rows before projection, not membership.
+    restrict PartSupp @ 5 ordered 2 identity [6 > 0 exact] where available > 0 ;
     // R-Masks: PartSupp@5 is child of Lineitem@1 in H-SpanningCore tree (GYO ears + spanning core) rooted at outer
     // Orders@0; child subtree carries a local filter (f<3, H-FilterRank); children first
     reduce Lineitem @ 1 with PartSupp @ 5 (part_key , supplier_key , _) ;

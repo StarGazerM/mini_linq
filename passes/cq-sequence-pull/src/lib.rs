@@ -152,7 +152,7 @@ impl<'a> Emitter<'a> {
         }
         Self {
             analysis,
-            physical,
+            physical: structures_analysis.executable(physical),
             structures,
             structures_analysis,
             adapters: RowEmitter::new(context),
@@ -460,6 +460,28 @@ impl<'a> Emitter<'a> {
             return Ok(input);
         }
         self.register(&result);
+        // PH-Witness: the membership read consumes its parent rows; its
+        // probe and predicate defs are the per-parent candidate test.
+        let analysis = self.structures_analysis;
+        if let Some(witness) = analysis.bounded_witnesses.get(&result) {
+            let left = symbol_name(&witness.left);
+            if input.result.as_deref() != Some(&left) {
+                input = self.map(&witness.left, input, expand)?;
+            }
+            let operand = Some((left, input.rows));
+            let rows = if partition {
+                self.adapters.operator_in_partition(&result, operand)?
+            } else {
+                self.adapters.operator(&result, operand)?
+            };
+            return Ok(Value {
+                rows: self.context().profile_stream(&result, rows),
+                result: Some(result),
+                depth: 0,
+                stored: false,
+                partitioned: partition,
+            });
+        }
         if let Some(rows) = self.adapters.intersection(&result)? {
             return Ok(Value {
                 rows,

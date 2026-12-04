@@ -203,8 +203,7 @@ fn positional_selection_sharded_index_executes_exact_answers() {
             orders = pipe rename Orders {
                 order_key -> wanted_key,customer_key -> customer_key
             };
-            selected = let range select lineitem if
-                (ship_date >= 19950101, ship_date <= 19961231);
+            selected = let @selected_idx bounded [] with lineitem as [] key [] ordered ship_date identity [0 >= 19950101 exact, 1 <= 19961231 exact] rows where [0 discharged as [selected] select (ship_date >= 19950101), 1 discharged as [selected] select (ship_date <= 19961231)];
             expanded = pipe probe first [] orders,selected;
             joined = pipe guard expanded if (*order_key == *wanted_key);
             answer = let canon project joined keep {order_key,supplier_key,customer_key};
@@ -226,8 +225,7 @@ fn kp_1_kp_2_key_partitioned_positional_selection() {
             orders = let rename Orders {
                 order_key -> order_key,customer_key -> customer_key
             };
-            selected = let range select lineitem if
-                (ship_date >= 19950101, ship_date <= 19961231);
+            selected = let @selected_idx bounded [] with lineitem as [] key [] ordered ship_date identity [0 >= 19950101 exact, 1 <= 19961231 exact] rows where [0 discharged as [selected] select (ship_date >= 19950101), 1 discharged as [selected] select (ship_date <= 19961231)];
             expanded = pipe probe first [order_key] selected,orders;
             keys = pipe project expanded keep {order_key,customer_key};
             joined = pipe probe first [order_key] keys,selected;
@@ -376,7 +374,7 @@ fn retained_positional_selection() -> Fixture {
         physical {
             relation R(a:i64,b:i64);
             raw = pipe rename R {a -> a,b -> b};
-            selected = let range select raw if (a >= 1);
+            selected = let @selected_idx bounded [] with raw as [] key [] ordered a identity [0 >= 1 exact] rows where [0 discharged as [selected] select (a >= 1)];
             answer = let canon project selected keep {a,b};
             return answer as answer(a,b);
         }

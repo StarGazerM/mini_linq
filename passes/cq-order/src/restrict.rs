@@ -41,6 +41,7 @@ fn scope(
                     relation: atom.relation.clone(),
                     at: Default::default(),
                     clause: path(target),
+                    ordered: None,
                     where_token: Default::default(),
                     predicate: predicate.predicate.clone(),
                 },

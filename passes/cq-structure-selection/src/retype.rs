@@ -146,6 +146,8 @@ impl Parse for Retype {
 /// it clears the previous layout.
 pub fn retype(physical: &ir::physical::Program, source: &ir::Program, arguments: TokenStream) -> syn::Result<ir::Program> {
     let analysis = ir::contract::check(physical, source)?;
+    // Structures readers name results of the executable graph (STR-Executable).
+    let graph = analysis.executable(physical);
     let request: Retype = syn::parse2(arguments)?;
     for declaration in &request.declared.declarations {
         if source
@@ -180,7 +182,7 @@ pub fn retype(physical: &ir::physical::Program, source: &ir::Program, arguments:
                         )
                 }
                 Selector::Result(ref result) => {
-                    name == symbol_name(result) && keyed_read(physical, &entry.structure)
+                    name == symbol_name(result) && keyed_read(graph, &entry.structure)
                 }
                 Selector::JoinFilter(ref result) => {
                     name == symbol_name(result)
@@ -201,7 +203,7 @@ pub fn retype(physical: &ir::physical::Program, source: &ir::Program, arguments:
                     Structure::Host { reader, .. } => {
                         matches!(kind, Kind::Membership)
                             && matches!(reader, cq_lang_structures::ReaderRef::Membership)
-                            || physical.program.definitions.iter().any(|d| {
+                            || graph.program.definitions.iter().any(|d| {
                                 reader.result() == Some(&d.name) && kind.reads(&d.operator)
                             })
                     }
@@ -222,7 +224,7 @@ pub fn retype(physical: &ir::physical::Program, source: &ir::Program, arguments:
                                         return false;
                                     }
                                     ir::prefix_depth(&keyed.level_names(), columns).is_some()
-                                        && physical.program.definitions.iter().any(|d| {
+                                        && graph.program.definitions.iter().any(|d| {
                                             symbol_name(&d.name) == *reader
                                                 && kind.reads(&d.operator)
                                         })

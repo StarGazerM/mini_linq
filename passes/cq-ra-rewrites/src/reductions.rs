@@ -103,10 +103,12 @@ impl Lineage<'_> {
                 if input != d {
                     continue;
                 }
-                if !matches!(
-                    self.definitions[consumer].operator,
-                    Operator::NaturalJoin(_) | Operator::Semijoin(_)
-                ) || !self.witness(inputs[1 - side], support, &keys) {
+                let join = match &self.definitions[consumer].operator {
+                    Operator::NaturalJoin(_) | Operator::Semijoin(_) => true,
+                    Operator::Bounded(b) => b.left.is_some(),
+                    _ => false,
+                };
+                if !join || !self.witness(inputs[1 - side], support, &keys) {
                     return false;
                 }
                 used = true;
@@ -125,11 +127,14 @@ impl Lineage<'_> {
             if index == support {
                 return true;
             }
-            match self.definitions[index].operator {
+            match &self.definitions[index].operator {
                 Operator::Semijoin(_) | Operator::Project(_) | Operator::Select(_) => {
                     pending.push(self.dependencies[index][0]);
                 }
                 Operator::NaturalJoin(_) => pending.extend(&self.dependencies[index]),
+                Operator::Bounded(b) if !b.predicates.iter().any(|p| matches!(p.test, ra::ReadTest::Guard(_))) => {
+                    pending.extend(&self.dependencies[index]);
+                }
                 _ => {}
             }
         }
@@ -195,6 +200,13 @@ pub(super) fn eliminate_expansions(mut source: ra::Program) -> syn::Result<ra::P
                         demand[right].extend(needed.intersection(headings[right]).cloned());
                     } else {
                         demand[right].extend(shared);
+                    }
+                }
+                Operator::Bounded(_) => {
+                    // A read owns its local witnesses and predicates. A
+                    // projection above it cannot prove those columns dead.
+                    for &input in &dependencies[index] {
+                        demand[input].extend(headings[input].iter().cloned());
                     }
                 }
                 Operator::Project(project) => {
@@ -318,6 +330,12 @@ fn replace_operand(operator: &mut Operator, old: &Ident, new: &Ident) {
         }
     };
     match operator {
+        Operator::Bounded(join) => {
+            if let Some(left) = &mut join.left {
+                replace(left);
+            }
+            replace(&mut join.right);
+        }
         Operator::NaturalJoin(join) => {
             replace(&mut join.left);
             replace(&mut join.right);
@@ -339,6 +357,12 @@ fn replace_operand(operator: &mut Operator, old: &Ident, new: &Ident) {
 fn operands(operator: &Operator, mut visit: impl FnMut(&Ident)) {
     match operator {
         Operator::Unit(_) | Operator::Rename(_) => {}
+        Operator::Bounded(join) => {
+            if let Some(left) = &join.left {
+                visit(left);
+            }
+            visit(&join.right);
+        }
         Operator::NaturalJoin(join) => {
             visit(&join.left);
             visit(&join.right);

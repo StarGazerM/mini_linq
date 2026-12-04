@@ -141,7 +141,7 @@ mod tests {
         assert_eq!(target.ra, source.ra);
         assert_eq!(
             ix::signature(&target.indexes[0].requirement),
-            ("r".into(), vec![], syntax::SupplyKind::Stream)
+            ("r".into(), vec![], ix::SupplyKind::Stream)
         );
         assert!(matches!(
             target.ra.plan.definitions[3].operator,
@@ -174,7 +174,7 @@ mod tests {
                 if source.ra != target.ra
                     || target.indexes.len() != 1
                     || ix::signature(&target.indexes[0].requirement)
-                        != ("r".to_owned(), vec![0], syntax::SupplyKind::Stream)
+                        != ("r".to_owned(), vec![0], ix::SupplyKind::Stream)
                 {
                     return Err(syn::Error::new_spanned(target, "theta demand mismatch"));
                 }
@@ -221,7 +221,7 @@ mod tests {
         let indexes = query.indexes().unwrap();
         assert_eq!(
             ix::signature(&indexes.indexes[0].requirement),
-            ("r".to_owned(), vec![1], syntax::SupplyKind::Stream)
+            ("r".to_owned(), vec![1], ix::SupplyKind::Stream)
         );
     }
 
@@ -235,7 +235,7 @@ mod tests {
         let indexes = query.indexes().unwrap();
         assert_eq!(
             ix::signature(&indexes.indexes[0].requirement),
-            ("r".to_owned(), vec![], syntax::SupplyKind::Stream)
+            ("r".to_owned(), vec![], ix::SupplyKind::Stream)
         );
     }
 

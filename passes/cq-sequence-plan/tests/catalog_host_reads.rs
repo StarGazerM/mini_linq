@@ -231,7 +231,7 @@ fn automatic_h07_keeps_numeric_forwards_legal_before_code_readers() {
             l = pipe rename Lineitem {
                 order_key -> order_key,supplier_key -> supplier_key,ship_date -> ship_date
             };
-            dated = pipe range select l if (ship_date between 1i32 and 20i32);
+            dated = pipe @i3 bounded [] with l as [] key [] ordered ship_date identity [0 >= 1i32 exact, 0 <= 20i32 exact] rows where [0 discharged as [dated] select (ship_date between 1i32 and 20i32)];
             ls = pipe probe first [supplier_key] dated,ss;
             lo = pipe probe first [order_key] ls,os;
             lc = pipe probe first [customer_key] lo,cs;

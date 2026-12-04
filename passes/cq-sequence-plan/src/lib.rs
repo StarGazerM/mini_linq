@@ -52,6 +52,16 @@ pub enum Advice {
         items: Option<usize>,
     },
     Output(OutputProtocol),
+    /// BE-WitnessSchedule: serial early stop under a checked candidate extent.
+    WitnessSerial {
+        name: Ident,
+        window: u128,
+    },
+    /// Store a cooperative witness's parent stream for per-position reduction.
+    WitnessCut {
+        name: Ident,
+        producer: Ident,
+    },
     Grade {
         name: Ident,
         level: Vec<Ident>,
@@ -116,6 +126,12 @@ impl Advice {
                 }
             }
             Self::Output(protocol) => rewrites::output_in(checker, physical, structures, source, quote!(#protocol)),
+            Self::WitnessSerial { name, window } => {
+                rewrites::witness_serial_in(checker, physical, structures, source, name, *window)
+            }
+            Self::WitnessCut { name, producer } => {
+                rewrites::witness_cut_in(checker, physical, structures, source, name, producer)
+            }
             Self::Grade {
                 name,
                 level,
@@ -182,6 +198,20 @@ fn decompose_in(
 ) -> syn::Result<Planned> {
     checker.check_shared(physical, structures, program)?;
     key_partition::validate(program, policies)?;
+    let mut prepared = Planned {
+        physical: physical.clone(),
+        structures: structures.clone(),
+        program: program.clone(),
+        trace: Vec::new(),
+    };
+    let facts = checker.check_shared(&prepared.physical, &prepared.structures, &prepared.program)?;
+    for advice in witness_advice(&prepared, &facts)? {
+        push(checker, &mut prepared, advice)?;
+    }
+    let physical = &prepared.physical;
+    let structures = &prepared.structures;
+    let program = &prepared.program;
+    let prefix_trace = prepared.trace.clone();
     if machine.items == 0 {
         return Err(syn::Error::new(
             machine.name.span(),
@@ -273,6 +303,7 @@ fn decompose_in(
                     single,
                 )?
             };
+            stores.trace.splice(0..0, prefix_trace.iter().cloned());
             let mut placed = prepare(checker, &stores.physical, &stores.structures, &stores.program, machine, catalog, parallel)?;
             stores.trace.append(&mut placed.trace);
             placed.trace = stores.trace;
@@ -361,7 +392,8 @@ fn decompose_in(
         // Complete host execution is an explicit final candidate, not a
         // replacement for an authored grade or an ignored admission failure.
         let host = prepare(checker, physical, structures, program, machine, catalog, false)
-            .and_then(|prepared| {
+            .and_then(|mut prepared| {
+                prepared.trace.splice(0..0, prefix_trace.iter().cloned());
                 candidate(
                     checker, &prepared, machine, catalog, None, 1, false,
                     program, policies, false, false,
@@ -734,5 +766,101 @@ fn variable_output(physical: &physical::Program, term: &Term, program: &Program)
         | Term::Lookup { inner: t, .. } => variable_output(physical, t, program),
         Term::Union(terms) => terms.iter().any(|t| variable_output(physical, t, program)),
         Term::Choose(arms) => arms.iter().any(|(_, t)| variable_output(physical, t, program)),
+    }
+}
+
+/// Largest checked candidate extent searched serially per parent.
+const SERIAL_WITNESS_WINDOW: u128 = 32;
+
+/// The serial window PL-WitnessSchedule records for `witness`: its checked
+/// candidate extent, at least one, when that is at most the serial window.
+pub fn serial_witness_window(
+    witness: &structures::executable::WitnessRead,
+    prefix_bounds: &std::collections::BTreeMap<String, cq_lang_sequence::bounds::Bound>,
+) -> Option<u128> {
+    cq_lang_sequence::witness_extent(witness, prefix_bounds)
+        .filter(|extent| *extent <= SERIAL_WITNESS_WINDOW)
+        .map(|extent| extent.max(1))
+}
+
+/// Formal rule PL-WitnessSchedule: A PH-Witness whose checked candidate extent is at most the serial window is scheduled serial at that extent; every other witness stays cooperative. A target refinement that needs parent identity cuts a parentless cooperative witness by the checked witness_cut rewrite in its own plan pass.
+fn witness_advice(planned: &Planned, facts: &Analysis) -> syn::Result<Vec<Advice>> {
+    let witnesses = structures::contract::check(&planned.physical, &planned.structures)?.bounded_witnesses;
+    let mut advice = Vec::new();
+    for (name, schedule) in &facts.witness_schedules {
+        let cq_lang_sequence::WitnessSchedule::Cooperative { .. } = schedule else { continue };
+        if let Some(window) = serial_witness_window(&witnesses[name], &facts.prefix_bounds) {
+            let name = Ident::new(name, planned.program.sequence.definitions[0].name.span());
+            advice.push(Advice::WitnessSerial { name, window });
+        }
+    }
+    Ok(advice)
+}
+
+#[cfg(test)]
+mod witness_tests {
+    use super::*;
+
+    /// `w` tests each row of `lx`, or, with `fanout`, of `l` expanded by `r`,
+    /// whose rows share `a`.
+    fn planned(fanout: bool, sequence: proc_macro2::TokenStream) -> Planned {
+        use syn::parse::Parser;
+        let (relation, definitions, parent) = if fanout {
+            (quote!(relation R(a:u32,b:u32);), quote!(r = let rename R {a -> a,b -> b}; j = pipe probe first [a] l,r;), quote!(j))
+        } else {
+            (quote!(), quote!(lx = pipe select l if (x > 0);), quote!(lx))
+        };
+        let provider = fanout.then(|| quote!(r host scan = @reader as Reader []; r = @provider as Provider [a];));
+        let (physical, structures, program) = (|input: syn::parse::ParseStream<'_>| {
+            let physical: physical::Program = input.parse()?;
+            let structures = structures::Program::parse(input, &physical)?;
+            Ok((physical, structures, input.parse()?))
+        })
+        .parse2(quote! {
+            physical {
+                relation L(a:u32,x:i64); relation S(a:u32,y:i64); #relation
+                l = pipe rename L {a -> a,x -> x};
+                #definitions
+                s = let rename S {a -> a,y -> y};
+                w = pipe @w_idx bounded [#parent] with s as [wj] key [a] ordered y identity [0 < x exact] membership where [0 discharged as [wt] select (y < x)];
+                answer = let canon project w keep {a,x};
+                return answer as answer(a,x);
+            } structures { providers { reader = Reader { reads [exact, range, membership], build inferred }; provider = Provider { reads [exact, range, membership], build inferred }; sort = ::cq_storage::dedup::Sort { reads [distinct, comparator_rows], build inferred, shared }; }
+                l host scan = @reader as Reader [];
+                s host scan = @reader as Reader [];
+                s = @provider as Provider [a];
+                #provider
+                answer rows = @sort as ::cq_storage::dedup::Sort; answer canon = rows;
+            } #sequence
+        })
+        .unwrap();
+        Planned { physical, structures, program, trace: Vec::new() }
+    }
+
+    fn advice(planned: &Planned) -> Vec<Advice> {
+        let facts = cq_lang_sequence::contract::check(&planned.physical, &planned.structures, &planned.program).unwrap();
+        witness_advice(planned, &facts).unwrap()
+    }
+
+    #[test]
+    fn only_evidence_within_the_serial_window_plans_a_witness_schedule() {
+        // Direct, Dynamic and Stored parents alike stay cooperative without evidence.
+        let direct = planned(false, quote! {
+            sequence { l = rows l; lx = map lx l; w = compact w lookup s [a] lx; result = store canon map answer w; }
+        });
+        assert!(advice(&direct).is_empty());
+        let fanout = planned(true, quote! {
+            sequence { l = rows l; w = compact w lookup s [a] flatten lookup r [a] l; result = store canon map answer w; }
+        });
+        assert!(advice(&fanout).is_empty());
+        let stored = planned(false, quote! {
+            sequence { l = rows l; lx = map lx l; parents = store lx; w = compact w lookup s [a] flatten tile 8 parents; result = store canon map answer w; }
+        });
+        assert!(advice(&stored).is_empty());
+        let bounded = planned(false, quote! {
+            sequence { l = rows l; lx = map lx l; w = compact w lookup s [a] lx; result = store canon map answer w; }
+            evidence from authored("witness advice fixture") { count S = 32; }
+        });
+        assert_eq!(advice(&bounded), vec![syn::parse_quote!(witness_serial(w, 32))]);
     }
 }

@@ -220,7 +220,11 @@ impl<'a> Printer<'a> {
             return Ok(());
         }
         let definition = self.physical[result];
-        if !matches!(&definition.operator,Operator::Union(u) if u.fused.is_some()) {
+        let analysis = self.context.analysis;
+        if let Some(witness) = analysis.bounded_witnesses.get(result) {
+            // PH-Witness: its probe and predicates run inside the witness def.
+            self.define_arm(&symbol_name(&witness.left), group, defined)?;
+        } else if !matches!(&definition.operator,Operator::Union(u) if u.fused.is_some()) {
             for operand in definition.operator.operands() {
                 self.define_arm(&symbol_name(operand), group, defined)?;
             }
@@ -373,6 +377,11 @@ impl<'a> Printer<'a> {
         name: &str,
         definition: &physical::Definition,
     ) -> syn::Result<TokenStream> {
+        let analysis = self.context.analysis;
+        if let Some(witness) = analysis.bounded_witnesses.get(name) {
+            let rows = self.bounded_witness(name, witness)?;
+            return Ok(self.buffer_stage(name, rows));
+        }
         if !self.partitioned
             && let Some(rows) = self.staged_rows(name)
         {
@@ -385,9 +394,8 @@ impl<'a> Printer<'a> {
             let ids = self.read_ids(name)?;
             return Ok(self.buffer_stage(name, self.positional_rows(name, ids)));
         }
-        if let Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) =
-            &definition.operator
-        {
+        if let Some(select) = structures::executable::selection(&definition.operator) {
+            let select = &*select;
             let input_name = symbol_name(&select.input);
             if self.encoded.blocks.predicates.contains_key(name) {
                 let rows = self.scan(&select.input)?;
@@ -457,15 +465,19 @@ impl<'a> Printer<'a> {
                 })
             }
             Operator::Point(_, select) => self.point(name, select),
-            Operator::Range(_, select) => {
-                if let Some(rows) = self.host_range(name, select) {
-                    return Ok(self.forward(name, &symbol_name(&select.input), rows));
+            Operator::Bounded(bounded) => {
+                let input_name = symbol_name(&bounded.read.right);
+                if let Some(rows) = self.host_range(name, bounded) {
+                    return Ok(self.forward(name, &input_name, rows));
                 }
-                let input = self.scan(&select.input)?;
+                // No window: the closed bounds are the read's tested condition.
+                let select = structures::executable::selection(&definition.operator)
+                    .expect("closed unary Bounded window");
+                let input = self.scan(&bounded.read.right)?;
                 let columns = cq_print::columns_used(&select.condition)
                     .into_iter()
                     .collect::<Vec<_>>();
-                let pattern = self.bind_columns(&symbol_name(&select.input), &columns, true);
+                let pattern = self.bind_columns(&input_name, &columns, true);
                 let condition = self.relational_condition(&select.condition);
                 Ok(
                     quote!(::core::iter::Iterator::filter(#input, move |#[allow(unused_variables)] #pattern| ::cq_storage::residual(#condition))),
@@ -586,7 +598,8 @@ impl<'a> Printer<'a> {
             Operator::Merge(_, keyed) => self.merge(name, &definition.name, keyed),
         }?;
         let input = match &definition.operator {
-            Operator::Select(s) | Operator::Point(_, s) | Operator::Range(_, s) => Some(&s.input),
+            Operator::Select(s) | Operator::Point(_, s) => Some(&s.input),
+            Operator::Bounded(b) => Some(&b.read.right),
             Operator::Guard(g) => Some(&g.input),
             Operator::Semi(_, k) | Operator::Anti(_, k) => Some(&k.left),
             _ => None,
@@ -596,6 +609,56 @@ impl<'a> Printer<'a> {
             None => rows,
         };
         Ok(self.buffer_stage(name, rows))
+    }
+
+    /// PH-Witness on host rows: for each parent, enumerate its keyed candidates
+    /// and test every recorded predicate on one joined candidate before
+    /// accepting it; yield the parent once, at the first accepted candidate.
+    /// The probe and predicate defs are the per-parent candidate pipeline;
+    /// they are never scheduled on their own.
+    fn bounded_witness(
+        &mut self,
+        name: &str,
+        witness: &structures::WitnessRead,
+    ) -> syn::Result<TokenStream> {
+        let left = symbol_name(&witness.left);
+        if !self.carried_witnesses[&left].is_empty() {
+            return error(
+                &witness.left,
+                "a membership read's parent carries a retained lookup cursor",
+            );
+        }
+        let outer = self.scan(&witness.left)?;
+        let pattern = self.bind_columns(&left, self.carried(&left), true);
+        // Host columns are shared references; owned columns are copied into
+        // the single-parent candidate pipeline, which never outlives the test.
+        let parent = self.carrier(&left, |column| {
+            let value = self.access(&left, column);
+            if self.infos[&left].computed.contains(column) {
+                quote!(::core::clone::Clone::clone(#value))
+            } else {
+                value
+            }
+        });
+        let previous = self.active_prefixes.insert(left.clone(), parent);
+        let candidates = std::iter::once(&witness.probe)
+            .chain(&witness.predicates)
+            .map(|result| self.physical[result.as_str()])
+            .collect::<Vec<_>>();
+        let defined = candidates
+            .iter()
+            .try_for_each(|definition| self.define(definition));
+        let last = &candidates.last().expect("witness probe").name;
+        let accepted = defined.and_then(|()| self.scan(last));
+        match previous {
+            Some(previous) => self.active_prefixes.insert(left.clone(), previous),
+            None => self.active_prefixes.remove(&left),
+        };
+        let accepted = accepted?;
+        let rows = quote!(::core::iter::Iterator::filter(#outer, move |#[allow(unused_variables)] #pattern| {
+            ::core::iter::Iterator::next(&mut (#accepted)).is_some()
+        }));
+        Ok(self.forward(name, &left, rows))
     }
 
     /// Lookahead is a checked Structures decision, never a printer policy.

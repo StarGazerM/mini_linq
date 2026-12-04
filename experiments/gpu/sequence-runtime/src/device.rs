@@ -68,6 +68,28 @@ pub unsafe fn checked_scan(value: u32, scratch: *mut u32, overflow: *mut u32) ->
     (exclusive, aggregate)
 }
 
+/// Give each live parent occurrence its own ticket before splitting its
+/// window. One allocation per nonempty warp, no CTA-wide barriers. Equal
+/// values in different lanes (or visits) deliberately get distinct tickets.
+///
+/// # Safety
+/// All 32 lanes participate. `demand` and `overflow` are aligned writable
+/// device words, zeroed before the attempt and shared by all frontier passes.
+#[device]
+#[inline(always)]
+pub unsafe fn parent_ticket(live: bool, demand: *mut u32, overflow: *mut u32) -> u32 {
+    use cuda_device::warp;
+    let lanes = warp::ballot_sync(u32::MAX, live);
+    if lanes == 0 { return 0; }
+    let mut base = 0;
+    if warp::lane_id() == 0 {
+        let count = lanes.count_ones();
+        base = unsafe { DeviceAtomicU32::from_ptr(demand) }.fetch_add(count, AtomicOrdering::Relaxed);
+        if base.checked_add(count).is_none() { unsafe { flag_overflow(overflow); } }
+    }
+    warp::shuffle_sync(u32::MAX, base, 0).wrapping_add((lanes & warp::lanemask_lt()).count_ones())
+}
+
 pub use gpu_tiles::owner;
 
 /// Read adjacent native endpoints of the half-open range for a dense key.

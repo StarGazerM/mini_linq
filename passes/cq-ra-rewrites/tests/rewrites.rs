@@ -104,6 +104,31 @@ fn reduction_absorption_restores_native_inputs_and_removes_dead_support() {
 }
 
 #[test]
+fn bounded_join_absorbs_a_redundant_rhs_reduction_without_losing_its_window() {
+    let source: ra::Program = syn::parse_quote! { relational {
+        relation P(k:i32, limit:i32); relation R(k:i32, v:i32);
+        parent = rename P {k -> k, limit -> hi};
+        rows = rename R {k -> k, v -> x};
+        reduced = semijoin rows with parent;
+        answer_rows = bounded [parent] with reduced as [j] key [k]
+            ordered x identity [2 < hi exact] rows where [
+                2 discharged as [answer_rows] select (x < hi)
+            ];
+        output answer_rows as answer(k,hi,x);
+    }};
+    let target = cq_ra_rewrites::simplify_reductions(&source).unwrap();
+    let ra::Operator::Bounded(read) = &target.plan.definitions.last().unwrap().operator else {
+        panic!("lost bounded access")
+    };
+    assert_eq!(read.right, "rows");
+    let db = cq_testkit::values::Database::from([
+        ("P".into(), [vec![1, 5]].into()),
+        ("R".into(), [vec![1, 2], vec![1, 8], vec![2, 3]].into()),
+    ]);
+    assert_eq!(oracle::evaluate_ra(&target, &db).output, [vec![1, 5, 2]].into());
+}
+
+#[test]
 fn ternary_guard_absorption_preserves_the_shared_restricted_witness() {
     let query = scenarios::SCENARIOS
         .iter()

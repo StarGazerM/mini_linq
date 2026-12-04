@@ -62,16 +62,15 @@ impl Printer<'_> {
             {
                 return None;
             }
-            match &self.physical[&current].operator {
+            let operator = &self.physical[&current].operator;
+            match operator {
                 Operator::Rename(_) => break,
                 Operator::Project(project) => current = symbol_name(&project.input),
-                Operator::Select(select)
-                | Operator::Point(_, select)
-                | Operator::Range(_, select) => {
-                    predicates.push(select);
+                _ => {
+                    let select = structures::executable::selection(operator)?;
                     current = symbol_name(&select.input);
+                    predicates.push(select);
                 }
-                _ => return None,
             }
         }
         let origin = self.analysis.lineage.get(name)?;

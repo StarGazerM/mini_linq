@@ -48,6 +48,75 @@ fn constant_occurrences_drop_source_columns_and_require_retention() {
     }
 }
 
+#[test]
+fn unit_parent_with_an_independent_row_test_is_not_a_closed_window() {
+    let source: physical::Program = syn::parse_quote! { physical {
+        relation R(x:i32, y:i32);
+        r = pipe rename R {x -> x, y -> y};
+        s = pipe @window_x bounded [] with r as [] key []
+            ordered x identity [0 >= 1 exact] rows where [
+                0 discharged as [s] select (x >= 1),
+                1 residual as [s] select (y = 1)
+            ];
+        return s as answer(x,y);
+    }};
+    let a = physical::contract::check(&source).unwrap();
+    let physical::Operator::Bounded(b) = &source.program.definitions[1].operator else { unreachable!() };
+    assert!(!b.closed_window());
+    assert_eq!(b.residuals().map(|p| p.source).collect::<Vec<_>>(), [1]);
+    assert!(a.scanned.contains("r"));
+    assert!(!a.keyed_reads.contains_key("r"));
+}
+
+#[test]
+fn bounded_witness_closes_only_after_candidate_filters() {
+    let text = "physical {
+        relation P(k:i32, t:i32); relation R(k:i32, s:i32, e:i32);
+        l = pipe rename P {k -> k, t -> t};
+        r = pipe rename R {k -> k, s -> s, e -> e};
+        j = pipe @order bounded [l] with r as [joined] key [k]
+            ordered s identity [1 <= t exact] summary e identity [2 >= t lossy]
+            membership where [1 discharged as [lo] select (s <= t),
+                              2 residual as [hi] select (e >= t),
+                              3 residual as [guarded] guard (*e != 0)];
+        return j as answer(k,t);
+    }";
+    let program: physical::Program = syn::parse_str(text).unwrap();
+    assert_eq!(syn::parse2::<physical::Program>(program.to_token_stream()).unwrap(), program);
+    let facts = physical::contract::check(&program).unwrap();
+    assert_eq!(facts.headings["j"], ["k","t"]);
+    assert_eq!(facts.key_reads["r"], [("j".into(), vec!["k".into()])]);
+    let physical::Operator::Bounded(b) = &program.program.definitions[2].operator else { unreachable!() };
+    assert_eq!(b.residuals().map(|p| p.source).collect::<Vec<_>>(), [2,3]);
+    // One predicate can supply both exact and lossy bounds. Its equality
+    // prefix does not turn a partially covered band into a discharged test.
+    let band = text.replace("1 <= t exact", "1 <= t exact, 1 >= 0 lossy")
+        .replace("1 discharged as [lo] select (s <= t)", "1 residual as [lo] select (s between 0 and t)");
+    let mixed: physical::Program = syn::parse_str(&band).unwrap();
+    physical::contract::check(&mixed).unwrap();
+    let physical::Operator::Bounded(m) = &mixed.program.definitions[2].operator else { unreachable!() };
+    assert_eq!(m.residuals().map(|p| p.source).collect::<Vec<_>>(), [1,2,3]);
+    let missing: physical::Program = syn::parse_str(&band.replace("1 residual", "1 discharged")).unwrap();
+    assert!(physical::contract::check(&missing).is_err());
+    for (old, new) in [
+        ("1 discharged", "1 residual"),          // exact source evaluated twice
+        ("2 residual", "2 discharged"),          // first candidate need not pass
+        ("3 residual", "3 discharged"),          // opaque guard cannot be skipped
+        ("key [k]", "key []"),                   // false independent witness
+        ("1 <= t exact", "1 <= e exact"),        // future RHS endpoint
+        ("s <= t", "s < t"),                     // strict/inclusive provenance
+        ("2 >= t lossy", "2 >= t exact"),        // summary cannot discharge
+        ("membership where", "rows where"),      // leaking witness columns
+    ] {
+        let mutation: physical::Program = syn::parse_str(&text.replace(old,new)).unwrap();
+        assert!(physical::contract::check(&mutation).is_err(), "{new}");
+    }
+    // A name present on both sides is not a parent-only endpoint, even
+    // though the common column can legitimately participate in the key.
+    let shared: physical::Program = syn::parse_str(&text.replace("1 <= t", "1 <= k").replace("s <= t", "s <= k")).unwrap();
+    assert!(physical::contract::check(&shared).unwrap_err().to_string().contains("right heading"));
+}
+
 const SOURCE: &str = "physical {
     relation R(a:i32,b:i32); relation S(b:i32,c:i32);
     r = pipe rename R {a -> x,b -> y}; s = let rename S {b -> y,c -> z};
@@ -468,7 +537,8 @@ fn uniqueness_derives_operator_keys_and_local_return_obligations() {
                 relation R(a:i32);
                 r = pipe rename R {a -> x};
                 p = pipe point select r if (x = 2);
-                w = pipe range select p if (x >= 1);
+                w = pipe @ordered_x bounded [] with p as [] key [] ordered x identity [0 >= 1 exact]
+                         rows where [0 discharged as [w] select (x >= 1)];
                 g = pipe guard w if (*x != 0);
                 b = pipe bind g with y:i32 = (*x + 1);
                 k = pipe project b keep {x,y};

@@ -166,7 +166,7 @@ the dated acceptance below records exact gates and matched paired measurements.
 | `cq-reduce Masks` | reduce only filter-ranked subtrees, never the root | retained default policy (contract 2/6); P8 measured the full-reducer cost below: unconditional Tree loses overall; an evidence-only selective proposal remains unimplemented |
 | `cq-relational-lowering` (was `cq-elaborate`) | predicate binder choice (branch join topology deleted) | done: predicate placement recorded in VO as `restrict R@i where P;` by `cq-order` (O-Restrict, order-independent H-Local shared with H-FilterRank); reducers rank by recorded restrictions; lowering (RL-*) applies only recorded decisions; a hoisted block's finite domain is the VO prefix binding its free columns; RA rewrites live in `cq-ra-rewrites` |
 | CQ `normalize` | computed head becomes `Bind` | retain original Rust; placement uses free variables, not expression classification (contract 7) |
-| `cq-physical-lowering` | probe first / eager / Let vs Pipe | representation choices only; point/range supply and join keys are consumed from matched, checked IX requirements |
+| `cq-physical-lowering` | probe first / eager / Let vs Pipe | representation choices only; point and ordered demands and join keys are consumed from matched, checked IX requirements |
 | Sequence decomposition | preserves recorded relational construction | P3.3-lite removes automatic replanning; ordering belongs to VO |
 | `cq_planners::order(le)` | Lookup = dropped-column subatom, phase not recorded | fold into the default planner with recorded phases |
 | GPU emitter | tile defaults, virtual-range publication, retry protocol | representation; document |

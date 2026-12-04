@@ -355,28 +355,22 @@ fn provider_definition(
                 return Some(symbol_name(&definition.name));
             }
             Operator::Project(project) => &project.input,
-            Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) => {
-                &select.input
-            }
+            Operator::Select(select) | Operator::Point(_, select) => &select.input,
+            Operator::Bounded(b) if b.read.left.is_none() && !b.read.membership => &b.read.right,
             _ => return None,
         };
     }
 }
 
+fn opaque(operator: &Operator) -> bool {
+    matches!(operator, Operator::Bind(_) | Operator::Guard(_))
+        || matches!(operator, Operator::Bounded(b) if b.residuals()
+            .any(|p| matches!(p.test, ir::syntax::bounded::ReadTest::Guard(_))))
+}
+
 fn independent_relational(operator: &Operator, candidate: &str) -> bool {
-    if matches!(operator, Operator::Bind(_) | Operator::Guard(_))
-        || operator
-            .input()
-            .is_some_and(|input| symbol_name(input) == candidate)
-    {
-        return false;
-    }
-    match operator {
-        Operator::Probe(_, key) | Operator::Merge(_, key) | Operator::Semi(_, key) => {
-            symbol_name(&key.right) != candidate
-        }
-        _ => true,
-    }
+    !opaque(operator)
+        && !operator.operands().iter().any(|id| symbol_name(id) == candidate)
 }
 
 /// Change selected semijoin membership reads to lazy only when every read
@@ -406,6 +400,9 @@ pub fn lazy_semijoins(source: &ir::Program, arguments: TokenStream) -> syn::Resu
                     Operator::Probe(_, other) => {
                         symbol_name(&other.right) != right || sorted(&other.columns) != columns
                     }
+                    Operator::Bounded(b) => b.read.left.is_none() || symbol_name(&b.read.right) != right
+                        || b.read.key.len() != columns.len()
+                        || b.read.key.iter().any(|k| !columns.contains(&symbol_name(k))),
                     Operator::Semi(_, other) | Operator::Anti(_, other) => {
                         symbol_name(&other.right) != right
                             || sorted(&other.columns) != columns
@@ -492,25 +489,13 @@ pub fn hoist(source: &ir::Program, arguments: TokenStream) -> syn::Result<ir::Pr
         if !closure.contains(&symbol_name(&definition.name)) {
             continue;
         }
-        if matches!(definition.operator, Operator::Bind(_) | Operator::Guard(_)) {
+        if opaque(&definition.operator) {
             return Err(syn::Error::new_spanned(
                 &definition.name,
                 "hoist cannot move an opaque Rust dependency",
             ));
         }
-        if let Some(input) = definition.operator.input() {
-            closure.insert(symbol_name(input));
-        }
-        match &definition.operator {
-            Operator::Probe(_, key)
-            | Operator::Merge(_, key)
-            | Operator::Semi(_, key)
-            | Operator::Anti(_, key) => {
-                closure.insert(symbol_name(&key.right));
-            }
-            Operator::Union(union) => closure.extend(union.operands.iter().map(symbol_name)),
-            _ => {}
-        }
+        closure.extend(definition.operator.operands().into_iter().map(symbol_name));
     }
     let mut target = source.clone();
     target

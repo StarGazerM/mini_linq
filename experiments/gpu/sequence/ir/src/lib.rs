@@ -227,6 +227,7 @@ pub fn refine(
 ) -> syn::Result<Analysis> {
     let cq_lang_sequence::Refining { physical, structures, program, structure_analysis, analysis } = *refining;
     refinement.check_base(program)?;
+    cq_lang_sequence::require_witness_parents(physical, structure_analysis, program, analysis)?;
     let launches = launch::derive(physical, structure_analysis, program, analysis, refinement, machine)?;
     let mut refined = Analysis {
         sequence: analysis.clone(),

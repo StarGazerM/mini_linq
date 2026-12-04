@@ -808,6 +808,7 @@ impl Structure {
                     results[&symbol_name(&j.right)],
                     false,
                 ),
+                Operator::Bounded(_) => unreachable!("RA structural certificates consume semantic erasure"),
                 Operator::Semijoin(j) => schedule.join(
                     results[&symbol_name(&j.left)],
                     results[&symbol_name(&j.right)],

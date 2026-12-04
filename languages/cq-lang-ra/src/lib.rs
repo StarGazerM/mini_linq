@@ -54,6 +54,10 @@ pub use cq_syntax::algebra::{
 };
 pub use cq_syntax::{Equality, EqualityValue};
 
+mod bounded;
+pub use bounded::erase_bounded;
+pub use cq_syntax::bounded::{BoundField, BoundedJoin, GuardTest, ReadBound, ReadPredicate, ReadTest};
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use syn::{Ident, Token, token};
@@ -63,6 +67,7 @@ pub use cq_syntax::{CommaList, symbol_name};
 /// Keywords owned only by the relational-plan language.
 pub mod kw {
     pub use cq_syntax::algebra::kw::*;
+    pub use cq_syntax::bounded::kw::*;
     syn::custom_keyword!(natural_join);
     syn::custom_keyword!(output);
     syn::custom_keyword!(relational);
@@ -120,7 +125,7 @@ pub struct Definition {
 /// One logical set operator.
 ///
 /// ```text
-/// Operator ::= Unit | Rename | NaturalJoin | Project | Semijoin | Select | Bind | Guard
+/// Operator ::= Unit | Rename | NaturalJoin | BoundedJoin | Project | Semijoin | Select | Bind | Guard
 ///            | Union | Anti | Group
 /// Group    ::= "group" RelationId "by" "[" Ident,* "]" "{" (Ident ":" Type "=" Agg "(" [Expr] ")" ";")* "}"
 /// Agg      ::= "count" | "sum" | "min" | "max"
@@ -142,6 +147,8 @@ pub enum Operator {
     Rename(Box<Rename>),
     #[parse(peek = kw::natural_join)]
     NaturalJoin(Box<NaturalJoin>),
+    #[parse(peek = kw::bounded)]
+    Bounded(Box<BoundedJoin>),
     #[parse(peek = kw::project)]
     Project(Box<Project>),
     #[parse(peek = kw::semijoin)]
@@ -261,6 +268,9 @@ fn check_in<'a>(
     // Formal rule WF-Capture: carried captures bind host names outside every heading.
     plan.captures.check(&logical)?;
     let captures = plan.captures.names();
+    // Occurrence restrictions name the Select that enforces them. Ordinary
+    // programs never need this index.
+    let bound_definitions = std::cell::OnceCell::new();
 
     for definition in &plan.definitions {
         let result_name = symbol_name(&definition.result);
@@ -389,6 +399,10 @@ fn check_in<'a>(
                 let mut heading = left.heading.clone();
                 heading.extend(right.heading.iter().cloned());
                 (heading, vec![left_name, right_name])
+            }
+            Operator::Bounded(read) => {
+                let definitions = bound_definitions.get_or_init(|| plan.definitions.iter().map(|d| (symbol_name(&d.result), &d.operator)).collect());
+                bounded::check(read, &relations, definitions, &logical, &plan.captures)?
             }
             Operator::Project(project) => {
                 let (input_name, input) = earlier_relation(&project.input, &relations)?;
@@ -776,6 +790,8 @@ mod structural;
 /// downstream implicit join keys as well as projections, selections and output.
 /// These are set (under-canonicalization) laws, not bag or Rust execution laws.
 pub fn check_rewrite(source: &Program, target: &Program) -> syn::Result<()> {
+    let (source, target) = (erase_bounded(source)?, erase_bounded(target)?);
+    let (source, target) = (source.as_ref(), target.as_ref());
     let mut atoms = structural::Atoms::default();
     let source_schedule = structural::Structure::from_program(source, &mut atoms)?;
     let target_schedule = structural::Structure::from_program(target, &mut atoms)?;

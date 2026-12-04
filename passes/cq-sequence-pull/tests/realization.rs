@@ -344,7 +344,7 @@ fn attached_sidecar_and_index_survive_the_selected_lazy_choice_arm() {
         relation L(a:i64,b:i64); relation R(c:i64,d:i64);
         l = pipe rename L {a -> x,b -> y};
         r = pipe rename R {c -> x,d -> z};
-        s = pipe range select r if (z > 1);
+        s = pipe @s_order bounded [] with r as [] key [] ordered z identity [0 > 1 exact] rows where [0 discharged as [s] select (z > 1)];
         b = let project s keep {x,z};
         j = pipe probe first [x] l,b;
         out = let canon project j keep {x,y,z};
@@ -847,7 +847,7 @@ fn filtered_checks() -> Vec<proc_macro2::TokenStream> {
         ),
         ("point select r if (a = 7, a = 8)", "a,k,v", quote!([])),
         (
-            "range select r if (v > 15)",
+            "@f_order bounded [] with r as [] key [] ordered v identity [0 > 15 exact] rows where [0 discharged as [f] select (v > 15)]",
             "a,k,v",
             quote!([(8, 1, 20), (7, 2, 30)]),
         ),
@@ -1311,20 +1311,24 @@ fn expansion_counters_measure_children_before_closing_predicates() {
 
 #[test]
 fn blocked_predicates_execute_exact_formulas_and_own_only_demanded_fields() {
+    // A closed exact window is a unary Physical bounded read on its search field.
     let cases = [
-        (quote!(range), quote!(x >= 3, x < 9), quote!(x >= 3 && x < 9)),
-        (quote!(point), quote!(x = 5), quote!(x == 5)),
-        (quote!(), quote!(x in {1, 5, 9}), quote!([1, 5, 9].contains(&x))),
-        (quote!(), quote!((x < y and x < 4) or (x > 7 and y < 3)), quote!((x < y && x < 4) || (x > 7 && y < 3))),
+        (
+            quote!(@p_order bounded [] with r as [] key [] ordered x identity [0 >= 3 exact, 0 < 9 exact] rows where [0 discharged as [p] select (x >= 3, x < 9)]),
+            quote!(x >= 3 && x < 9),
+        ),
+        (quote!(point select r if (x = 5)), quote!(x == 5)),
+        (quote!(select r if (x in {1, 5, 9})), quote!([1, 5, 9].contains(&x))),
+        (quote!(select r if ((x < y and x < 4) or (x > 7 and y < 3))), quote!((x < y && x < 4) || (x > 7 && y < 3))),
     ];
     let mut checks = Vec::new();
     for family in [quote!(plain), quote!(bytes)] {
-        for (operator, condition, oracle) in &cases {
+        for (operator, oracle) in &cases {
             let physical = syn::parse2(quote!(physical {
                 relation R(a: i64 [1], b: i64 [1], unused: NeverMaterialize [2]);
                 r = pipe rename R {a -> x, b -> y, unused -> dead};
-                p = pipe #operator select r if (#condition);
-                q = pipe range select p if (y >= 0);
+                p = pipe #operator;
+                q = pipe @q_order bounded [] with p as [] key [] ordered y identity [0 >= 0 exact] rows where [0 discharged as [q] select (y >= 0)];
                 out = pipe project q keep {x,y};
                 return canon out as answer(x,y);
             })).unwrap();
@@ -1352,8 +1356,8 @@ fn blocked_predicates_execute_exact_formulas_and_own_only_demanded_fields() {
     let physical = syn::parse_quote!(physical {
         relation R(a: i64 [1], b: i64 [1], unused: NeverMaterialize [2]);
         r = pipe rename R {a -> x, b -> y, unused -> dead};
-        p = pipe range select r if (x >= 3);
-        q = pipe range select p if (x < 9);
+        p = pipe @p_order bounded [] with r as [] key [] ordered x identity [0 >= 3 exact] rows where [0 discharged as [p] select (x >= 3)];
+        q = pipe @q_order bounded [] with p as [] key [] ordered x identity [0 < 9 exact] rows where [0 discharged as [q] select (x < 9)];
         g = pipe guard q if (observe(y, &limit));
         v = pipe bind g with value: i64 = (*x + *y);
         out = pipe project v keep {value};
@@ -1532,9 +1536,9 @@ fn blocked_emission_consumes_source_vectors_and_exact_summary_level() {
             let physical = syn::parse_quote!(physical {
                 relation R(a: i64 [1], witness: i64 [1]);
                 r = pipe rename R {a -> x, witness -> witness};
-                p = pipe range select r if (x >= 3);
+                p = pipe @p_order bounded [] with r as [] key [] ordered x identity [0 >= 3 exact] rows where [0 discharged as [p] select (x >= 3)];
                 g = pipe guard p if (observe(x));
-                q = pipe range select g if (x < 9);
+                q = pipe @q_order bounded [] with g as [] key [] ordered x identity [0 < 9 exact] rows where [0 discharged as [q] select (x < 9)];
                 out = pipe project q keep {x};
                 return canon out as answer(x);
             });

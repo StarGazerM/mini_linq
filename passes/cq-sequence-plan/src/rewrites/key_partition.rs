@@ -318,14 +318,19 @@ fn nonexpanding_host(
                         .get(&symbol_name(result))
                         .is_some_and(|host| input == host.as_str());
                 }
-                Operator::Select(select)
-                | Operator::Point(_, select)
-                | Operator::Range(_, select) => &select.input,
+                Operator::Select(select) | Operator::Point(_, select) => &select.input,
+                // Membership keeps its parent rows; an unkeyed window filters its right input.
+                Operator::Bounded(b) if b.read.membership => match &b.read.left {
+                    Some(left) => left,
+                    None => return false,
+                },
+                Operator::Bounded(b) if b.read.left.is_none() => &b.read.right,
                 Operator::Guard(guard) => &guard.input,
                 Operator::Bind(bind) => &bind.input,
                 Operator::Project(project) => &project.input,
                 Operator::Semi(_, keyed) | Operator::Anti(_, keyed) => &keyed.left,
                 Operator::Probe(..)
+                | Operator::Bounded(_)
                 | Operator::Merge(..)
                 | Operator::Union(_)
                 | Operator::Group(_)
@@ -439,6 +444,8 @@ pub fn key_partition_in(
 ) -> syn::Result<(physical::Program, structures::Program, Program)> {
     let analysis = checker.check_shared(physical, structures, source)?;
     let structures_analysis = structures::contract::check(physical, structures)?;
+    // Sequence names resolve in the executable graph; rewrites return the source.
+    let executable = structures_analysis.executable(physical);
     let index = super::definition(source, &advice.name)?;
     if advice.parts == 0 {
         return Err(syn::Error::new_spanned(
@@ -636,7 +643,7 @@ pub fn key_partition_in(
         .cache_threshold
         .and_then(|_| {
             nonexpanding_host(
-                physical,
+                executable,
                 &structures_analysis,
                 source,
                 &analysis,
@@ -654,7 +661,7 @@ pub fn key_partition_in(
         });
     let mut updates = Vec::new();
     let (input, output) = split(
-        physical,
+        executable,
         &source.sequence.definitions[index].term,
         advice,
         source,

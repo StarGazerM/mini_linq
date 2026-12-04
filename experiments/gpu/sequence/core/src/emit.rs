@@ -39,7 +39,8 @@ fn parameter_uses(parameters: &[(syn::Ident, syn::Type)]) -> BTreeSet<String> {
 }
 
 // GPU-ResidentMeta word layout of the arena's resident words: the last block
-// copies the first `RESIDENT_RESULT` dispatch words (count, -, failure, -) to
+// copies the first `RESIDENT_RESULT` dispatch words (count, -, failure,
+// ticket demand) to
 // the header, `RESIDENT_FINISHED` counts finished blocks, and the dispatch's
 // own metadata words start after `RESIDENT_HEADER` header words.
 // `RESIDENT_POISON` is the hole's poison word: a counted intermediate store
@@ -548,6 +549,7 @@ enum Operation {
         keys: Vec<String>,
         membership: bool,
         negated: bool,
+        witness: Option<String>,
         /// The PH-Smallest probe this range read realizes (GPU-Smallest).
         smallest: Option<String>,
     },
@@ -625,10 +627,42 @@ struct RangeProbe {
     bounds: TokenStream,
     payload: TokenStream,
     view: syn::Ident,
-    existence: bool,
+    /// Row inequalities actually enforced by partitions (never by a block summary).
+    covered: BTreeSet<(usize, usize, bool)>,
+
+}
+
+/// The candidate window and same-row predicate of a PH-Witness read. The
+/// schedule controls how the window is consumed, not which rows qualify.
+struct WitnessCursor {
+    bounds: TokenStream,
+    load: TokenStream,
+    checks: TokenStream,
+    runs: Option<(syn::Ident, syn::Ident)>,
+}
+
+/// Module symbols depend on the execution ABI, not the spelling of its IX
+/// provenance. Preserve the established fingerprint of unary window kernels.
+/// This is a hash input only; the diagnostic stack always prints source IR.
+fn kernel_body_tokens(physical: &cq_lang_structures::physical::Program) -> TokenStream {
+    let b = &physical.program;
+    if !b.definitions.iter().any(|d| matches!(d.operator, Operator::Bounded(_))) {
+        return quote!(#physical);
+    }
+    let (decls, captures, consumer) = (&b.declarations, &b.captures, &b.consumer_canonical);
+    let defs = b.definitions.iter().map(|d| {
+        if let Operator::Bounded(_) = &d.operator {
+            let s = cq_lang_structures::executable::selection(&d.operator).expect("executable window");
+            let (id, mode, canon) = (&d.name, &d.mode, &d.canon);
+            quote!(#id = #mode #canon range #s ;)
+        } else { quote!(#d) }
+    });
+    let (canon,dedup,returned,head) = (&b.return_canon,&b.return_dedup,&b.returned,&b.head);
+    quote!(physical { #(#decls)* #captures #consumer #(#defs)* return #canon #dedup #returned as #head ; })
 }
 
 struct Compiler<'a> {
+    original: &'a cq_lang_structures::physical::Program,
     physical: &'a cq_lang_structures::physical::Program,
     structures: &'a cq_lang_structures::Program,
     structure_analysis: &'a cq_lang_structures::Analysis,
@@ -736,15 +770,19 @@ impl<'a> Compiler<'a> {
                 let negated = matches!(definition.operator, Operator::Anti(_, _));
                 let mut keys = keys.iter().map(symbol_name).collect::<Vec<_>>();
                 keys.sort();
+                let cooperative = matches!(self.analysis.witness_schedules.get(&result),
+                    Some(cq_lang_sequence::WitnessSchedule::Cooperative { parents: Some(_) }));
                 let mut chains = self.fold(inner)?;
                 for chain in &mut chains {
                     chain.operations.push(Operation::Lookup {
                         provider: self.rows.provider_name(&symbol_name(provider), &keys)?,
                         keys: keys.clone(),
-                        membership: true,
+                        membership: !cooperative,
                         negated,
+                        witness: self.structure_analysis.bounded_witnesses.contains_key(&result).then(|| result.clone()),
                         smallest: None,
                     });
+                    if cooperative { chain.operations.push(Operation::Flatten); }
                     chain.result = result.clone();
                 }
                 Ok(chains)
@@ -771,6 +809,7 @@ impl<'a> Compiler<'a> {
                                 keys,
                                 membership: true,
                                 negated,
+                                witness: None,
                                 smallest: None,
                             },
                         });
@@ -838,6 +877,7 @@ impl<'a> Compiler<'a> {
                         keys: keys.clone(),
                         membership,
                         negated: false,
+                        witness: None,
                         smallest,
                     });
                 }
@@ -1275,7 +1315,7 @@ impl<'a> Compiler<'a> {
         Ok(quote!(#(#copy)*))
     }
 
-    fn stab_probe(&self, provider: &str, rest: &[Operation], parent: &DeviceRow)
+    fn stab_probe(&self, provider: &str, rest: &[Operation], parent: &DeviceRow, witness: bool)
         -> syn::Result<Option<RangeProbe>>
     {
         let records = &self.analysis.gpu_bindings.realization.stab_probes;
@@ -1295,13 +1335,16 @@ impl<'a> Compiler<'a> {
             }
         }
         let mut cuts = TokenStream::new();
-        let mut existence = false;
-        let Some((field, scalar, view, extent)) = self.rows.ordered_source(source) else { return Ok(None) };
+        let mut covered = BTreeSet::new();
+        let Some((field, view, extent)) = self.rows.ordered_source(source) else { return Ok(None) };
         for probe in records.iter().filter(|p| &p.provider == source &&
             predicates.contains(&p.start_predicate) && predicates.contains(&p.end_predicate)) {
             let point = self.slot(&probe.point)?;
             if !parent.0.contains_key(&point) { continue; }
-            existence |= probe.existence.as_ref() == Some(&predicates);
+            if witness {
+                let &(slot, _) = self.rows.run_source_fields(source).unwrap().first().unwrap();
+                covered.insert((slot, point, probe.start_inclusive));
+            }
             let summary = Rows::stab_parameter(source, probe.end_field);
             self.rows.use_parameter(&summary);
             let (start, end) = (probe.start_inclusive, probe.end_inclusive);
@@ -1313,47 +1356,17 @@ impl<'a> Compiler<'a> {
             });
         }
         if cuts.is_empty() { return Ok(None); }
-        existence &= rest.iter().all(|op| !matches!(op, Operation::Lookup { .. } | Operation::Fold(_)));
-        let mut residual = TokenStream::new();
-        if existence {
-            // The complete, checked suffix is pure and parent-projecting.
-            // Evaluate its actual predicates (including opaque guards) on
-            // each candidate, without publishing or counting rejected rows.
-            let mut candidate = parent.clone();
-            for &(slot, physical) in self.rows.run_source_fields(source).expect("ordered run") {
-                let physical = physical as u32;
-                candidate.0.insert(slot, quote!(::gpu_datalog_runtime::radix_run::device::decode_key(
-                    #view, __range_run, lo, #physical)));
-            }
-            let mut checks = TokenStream::new();
-            for op in rest {
-                if let Operation::Map(name, input) = op {
-                    checks.extend(self.rows.map(name, input, quote!(__row), quote!(__matches))?);
-                }
-            }
-            let checks = candidate.rewrite(checks)?;
-            residual = quote! {
-                while lo < hi {
-                    let mut __matches = true;
-                    #checks
-                    if __matches { __stab_found = true; hi = lo + 1; break; }
-                    lo += 1;
-                }
-            };
-        }
-        let unmatched = existence.then(|| quote!(&& !__stab_found));
         if std::env::var_os("CQ_GPU_SEQUENCE_DUMP").is_some() {
-            eprintln!("gpu_interval_stab\t{}\t{}\texistence={existence}", self.physical.program.head.relation, source);
+            eprintln!("gpu_interval_stab\t{}\t{}\texistence={witness}", self.physical.program.head.relation, source);
         }
         Ok(Some(RangeProbe {
-            existence,
-            payload: if existence { TokenStream::new() } else { self.rows.run_payload(source) },
+            covered,
+            payload: self.rows.run_payload(source),
             bounds: quote! {
                 let (mut __begin, mut __end) = (0u32, 0u32);
-                if __live #unmatched {
+                if __live {
                     let (mut lo, mut hi) = #extent;
-                    if <#scalar as ::gpu_datalog_runtime::Scalar>::ORDERED { #cuts }
-                    #residual
+                    #cuts
                     if hi > u32::MAX as u64 {
                         ::cq_gpu_sequence_runtime::device::flag_overflow(__meta.add(2));
                     } else {
@@ -1368,7 +1381,7 @@ impl<'a> Compiler<'a> {
     /// Fuse conjunctive column bounds from this particular continuation into
     /// its empty-key expansion. Keep every predicate at its original site:
     /// conditions on other fields and opaque guards remain residuals.
-    fn range_probe(&self, provider: &str, rest: &[Operation], parent: &DeviceRow)
+    fn range_probe(&self, provider: &str, rest: &[Operation], parent: &DeviceRow, witness: bool)
         -> syn::Result<Option<RangeProbe>>
     {
         let records = &self.analysis.gpu_bindings.realization.range_probes;
@@ -1378,6 +1391,7 @@ impl<'a> Compiler<'a> {
             return Ok(None); // Flat publications do not advertise radix order.
         }
         let mut bounds = Vec::new();
+        let mut covered = BTreeSet::new();
         for op in rest {
             match op {
                 Operation::Tile | Operation::Flatten => {}
@@ -1389,6 +1403,10 @@ impl<'a> Compiler<'a> {
                                 let lower = cut.side == cq_lang_gpu::realization::Side::Lower;
                                 if parent.0.contains_key(&other) {
                                     bounds.push((lower, other, lower != cut.inclusive));
+                                    if witness {
+                                        let field = self.slot(&cut.field)?;
+                                        covered.insert(if lower { (other,field,cut.inclusive) } else { (field,other,cut.inclusive) });
+                                    }
                                 }
                             }
                         }
@@ -1398,20 +1416,20 @@ impl<'a> Compiler<'a> {
             }
         }
         if bounds.is_empty() { return Ok(None); }
-        let Some((field, scalar, view, extent)) = self.rows.ordered_source(source) else { return Ok(None) };
+        let Some((field, view, extent)) = self.rows.ordered_source(source) else { return Ok(None) };
         let searches = bounds.iter().map(|&(lower, other, after_equal)| {
             let edge = if lower { quote!(lo) } else { quote!(hi) };
             quote!(#edge = ::gpu_datalog_runtime::radix_run::device::partition_field(
                 #view, __range_run, #field, lo, hi, __row[#other] as i64, #after_equal);)
         });
         Ok(Some(RangeProbe {
-            existence: false,
+            covered,
             payload: self.rows.run_payload(source),
             bounds: quote! {
                 let (mut __begin, mut __end) = (0u32, 0u32);
                 if __live {
                     let (mut lo, mut hi) = #extent;
-                    if <#scalar as ::gpu_datalog_runtime::Scalar>::ORDERED { #(#searches)* }
+                    #(#searches)*
                     if hi > u32::MAX as u64 {
                         ::cq_gpu_sequence_runtime::device::flag_overflow(__meta.add(2));
                     } else {
@@ -1421,6 +1439,117 @@ impl<'a> Compiler<'a> {
             },
             view,
         }))
+    }
+
+    /// PH-Witness is a per-parent read, not a test on bucket cardinality:
+    /// apply all of its local row functions to the same RHS candidate.
+    fn witness_cursor(&self, name: &str, provider: &str, keys: &[String], parent: &DeviceRow)
+        -> syn::Result<WitnessCursor>
+    {
+        let w = &self.structure_analysis.bounded_witnesses[name];
+        let tests: Vec<_> = w.predicates.last().map(|last|
+            Operation::Map(last.clone(), w.probe.clone())).into_iter().collect();
+        let range = if keys.is_empty() {
+            match self.stab_probe(provider, &tests, parent, true)? {
+                Some(probe) => Some(probe),
+                None => self.range_probe(provider, &tests, parent, true)?,
+            }
+        } else { None };
+        let (bounds, load, runs, covered) = if let Some(range) = range {
+            let view = range.view;
+            let bounds = parent.rewrite(range.bounds)?;
+            (bounds, range.payload, Some((format_ident!("__range_run"),view)), range.covered)
+        } else {
+            let bounds = parent.rewrite(self.lookup(provider, keys, false)?)?;
+            let load = self.payload(provider, keys, quote!(__child_position))?;
+            let runs = if self.rows.radix_provider(provider).is_some() || self.rows.run_provider(provider) {
+                Some((format_ident!("__cq_run_{provider}"), self.rows.provider(provider)?.0))
+            } else { None };
+            (bounds, load, runs, BTreeSet::new())
+        };
+        let mut checks = TokenStream::new();
+        let mut prior = w.probe.as_str();
+        for predicate in &w.predicates {
+            // Discharge requires the source's exactness proof and an actual
+            // partition covering every comparison in that source.
+            let skip = !covered.is_empty() && w.discharged.contains(predicate) && {
+                let ds = self.rows.map_definitions(predicate, prior)?;
+                matches!(&ds[0].operator, Operator::Select(s) if s.condition.equalities.is_empty() &&
+                    s.condition.constraints.iter().all(|c| self.covered_constraint(c, &covered)))
+            };
+            if !skip {
+                checks.extend(self.rows.map(predicate, prior, quote!(__row), quote!(__matches))?);
+            }
+            prior = predicate;
+        }
+        Ok(WitnessCursor { bounds, load, checks, runs })
+    }
+
+    fn witness_candidate(&self, cursor: &WitnessCursor, parent: &DeviceRow) -> syn::Result<TokenStream> {
+        let used = DeviceRow::uses(cursor.checks.clone())?;
+        let mut child = parent.clone();
+        let mut locals = TokenStream::new();
+        let writes = DeviceRow::writes(cursor.load.clone())?;
+        for slot in writes.intersection(&used) {
+            let id = format_ident!("__witness_field_{slot}");
+            locals.extend(quote!(let mut #id: i64 = 0;));
+            child.0.insert(*slot, quote!(#id));
+        }
+        let dead = writes.difference(&used).copied().collect();
+        let load = child.rewrite_with_dead(cursor.load.clone(), &dead)?;
+        let checks = child.rewrite(cursor.checks.clone())?;
+        Ok(quote!(#locals #load let mut __matches = true; #checks))
+    }
+
+    fn witness_lookup(&self, name: &str, provider: &str, keys: &[String], parent: &DeviceRow)
+        -> syn::Result<TokenStream>
+    {
+        let cursor = self.witness_cursor(name, provider, keys, parent)?;
+        let candidate = self.witness_candidate(&cursor, parent)?;
+        let WitnessCursor { bounds, runs, .. } = cursor;
+        let scan = quote! {
+            #bounds
+            for __child_position in __begin..__end {
+                #candidate
+                if __matches { __witness_found = true; break; }
+            }
+        };
+        let scan = match runs {
+            Some((run,view)) => quote!(for #run in 0..#view.keys.run_count { #scan if __witness_found { break; } }),
+            None => scan,
+        };
+        Ok(quote!(let mut __witness_found = false; if __live { #scan } let __member_found = __witness_found;))
+    }
+
+    fn covered_constraint(&self, c: &cq_syntax::Constraint, covered: &BTreeSet<(usize, usize, bool)>) -> bool {
+        use cq_syntax::constraint::{Constraint, Term::Variable};
+        let expected = match c {
+            Constraint::Compare { left: Variable(_), right: Variable(_), comparison } if comparison.ordered() => 1,
+            Constraint::Between { term: Variable(_), low: Variable(_), high: Variable(_) } => 2,
+            Constraint::Or(arms) if arms.len() == 1 => return arms[0].iter().all(|c| self.covered_constraint(c, covered)),
+            _ => return false,
+        };
+        let mut proven = 0;
+        c.column_bounds(&mut |lo, hi, inclusive| {
+            if let (Some(&lo), Some(&hi)) = (self.rows.columns.get(&symbol_name(lo)), self.rows.columns.get(&symbol_name(hi))) {
+                proven += usize::from(covered.contains(&(lo, hi, inclusive)));
+            }
+        });
+        proven == expected
+    }
+
+    fn witness_parent_slots(&self, name: &str, live: &mut BTreeSet<usize>) -> syn::Result<()> {
+        let w = &self.structure_analysis.bounded_witnesses[name];
+        if let Some(last) = w.predicates.last() {
+            let mut used = BTreeSet::new();
+            self.rows.map_live_columns(last, &w.probe, &mut used)?;
+            for column in &self.structure_analysis.physical.headings[&symbol_name(&w.left)] {
+                if let Some(slot) = self.rows.columns.get(column) {
+                    if used.contains(slot) { live.insert(*slot); }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn lookup(
@@ -1465,7 +1594,7 @@ impl<'a> Compiler<'a> {
                 // GPU-FixedPrefix: the fixed values complete the physical key.
                 self.analysis.gpu_bindings.native.get(provider).is_some_and(|p| {
                     let fixed = p.radix.provider.input.as_ref().map_or(0, |input| input.fixed.len());
-                    p.radix.key_types.len() == fixed + keys.len()
+                    p.radix.scalars.len() == fixed + keys.len()
                 })
             };
             if exact {
@@ -1728,7 +1857,7 @@ struct Kernel<'c, 'p> {
     strips: std::collections::VecDeque<Strip>,
     /// The current chain's recorded BE-Resource payload parents
     /// (`ResourceAllocation::Payload`), consumed in pre-order per expansion.
-    parents: std::collections::VecDeque<Vec<String>>,
+    parents: std::collections::VecDeque<(Vec<String>, bool)>,
     /// GPU-ExpansionShare: the chain's published-expansion pool, when shared.
     share: Option<ShareSites>,
     /// Unconsumed strips after the expansion selected by GPU-ChildSlice.
@@ -1844,13 +1973,15 @@ impl Kernel<'_, '_> {
                     keys,
                     membership,
                     smallest,
+                    witness,
                     ..
                 } => {
-                    if !membership {
+                    if !membership && witness.is_none() {
                         for column in self.compiler.lookup_columns(provider)? {
                             live.remove(&self.compiler.slot(&column)?);
                         }
                     }
+                    if let Some(w) = witness { self.compiler.witness_parent_slots(w, &mut live)?; }
                     for column in keys {
                         live.insert(self.compiler.slot(column)?);
                     }
@@ -1901,11 +2032,11 @@ impl Kernel<'_, '_> {
             && operations.iter().enumerate().all(|(at, operation)| {
                 if let Operation::Lookup {
                     provider,
-                    membership: false,
+                    membership: false, witness,
                     ..
                 } = operation
                 {
-                    self.virtual_range.as_deref() == Some(provider)
+                    witness.is_none() && self.virtual_range.as_deref() == Some(provider)
                         && operations[at + 1..]
                             .iter()
                             .all(|op| matches!(op, Operation::Flatten | Operation::Store))
@@ -2084,7 +2215,7 @@ impl Kernel<'_, '_> {
     /// The row planner records the test's parameter uses (the caller scopes them).
     fn root_select(&mut self, operations: &[Operation], source: &str) -> syn::Result<Option<TokenStream>> {
         // The root strip's own tile and flatten come first.
-        let Some(Operation::Lookup { provider, keys, membership: false, negated: false, smallest: None }) =
+        let Some(Operation::Lookup { provider, keys, membership: false, negated: false, smallest: None, witness: None }) =
             operations.iter().find(|operation| !matches!(operation, Operation::Tile | Operation::Flatten))
         else {
             return Ok(None);
@@ -2138,7 +2269,8 @@ impl Kernel<'_, '_> {
         if !self.compiler.factor_roots || self.sink.is_some() || self.virtual_range.is_some() {
             return Ok(None);
         }
-        if operations.iter().any(|op| matches!(op, Operation::Store | Operation::Fold(_) | Operation::Canon)) {
+        if operations.iter().any(|op| matches!(op, Operation::Store | Operation::Fold(_) | Operation::Canon
+            | Operation::Lookup { witness: Some(_), membership: false, .. })) {
             return Ok(None);
         }
         let Some(fields) = self.compiler.rows.run_source_fields(source) else {
@@ -2147,7 +2279,8 @@ impl Kernel<'_, '_> {
         let mut reads = BTreeSet::new();
         for operation in operations {
             match operation {
-                Operation::Lookup { keys, smallest, .. } => {
+                Operation::Lookup { keys, smallest, witness, .. } => {
+                    if let Some(w) = witness { self.compiler.witness_parent_slots(w, &mut reads)?; }
                     for key in keys {
                         reads.insert(self.compiler.slot(key)?);
                     }
@@ -2271,19 +2404,30 @@ impl Kernel<'_, '_> {
                 membership,
                 negated,
                 smallest,
+                witness,
             } => {
-                let range = if keys.is_empty() && !membership && smallest.is_none() {
-                    match self.compiler.stab_probe(provider, rest, row)? {
+                if let Some(w) = witness && *membership {
+                    let lookup = self.compiler.witness_lookup(w, provider, keys, row)?;
+                    let rest = self.scalar_operations(rest, row)?;
+                    return Ok(quote!(#lookup __live = __live && __member_found; #rest));
+                }
+                let cursor = witness.as_ref().map(|w|
+                    self.compiler.witness_cursor(w, provider, keys, row)).transpose()?;
+                let range = if cursor.is_none() && keys.is_empty() && !membership && smallest.is_none() {
+                    match self.compiler.stab_probe(provider, rest, row, false)? {
                         some @ Some(_) => some,
-                        None => self.compiler.range_probe(provider, rest, row)?,
+                        None => self.compiler.range_probe(provider, rest, row, false)?,
                     }
                 } else { None };
-                let lookup = match (smallest, &range) {
-                    (Some(probe), _) => self.compiler.smallest_lookup(probe)?,
-                    (_, Some(range)) => range.bounds.clone(),
-                    _ => self.compiler.lookup(provider, keys, *membership)?,
+                let lookup = if let Some(cursor) = &cursor {
+                    cursor.bounds.clone()
+                } else {
+                    row.rewrite(match (smallest, &range) {
+                        (Some(probe), _) => self.compiler.smallest_lookup(probe)?,
+                        (_, Some(range)) => range.bounds.clone(),
+                        _ => self.compiler.lookup(provider, keys, *membership)?,
+                    })?
                 };
-                let lookup = row.rewrite(lookup)?;
                 if *membership {
                     let rest = self.scalar_operations(rest, row)?;
                     // Formal rule RL-Neg: anti membership keeps precisely the rows
@@ -2292,7 +2436,7 @@ impl Kernel<'_, '_> {
                         quote!(#lookup __live = __live && (__member_found != #negated); #rest),
                     );
                 }
-                if smallest.is_none()
+                if cursor.is_none() && smallest.is_none()
                     && self.virtual_range.as_deref() == Some(provider)
                     && rest
                         .iter()
@@ -2324,12 +2468,13 @@ impl Kernel<'_, '_> {
                 let mut child = DeviceRow::default();
                 // BE-Resource: the recorded payload parents (later uses, live
                 // keys and smallest prefixes, without provider payload).
-                let parents = self
+                let (columns, carry_ordinal) = self
                     .parents
                     .pop_front()
                     .ok_or_else(|| {
                         error("BE-Resource: expansion lacks its recorded payload parents")
-                    })?
+                    })?;
+                let parents = columns
                     .iter()
                     .map(|column| self.compiler.slot(column))
                     .collect::<syn::Result<BTreeSet<_>>>()?;
@@ -2349,6 +2494,29 @@ impl Kernel<'_, '_> {
                     child.0.insert(*slot, quote!(*#id.add(#owner)));
                     parent_ids.push((id, ty));
                 }
+                // Unlike a user key, this ordinal distinguishes equal-valued
+                // bag parents. Publish it with the rest of the parent tile so
+                // every resumed window elects against the very same bit.
+                // A shared prefix can be revisited by another CTA or by a
+                // later frontier pass. Only its original owner mints tickets;
+                // visitors restore the published per-lane ids below.
+                let dynamic = witness.as_ref().is_some_and(|w| matches!(
+                    self.compiler.analysis.witness_schedules.get(w),
+                    Some(cq_lang_sequence::WitnessSchedule::Cooperative {
+                        parents: Some(cq_lang_sequence::WitnessParents::Dynamic { .. })
+                    })));
+                let ordinal = if carry_ordinal {
+                    let at = self.shared.parent(8)?;
+                    let id = format_ident!("__parent_ordinal_{at}");
+                    pointers.extend(quote!(let #id = __shared.add(#at).cast::<u64>();));
+                    let position = if dynamic { quote!(__cq_parent_ticket as u64) } else {
+                        row.0.get(&usize::MAX).cloned().ok_or_else(|| error("GPU witness lost its root position"))?
+                    };
+                    stores.extend(quote!(*#id.add(__tid) = #position;));
+                    parent_ids.push((id.clone(), quote!(u64)));
+                    child.0.insert(usize::MAX, quote!(*#id.add(#owner)));
+                    Some(quote!(*#id.add(#owner)))
+                } else { None };
                 let strip = self.next_strip()?;
                 // GPU-ExpansionShare: every expansion is a site, numbered in
                 // pre-order, so a site's enclosing sites have smaller numbers.
@@ -2381,21 +2549,43 @@ impl Kernel<'_, '_> {
                 let tile = strip
                     .rows
                     .ok_or_else(|| error("GPU-Launch: expansion strip lacks its batch rows"))?;
-                let payload = match (smallest, &range) {
-                    (_, Some(range)) => range.payload.clone(),
-                    (Some(probe), _) => self
-                        .compiler
-                        .smallest_payload(probe, quote!(__child_position))?,
-                    _ => self
-                        .compiler
-                        .payload(provider, keys, quote!(__child_position))?,
+                let payload = match (&cursor, smallest, &range) {
+                    (Some(cursor), _, _) => {
+                        let candidate = self.compiler.witness_candidate(cursor, &child)?;
+                        let ordinal = ordinal.expect("cooperative ordinal");
+                        let flags = format_ident!("__cq_flags_{}", witness.as_ref().expect("witness cursor"));
+                        quote! {
+                            let __ordinal = #ordinal;
+                            let __bit = 1u64 << (__ordinal & 31);
+                            let __generation = (__cq_witness_epoch as u64) << 32;
+                            let __word = ::cuda_device::atomic::DeviceAtomicU64::from_ptr(
+                                #flags.add((__ordinal >> 5) as usize));
+                            let __relaxed = ::cuda_device::atomic::AtomicOrdering::Relaxed;
+                            __live = false;
+                            let mut __seen = __word.load(__relaxed);
+                            if __seen >> 32 != __cq_witness_epoch as u64 || __seen & __bit == 0 {
+                                #candidate
+                                // A passing lane elects exactly one continuation,
+                                // including across tiles, runs and frontier passes.
+                                if __matches {
+                                    loop {
+                                        let __bits = if __seen >> 32 == __cq_witness_epoch as u64 {
+                                            __seen as u32 as u64
+                                        } else { 0 };
+                                        if __bits & __bit != 0 { break; }
+                                        match __word.compare_exchange(__seen, __generation | __bits | __bit, __relaxed, __relaxed) {
+                                            Ok(_) => { __live = true; break; }
+                                            Err(actual) => __seen = actual,
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (_, _, Some(range)) => range.payload.clone(),
+                    (_, Some(probe), _) => self.compiler.smallest_payload(probe, quote!(__child_position))?,
+                    _ => self.compiler.payload(provider, keys, quote!(__child_position))?,
                 };
-                let existence = range.as_ref().is_some_and(|r| r.existence);
-                let after_witness;
-                let rest = if existence {
-                    after_witness = rest.iter().filter(|op| !matches!(op, Operation::Map(_, _))).cloned().collect::<Vec<_>>();
-                    after_witness.as_slice()
-                } else { rest };
                 let (_, partition, _, _) = self.partition_rows(rest, &strip, StripeInput {
                         items: strip.items,
                         inherited: child,
@@ -2421,7 +2611,11 @@ impl Kernel<'_, '_> {
                     }
                 });
                 // The block's own lookup and range scan of this level.
+                let ticket_live = dynamic.then(|| quote!(__live &= __cq_parent_ticket < __cq_ticket_capacity;));
                 let scan = quote! {
+                    // Ticket demand is counted even if the reservation is
+                    // short. Never read/write election bits beyond capacity.
+                    #ticket_live
                     #lookup
                     #stores
                     *#begins.add(__tid) = __begin;
@@ -2442,7 +2636,8 @@ impl Kernel<'_, '_> {
                     #count_children
                 };
                 // The run a run provider's expansion reads is part of its state.
-                let run = if range.is_some() { Some(format_ident!("__range_run")) } else {
+                let run = if let Some(cursor) = &cursor { cursor.runs.as_ref().map(|(id, _)| id.clone()) }
+                else if range.is_some() { Some(format_ident!("__range_run")) } else {
                     (smallest.is_none() && (self.compiler.rows.run_provider(provider)
                         || self.compiler.rows.radix_provider(provider).is_some()))
                         .then(|| format_ident!("__cq_run_{provider}"))
@@ -2647,10 +2842,22 @@ impl Kernel<'_, '_> {
                         None,
                     ),
                 };
+                let ticket = dynamic.then(|| {
+                    let own = if shared_site.is_some() { quote!(__resume == u32::MAX) } else { quote!(true) };
+                    // The current site and its descendants are restored from
+                    // their share descriptors. Ancestors have consumed their
+                    // resume token; fresh descendant tiles are distinct.
+                    quote! {
+                        let __cq_parent_ticket = if #own {
+                            ::cq_gpu_sequence_runtime::device::parent_ticket(__live, __meta.add(3), __meta.add(2))
+                        } else { 0u32 };
+                    }
+                });
                 if let Some(run) = &run {
-                    let view = match &range {
-                        Some(range) => range.view.clone(),
-                        None => self.compiler.rows.provider(provider)?.0,
+                    let view = match (&cursor, &range) {
+                        (Some(cursor), _) => cursor.runs.as_ref().expect("run cursor").1.clone(),
+                        (_, Some(range)) => range.view.clone(),
+                        _ => self.compiler.rows.provider(provider)?.0,
                     };
                     // Run bounds are uniform descriptor metadata: every lane
                     // executes every run's existing segmented collective
@@ -2670,10 +2877,9 @@ impl Kernel<'_, '_> {
                         },
                         None => quote!(0..#view.keys.run_count),
                     };
-                    let found = existence.then(|| quote!(let mut __stab_found = false;));
-                    Ok(quote! { #found for #run in #range { #expansion } })
+                    Ok(quote! { #ticket for #run in #range { #expansion } })
                 } else {
-                    Ok(expansion)
+                    Ok(quote! { #ticket #expansion })
                 }
             }
             Operation::Fold(_) => Err(error("scalar row template cannot cross a reduction scope")),
@@ -3028,7 +3234,7 @@ fn publish_host(
     launches.push(
         compiler
             .rows
-            .publish_host(compiler.physical, compiler.structures, program, structure_analysis, analysis, result, evaluation, &bindings)?,
+            .publish_host(compiler.original, compiler.structures, program, structure_analysis, analysis, result, evaluation, &bindings)?,
     );
     Ok(())
 }
@@ -3077,12 +3283,17 @@ pub fn translate_with_origins(
 /// of the refined `output reserve;`). Kernel module fingerprints and program
 /// dumps name this text.
 fn refined_stack(
-    physical: &cq_lang_structures::physical::Program,
+    physical: impl quote::ToTokens,
     structures: &cq_lang_structures::Program,
     program: &Program,
     refinement: &cq_lang_gpu::Program,
 ) -> proc_macro2::TokenStream {
     let definitions = &program.sequence.definitions;
+    let witnesses = program.sequence.witnesses.iter().map(|statement| {
+        let name = &statement.name;
+        let window = proc_macro2::Literal::u128_unsuffixed(statement.window);
+        quote!(witness #name serial window #window;)
+    });
     let roots = (refinement.roots == cq_lang_gpu::Roots::Spread).then(|| quote!(roots spread;));
     let output = if refinement.previous {
         Some(quote!(output reserve_previous;))
@@ -3092,7 +3303,7 @@ fn refined_stack(
     let graded = &program.graded;
     let evidence = (!program.evidence.facts.is_empty()).then_some(&program.evidence);
     let representation = &program.representation;
-    quote!(#physical #structures sequence { #(#definitions)* #roots #output } #graded #evidence #representation)
+    quote!(#physical #structures sequence { #(#definitions)* #(#witnesses)* #roots #output } #graded #evidence #representation)
 }
 
 pub(crate) enum Terminal<'a> {
@@ -3156,6 +3367,8 @@ pub(crate) fn translate_with_metadata(
         ));
     }
     let structure_analysis = &cq_lang_structures::contract::check(physical, structures)?;
+    let original = physical;
+    let physical = structure_analysis.executable(physical);
     let mut packing_sources = PackingSources::new(physical, structure_analysis, analysis, computed_inputs);
     // The target-owned Structures stage and terminal enforce the same boundary.
     crate::check_structures(physical, structures, structure_analysis)?;
@@ -3174,7 +3387,7 @@ pub(crate) fn translate_with_metadata(
     if let Some(directory) = std::env::var_os("CQ_GPU_SEQUENCE_DUMP") {
         // Dump before row translation so an unrealizable program is still visible.
         let mut fingerprint = std::collections::hash_map::DefaultHasher::new();
-        let stack = refined_stack(physical, structures, program, &analysis.refinement).to_string();
+        let stack = refined_stack(original, structures, program, &analysis.refinement).to_string();
         std::hash::Hash::hash(&stack, &mut fingerprint);
         let path = std::path::PathBuf::from(directory).join(format!(
             "{:016x}.input.sequence",
@@ -3190,10 +3403,11 @@ pub(crate) fn translate_with_metadata(
     if let Some(rule) = rule {
         rule.check_rows(physical, analysis)?;
     }
-    let rows = Rows::with_capture_bindings(physical, structures, program, structure_analysis, analysis, device_captures, rule)?;
+    let rows = Rows::with_capture_bindings(original, structures, program, structure_analysis, analysis, device_captures, rule)?;
     let codecs =
         crate::runs::Codecs::check(physical, structures, &structure_analysis.physical.rows)?;
     let mut compiler = Compiler {
+        original,
         physical,
         structures,
         structure_analysis,
@@ -3278,7 +3492,10 @@ pub(crate) fn translate_with_metadata(
     // each expansion its own module, including repeated identical programs.
     static NEXT_MODULE: AtomicUsize = AtomicUsize::new(0);
     let mut fingerprint = std::collections::hash_map::DefaultHasher::new();
-    refined_stack(physical, structures, program, &analysis.refinement).to_string().hash(&mut fingerprint);
+    refined_stack(kernel_body_tokens(physical), structures, program, &analysis.refinement).to_string().hash(&mut fingerprint);
+    if !structure_analysis.bounded_witnesses.is_empty() {
+        quote!(#original).to_string().hash(&mut fingerprint);
+    }
     let expansion = NEXT_MODULE.fetch_add(1, Ordering::Relaxed);
     let module_name = format_ident!(
         "__cq_sequence_kernels_{:016x}_{}",
@@ -3292,7 +3509,7 @@ pub(crate) fn translate_with_metadata(
     let partition = format_ident!("partition_{}", expansion % 16);
     if let Some(directory) = std::env::var_os("CQ_GPU_SEQUENCE_DUMP") {
         let path = std::path::PathBuf::from(directory).join(format!("{module_name}.sequence"));
-        std::fs::write(&path, refined_stack(physical, structures, program, &analysis.refinement).to_string()).map_err(|err| {
+        std::fs::write(&path, refined_stack(original, structures, program, &analysis.refinement).to_string()).map_err(|err| {
             error(format!(
                 "cannot dump Sequence program to {}: {err}",
                 path.display()
@@ -3923,6 +4140,7 @@ pub(crate) fn translate_with_metadata(
                 "GPU dispatch publication must be an explicit outer store",
             ));
         };
+        let cut = analysis.witness_cut_publications.get(&publication);
         if !analysis.levels.contains_key(&publication)
             || !analysis.shapes.contains_key(&publication)
             || !analysis.lengths.contains_key(&publication)
@@ -4071,6 +4289,11 @@ pub(crate) fn translate_with_metadata(
             for operation in &chain.operations {
                 if let Operation::Map(name, input) = operation {
                     definitions.extend(compiler.rows.capture_definitions(name, input)?);
+                } else if let Operation::Lookup { witness: Some(w), .. } = operation {
+                    let read = &structure_analysis.bounded_witnesses[w];
+                    if let Some(last) = read.predicates.last() {
+                        definitions.extend(compiler.rows.capture_definitions(last, &read.probe)?);
+                    }
                 }
             }
             let domain = format_ident!("__cq_domain_{chain_index}");
@@ -4081,6 +4304,7 @@ pub(crate) fn translate_with_metadata(
         for (name, ty, _) in &compiler.rows.parameters {
             parameters.push(abi_parameter(name.clone(), ty.clone()));
         }
+        let mut parent_failures = Vec::new();
         for prior in 0..compiler.stored.len() {
             let rows = format_ident!("__cq_store_rows_{prior}");
             let begin = format_ident!("__cq_store_begin_{prior}");
@@ -4088,7 +4312,24 @@ pub(crate) fn translate_with_metadata(
             let meta = format_ident!("__cq_store_meta_{prior}");
             let length = format_ident!("__cq_store_length_{prior}");
             parameters.push(abi_parameter(length.clone(), syn::parse_quote!(usize)));
-            arguments.push(abi_argument(length.clone(), quote!(#length)));
+            let cut_owner = analysis.witness_cut_publications.contains_key(&compiler.stored[prior].name)
+                .then(|| format_ident!("__cq_witness_cut_{prior}"));
+            let (host_length, host_rows, host_meta) = if let Some(owner) = &cut_owner {
+                (quote!(#owner.capacity()), quote!(#owner.cut_rows()), quote!(#owner.cut_meta()))
+            } else {
+                (quote!(#length), quote!(#rows.ptr()), quote!(#meta.ptr()))
+            };
+            arguments.push(abi_argument(length.clone(), host_length));
+            // Check all preceding cut headers at an existing count boundary.
+            // Invalid ancestors contribute no rows; a rejected prefix is
+            // never dereferenced. The normal result/epoch read carries poison.
+            if cut_owner.is_some() && cut.is_none() {
+                compiler.rows.use_parameter(&meta);
+                compiler.rows.use_parameter(&length);
+                parent_failures.push(quote!(
+                    !#meta.is_null() && (*#meta as usize > #length || *#meta.add(2) != 0)
+                ));
+            }
             parameters.extend([
                 abi_parameter(rows.clone(), syn::parse_quote!(*const i64)),
                 abi_parameter(begin.clone(), syn::parse_quote!(*const u32)),
@@ -4096,10 +4337,10 @@ pub(crate) fn translate_with_metadata(
                 abi_parameter(meta.clone(), syn::parse_quote!(*const u32)),
             ]);
             arguments.extend([
-                abi_argument(rows.clone(), quote!(#rows.ptr())),
+                abi_argument(rows.clone(), host_rows),
                 abi_argument(begin.clone(), quote!(#begin.ptr())),
                 abi_argument(offsets.clone(), quote!(#offsets.ptr())),
-                abi_argument(meta.clone(), quote!(#meta.ptr())),
+                abi_argument(meta.clone(), host_meta),
             ]);
             if let Some(columns) = &compiler.stored[prior].packed {
                 let keys = format_ident!("__cq_store_packed_{prior}");
@@ -4179,24 +4420,74 @@ pub(crate) fn translate_with_metadata(
         };
         let mut bodies = Vec::new();
         let mut host_domains = Vec::new();
+        let mut witness_regions = Vec::new();
+        let mut ticket_slot = None;
         let mut combine_bodies = Vec::new();
         let mut dispatch_share: Option<ShareSites> = None;
         // GPU-RootSelect: the select kernel's per-row test, its chain domain,
         // and the row planner's parameter uses for that test.
         let mut root_select: Option<(TokenStream, syn::Ident, syn::Ident, Option<syn::Ident>, Option<TokenStream>)> = None;
         let mut select_uses = BTreeSet::new();
+        let mut device_cut_extent = None;
         for (chain_index, chain) in chains.iter().enumerate() {
             let domain = format_ident!("__cq_domain_{chain_index}");
             let enabled = format_ident!("__cq_enabled_{chain_index}");
             let condition = &chain.condition;
-            let (source_length, count, fixed) = if let Some((prior, _)) = compiler
+            let mut witness_flags = TokenStream::new();
+            for name in chain.operations.iter().filter_map(|op| match op {
+                Operation::Lookup { witness: Some(name), membership: false, .. } => Some(name),
+                _ => None,
+            }) {
+                let ptr = format_ident!("__cq_witness_flags_{chain_index}_{name}");
+                let offset = format_ident!("__cq_witness_offset_{chain_index}_{name}");
+                let extent = if matches!(analysis.witness_schedules.get(name),
+                    Some(cq_lang_sequence::WitnessSchedule::Cooperative {
+                        parents: Some(cq_lang_sequence::WitnessParents::Dynamic { .. })
+                    })) {
+                    if ticket_slot.is_none() {
+                        ticket_slot = Some(reservation_seeds.len());
+                        // A hint only; every attempt reports its exact
+                        // demand at the existing result synchronization.
+                        reservation_seeds.push(capacity.unwrap_or(1024).clamp(1, u32::MAX as usize));
+                        let cap = format_ident!("__cq_ticket_capacity");
+                        parameters.push(abi_parameter(cap.clone(), syn::parse_quote!(u32)));
+                        arguments.push(abi_argument(cap, quote!(__cq_ticket_capacity as u32)));
+                    }
+                    quote!(if #domain == 0 { 0 } else { __cq_ticket_capacity })
+                } else { quote!(#domain as usize) };
+                if witness_regions.is_empty() {
+                    let epoch = format_ident!("__cq_witness_epoch");
+                    parameters.push(abi_parameter(epoch.clone(), syn::parse_quote!(u32)));
+                    arguments.push(abi_argument(epoch, quote!(__cq_witness_epoch)));
+                }
+                parameters.push(abi_parameter(ptr.clone(), syn::parse_quote!(*mut u64)));
+                arguments.push(abi_argument(ptr.clone(), quote!(__cq_witness_buffer.wrapping_add(#offset))));
+                witness_regions.push(quote! {
+                    let #offset = __cq_witness_words;
+                    let __cq_witness_words = #offset + if #enabled { (#extent).div_ceil(32) } else { 0 };
+                });
+                let local = format_ident!("__cq_flags_{name}");
+                witness_flags.extend(quote!(let #local = #ptr;));
+            }
+            let cooperative = !witness_flags.is_empty();
+            let (source_length, count, fixed) = if let Some((prior, store)) = compiler
                 .stored
                 .iter()
                 .enumerate()
                 .find(|(_, store)| store.name == dispatch.outer_store)
             {
-                let length = format_ident!("__cq_store_length_{prior}");
-                (quote!(#length), None, None)
+                if analysis.witness_cut_publications.contains_key(&store.name) {
+                    let owner = format_ident!("__cq_witness_cut_{prior}");
+                    let meta = format_ident!("__cq_store_meta_{prior}");
+                    compiler.rows.use_parameter(&meta);
+                    device_cut_extent = Some(quote!(if #meta.is_null() || *#meta > #domain || *#meta.add(2) != 0 {
+                        0
+                    } else { *#meta }));
+                    (quote!(#owner.capacity()), Some(meta), None)
+                } else {
+                    let length = format_ident!("__cq_store_length_{prior}");
+                    (quote!(#length), None, None)
+                }
             } else {
                 let source = analysis
                     .results
@@ -4208,7 +4499,10 @@ pub(crate) fn translate_with_metadata(
             };
             // GPU-SelectedCount: the host launches over a selected source's
             // capacity; the kernel's domain is the selection's device count.
-            let count_shadow = count.as_ref().map(|count| quote!(let #domain: u32 = *#count;));
+            let count_shadow = count.as_ref().map(|count| {
+                let extent = device_cut_extent.clone().unwrap_or_else(|| quote!(*#count));
+                quote!(let #domain: u32 = #extent;)
+            });
             // GPU-FixedPrefix: the host launches over the input's whole
             // layout; each block's domain is its fixed prefix's rows.
             let fixed_shadow = fixed.map(|rows| quote!(let #domain: u32 = (#rows) as u32;));
@@ -4291,7 +4585,12 @@ pub(crate) fn translate_with_metadata(
             } else {
                 // GPU-FactorRoot: decided per chain before the select test,
                 // which then keeps only each group's first row.
-                generator.factor = if chains.len() == 1 {
+                // A witness cut assigns an ordinal to *each* bag parent;
+                // terminal set-only root factoring cannot erase equal ones.
+                let witness_cut = analysis.witness_schedules.values().any(|schedule|
+                    matches!(schedule, cq_lang_sequence::WitnessSchedule::Cooperative {
+                        parents: Some(cq_lang_sequence::WitnessParents::Stored(parents)) } if parents == &publication));
+                generator.factor = if chains.len() == 1 && !witness_cut {
                     generator.factor_root(&chain.operations, &chain.source)?
                 } else {
                     None
@@ -4318,6 +4617,9 @@ pub(crate) fn translate_with_metadata(
                     }
                 }
             };
+            // Capture the absolute source position *after* selected-root and
+            // chunk remapping. A compact never merges equal-valued root rows.
+            let source = if cooperative { quote! { __cq_root_ordinal = __position; #source } } else { source };
             // GPU-RootSelect: a spread single chain whose first step expands
             // a radix/run lookup keyed by root columns first runs a select
             // kernel that keeps the root positions with at least one match;
@@ -4388,8 +4690,12 @@ pub(crate) fn translate_with_metadata(
                 .into_iter()
                 .flatten()
                 .filter_map(|allocation| match allocation {
-                    cq_lang_sequence::ResourceAllocation::Payload { parents } => {
-                        Some(parents.iter().map(|column| column.name.clone()).collect())
+                    cq_lang_sequence::ResourceAllocation::Payload { parents } |
+                    cq_lang_sequence::ResourceAllocation::WitnessPayload { parents } |
+                    cq_lang_sequence::ResourceAllocation::OrdinalPayload { parents } => {
+                        Some((parents.iter().map(|column| column.name.clone()).collect(),
+                              matches!(allocation, cq_lang_sequence::ResourceAllocation::WitnessPayload { .. }
+                                  | cq_lang_sequence::ResourceAllocation::OrdinalPayload { .. })))
                     }
                     cq_lang_sequence::ResourceAllocation::Fold => None,
                 })
@@ -4420,7 +4726,7 @@ pub(crate) fn translate_with_metadata(
             // without a pool of polling helpers. Compaction can concentrate
             // expensive ranges in a few tiles. Authored frontier relaunches
             // always need their descriptors, regardless of either condition.
-            let direct = !frontier && execution.chains[chain_index].strips.len() == 2
+            let direct = !cooperative && !frontier && execution.chains[chain_index].strips.len() == 2
                 && root_select.is_none();
             if let Share::Expansions { slots, min_chunks } | Share::Frontier { slots, min_chunks, .. } = execution.share
                 && !direct
@@ -4458,13 +4764,18 @@ pub(crate) fn translate_with_metadata(
                     stride: 0,
                 });
             }
+            let mut inherited = DeviceRow::default();
+            let prelude = if cooperative {
+                inherited.0.insert(usize::MAX, quote!(__cq_root_ordinal));
+                quote!(let mut __cq_root_ordinal = 0u64;)
+            } else { TokenStream::new() };
             let (outside_declare, partition, outside_finish, whole) = generator.partition_rows(
                 &chain.operations,
                 &strip,
                 StripeInput {
                     items: strip.items,
-                    inherited: DeviceRow::default(),
-                    prelude: TokenStream::new(),
+                    inherited,
+                    prelude,
                     load: source,
                 },
             )?;
@@ -4711,6 +5022,7 @@ pub(crate) fn translate_with_metadata(
             let factor_rows = generator.factor.take().map(|_| quote!(let __cq_factor_rows: u64 = #domain as u64;));
             bodies.push(quote! {
                 if #enabled {
+                    #witness_flags
                     #fixed_shadow
                     #factor_rows
                     #count_shadow
@@ -4767,12 +5079,21 @@ pub(crate) fn translate_with_metadata(
                 // Result word 1 reports the hole's poison word (a counted
                 // intermediate store missed its capacity), then clears it.
                 let poison = RESIDENT_HEADER - RESIDENT_POISON;
+                let ticket_failure = ticket_slot.map(|_| quote! {
+                    if __tid == 2 && *__meta.add(3) > __cq_ticket_capacity {
+                        // Bit 1 distinguishes an incomplete election from a
+                        // genuine count/fold overflow. It also prevents
+                        // admission kernels from reading partial output.
+                        *__meta_result.add(2) |= 2;
+                    }
+                });
                 quote! {
                     if __tid<#result_words {
                         let __word = if __tid == 1 { __meta.wrapping_sub(#poison) } else { __meta.add(__tid) };
                         *__meta_result.add(__tid)=::cuda_device::atomic::DeviceAtomicU32::from_ptr(__word)
                             .fetch_add(0,::cuda_device::atomic::AtomicOrdering::Relaxed);
                     }
+                    #ticket_failure
                     ::cuda_device::thread::sync_threads();
                     if __tid == 1 {
                         ::cuda_device::atomic::DeviceAtomicU32::from_ptr(__meta.wrapping_sub(#poison))
@@ -4918,6 +5239,8 @@ pub(crate) fn translate_with_metadata(
         let share_cohort = (dispatch_share.is_some() && !whole_reduction).then(|| {
             let roots = if root_select.is_some() {
                 quote!(*__cq_select_count)
+            } else if let Some(extent) = &device_cut_extent {
+                quote!(if __cq_enabled_0 { #extent } else { 0 })
             } else {
                 quote!(if __cq_enabled_0 { __cq_domain_0 } else { 0 })
             };
@@ -4951,12 +5274,26 @@ pub(crate) fn translate_with_metadata(
             #bounds
             #[launch_contract(domain=1,block=(256,1,1),dynamic_shared_range=(#shared_u32,#shared_u32))]
         };
+        let has_parent_checks = !parent_failures.is_empty();
+        let parent_check = has_parent_checks.then(|| {
+            let word = if resident {
+                let offset = RESIDENT_HEADER - RESIDENT_POISON;
+                quote!(__meta.wrapping_sub(#offset))
+            } else { quote!(__meta.add(1)) };
+            quote! {
+                if __tid == 0 && ::cuda_device::thread::blockIdx_x() == 0 && (false #(|| (#parent_failures))*) {
+                    ::cuda_device::atomic::DeviceAtomicU32::from_ptr(#word)
+                        .store(1, ::cuda_device::atomic::AtomicOrdering::Relaxed);
+                }
+            }
+        });
         let dispatch_body = quote! {
                 unsafe {
                     #share_cohort
                     #private_cursor
                     #prologue
                     #share_abort
+                    #parent_check
                     // Overflow stops work, not the last-block publication/reset.
                     '__cq_dispatch: { #(#bodies)* }
                     #resident_epilogue
@@ -5466,6 +5803,25 @@ pub(crate) fn translate_with_metadata(
                 abi_argument(format_ident!("__partials"), partials_pointer),
                 abi_argument(format_ident!("__blocks"), quote!(__cq_grid)),
             ]].concat();
+        // A retry (or chunk) starts a new election; within an attempt all
+        // frontier launches share one bitmap on the same stream.
+        let reset_witnesses = (!witness_regions.is_empty()).then(|| quote! {
+            let __cq_witness_words = 0usize;
+            #(#witness_regions)*
+            let (__cq_witness_buffer, __cq_witness_epoch) =
+                ::cq_gpu_sequence_runtime::share::witness_flags(&__cq_pool, __cq_witness_words)?;
+        });
+        let ticket_setup = ticket_slot.map(|slot| {
+            let hint = (arena.is_some() && final_output).then(|| quote!(.max(__cq_arena.ticket_hint())));
+            quote!(let mut __cq_ticket_capacity = __cq_reservations[#slot] #hint;)
+        });
+        let ticket_retry = |counts: TokenStream| ticket_slot.map(|slot| quote! {
+            if #counts[3] as usize > __cq_ticket_capacity {
+                __cq_ticket_capacity = #counts[3] as usize;
+                __cq_reservations[#slot] = __cq_ticket_capacity;
+                continue;
+            }
+        });
         // An ordinary attempt and each bounded retry must finish the same
         // pass sequence before the count readback or reuse of either pool.
         let launch_passes = |dispatch_call: TokenStream| {
@@ -5500,16 +5856,19 @@ pub(crate) fn translate_with_metadata(
             let call = launch_passes(call);
             let domains = (0..chains.len()).map(|i| format_ident!("__cq_domain_{i}"));
             let done = if private { quote!(Some(batch)) } else { quote!(batch) };
+            let retry = ticket_retry(quote!(completed));
             Some(quote! {
                 let __cq_chunk_prepared = #prepare?;
                 let (lease, rows) = unsafe { __cq_collect(__cq_arena, &__cq_arena_packing, 0u32 #(.max(#domains))*,
-                    &mut |__cq_range, #output_keys| {
+                    &mut |__cq_range, #output_keys| loop {
                         let __cq_capacity = #output_keys.capacity();
                         #meta_allocation
+                        #reset_witnesses
                         #call
                         let completed = #count_readback;
                         #record_readback
-                        Ok((completed[0], completed[2] != 0))
+                        #retry
+                        break Ok((completed[0], completed[2] != 0));
                     })? };
                 __cq_arena.record_count(rows);
                 let batch = unsafe { lease.finish(rows, __cq_run_owners)? };
@@ -5537,6 +5896,7 @@ pub(crate) fn translate_with_metadata(
         let dispatch_calls = launch_passes(dispatch_call);
         let attempt = quote! {
             #allocate_expansions
+            #reset_witnesses
             #dispatch_calls
             #combine_launch
         };
@@ -5573,9 +5933,10 @@ pub(crate) fn translate_with_metadata(
             }
         });
         // GPU-ResidentMeta: result word 1 is the hole's poison word.
-        let poison_check = (resident && !head).then(|| quote! {
+        let poison_check = ((resident || has_parent_checks) && !head).then(|| quote! {
             if __cq_counts[1] != 0 { __cq_frame_poison }
         });
+        let retry_tickets = ticket_retry(quote!(__cq_counts));
         let publication_launch = if head { attempt.clone() } else { quote! {
             let mut __cq_capacity=#initial;
             let mut __cq_failed = false;
@@ -5590,6 +5951,7 @@ pub(crate) fn translate_with_metadata(
                 let __cq_counts = #count_readback;
                 #record_readback
                 #poison_check
+                #retry_tickets
                 #retry_failure
                 if __cq_counts[2]!=0 {return Err("Sequence device count or fold overflow".into());}
                 let __cq_required=__cq_counts[0] as usize;
@@ -5610,6 +5972,7 @@ pub(crate) fn translate_with_metadata(
         launches.push(quote! {
             #packing_setup
             #(#host_domains)*
+            #ticket_setup
             #head_target
             #select_launch
             #launch_setup
@@ -5620,19 +5983,20 @@ pub(crate) fn translate_with_metadata(
         });
         // GPU-CountedStore (R11Counted §3): a resident arena terminal reports
         // its hole's poison word, so the hole may publish counted stores.
-        if final_output && resident && !head && arena.is_some() {
+        if final_output && !head && ((resident && arena.is_some()) || has_parent_checks) {
             frame_final = Some(FrameFinal {
                 launch: launch_index,
                 words: quote!(#RESIDENT_HEADER + #meta_words #share_words),
                 select: root_select.is_some(),
                 private: defer_private,
+                arena_replay: resident && arena.is_some(),
             });
         }
         // A store that may publish counted: flat rows built only into range
         // providers, sized by a dispatch reservation and validated by no
         // other host step. Whether any later step reads its host length is
         // decided once the hole is emitted (`replay_frame`).
-        let counted_body = (!final_output && !head && !canonical && !resident && !expansion_counters
+        let counted_body = (!final_output && !head && !canonical && !resident && !expansion_counters && ticket_slot.is_none()
             && arena.is_some() && dispatch_provider.is_some() && virtual_range.is_none() && chunk_call.is_none()
             && matches!(record.storage, PublicationStorage::FlatRows(_))
             && matches!(execution.offsets, cq_lang_gpu::OffsetScan::None))
@@ -5700,10 +6064,50 @@ pub(crate) fn translate_with_metadata(
                 packed_columns.as_deref(),
                 dispatch_provider.as_ref(),
             )?;
+            if let Some(sizing) = cut {
+                let slot = reservation_slot.ok_or_else(|| error("GPU witness cut needs a replayable reservation"))?;
+                if virtual_range.is_some() || packed_columns.is_some() || !published.owners.is_empty() {
+                    return Err(error("GPU witness cut must publish only immutable flat parent rows"));
+                }
+                let extent = match sizing {
+                    cq_lang_sequence::WitnessCutCapacity::RootBound { root } =>
+                        compiler.rows.source_domain(root)?.0,
+                    cq_lang_sequence::WitnessCutCapacity::Capacity(hint) => quote!(__cq_reservations[#slot].max(#hint)),
+                    cq_lang_sequence::WitnessCutCapacity::Device => quote!(__cq_reservations[#slot].max(1)),
+                };
+                let roots = (0..chains.len()).map(|i| {
+                    let domain = format_ident!("__cq_domain_{i}");
+                    let enabled = format_ident!("__cq_enabled_{i}");
+                    quote!((#enabled && #domain != 0))
+                });
+                let body = quote! {
+                    #(#host_domains)*
+                    if !#whole_reduction && !(false #(|| #roots)*) {
+                        ::cq_gpu_sequence_runtime::CountedStore::empty_witness()
+                    } else {
+                        let __cq_capacity: usize = #extent;
+                        if __cq_capacity > u32::MAX as usize { return Err("Sequence cut capacity exceeds u32 positions".into()); }
+                        #packing_setup
+                        #select_launch
+                        #launch_setup
+                        #partials_setup
+                        #meta_setup
+                        #allocations
+                        #key_allocation
+                        #meta_allocation
+                        #attempt
+                        #release_select
+                        ::cq_gpu_sequence_runtime::CountedStore::witness(#store_meta, #store_rows, __cq_capacity)
+                    }
+                };
+                counted.push(CountedCandidate { store: index, slot, launch: launch_index, publish: launches.len(),
+                    body, owners: Vec::new(), witness: true });
+            }
             if let Some((slot, body)) = counted_body.filter(|_| !published.owners.is_empty()) {
                 let (counted_publish, published_owners) = (&published.counted, &published.owners);
                 counted.push(CountedCandidate {
                     store: index,
+                    witness: false,
                     slot,
                     launch: launch_index,
                     publish: launches.len(),
@@ -6022,6 +6426,7 @@ struct CountedCandidate {
     publish: usize,
     body: TokenStream,
     owners: Vec<syn::Ident>,
+    witness: bool,
 }
 
 /// The resident arena terminal of a hole: its launch, resident words, root
@@ -6031,6 +6436,7 @@ struct FrameFinal {
     words: TokenStream,
     select: bool,
     private: bool,
+    arena_replay: bool,
 }
 
 /// Replace every `name` identifier by `with`.
@@ -6073,8 +6479,11 @@ fn replay_frame(
 ) -> syn::Result<(Vec<TokenStream>, TokenStream)> {
     use proc_macro2::{Delimiter, Group};
     let mut counted = Vec::new();
-    if terminal.is_some() {
+    let arena_replay = terminal.as_ref().is_some_and(|t| t.arena_replay);
+    {
         for candidate in candidates {
+            if candidate.witness { counted.push(candidate); continue; }
+            if !arena_replay { continue; }
             let names: BTreeSet<String> = ["length", "rows", "meta", "keys", "begin", "offsets"].iter()
                 .map(|kind| format!("__cq_store_{kind}_{}", candidate.store))
                 .chain([format!("__cq_canonical_{}", candidate.store), format!("__cq_fields_{}", candidate.store)])
@@ -6092,6 +6501,11 @@ fn replay_frame(
         }
     }
     let stores = counted.len();
+    // A later host union/group can consume the ordinary witness dispatch.
+    // Its own count boundary validates the cut; no arena is needed to retry.
+    let terminal = terminal.or_else(|| counted.first().map(|first| FrameFinal {
+        launch: first.launch, words: quote!(), select: false, private: false, arena_replay: false,
+    }));
     let frame = terminal.as_ref().filter(|terminal| stores != 0 || terminal.private);
     let brace = |tokens: TokenStream| Group::new(Delimiter::Brace, tokens);
     let paren = |tokens: TokenStream| Group::new(Delimiter::Parenthesis, tokens);
@@ -6116,11 +6530,16 @@ fn replay_frame(
         let owners = candidate.owners.iter().enumerate().map(|(index, owner)| {
             quote!(let #owner = #store.provider(#index);)
         });
+        let cut_owner = candidate.witness.then(|| {
+            let owner = format_ident!("__cq_witness_cut_{}", candidate.store);
+            quote!(let #owner = &#store;)
+        });
         launches[candidate.launch] = quote! {
             let #store = if __cq_from > #ordinal {
                 __cq_retained[#ordinal].take().ok_or("Sequence replay lost a retained counted store")?
             } else { #body };
             #(#owners)*
+            #cut_owner
         };
         launches[candidate.publish] = TokenStream::new();
     }
@@ -6160,15 +6579,44 @@ fn replay_frame(
         }) as ::std::boxed::Box<dyn ::std::any::Any>)
     };
     let start = counted.first().map_or(terminal.launch, |candidate| candidate.launch.min(terminal.launch));
-    let framed = launches.split_off(start).into_iter().map(|tokens| {
+    let framed = launches.split_off(start).into_iter().enumerate().map(|(index, tokens)| {
         let tokens = substitute(tokens, "__cq_frame_select", &paren(quote!(__cq_select_retained.take())));
         let tokens = substitute(tokens, "__cq_frame_resume", &paren(resume.clone()));
         let tokens = substitute(tokens, "__cq_frame_chunk", &brace(chunk.clone()));
-        substitute(tokens, "__cq_frame_poison", &brace(poison.clone()))
+        // An intermediate consumer can observe only cuts already produced.
+        // A miss at that boundary restarts the frame before its publication.
+        let prefix: Vec<_> = counted.iter().enumerate().filter(|(_, c)| c.launch < start + index).collect();
+        if !prefix.is_empty() && prefix.len() != counted.len() {
+            let owners = prefix.iter().map(|(i, _)| &ordinals[*i]);
+            let slots = prefix.iter().map(|(_, c)| c.slot);
+            let early = quote! {
+                let (at, demand) = ::cq_gpu_sequence_runtime::short_store([#(&#owners),*])?
+                    .ok_or("Sequence witness result reported poison without a short cut")?;
+                __cq_reservations[[#(#slots),*][at]] = ::cq_gpu_sequence_runtime::counted_capacity(demand);
+                __cq_from = 0;
+                continue '__cq_replay;
+            };
+            substitute(tokens, "__cq_frame_poison", &brace(early))
+        } else { substitute(tokens, "__cq_frame_poison", &brace(poison.clone())) }
     });
     let words = &terminal.words;
     let poison_word = RESIDENT_POISON;
     let select_type = quote!(::core::option::Option<(::cq_gpu_runtime::Buffer<u32>, ::cq_gpu_runtime::Buffer<u32>)>);
+    if !terminal.arena_replay {
+        launches.push(quote! {
+            let mut __cq_retained: Vec<Option<::cq_gpu_sequence_runtime::CountedStore>> =
+                (0..#stores).map(|_| None).collect();
+            let mut __cq_select_retained: #select_type = None;
+            let mut __cq_from = 0usize;
+            let (__cq_result, __cq_timing_expanded) = '__cq_replay: loop {
+                #(#framed)*
+                #timing_expanded
+                #output
+                break '__cq_replay (__cq_result, __cq_timing_expanded);
+            };
+        });
+        return Ok((launches, TokenStream::new()));
+    }
     let resumed = quote! {
         let __cq_resumed = match __cq_arena.take_resume() {
             ::core::option::Option::Some((__cq_state, __cq_poisoned)) => ::core::option::Option::Some((
@@ -6324,6 +6772,7 @@ mod tests {
         let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
         let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         let compiler = Compiler {
+            original: &physical,
             physical: &physical,
             structures: &structures,
             structure_analysis: &structure_analysis,
@@ -7526,6 +7975,7 @@ mod tests {
         let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
         let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         let mut compiler = Compiler {
+            original: &physical,
             physical: &physical,
             structures: &structures,
             structure_analysis: &structure_analysis,
@@ -7821,6 +8271,7 @@ mod tests {
             let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
             let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
             let compiler = Compiler {
+                original: &physical,
                 physical: &physical,
                 structures: &structures,
                 structure_analysis: &structure_analysis,

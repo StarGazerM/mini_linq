@@ -221,7 +221,7 @@ fn membership_and_parameters_are_const_but_disjunction_and_variable_bounds_are_f
         ("r".into(), vec![0, 1], ix::SupplyKind::Const)
     );
     let mut wrong = target.clone();
-    wrong.indexes[0].requirement.supply = syn::parse_quote!(range);
+    wrong.indexes[0].requirement.supply = syn::parse_quote!(ordered 0);
     assert!(check(&source, &wrong).is_err());
 }
 
@@ -261,7 +261,7 @@ fn coverage_rejects_missing_extra_and_wrong_supply_requirements() {
     let target = compile(&source).unwrap();
     check(&source, &target).unwrap();
     let mut wrong_supply = target.clone();
-    wrong_supply.indexes[0].requirement.supply = syn::parse_quote!(range);
+    wrong_supply.indexes[0].requirement.supply = syn::parse_quote!(ordered 0);
     assert!(ix::contract::check(&wrong_supply).is_err());
     assert!(check(&source, &wrong_supply).is_err());
     let mut extra = target.clone();
@@ -271,10 +271,51 @@ fn coverage_rejects_missing_extra_and_wrong_supply_requirements() {
     assert!(check(&source, &extra).is_err());
     let mut missing = target;
     missing.indexes = syn::parse_quote! {
-        i0 = @r[1] range;
-        i1 = @window[0,1] stream;
+        i0 = @window[0,1] stream;
     };
     // Local IX admits incomplete demand sets, but the pass must cover every read.
     ix::contract::check(&missing).unwrap();
     assert!(check(&source, &missing).is_err());
+}
+
+#[test]
+fn ordered_stab_uses_the_same_witness_for_bounds_and_residuals() {
+    let source: ra::Program = syn::parse_quote! { relational {
+        relation Points(group:i32, point:i32);
+        relation Intervals(start:i32, group:i32, end:i32, enabled:i32);
+        l = rename Points {group -> k, point -> p};
+        r = rename Intervals {start -> x, group -> k, end -> y, enabled -> z};
+        found = bounded [l] with r as [joined] key [k]
+            ordered x identity [2 <= p exact] summary y identity [3 > p lossy]
+            membership where [
+                2 discharged as [lower] select (x <= p),
+                3 residual as [upper] select (y > p),
+                4 residual as [found] select (z = 1)
+            ];
+        output found as answer(k,p);
+    }};
+    let target = compile(&source).unwrap();
+    check(&source, &target).unwrap();
+    let expected: ix::Program = syn::parse_quote! {
+        #source indexes { i0 = @r[0] ordered 1 summary 2 max; }
+    };
+    assert_eq!(target, expected);
+    for change in [
+        syn::parse_quote!(ordered 2 summary 1 max),
+        syn::parse_quote!(ordered 1 summary 2 min),
+        syn::parse_quote!(ordered 1),
+        syn::parse_quote!(stream),
+    ] {
+        let mut changed = target.clone();
+        changed.indexes[0].requirement.supply = change;
+        assert!(ix::contract::check(&changed).is_err());
+    }
+    let db = values::Database::from([
+        ("Points".into(), values::Rows::from([vec![1,4], vec![2,4], vec![3,4]])),
+        ("Intervals".into(), values::Rows::from([
+            vec![0,1,10,0], vec![3,1,8,1], // only the second witness qualifies
+            vec![0,2,4,1], vec![2,2,7,0], // no single qualifying witness
+        ])),
+    ]);
+    assert_eq!(oracle::evaluate_ra(&source, &db).output, values::Rows::from([vec![1,4]]));
 }

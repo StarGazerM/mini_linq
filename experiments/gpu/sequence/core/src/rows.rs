@@ -79,9 +79,6 @@ struct RunSource {
     /// `(slot, physical key field)`: fixed fields precede the logical ones.
     reads: Vec<(usize, usize)>,
     length: TokenStream,
-    /// Logical/storage identity of the first varying field; encoded symbols
-    /// need an order certificate and cannot use this access path.
-    ordered_lead: Option<Type>,
     /// GPU-FixedPrefix kernel scalars of the input's fixed leading fields.
     fixed: Vec<Ident>,
 }
@@ -472,6 +469,8 @@ impl Rows {
             bindings.check(&analysis.gpu_bindings.realization.captures.captures)?;
         }
         crate::bindings::check(physical, structures, program, structure_analysis, analysis, &analysis.gpu_bindings)?;
+        let original = physical;
+        let physical = structure_analysis.executable(original);
         let provider_layouts = analysis.gpu_bindings.providers.clone();
         let definitions: BTreeMap<_, _> = physical
             .program
@@ -630,14 +629,19 @@ impl Rows {
                 first = false;
             }
             if let Some(read) = run_binding {
-                let types = read.key_types.clone();
                 let cq_lang_gpu::bindings::RadixWordCapture::InputView { host } = &read.word_capture;
                 let word = format_ident!("__CqRadixWord_{host}");
                 let witness = format_ident!("__cq_radix_word_{host}");
                 type_witnesses.push((word.clone(), quote!(::gpu_datalog_runtime::Word), witness.clone()));
                 let offset = &read.offset;
                 let ty = &read.provider.ty;
-                let schema: Vec<_> = types.iter().map(crate::runs::scalar).collect();
+                let schema = read.scalars.iter().map(|s| match s.order {
+                    Some(cq_syntax::OrderFamily::Identity) => {
+                        let ty = &s.storage;
+                        quote!(<#ty as ::gpu_datalog_runtime::IdentityOrder>::ORDER_COLUMN)
+                    }
+                    None => crate::runs::scalar(&s.storage),
+                });
                 let view = format_ident!("__cq_sequence_runs_{name}");
                 parameter_witnesses.insert(view.to_string(), word.clone());
                 setup.extend(quote! {
@@ -797,7 +801,7 @@ impl Rows {
                     .uploads
                     .get(name)
                     .ok_or_else(|| error("GPU-Upload: missing source upload adapter"))?;
-                let rows = host_rows(physical, structures, program, structure_analysis, analysis,
+                let rows = host_rows(original, structures, program, structure_analysis, analysis,
                     name,
                     &definitions,
                     evaluation,
@@ -873,10 +877,6 @@ impl Rows {
                     RunSource {
                         view: view.clone(),
                         reads,
-                        ordered_lead: analysis.gpu_bindings.relation_inputs[&origin_host].provider
-                            .input.as_ref().and_then(|schema| schema.columns.first())
-                            .filter(|col| col.codec.is_none() && col.logical == col.storage)
-                            .map(|col| col.storage.clone()),
                         length: quote!(#host_length),
                         fixed: fixed.clone(),
                     },
@@ -1465,10 +1465,9 @@ impl Rows {
 
     /// `source` is a full-key set of lexicographically sorted radix runs.
     /// Return its leading varying slot and the range available in each run.
-    pub(crate) fn ordered_source(&self, source: &str) -> Option<(u32, &Type, Ident, TokenStream)> {
+    pub(crate) fn ordered_source(&self, source: &str) -> Option<(u32, Ident, TokenStream)> {
         let source = self.run_sources.get(source)?;
         let &(_, field) = source.reads.first()?;
-        let scalar = source.ordered_lead.as_ref()?;
         let view = &source.view;
         self.use_parameter(view);
         let extent = if source.fixed.is_empty() {
@@ -1484,7 +1483,7 @@ impl Rows {
                 } else { (0, 0) }
             })
         };
-        Some((field as u32, scalar, view.clone(), extent))
+        Some((field as u32, view.clone(), extent))
     }
 
     pub(crate) fn run_payload(&self, source: &str) -> TokenStream {
@@ -1878,7 +1877,8 @@ impl Rows {
                     live.extend(analysis_reads(&self.rust_reads, definition)?.iter()
                         .filter_map(|column| self.columns.get(column)).copied());
                 }
-                Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) => {
+                op @ (Operator::Select(_) | Operator::Point(..) | Operator::Bounded(_)) => {
+                    let select = cq_lang_structures::executable::selection(op).expect("executable selection");
                     live.extend(select.condition.columns().iter()
                         .filter_map(|column| self.columns.get(column)).copied());
                 }
@@ -1909,9 +1909,8 @@ impl Rows {
             }
             match &definition.operator {
                 Operator::Rename(_) | Operator::Project(_) | Operator::Unit(_) => {}
-                Operator::Select(select)
-                | Operator::Point(_, select)
-                | Operator::Range(_, select) => {
+                op @ (Operator::Select(_) | Operator::Point(..) | Operator::Bounded(_)) => {
+                    let select = cq_lang_structures::executable::selection(op).expect("executable selection");
                     let input = symbol_name(&select.input);
                     let tokens = cq_print::expressions::relational_condition_with(
                         &select.condition,
@@ -2165,6 +2164,7 @@ fn host_rows(
         .expect("checked host materialization adapters");
     let host_analysis = cq_lang_structures::contract::check(physical, &host_structures)
         .expect("checked host Structures contract");
+    let physical = host_analysis.executable(physical);
     let inputs = physical
         .inputs()
         .map(|input| {
@@ -2214,12 +2214,15 @@ fn host_rows(
     }
     let mut emitter = cq_physical_realization::RowEmitter::new(context);
     let mut output = None;
+    let witness_locals: BTreeSet<&str> = host_analysis.bounded_witnesses.values()
+        .flat_map(|w| std::iter::once(w.probe.as_str()).chain(w.predicates.iter().map(String::as_str))).collect();
     for definition in &physical.program.definitions {
         let result = symbol_name(&definition.name);
         if !dependencies.contains(&result) {
             continue;
         }
         emitter.context_mut().register(&result);
+        if witness_locals.contains(result.as_str()) { continue; }
         let rename = matches!(definition.operator, Operator::Rename(_));
         let rows = if let Some(binding) = bindings.get(&result) {
             let values = emitter.context().carried(&result).iter().map(|column| {
@@ -2409,7 +2412,8 @@ pub(crate) fn origin(
             }
             Ok(Some(result))
         }
-        Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) => {
+        op @ (Operator::Select(_) | Operator::Point(..) | Operator::Bounded(_)) => {
+            let select = cq_lang_structures::executable::selection(op).expect("executable selection");
             let Some(mut result) = origin(&symbol_name(&select.input), definitions)? else {
                 return Ok(None);
             };
@@ -2930,13 +2934,17 @@ mod tests {
         let recorded = &analysis.gpu_bindings.native["r"];
         assert_eq!(recorded.source, ["a", "b"]);
         assert_eq!(recorded.radix.fields, [0, 1]);
-        assert_eq!(recorded.radix.key_types, vec![syn::parse_quote!(i32), syn::parse_quote!(i32)]);
+        assert!(recorded.radix.scalars.iter().all(|s| s.storage == syn::parse_quote!(i32)
+            && s.order == Some(cq_syntax::OrderFamily::Identity)));
         assert!(!rows.build.to_string().contains("permuted_provider"));
         let check = |bindings: &cq_lang_gpu::bindings::Bindings| {
             crate::bindings::check(&physical, &structures, &program, &structure_analysis, &analysis, bindings)
         };
         let mut stale = analysis.gpu_bindings.clone();
         stale.native.get_mut("r").unwrap().radix.fields.swap(0, 1);
+        assert!(check(&stale).is_err());
+        let mut stale = analysis.gpu_bindings.clone();
+        stale.relation_inputs.values_mut().next().unwrap().scalars[0].order = None;
         assert!(check(&stale).is_err());
         let mut nonleading = analysis.gpu_bindings.clone();
         nonleading.native.get_mut("r").unwrap().keys = vec!["b".into()];

@@ -204,7 +204,9 @@ fn select(
 ) -> syn::Result<(structures::physical::Program, structures::Program)> {
     let mut target = source.clone();
     let analysis = structures::contract::check(physical, source)?;
-    let candidates = structures::physical::candidate_prefixes(physical, &analysis.physical);
+    // Read obligations name the executable graph; retyping rewrites the source.
+    let executable = analysis.executable(physical);
+    let candidates = structures::physical::candidate_prefixes(executable, &analysis.physical);
     for (index, entry) in source.structures.entries.iter().enumerate() {
         let name = symbol_name(&entry.name);
         let mut required = Vec::new();
@@ -235,7 +237,7 @@ fn select(
                         continue;
                     }
                     // A separate positional key set discharges membership reads.
-                    let operator = physical
+                    let operator = executable
                         .program
                         .definitions
                         .iter()
@@ -253,7 +255,10 @@ fn select(
                             }
                             &[Capability::Membership]
                         }
-                        Some(Operator::Probe(..)) if keyed.membership.is_some() => {
+                        // A PH-Witness probe tests candidate payloads, not a nonempty bucket.
+                        Some(Operator::Probe(..))
+                            if keyed.membership.is_some() && !witness_probe(&analysis, reader) =>
+                        {
                             &[Capability::Membership]
                         }
                         Some(Operator::Merge(..)) => &[Capability::Ordered, Capability::Exact],
@@ -337,7 +342,7 @@ fn select(
         }
         let support_required = match &entry.structure {
             Structure::Built { keyed, .. } => {
-                required_support(physical, &analysis, &name, keyed, false)
+                required_support(executable, &analysis, &name, keyed, false)
             }
             _ => Vec::new(),
         };
@@ -481,7 +486,8 @@ fn retain_host_index(
     selected: Option<&str>,
 ) -> syn::Result<(structures::physical::Program, structures::Program)> {
     let analysis = structures::contract::check(physical, source)?;
-    let needed = structures::required_columns(physical, &analysis.physical);
+    let executable = analysis.executable(physical);
+    let needed = structures::required_columns(executable, &analysis.physical);
     let mut target = source.clone();
     let mut target_physical = physical.clone();
     let mut retained = std::collections::BTreeSet::new();
@@ -506,7 +512,7 @@ fn retain_host_index(
                     Some(read) == reader_name.as_ref()
                         && *columns == keys
                         && (*supply == structures::physical::syntax::SupplyKind::Stream
-                            || physical
+                            || executable
                                 .program
                                 .definitions
                                 .iter()
@@ -519,7 +525,7 @@ fn retain_host_index(
                                 }))
                 })
             });
-        let support_required = required_support(physical, &analysis, &name, keyed, true);
+        let support_required = required_support(executable, &analysis, &name, keyed, true);
         if !stream || analysis.built_on(&name, &keys).is_some() {
             continue;
         }
@@ -529,7 +535,7 @@ fn retain_host_index(
             if *columns != keys {
                 continue;
             }
-            let capability = match physical
+            let capability = match executable
                 .program
                 .definitions
                 .iter()
@@ -537,7 +543,7 @@ fn retain_host_index(
                 .map(|definition| &definition.operator)
             {
                 Some(Operator::Semi(..) | Operator::Anti(..)) => Capability::Membership,
-                Some(Operator::Probe(..)) if membership => Capability::Membership,
+                Some(Operator::Probe(..)) if membership && !witness_probe(&analysis, read) => Capability::Membership,
                 Some(Operator::Merge(..)) => Capability::Ordered,
                 _ => Capability::Range,
             };
@@ -551,14 +557,14 @@ fn retain_host_index(
                 required.push(Capability::Exact);
             }
         }
-        let projected = (physical.program.definitions.iter().any(|definition|
+        let projected = (executable.program.definitions.iter().any(|definition|
             symbol_name(&definition.name) == name
                 && matches!(&definition.operator, Operator::Rename(rename) if rename.constants.is_none()))
             && !analysis.physical.scanned.contains(&name)
             && needed[&name].len() < analysis.layouts[&name].len()
             && analysis.physical.keyed_reads[&name].iter().all(|(reader, columns, supply)| {
                 *columns == keys && matches!(supply, structures::physical::syntax::SupplyKind::Stream | structures::physical::syntax::SupplyKind::Const)
-                    && physical.program.definitions.iter().any(|definition| {
+                    && executable.program.definitions.iter().any(|definition| {
                         symbol_name(&definition.name) == *reader
                             && matches!(&definition.operator, Operator::Semi(..) | Operator::Anti(..))
                                 || symbol_name(&definition.name) == *reader
@@ -629,6 +635,11 @@ fn retain_host_index(
     target.structures.declare(&catalog.declarations)?;
     structures::contract::check(&target_physical, &target)?;
     Ok((target_physical, target))
+}
+
+/// The keyed probe of a PH-Witness read enumerates candidate rows for its tests.
+fn witness_probe(analysis: &structures::Analysis, reader: &str) -> bool {
+    analysis.bounded_witnesses.values().any(|witness| witness.probe == reader)
 }
 
 #[cfg(test)]

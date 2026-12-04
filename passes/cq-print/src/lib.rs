@@ -269,6 +269,9 @@ impl<'a> Context<'a> {
         bound_captures: bool,
         bound_inputs: Option<&BTreeMap<String, syn::Ident>>,
     ) -> Self {
+        // The Bounded witness/range split is a Structures fact (PH-Witness):
+        // printers read the executable graph Structures was selected on.
+        let physical = analysis.executable(physical);
         let mut hosts = BTreeMap::new();
         let mut statements = Vec::new();
         let mut bound = false;
@@ -417,10 +420,10 @@ impl<'a> Context<'a> {
         // A closed operand naming a capture reads its existing reference.
         let mut parameters = captures.clone();
         for definition in &physical.program.definitions {
-            let theta = match &definition.operator {
-                Operator::Select(s) | Operator::Point(_, s) | Operator::Range(_, s) => &s.condition,
-                _ => continue,
+            let Some(select) = structures::executable::selection(&definition.operator) else {
+                continue;
             };
+            let theta = &select.condition;
             for parameter in theta
                 .constraints
                 .iter()

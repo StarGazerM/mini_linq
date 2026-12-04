@@ -1171,3 +1171,84 @@ fn rewrites_preserve_occurrence_constants_without_inventing_union_disjointness()
     ra::contract::check(&changed).unwrap();
     assert!(ra::check_rewrite(&source, &changed).is_err());
 }
+
+fn stabbing_membership() -> ra::Program {
+    syn::parse_quote! { relational {
+        relation P(k:i32, point:i32);
+        relation I(k:i32, lo:i32, hi:i32);
+        p = rename P {k -> k, point -> x};
+        i = rename I {k -> k, lo -> a, hi -> b};
+        witness = bounded [p] with i as [j] key [k] ordered a identity [3 <= x exact]
+            summary b identity [4 > x lossy] membership where [
+                3 discharged as [s] select (x >= a),
+                4 residual as [h] select (x < b),
+                5 residual as [witness] guard (accepted(b)) scope[b]
+            ];
+        output witness as answer(k,x);
+    }}
+}
+
+#[test]
+fn bounded_membership_filters_the_witness_before_hiding_it() {
+    let program = stabbing_membership();
+    let parsed = syn::parse2::<ra::Program>(program.to_token_stream()).unwrap();
+    assert_eq!(program, parsed);
+    let reference = syn::parse_quote! { relational {
+        relation P(k:i32, point:i32);
+        relation I(k:i32, lo:i32, hi:i32);
+        p = rename P {k -> k, point -> x};
+        i = rename I {k -> k, lo -> a, hi -> b};
+        j = natural_join p with i;
+        s = select j if (x >= a);
+        h = select s if (x < b);
+        accepted_rows = guard h if (accepted(b)) scope[b];
+        result = project accepted_rows keep {x,k};
+        output result as answer(k,x);
+    }};
+    ra::check_rewrite(&reference, &program).unwrap();
+    let mut missing_guard = program.clone();
+    let ra::Operator::Bounded(read) = &mut missing_guard.plan.definitions[2].operator else { unreachable!() };
+    read.predicates.pop();
+    assert!(ra::check_rewrite(&reference,&missing_guard).is_err());
+}
+
+#[test]
+fn bounded_reads_reject_unjustified_windows_or_witnesses() {
+    fn rejects(edit: impl FnOnce(&mut ra::BoundedJoin)) {
+        let mut p = stabbing_membership();
+        let ra::Operator::Bounded(read) = &mut p.plan.definitions[2].operator else { unreachable!() };
+        edit(read);
+        assert!(ra::contract::check(&p).unwrap_err().to_string().contains("RA-Bounded"));
+    }
+    rejects(|r| r.key.clear());
+    rejects(|r| r.search.column = syn::parse_quote!(k));
+    rejects(|r| r.search.bounds[0].term = syn::parse_quote!(b));
+    rejects(|r| r.search.bounds[0].op = syn::parse_quote!(<));
+    rejects(|r| r.summary.as_mut().unwrap().bounds[0].exact = true);
+    rejects(|r| r.predicates[1].residual = false);
+    rejects(|r| r.predicates[2].residual = false);
+    rejects(|r| r.predicates[0].test = ra::ReadTest::Select(syn::parse_quote!(x >= a, b != x)));
+}
+
+#[test]
+fn bounded_restrictions_need_a_witness_on_the_same_right_rows() {
+    let mut p: ra::Program = syn::parse_quote! { relational {
+        relation T(k:i32, value:i32);
+        r = rename T {k -> k, value -> v};
+        band = bounded [] with r as [] key [] ordered v identity [1 >= 7 exact, 2 < 20 exact] rows where [
+            1 discharged as [band] select (v >= 7), 2 discharged as [band] select (v < 20)
+        ];
+        keys = project band keep {k};
+        result = bounded [keys] with band as [result] key [k] ordered v identity [2 < 20 exact] rows where [
+            2 discharged as [] restrict band (v < 20)
+        ];
+        output result as answer(k,v);
+    }};
+    let reference = ra::erase_bounded(&p).unwrap();
+    let ra::Operator::Select(group) = &reference.plan.definitions[1].operator else { panic!("grouped range selection") };
+    assert_eq!(group.condition, syn::parse_quote!(v >= 7, v < 20));
+    drop(reference);
+    let ra::Operator::Bounded(read) = &mut p.plan.definitions[3].operator else { unreachable!() };
+    read.right = syn::parse_quote!(r);
+    assert!(ra::contract::check(&p).unwrap_err().to_string().contains("restriction not enforced"));
+}

@@ -10,7 +10,7 @@ Captures ::= [capture { (Let; | if RustExpr; | DomainCapture;)* }]
 Fact ::= consumer canonical;
 Def ::= r = (pipe | let | exists) [canon] Op;
 Op  ::= unit | rename R {..} [constants {source = Const, ...}]
-      | select ... | point select ... | range select ...
+      | select ... | point select ... | @DemandName BoundedJoin
       | bind ... | guard ... | project r keep {..} | group ...
       | (probe | merge | semi | anti) [Choice] [K] l, r
       | union [any|all] [fused] r1, r2, ... [BlockOrigin]
@@ -40,11 +40,10 @@ $C(R)$ is the declared column list; $M(r)$ is a rename's source-to-target
 mapping and $K(r)$ its literal-binding list. Sets of list entries below
 forget order; cardinalities of lists retain duplicates.
 $T_r$ is the map of logical type identities in $A.rows[r]$, restricted to
-noncomputed columns. $\operatorname{bounds}(s)$ expands a between constraint
-to two inclusive comparisons and orients comparisons with the column on
-the left; it is undefined for any other constraint.
-$\operatorname{closed}(s)$ is the set of literal and parameter terms of $s$;
-$\operatorname{deps}(e,H)$ is the Rust free-variable dependency set in $H$.
+noncomputed columns. For a bounded read $j$ write $p$ for the parent (unit
+when absent), $r$ for the right operand, $B,A$ for the search and summary
+clauses, and $\rho$ for the residual stream tests. The named read syntax
+is shared with RA (Section~\ref{sec:ra}); the demand name is Physical.
 \begin{mathpar}
 \Rule{PH-H-Definitions}{
  |\{R.name\mid R\in t.declarations\}|=|t.declarations|
@@ -75,14 +74,20 @@ $\operatorname{deps}(e,H)$ is the Rust free-variable dependency set in $H$.
  \forall d\in D_{\{probe,merge\}}.\ h(d.name)=h(d.left)\cup h(d.right)}
  {\mathsf{PHKeys}(t,A)}
 
-\Rule{PH-H-Range}{
- \forall s\in D_{range}.\ s.condition.equalities=\varnothing\land
- \exists c,B.\ \operatorname{bounds}(s.condition)=B\land |B|>0
- \land c\in\operatorname{dom}A.rows[s.input].types
- \land\forall(c',\theta,v)\in B.\
- c'=c\land\theta\in\{<,\le,>,\ge\}\land v\in\operatorname{closed}(s.condition)
- \land\operatorname{deps}(v,\operatorname{dom}A.rows[s.input].types)=\varnothing}
- {\mathsf{PHRange}(t,A)}
+\Rule{PH-H-Bounds}{
+ K=h(p)\cap h(r)\quad c\in h(r)\setminus K\quad
+ d\ne\bot\Rightarrow d\in h(r)\setminus(K\cup\{c\})\\
+ B\ne\varnothing\quad\forall (f,\theta,e,q,s)\in B\cup A.\
+ \theta\in\{<,\le,>,\ge\}\land\operatorname{deps}(e)\subseteq h(p)\setminus h(r)\\
+ \mathsf{sourceWitnesses}(B,A,j.predicates)\quad
+ \mathsf{placedOnRight}(j)\quad
+ \mathsf{streamScope}(j)\subseteq h(p)\cup h(r)}
+ {\mathsf{PHBounds}(j,A_t)}
+
+\Rule{PH-Witness}{
+ \rho=\{s\in j.predicates\mid s.residual\land s.placement=\mathsf{stream}\}\\
+ W(p)=\{r'\in r\mid r'[K]=p[K]\land B(p,r')\land A(p,r')\land\rho(p,r')\}}
+ {\mathsf{membership}(j,p)=[p\mid W(p)\ne\varnothing]}
 
 \Rule{PH-H-Union}{
  \forall u\in D_{union}.\ |u.operands|\ge2\land
@@ -105,19 +110,23 @@ $\operatorname{deps}(e,H)$ is the Rust free-variable dependency set in $H$.
 
 \Rule{PH-H-Heading}{
  \mathsf{PHDefinitions}(t,A)\quad\mathsf{PHKeys}(t,A)\quad
- \mathsf{PHRange}(t,A)\quad\mathsf{PHUnion}(t,A)\quad\mathsf{PHOutput}(t,A)}
+ (\forall j\in D_{bounded}.\mathsf{PHBounds}(j,A))\quad\mathsf{PHUnion}(t,A)\quad\mathsf{PHOutput}(t,A)}
  {\mathsf{PHeading}(t,A)}
 \end{mathpar}
 Here $D_S$ selects definitions whose operator is in $S$,
 $\operatorname{rustPayloads}$ selects bind expressions and guard conditions,
 and $\operatorname{prefixes}$ returns the singleton recorded prefix or the
 empty set. $\operatorname{LeibnizLiterals}$ is the literal set admitted by
-the syntax equality checker. Range checking validates ordered comparison
-syntax, not a Rust \code{Ord} implementation; that requirement is discharged
-by generated code. Union checking here does not independently validate domain
+the syntax equality checker. A closed endpoint has no dependencies; a
+row-dependent endpoint must belong to the parent alone. Wholly exact source
+clauses do not appear in $\rho$; lossy bounds (including summary proposals)
+and opaque stream guards require a concrete-row recheck. Occurrence predicates
+already enforced on the right are not stream tests. PH-Witness may stop only
+on the first \emph{accepted} row. Payload instead enumerates all joined rows
+in $W(p)$. Union checking here does not independently validate domain
 metadata beyond its recorded prefix and heading.
 The analysis derives rows, source identifiers, types, computed columns, hosts,
-keyed/merge/range reads, scans, reader counts, modes and canon flags. With
+keyed/merge/bounded reads, scans, reader counts, modes and canon flags. With
 $\mathsf{reads}(r)$ the operand and return uses of $r$:
 \begin{mathpar}
 \Rule{PH-Pipe}{\mathsf{mode}(r)=pipe\quad r\text{ is not a literal-bearing rename}\\
@@ -343,12 +352,12 @@ only full-row uniqueness, never uniqueness on an arbitrary proper subset.
 The current \code{smallest} intersection law denotes Set; bag/K-relation
 semantics require a separate contract and are not admitted here.
 
-\paragraph{Meaning.} Erasure to RA prime: probe and merge are joins, semi is a
-semijoin, point/range are selections, modes and canon flags are dropped, union
-and anti keep their origins, and anti keeps its explicit columns $F$.
-Captures erase unchanged.
-Context facts erase after their certificate or
-discharge obligations; modes and choices change evaluation, not meaning.
+\paragraph{Meaning.} Erasure restores probe and merge to joins, semi to a
+semijoin, point to a selection, and a named bounded probe to its RA bounded
+read. Union and anti retain their origins, and anti retains its explicit
+columns $F$. Captures erase unchanged. Context facts erase after their
+certificate or discharge obligations. Modes, choices and canon flags change
+evaluation, not meaning.
 Erasure retains the scalar/generator distinction, including in IX demand and
 Physical rewrite certificates. Item multiplicity cannot justify scalar
 uniqueness or literal inference.

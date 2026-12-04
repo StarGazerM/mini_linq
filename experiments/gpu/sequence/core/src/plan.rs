@@ -169,9 +169,38 @@ pub fn decompose(
             advice.apply_in(&mut checker, &prepared.physical, &prepared.structures, &prepared.program)?;
         prepared.trace.push(advice);
     }
+    let facts = checker.check_shared(&prepared.physical, &prepared.structures, &prepared.program)?;
+    for advice in witness_cuts(&prepared, &facts)? {
+        (prepared.physical, prepared.structures, prepared.program) =
+            advice.apply_in(&mut checker, &prepared.physical, &prepared.structures, &prepared.program)?;
+        prepared.trace.push(advice);
+    }
     let planned = cq_sequence_plan::decompose(&prepared.physical, &prepared.structures, &prepared.program, machine, catalog)?;
     prepared.trace.extend(planned.trace.into_iter().map(Advice::Plan));
     Ok(Planned { physical: planned.physical, structures: planned.structures, program: planned.program, trace: prepared.trace })
+}
+
+/// Only the GPU election needs an addressable parent. Leave witnesses with
+/// checked short extents to the generic serial scheduling pass.
+fn witness_cuts(prepared: &Planned, facts: &Analysis) -> syn::Result<Vec<Advice>> {
+    use cq_lang_sequence::WitnessSchedule;
+    let mut missing = facts.witness_schedules.iter()
+        .filter(|(_, schedule)| matches!(schedule, WitnessSchedule::Cooperative { parents: None }))
+        .peekable();
+    if missing.peek().is_none() { return Ok(Vec::new()); }
+    let witnesses = structures::contract::check(&prepared.physical, &prepared.structures)?.bounded_witnesses;
+    let mut names: BTreeSet<_> = prepared.program.sequence.definitions.iter().map(|d| symbol_name(&d.name)).collect();
+    let mut advice = Vec::new();
+    for (name, _) in missing {
+        if cq_sequence_plan::serial_witness_window(&witnesses[name], &facts.prefix_bounds).is_some() { continue; }
+        let span = prepared.program.sequence.definitions[0].name.span();
+        let mut producer = format!("__sequence_witness_{name}");
+        while !names.insert(producer.clone()) { producer.push('_'); }
+        advice.push(cq_sequence_plan::Advice::WitnessCut {
+            name: Ident::new(name, span), producer: Ident::new(&producer, span),
+        }.into());
+    }
+    Ok(advice)
 }
 
 fn width(level: &LevelNode) -> Option<usize> {
@@ -467,6 +496,48 @@ mod tests {
         }
         assert!(matches!(syn::parse_str::<Advice>("store(result)").unwrap(), Advice::Plan(_)));
         assert!(syn::parse_str::<Advice>("retain(joined, 1, 2)").is_err());
+    }
+
+    #[test]
+    fn witness_cut_applies_only_to_a_wide_unaddressable_parent() {
+        let build = |parent: TokenStream, store: TokenStream| {
+            let stack: Stack = syn::parse2(quote! {
+                physical {
+                    relation L(a:u32,x:i64); relation S(a:u32,y:i64);
+                    l = pipe rename L {a -> a,x -> x};
+                    lx = pipe select l if (x > 0); s = let rename S {a -> a,y -> y};
+                    w = pipe @w_idx bounded [lx] with s as [wj] key [a] ordered y identity [0 < x exact]
+                        membership where [0 discharged as [wt] select (y < x)];
+                    answer = let canon project w keep {a,x}; return answer as answer(a,x);
+                } structures { providers {
+                    reader = Reader { reads [exact, range, membership], build inferred };
+                    index = Index { reads [exact, range, membership], build inferred };
+                    sort = ::cq_storage::dedup::Sort { reads [distinct, comparator_rows], build inferred, shared };
+                }
+                    l host scan = @reader as Reader []; s host scan = @reader as Reader []; s = @index as Index [a];
+                    answer rows = @sort as ::cq_storage::dedup::Sort; answer canon = rows;
+                }
+                sequence {
+                    l = rows l; lx = map lx l; #store
+                    w = compact w lookup s [a] #parent; result = store canon map answer w;
+                }
+            }).unwrap();
+            Planned { physical: stack.physical, structures: stack.structures, program: stack.program, trace: Vec::new() }
+        };
+        let cuts = |p: &Planned| {
+            let facts = cq_lang_sequence::contract::check(&p.physical, &p.structures, &p.program).unwrap();
+            witness_cuts(p, &facts).unwrap()
+        };
+        assert!(cuts(&build(quote!(lx), quote!())).is_empty());
+        assert!(cuts(&build(quote!(flatten tile 8 parents), quote!(parents = store lx;))).is_empty());
+        let mut planned = build(quote!(choose [len l < 4 => lx, else => lx]), quote!());
+        let advice = cuts(&planned);
+        assert_eq!(advice, vec![syn::parse_quote!(witness_cut(w, __sequence_witness_w))]);
+        let mut applied = planned.clone();
+        applied.program = advice[0].apply(&planned.physical, &planned.structures, &planned.program).unwrap().2;
+        assert!(cuts(&applied).is_empty());
+        planned.program.evidence = syn::parse_quote!(evidence from authored("short unaddressable parent") { count S = 8; });
+        assert!(cuts(&planned).is_empty(), "serial proof takes precedence over a GPU cut");
     }
 
     #[test]

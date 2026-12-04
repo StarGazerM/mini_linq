@@ -122,6 +122,7 @@ pub(crate) fn check_storage_with_analysis(
 ) -> syn::Result<()> {
     let variants = &source.incremental.variants;
     let context = &target.context;
+    let iterated = origins::iterated(source, analysis);
     ensure(
         context.relations.len() == source.incremental.strata.source.declarations.len()
             && context.strata.len() == analysis.components.len(),
@@ -624,6 +625,10 @@ pub(crate) fn check_storage_with_analysis(
                     hole,
                     "ordering facts must preserve Incremental delta, driver and permutation",
                 )?;
+                ensure(&planning.rule == strata_source.labels[variant.rule].as_ref().unwrap_or(&variant.query.head.relation),
+                    hole, "DL-OrderingInputs: diagnostic label differs from source rule")?;
+                ensure(planning.origins == origins::project(source, context, hole, rule.scan.as_ref(), &iterated), hole,
+                    "DL-OrderingInputs: read origins must preserve the input schema, iteration scope and maintained order")?;
                 if let Some(demands) = &planning.shared_demand {
                     for demand in demands {
                         ensure(

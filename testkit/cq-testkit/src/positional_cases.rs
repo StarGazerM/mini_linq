@@ -88,7 +88,7 @@ fn empty_positional_left_does_not_force_lazy_semi_rhs() {
         pipeline { $($first)::+, $($pass,)* };
         physical {
             relation L(a:i64) = (left); relation R(b:i64) = (right);
-            l = pipe rename L {a -> x}; empty = pipe range select l if (x > 100);
+            l = pipe rename L {a -> x}; empty = pipe @empty_idx bounded [] with l as [] key [] ordered x identity [0 > 100 exact] rows where [0 discharged as [empty] select (x > 100)];
             r = pipe rename R {b -> x};
             s = pipe semi lazy [x] empty,r;
             out = let canon project s keep {x}; return out as answer(x);
@@ -206,7 +206,7 @@ macro_rules! positional_reduced {
                 relation L(a:$ty, b:$ty) = ($left);
                 relation R(c:$ty, flag:$ty) = ($right);
                 l = pipe rename L { a -> x, b -> y };
-                window = pipe range select l if (y >= 10, y < 40);
+                window = pipe @window_idx bounded [] with l as [] key [] ordered y identity [0 >= 10 exact, 1 < 40 exact] rows where [0 discharged as [window] select (y >= 10), 1 discharged as [window] select (y < 40)];
                 r = pipe rename R { c -> x, flag -> f };
                 selected = let point select r if (f = 1);
                 projected = pipe project window keep {x,y};

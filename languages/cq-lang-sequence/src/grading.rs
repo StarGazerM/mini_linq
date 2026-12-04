@@ -34,6 +34,8 @@ struct Checker<'a> {
     nodes: Vec<Node<'a>>,
     collectives: Vec<(String, Monoid, Vec<String>)>,
     stores: &'a BTreeMap<String, Len>,
+    /// BE-WitnessCut: device-sized parent cuts read only by their witness.
+    witness_cuts: &'a BTreeMap<String, crate::WitnessCutCapacity>,
     partial_groups: &'a BTreeMap<String, Vec<bool>>,
     group_cursors: Vec<usize>,
     results: &'a BTreeMap<String, String>,
@@ -75,6 +77,9 @@ pub(crate) fn check_grading_in<R>(
     structure_analysis: &crate::structures::Analysis,
     refine: impl FnOnce(&crate::Refining<'_>) -> syn::Result<(R, crate::RangePublications)>,
 ) -> syn::Result<(Analysis, R)> {
+    // Grades name executable results; PH-Witness tests stay reachable from
+    // their membership projection, so BE-RustRepresentation still visits them.
+    let physical = structure_analysis.executable(physical);
     // Formal rule BE-Abort: every below-host dispatch records a channel to the
     // distinguished host root, to be discharged by the target's emitter/runtime.
     if symbol_name(&machine.root.name) != "host" {
@@ -186,6 +191,7 @@ pub(crate) fn check_grading_in<R>(
         nodes: Vec::new(),
         collectives: Vec::new(),
         stores: &analysis.stores,
+        witness_cuts: &analysis.witness_cut_publications,
         partial_groups: &analysis.partial_groups,
         group_cursors: vec![0; program.sequence.definitions.len()],
         results: &analysis.results,
@@ -528,6 +534,7 @@ impl<'a> Checker<'a> {
         if separated_store
             && transfer_producer != Some(0)
             && matches!(self.stores.get(&self.name(owner)), Some(Len::Unknown(None)))
+            && !self.witness_cuts.contains_key(&self.name(owner))
         {
             return Err(self.error(
                 owner,

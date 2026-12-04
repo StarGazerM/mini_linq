@@ -33,6 +33,13 @@ pub type SemicolonList<Item> = SyntaxList<Item, Token![;]>;
 /// A zero-based relation-column number written as a Rust integer literal.
 pub type Column = Index;
 
+/// Order of the declared logical view implemented by a stored field.
+/// `None` at a use site means equality only, not an unknown numeric order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OrderFamily {
+    Identity,
+}
+
 /// Return the MiniLinq symbol represented by a Rust identifier.
 ///
 /// In particular, `x` and the Rust raw spelling `r#x` return the same name.
@@ -521,6 +528,7 @@ pub fn check_input_declarations<'a>(
 }
 
 pub mod algebra;
+pub mod bounded;
 pub mod occurrence;
 pub use occurrence::Occurrence;
 

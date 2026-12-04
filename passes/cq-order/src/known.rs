@@ -78,7 +78,7 @@ impl Known {
         let step = program.valuation.steps.remove(current);
         program.valuation.steps.insert(at, step);
         super::drain(cq, program);
-        Ok(())
+        super::access::attach(cq, program)
     }
 
     /// The negation's step and its requested position in the plan without

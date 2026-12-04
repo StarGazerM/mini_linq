@@ -361,10 +361,13 @@ fn blocked_source() -> (cq_lang_structures::physical::Program, cq_lang_structure
     let physical = syn::parse_quote!(physical {
         relation R(a: i64 [1], b: i64 [1]);
         r = pipe rename R {a -> x, b -> y};
-        p = pipe range select r if (x >= 3);
-        q = pipe range select p if (y < 9);
+        p = pipe @ix_p bounded [] with r as [] key [] ordered x identity [0 >= 3 exact]
+            rows where [0 discharged as [p] select (x >= 3)];
+        q = pipe @ix_q bounded [] with p as [] key [] ordered y identity [1 < 9 exact]
+            rows where [1 discharged as [q] select (y < 9)];
         g = pipe guard q if (opaque(x));
-        t = pipe range select g if (y >= 1);
+        t = pipe @ix_t bounded [] with g as [] key [] ordered y identity [3 >= 1 exact]
+            rows where [3 discharged as [t] select (y >= 1)];
         return canon t as answer(x,y);
     });
     cq_structure_selection::compile_with(&physical, syn::parse_quote!(
@@ -434,7 +437,8 @@ fn blocked_fold_sum_requires_owned_computed_operands() {
         let physical = syn::parse_quote!(physical {
             relation R(a: i64 [1], witness: i64 [1]);
             r = pipe rename R {a -> x, witness -> witness};
-            p = pipe range select r if (x >= 3);
+            p = pipe @ix_p bounded [] with r as [] key [] ordered x identity [0 >= 3 exact]
+                rows where [0 discharged as [p] select (x >= 3)];
             v = pipe bind p with amount: i64 = (*x * 2);
             out = pipe project v keep {x, amount};
             return canon out as answer(x,amount);

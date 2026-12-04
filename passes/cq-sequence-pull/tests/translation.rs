@@ -390,7 +390,7 @@ fn runtime_choices_keep_recorded_selection_owners_alive() {
     let physical = syn::parse_quote! { physical {
         relation R(a:i64);
         r = pipe rename R {a -> a};
-        s = let range select r if (a > 1);
+        s = let @s_order bounded [] with r as [] key [] ordered a identity [0 > 1 exact] rows where [0 discharged as [s] select (a > 1)];
         out = let canon project s keep {a};
         return out as answer(a);
     }};
@@ -788,6 +788,39 @@ fn ordered_canon_consumes_verified_source_without_hashing() {
     let mut detached = program.clone();
     detached.sequence.definitions[0].term = syn::parse_quote!(canon store rows r);
     assert!(contract::check(&physical, &structures, &detached).is_err());
+}
+
+#[test]
+fn bounded_membership_yields_each_bag_parent_once_after_one_whole_witness() {
+    // PH-Witness under a bag consumer: duplicate witnesses yield their parent
+    // once, duplicate parents each yield once, and bounds met only by
+    // different rows (or a lossy summary alone) never accept. The exact
+    // `s <= p` source is discharged in Physical, so without a window the host
+    // printer must still test it on the candidate.
+    let physical = syn::parse_quote! {
+        physical {
+            relation P(k:i32,p:i32); relation I(k:i32,s:i32,e:i32);
+            consumer canonical;
+            r0 = pipe rename P {k -> k, p -> p};
+            r1 = pipe rename I {k -> k, s -> s, e -> e};
+            r4 = pipe @i0 bounded [r0] with r1 as [r2] key [k] ordered s identity [2 <= p exact]
+                summary e identity [3 > p lossy] membership
+                where [2 discharged as [r3] select (s <= p), 3 residual as [r4] select (e > p)];
+            return r4 as answer(k,p);
+        }
+    };
+    let structures = cq_structure_selection::compile(&physical).unwrap();
+    let sequence = cq_sequence_lowering::compile(&physical, &structures).unwrap();
+    let analysis = contract::check(&physical, &structures, &sequence).unwrap();
+    let output = cq_sequence_pull::translate(&physical, &structures, &sequence, &analysis).unwrap();
+    run(quote! {
+        fn main() {
+            let P = [(1i32, 5i32), (1, 9), (2, 3), (3, 2), (2, 3), (4, 1)];
+            let I = [(1i32, 1i32, 4i32), (1, 6, 8), (1, 8, 12), (1, 8, 12), (2, 1, 9), (2, 1, 9), (3, 5, 9)];
+            let rows: Vec<(i32, i32)> = (#output).into_iter().map(|(k, p)| (*k, *p)).collect();
+            assert_eq!(rows, vec![(1, 9), (2, 3), (2, 3)]);
+        }
+    });
 }
 
 /// BE-Alpha row paths: one `map`/`compact` term naming a Physical result

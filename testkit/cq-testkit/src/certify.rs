@@ -704,6 +704,9 @@ fn operator(op: &ra::Operator) -> Result<String> {
             format!("(rename {} ({}) ({}))", name(&r.relation), mapping.join(" "), constants.join(" "))
         }
         Operator::NaturalJoin(j) => format!("(join {} {})", name(&j.left), name(&j.right)),
+        // Certify reads the submitted RA, not an erased stand-in. Its verified
+        // grammar does not yet express a bounded read or its witness protocol.
+        Operator::Bounded(_) => return Err("bounded read outside the certified RA fragment".into()),
         Operator::Semijoin(j) => format!("(semijoin {} {})", name(&j.left), name(&j.right)),
         Operator::Project(p) => format!("(project {} {})", name(&p.input), names(&p.attributes)),
         Operator::Select(s) => format!("(select {} {})", name(&s.input), theta(&s.condition)?),

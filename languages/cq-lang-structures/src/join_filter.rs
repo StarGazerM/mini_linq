@@ -144,6 +144,7 @@ pub fn record_join_filter_policies(physical: &crate::physical::Program, program:
         }
     }
     let facts = contract::check(physical, program)?;
+    let physical = facts.executable(physical);
     let positional = positional_bases(&facts);
     let percent = proc_macro2::Literal::usize_unsuffixed(JOIN_FILTER_ABANDON_PERCENT);
     for entry in &mut program.structures.entries {
@@ -247,6 +248,7 @@ pub fn join_filter_candidates(
     facts: &Analysis,
     covering: &str,
 ) -> Vec<JoinFilterCandidate> {
+    let physical = facts.executable(physical);
     let defs: BTreeMap<_, _> = physical
         .program
         .definitions
@@ -287,8 +289,12 @@ pub fn join_filter_candidates(
         let d = defs.get(name)?;
         match &d.operator {
             Operator::Rename(_) | Operator::Unit(_) => Some(false),
-            Operator::Select(s) | Operator::Point(_, s) | Operator::Range(_, s) => {
+            Operator::Select(s) | Operator::Point(_, s) => {
                 total_filtered(&symbol_name(&s.input), defs)?;
+                Some(true)
+            }
+            Operator::Bounded(b) if b.closed_window() => {
+                total_filtered(&symbol_name(&b.read.right), defs)?;
                 Some(true)
             }
             Operator::Project(p) => total_filtered(&symbol_name(&p.input), defs),
@@ -355,9 +361,8 @@ pub fn join_filter_candidates(
                         .then(|| current.clone());
                 }
                 Operator::Project(p) => symbol_name(&p.input),
-                Operator::Select(s) | Operator::Point(_, s) | Operator::Range(_, s) => {
-                    symbol_name(&s.input)
-                }
+                Operator::Select(s) | Operator::Point(_, s) => symbol_name(&s.input),
+                Operator::Bounded(b) if b.closed_window() => symbol_name(&b.read.right),
                 Operator::Probe(_, k) | Operator::Semi(_, k) if eager(k) => symbol_name(&k.left),
                 _ => break None,
             };

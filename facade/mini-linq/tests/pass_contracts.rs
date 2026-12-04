@@ -31,35 +31,35 @@ fn range_filters_cross_all_stages_and_new_obligations_reject_mutations() {
     assert!(cq_lang_vo::contract::check(&normal, &unbound).is_err());
     let (ra, steps) = cq_relational_lowering::compile(&normal, &vo).unwrap();
     cq_relational_lowering::check(&normal, &vo, &ra, &steps).unwrap();
-    let select = ra
+    let bounded = ra
         .plan
         .definitions
         .iter()
-        .position(|d| matches!(d.operator, ra::Operator::Select(_)))
+        .position(|d| matches!(d.operator, ra::Operator::Bounded(_)))
         .unwrap();
-    assert!(
-        matches!(&ra.plan.definitions[select].operator, ra::Operator::Select(s) if s.condition.range_bounds().is_some())
-    );
+    let ra::Operator::Bounded(read) = &ra.plan.definitions[bounded].operator else { unreachable!() };
+    assert!(read.left.is_none() && read.key.is_empty());
+    assert_eq!(read.search.bounds.len(), 2);
     let mut changed = ra.clone();
-    let ra::Operator::Select(s) = &mut changed.plan.definitions[select].operator else {
+    let ra::Operator::Bounded(read) = &mut changed.plan.definitions[bounded].operator else {
         panic!()
     };
-    s.condition.constraints[1] = syn::parse_quote!(x <= @(upper));
+    read.search.bounds[1].op = syn::parse_quote!(<=);
     assert!(cq_relational_lowering::check(&normal, &vo, &changed, &steps).is_err());
     let mut lost = ra.clone();
-    let ra::Operator::Select(s) = &mut lost.plan.definitions[select].operator else {
+    let ra::Operator::Bounded(read) = &mut lost.plan.definitions[bounded].operator else {
         panic!()
     };
-    s.condition.constraints.pop();
+    read.search.bounds.pop();
     assert!(cq_relational_lowering::check(&normal, &vo, &lost, &steps).is_err());
     let ix = cq_index_policy::compile(&ra).unwrap();
     cq_index_policy::check(&ra, &ix).unwrap();
     assert_eq!(ix.indexes.len(), 1);
     assert_eq!(
         ix.indexes[0].requirement.supply.kind(),
-        ix::SupplyKind::Range
+        ix::SupplyKind::Ordered { column: 0, summary: None }
     );
-    assert!(ix.to_token_stream().to_string().contains("range"));
+    assert!(ix.indexes[0].requirement.columns.is_empty());
     let mut missing = ix.clone();
     missing.indexes.clear();
     ix::contract::check(&missing).unwrap();
@@ -72,16 +72,13 @@ fn range_filters_cross_all_stages_and_new_obligations_reject_mutations() {
     assert!(cq_index_policy::check(&ra, &wrong).is_err());
     let physical = cq_physical_lowering::compile(&ix).unwrap();
     cq_physical_lowering::check(&ix, &physical).unwrap();
-    assert!(matches!(
-        physical.program.definitions[select].operator,
-        physical::Operator::Range(..)
-    ));
     let mut changed = physical.clone();
-    let physical::Operator::Range(_, s) = &changed.program.definitions[select].operator else {
+    let physical::Operator::Bounded(b) = &mut changed.program.definitions[bounded].operator else {
         panic!()
     };
-    changed.program.definitions[select].operator = physical::Operator::Select(s.clone());
-    cq_physical_lowering::check(&ix, &changed).unwrap();
+    assert_eq!(b.demand, ix.indexes[0].name);
+    b.demand = syn::parse_quote!(another);
+    assert!(cq_physical_lowering::check(&ix, &changed).is_err());
     assert!(cq_physical_lowering::check(&missing, &physical).is_err());
     for tokens in [
         normal.to_token_stream(),
@@ -132,7 +129,7 @@ fn range_filters_cross_all_stages_and_new_obligations_reject_mutations() {
 }
 
 #[test]
-fn where_comparison_is_a_relational_select_with_a_host_bound() {
+fn a_host_bound_is_attached_to_the_read_before_an_unrelated_atom() {
     let source: cq::Program = syn::parse_quote! {
         struct Q; relation R(a:i32); relation S(a:i32);
         answer(od) :- R(od), S(s), where od < cutoff;
@@ -152,7 +149,7 @@ fn where_comparison_is_a_relational_select_with_a_host_bound() {
         .plan
         .definitions
         .iter()
-        .position(|d| matches!(d.operator, ra::Operator::Select(_)))
+        .position(|d| matches!(d.operator, ra::Operator::Bounded(_)))
         .unwrap();
     let later = ra
         .plan
@@ -165,8 +162,38 @@ fn where_comparison_is_a_relational_select_with_a_host_bound() {
     assert!(
         ix.indexes
             .iter()
-            .any(|i| i.requirement.supply.kind() == ix::SupplyKind::Range)
+            .any(|i| matches!(i.requirement.supply.kind(), ix::SupplyKind::Ordered { .. }))
     );
+}
+
+#[test]
+fn independent_closed_windows_request_orders_on_successive_right_results() {
+    let source: cq::Program = syn::parse_quote! {
+        struct Q; relation R(code:i32, date:i32, quantity:i32);
+        answer(k) :- R(k,d,q), where d >= 3, where d < 10, where q > 2;
+    };
+    let normal = cq::normal::normalize(&source).unwrap();
+    let vo = cq_order::compile(&normal, &Default::default()).unwrap();
+    let (ra, steps) = cq_relational_lowering::compile(&normal, &vo).unwrap();
+    cq_relational_lowering::check(&normal, &vo, &ra, &steps).unwrap();
+    let ix = cq_index_policy::compile(&ra).unwrap();
+    let analysis = ra::contract::check(&ra).unwrap();
+    let demands = ix::read_requirements(&ix, &analysis).unwrap();
+    let ordered: Vec<_> = ra.plan.definitions.iter().filter_map(|d| {
+        let ra::Operator::Bounded(b) = &d.operator else { return None };
+        let req = &demands[&symbol_name(&d.result)].requirement;
+        let ix::SupplyKind::Ordered { column, summary: None } = req.supply.kind()
+            else { panic!("independent closed range expected") };
+        assert!(b.left.is_none() && req.columns.is_empty());
+        assert_eq!(req.relation, b.right);
+        assert_eq!(analysis[&symbol_name(&b.right)].heading.iter().nth(column), Some(&symbol_name(&b.search.column)));
+        Some((&d.result, &b.right, symbol_name(&b.search.column), b.search.bounds.len()))
+    }).collect();
+    assert_eq!(ordered.len(), 2);
+    assert_eq!(ordered[0].0, ordered[1].1, "second window must scan the first filtered result");
+    let fields: std::collections::BTreeMap<_, _> = ordered.into_iter()
+        .map(|(_, _, column, bounds)| (column, bounds)).collect();
+    assert_eq!(fields, [("d".into(), 2), ("q".into(), 1)].into());
 }
 
 #[test]

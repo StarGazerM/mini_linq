@@ -43,14 +43,18 @@ impl Context<'_> {
         let definitions: Vec<_> = self.physical.values().copied().collect();
         for d in definitions {
             let name = symbol_name(&d.name);
-            let kind = d
-                .operator
-                .to_token_stream()
-                .to_string()
-                .split_whitespace()
-                .next()
-                .unwrap()
-                .to_uppercase();
+            // The closed exact unary Bounded read is the profiled RANGE operator.
+            let kind = if matches!(d.operator, Operator::Bounded(_)) {
+                "RANGE".to_owned()
+            } else {
+                d.operator
+                    .to_token_stream()
+                    .to_string()
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .to_uppercase()
+            };
             let key = match &d.operator {
                 Operator::Rename(r) => symbol_name(&r.relation),
                 Operator::Point(_, select) => select
@@ -58,11 +62,7 @@ impl Context<'_> {
                     .constant_keys()
                     .map(|keys| keys.keys().cloned().collect::<Vec<_>>().join(","))
                     .unwrap_or_default(),
-                Operator::Range(_, select) => select
-                    .condition
-                    .range_bounds()
-                    .map(|(column, _)| column)
-                    .unwrap_or_default(),
+                Operator::Bounded(b) => symbol_name(&b.read.search.column),
                 Operator::Probe(_, k)
                 | Operator::Semi(_, k)
                 | Operator::Anti(_, k)

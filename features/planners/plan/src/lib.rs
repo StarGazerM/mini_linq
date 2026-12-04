@@ -437,6 +437,7 @@ fn written_steps(
                         at: Default::default(),
                         clause: path,
                         paren: Default::default(),
+                        access: None,
                         columns: atom
                             .variables()
                             .cloned()
@@ -470,6 +471,7 @@ fn written_steps(
                             at: Default::default(),
                             clause: path,
                             paren: Default::default(),
+                            access: None,
                             columns: facts
                                 .free
                                 .values()

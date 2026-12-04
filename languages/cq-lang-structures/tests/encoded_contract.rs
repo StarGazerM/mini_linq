@@ -820,7 +820,7 @@ fn blocked_fixture() -> Fixture {
         physical {
             relation R(a: Alias [42], b: Alias [42]);
             r = pipe rename R { a -> x, b -> y };
-            p = pipe range select r if (x >= 3);
+            p = pipe @ix_p bounded [] with r as [] key [] ordered x identity [0 >= 3 exact] rows where [0 discharged as [p] select (x >= 3)];
             g = pipe guard p if (opaque(x));
             return canon g as answer(x, y);
         }

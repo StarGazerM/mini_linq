@@ -5,7 +5,7 @@
 //! hole is planned by no derivable planner and records no demand, and a hole
 //! the planner rejects has no plan: its queue reports that error.
 //! IX names each keyed read of the
-//! plan (`cq_lang_ix::demands`); a stream read whose right side is a
+//! plan (`cq_lang_ix::read_demand`); a parent-stream read whose right side is a
 //! projection or selection of an occurrence's rename is a lookup of that
 //! occurrence's read on the renamed key columns, its constants and its point
 //! selections. The relational lowering's step table maps the rename to its
@@ -13,7 +13,7 @@
 //! a hole's positive occurrences are its variant's non-guard reads in order.
 use crate::{Program, storage};
 use cq_datalog_support::ensure;
-use cq_lang_ix::{SupplyKind, ra};
+use cq_lang_ix::ra;
 use cq_syntax::symbol_name;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -76,11 +76,15 @@ pub fn derive(program: &Program) -> syn::Result<Vec<storage::Demand>> {
             .iter()
             .map(|definition| (symbol_name(&definition.result), &definition.operator))
             .collect();
-        for demand in cq_lang_ix::demands(&ra, &info) {
-            let (_, columns, supply) = &demand.signature;
-            if *supply != SupplyKind::Stream {
-                continue;
+        for definition in &ra.plan.definitions {
+            // Closed selections and unit-root bounds do not probe from a parent.
+            match &definition.operator {
+                ra::Operator::NaturalJoin(_) | ra::Operator::Semijoin(_) | ra::Operator::Anti(_) => {}
+                ra::Operator::Bounded(b) if b.left.is_some() => {}
+                _ => continue,
             }
+            let demand = cq_lang_ix::read_demand(&definition.operator, &info).expect("stream read");
+            let (_, columns, _) = &demand.signature;
             let heading = &info[&symbol_name(demand.relation)].heading;
             let mut names: BTreeSet<&String> = heading
                 .iter()
@@ -91,6 +95,9 @@ pub fn derive(program: &Program) -> syn::Result<Vec<storage::Demand>> {
             let rename = loop {
                 match definitions.get(&result) {
                     Some(ra::Operator::Project(project)) => result = symbol_name(&project.input),
+                    Some(ra::Operator::Bounded(b)) if b.left.is_none() && !b.membership => {
+                        result = symbol_name(&b.right);
+                    }
                     Some(ra::Operator::Select(select)) => {
                         let points = select.condition.point_columns().unwrap_or_default();
                         names.extend(

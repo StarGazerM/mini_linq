@@ -227,6 +227,7 @@ pub fn prefix_valuation(source: &cq::Program, args: &PlanOptions) -> syn::Result
     };
     // Plan-Prefix: upstream ordering inputs are recorded unchanged; no choice above read them.
     plan.valuation.ordering = args.ordering.clone();
+    if args.ordering.is_some() { cq_order::access::attach(&normal, &mut plan)?; }
     for known in &args.known {
         known.place(&normal, &mut plan)?;
     }

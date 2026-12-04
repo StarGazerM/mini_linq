@@ -33,6 +33,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use syn::{Ident, Token, token};
 
 pub use cq_syntax::{CommaList, Occurrence, symbol_name};
+pub mod access;
+pub mod unary;
+pub mod dump;
 pub mod blocks;
 pub use blocks::Placement;
 pub mod restrict;
@@ -169,6 +172,8 @@ pub struct Subatom {
     #[syn(in = paren)]
     #[parse(CommaList::parse_terminated)]
     pub columns: CommaList<Column>,
+    #[syn(optional, peek = access::kw::access)]
+    pub access: Option<Box<access::Access>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, syn_derive::Parse, syn_derive::ToTokens)]
@@ -198,6 +203,11 @@ impl Subatom {
 /// What the contract establishes for later passes.
 #[derive(Clone, Debug, Default)]
 pub struct Analysis {
+    /// NF clause numbers of placed constraints and guards, stable across VO rewrites.
+    pub predicate_source: BTreeMap<usize, usize>,
+    /// Source of an implied occurrence restriction, not discharged by a stream access.
+    pub implied_source: BTreeMap<usize, usize>,
+    pub output: BTreeSet<String>,
     pub branches: BTreeMap<usize, Vec<Analysis>>,
     /// Binding-only facts for independent ordering checks, indexed by step.
     pub order: Vec<order::StepFacts>,
@@ -221,6 +231,7 @@ pub mod contract {
     /// Formal rule WF-VO: Check NF and the local valuation schedule with coverage and reduction premises.
     pub fn check(cq: &super::cq::Program, program: &super::Program) -> syn::Result<super::Analysis> {
         let analysis = super::order::analyze(cq, program)?;
+        super::access::check_scope(cq, program, &analysis)?;
         super::order::check(program, &analysis)?;
         Ok(analysis)
     }
@@ -253,6 +264,7 @@ fn analyze_reference(cq: &cq::Program, steps: &[Step]) -> syn::Result<Analysis> 
         steps,
         Vec::new(),
         BTreeSet::new(),
+        cq.query.head.variables().map(symbol_name).collect(),
         None,
         &schema,
         &BTreeMap::new(),
@@ -266,6 +278,7 @@ fn analyze_steps(
     steps: &[Step],
     context: Vec<String>,
     seed: BTreeSet<String>,
+    output: BTreeSet<String>,
     parent: Option<(Occurrence, usize)>,
     schema: &BTreeMap<String, &cq::RelationDecl>,
     inherited_types: &BTreeMap<String, syn::Type>,
@@ -286,6 +299,7 @@ fn analyze_steps(
     }
     let hypergraph = cq::hypergraph::Analysis::of_body(body, &context.iter().cloned().collect());
     let mut analysis = Analysis::default();
+    analysis.output = output;
     let mut written_bound: BTreeSet<_> = context.iter().cloned().collect();
     let mut block_facts = BTreeMap::new();
     let mut dependencies = BTreeMap::new();
@@ -390,7 +404,7 @@ fn analyze_steps(
     let mut placed_negations = BTreeSet::new();
     let mut restricted = BTreeSet::new();
     let mut started = false;
-    for step in steps {
+    for (step_number, step) in steps.iter().enumerate() {
         analysis.bound_before.push(bound.clone());
         analysis.provided_before.push(provided.clone());
         if let Step::Restrict(restriction, _) = step {
@@ -402,7 +416,19 @@ fn analyze_steps(
                 Some((path, branch)) => path.child(*branch, restriction.clause()),
                 None => Occurrence::new(restriction.clause()),
             };
-            restricted.extend(restrict::check(body, restriction, &expected_path, started)?);
+            let (sources, implied) = restrict::check(body, restriction, &expected_path, started)?;
+            let source = if sources.len() < 2 { sources.first().copied() } else {
+                sources.iter().copied().find(|id| !analysis.predicate_source.iter().any(|(&j,s)| {
+                    s == id && matches!(&steps[j], Step::Restrict(r,_)
+                        if r.clause == restriction.clause && r.predicate == restriction.predicate)
+                })).or_else(|| sources.first().copied())
+            };
+            if let Some(source) = source {
+                analysis.predicate_source.insert(step_number, source);
+            } else if let Some(source) = implied {
+                analysis.implied_source.insert(step_number, source);
+            }
+            restricted.extend(sources);
             analysis.introduces.push(Vec::new());
             continue;
         }
@@ -478,6 +504,7 @@ fn analyze_steps(
                         &branch.steps,
                         branch_context.clone(),
                         branch_seed.clone(),
+                        facts.interface.keys().chain(facts.free.keys()).cloned().collect(),
                         Some((expected_path.clone(), j)),
                         schema,
                         &types,
@@ -627,6 +654,7 @@ fn analyze_steps(
                     );
                 }
                 placed_equalities.insert(clause);
+                analysis.predicate_source.insert(step_number, clause);
                 placed_constraints.insert(clause);
                 complete.insert(clause);
                 analysis.introduces.push(Vec::new());
@@ -664,6 +692,7 @@ fn analyze_steps(
                     );
                 }
                 placed_constraints.insert(clause);
+                analysis.predicate_source.insert(step_number, clause);
                 placed_equalities.insert(clause);
                 complete.insert(clause);
                 analysis.introduces.push(Vec::new());
@@ -727,6 +756,7 @@ fn analyze_steps(
                     .map(symbol_name)
                     .collect::<Vec<_>>();
                 order.provides.extend(introduced.iter().cloned());
+                analysis.predicate_source.insert(step_number, clause);
                 bound.extend(introduced.iter().cloned());
                 analysis.introduces.push(introduced);
                 complete.insert(clause);

@@ -376,6 +376,7 @@ impl Emitter {
                     }))
                     .collect(),
                 ra::Operator::Anti(a) => vec![&a.left, &a.right],
+                ra::Operator::Bounded(j) => j.left.iter().chain([&j.right]).collect(),
                 ra::Operator::NaturalJoin(j) => vec![&j.left, &j.right],
                 ra::Operator::Semijoin(j) => vec![&j.left, &j.right],
                 ra::Operator::Group(g) => vec![&g.input],

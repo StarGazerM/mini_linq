@@ -7,7 +7,7 @@ fn main() {
         physical {
             relation l(a: i32, b: i32) host [a] reads [ordered];
             left = pipe rename l {a -> a, b -> b};
-            j = let canon range select left if (a > 0); return j as answer(a, b);
+            j = let canon @j_idx bounded [] with left as [] key [] ordered a identity [0 > 0 exact] rows where [0 discharged as [j] select (a > 0)]; return j as answer(a, b);
         }
     }.count();
 }

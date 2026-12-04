@@ -74,6 +74,7 @@ pub fn sources_with<'a>(
     analysis: &'a structures::Analysis,
     mut prepared: impl FnMut(&str, &Repr),
 ) -> syn::Result<Context<'a>> {
+    let physical = analysis.executable(physical);
     for definition in &physical.program.definitions {
         let name = symbol_name(&definition.name);
         let Some(structures::Repr::Positions { bases, owned, .. }) = analysis.repr.get(&name)
@@ -92,9 +93,8 @@ pub fn sources_with<'a>(
         }
         let parent = match &definition.operator {
             Operator::Rename(_) => Some(None),
-            Operator::Select(s) | Operator::Point(_, s) | Operator::Range(_, s) => {
-                Some(Some(&s.input))
-            }
+            Operator::Select(s) | Operator::Point(_, s) => Some(Some(&s.input)),
+            Operator::Bounded(b) => Some(Some(&b.read.right)),
             Operator::Project(p) => Some(Some(&p.input)),
             Operator::Semi(_, k) | Operator::Anti(_, k) => Some(Some(&k.left)),
             _ => None,
@@ -128,11 +128,16 @@ pub fn sources_with<'a>(
     };
     let definitions = &physical.program.definitions;
     let mut position = 0;
+    // A membership read's probe and predicate defs are its per-parent
+    // candidate tests (PH-Witness), realized only inside its witness def.
     let deferred: std::collections::BTreeSet<_> = analysis
         .physical
         .fused
         .values()
         .flat_map(|group| group.members.iter().cloned())
+        .chain(analysis.bounded_witnesses.values().flat_map(|witness| {
+            std::iter::once(witness.probe.clone()).chain(witness.predicates.iter().cloned())
+        }))
         .collect();
     while position < definitions.len() {
         if deferred.contains(&symbol_name(&definitions[position].name)) {

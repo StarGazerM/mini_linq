@@ -368,7 +368,10 @@ fn nested_and_sibling_scopes_keep_their_own_relational_predicates() {
              {choice} {{ S(x), where x <= 3 }}, where x <= 4;"
         );
         let (cq, _, target) = plan(&text);
-        let selects: Vec<_> = target
+        // Check every source selection after expanding unary bounded reads;
+        // a restriction stays on its own arm's occurrence in either form.
+        let expanded = cq_lang_ra::erase_bounded(&target).unwrap();
+        let selects: Vec<_> = expanded
             .plan
             .definitions
             .iter()
@@ -390,7 +393,7 @@ fn nested_and_sibling_scopes_keep_their_own_relational_predicates() {
             6
         );
         for select in selects {
-            let input = target
+            let input = expanded
                 .plan
                 .definitions
                 .iter()

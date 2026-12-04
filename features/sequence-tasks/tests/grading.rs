@@ -2184,7 +2184,7 @@ fn late_covering_program(input: proc_macro2::TokenStream) -> Fixture {
             relation L(a:i64,b:i64); relation R(c:i64,d:i64);
             l = pipe rename L {a -> x,b -> y};
             r = pipe rename R {c -> x,d -> z};
-            s = pipe range select r if (z > 1);
+            s = pipe @s_idx bounded [] with r as [] key [] ordered z identity [0 > 1 exact] rows where [0 discharged as [s] select (z > 1)];
             b = let project s keep {x,z};
             j = pipe probe first [x] l,b;
             out = let canon project j keep {x,y,z};
@@ -2539,7 +2539,7 @@ fn flattened_key_covers_restore_positional_reads() {
         physical {
             relation R(a:i64);
             r = pipe rename R {a -> a};
-            selected = pipe range select r if (a > 1);
+            selected = pipe @selected_idx bounded [] with r as [] key [] ordered a identity [0 > 1 exact] rows where [0 discharged as [selected] select (a > 1)];
             out = let canon project selected keep {a};
             return out as answer(a);
         }
@@ -2835,8 +2835,8 @@ fn blocked_tasks_borrow_disjoint_ranges_and_canon_logical_keys() {
     let physical = syn::parse_quote!(physical {
         relation R(a:i64 [1], b:i64 [1], witness:i64 [1]);
         r = pipe rename R {a -> x,b -> y,witness -> witness};
-        p = pipe range select r if (x >= 3);
-        q = pipe range select p if (y < 4);
+        p = pipe @p_idx bounded [] with r as [] key [] ordered x identity [0 >= 3 exact] rows where [0 discharged as [p] select (x >= 3)];
+        q = pipe @q_idx bounded [] with p as [] key [] ordered y identity [0 < 4 exact] rows where [0 discharged as [q] select (y < 4)];
         g = pipe guard q if (observe(x));
         v = pipe bind g with value:i64 = (*x * 10 + *y);
         out = let canon project v keep {x,value};

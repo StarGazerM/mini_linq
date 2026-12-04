@@ -301,7 +301,7 @@ fn existential_filtered_probe_records_key_only_storage_and_checks_projection() {
     let source: physical::Program = syn::parse_quote! {physical {
         relation L(a:i64); relation R(a:i64,b:i64);
         l = pipe rename L {a -> x}; r = pipe rename R {a -> x,b -> y};
-        selected = let range select r if (y > 1);
+        selected = let @ix_selected bounded [] with r as [] key [] ordered y identity [0 > 1 exact] rows where [0 discharged as [selected] select (y > 1)];
         joined = pipe probe first [x] l,selected;
         result = let canon project joined keep {x}; return result as answer(x);
     }};
@@ -401,7 +401,7 @@ fn composite_filtered_keys_retain_their_original_provider() {
         relation L(a:i64,b:i64); relation R(a:i64,b:i64,c:i64);
         l = pipe rename L {a -> x,b -> y};
         r = pipe rename R {a -> x,b -> y,c -> z};
-        selected = let range select r if (z > 1);
+        selected = let @ix_selected bounded [] with r as [] key [] ordered z identity [0 > 1 exact] rows where [0 discharged as [selected] select (z > 1)];
         joined = pipe probe first [x,y] l,selected;
         result = let canon project joined keep {x,y};
         return result as answer(x,y);
@@ -1138,7 +1138,7 @@ fn scanned_selections_keep_rows_and_reject_a_missing_rows_decision() {
 #[test]
 fn range_filters_project_only_columns_demanded_downstream() {
     let mut source = filtered_source();
-    source.program.definitions[2].operator = syn::parse_quote!(range select r if (value > 0));
+    source.program.definitions[2].operator = syn::parse_quote!(@ix_selected bounded [] with r as [] key [] ordered value identity [0 > 0 exact] rows where [0 discharged as [selected] select (value > 0)]);
     source.program.definitions[7].operator = syn::parse_quote!(project again keep {k});
     source.program.head = syn::parse_quote!(answer(k));
     let target = compile(&source).unwrap();
@@ -1305,4 +1305,205 @@ fn named_host_consumers_do_not_alias_reader_roles() {
         )
         .is_err()
     );
+}
+
+fn tokens(program: &impl ToTokens) -> String {
+    program.to_token_stream().to_string()
+}
+
+/// STR-Executable: a correlated payload read executes as the probe family
+/// the old IX expansion produced, so selection makes the same choices.
+#[test]
+fn correlated_bounded_payload_selects_its_legacy_probe_structures() {
+    let source: physical::Program = syn::parse_quote! {physical {
+        relation L(a:i64,b:i64); relation R(a:i64,c:i64);
+        l = pipe rename L {a -> x,b -> y}; r = let rename R {a -> x,c -> z};
+        j = pipe @ix_j bounded [l] with r as [p] key [x] ordered z identity [0 >= y exact]
+            rows where [0 discharged as [j] select (z >= y)];
+        out = let canon project j keep {x,y,z}; return out as answer(x,y,z);
+    }};
+    let legacy: physical::Program = syn::parse_quote! {physical {
+        relation L(a:i64,b:i64); relation R(a:i64,c:i64);
+        l = pipe rename L {a -> x,b -> y}; r = let rename R {a -> x,c -> z};
+        p = pipe probe first [x] l,r; j = pipe select p if (z >= y);
+        out = let canon project j keep {x,y,z}; return out as answer(x,y,z);
+    }};
+    let executable = structures::executable::expand(&source).unwrap();
+    assert_eq!(tokens(executable.program(&source)), tokens(&legacy));
+    assert!(executable.bounded_witnesses.is_empty());
+    let selected = compile(&source).unwrap();
+    assert_eq!(tokens(&selected), tokens(&compile(&legacy).unwrap()));
+    let facts = contract(&source, &selected).unwrap();
+    assert_eq!(tokens(facts.executable(&source)), tokens(&legacy));
+    check(&source, &selected).unwrap();
+}
+
+/// PH-Witness: membership keeps the source identity on its projection even
+/// when its historical test shares that name, and records one witness read.
+#[test]
+fn bounded_membership_records_its_witness_on_the_source_identity() {
+    let source: physical::Program = syn::parse_quote! {physical {
+        relation L(a:i64,b:i64); relation R(a:i64,c:i64);
+        l = pipe rename L {a -> x,b -> y}; r = let rename R {a -> x,c -> z};
+        j = pipe @ix_j bounded [l] with r as [p] key [x] ordered z identity [0 >= y exact]
+            membership where [0 discharged as [j] select (z >= y)];
+        out = let canon project j keep {x,y}; return out as answer(x,y);
+    }};
+    let expected: physical::Program = syn::parse_quote! {physical {
+        relation L(a:i64,b:i64); relation R(a:i64,c:i64);
+        l = pipe rename L {a -> x,b -> y}; r = let rename R {a -> x,c -> z};
+        p = pipe probe first [x] l,r; __ph_bounded_0 = pipe select p if (z >= y);
+        j = pipe project __ph_bounded_0 keep {x,y};
+        out = let canon project j keep {x,y}; return out as answer(x,y);
+    }};
+    let selected = compile(&source).unwrap();
+    let facts = contract(&source, &selected).unwrap();
+    assert_eq!(tokens(facts.executable(&source)), tokens(&expected));
+    let witness = &facts.bounded_witnesses["j"];
+    assert_eq!(witness.probe, "p");
+    assert_eq!(witness.predicates, ["__ph_bounded_0"]);
+    assert_eq!(witness.discharged, ["__ph_bounded_0".to_string()].into());
+    // A residual (lossy) group must still be tested by every route.
+    let lossy: physical::Program = syn::parse_quote! {physical {
+        relation L(a:i64,b:i64); relation R(a:i64,c:i64);
+        l = pipe rename L {a -> x,b -> y}; r = let rename R {a -> x,c -> z};
+        j = pipe @ix_j bounded [l] with r as [p] key [x] ordered z identity [0 >= y lossy]
+            membership where [0 residual as [j] select (z >= y)];
+        out = let canon project j keep {x,y}; return out as answer(x,y);
+    }};
+    let executable = structures::executable::expand(&lossy).unwrap();
+    assert_eq!(executable.bounded_witnesses["j"].predicates, ["__ph_bounded_0"]);
+    assert!(executable.bounded_witnesses["j"].discharged.is_empty());
+    assert_eq!((witness.left.to_string(), witness.right.to_string()), ("l".into(), "r".into()));
+    assert_eq!(witness.key.iter().map(ToString::to_string).collect::<Vec<_>>(), ["x"]);
+    // An executable graph has no bounded reads left to record.
+    let again = structures::contract::check(facts.executable(&source), &declared(&selected)).unwrap();
+    assert!(again.bounded_witnesses.is_empty());
+    check(&source, &selected).unwrap();
+}
+
+/// The old range read is a closed exact unary window. Its group takes the
+/// final definition's name, so expanding the executable graph is a no-op.
+#[test]
+fn closed_unary_windows_stay_bounded_and_expand_idempotently() {
+    let window = |historical: &str| -> physical::Program {
+        let historical = syn::Ident::new(historical, proc_macro2::Span::call_site());
+        syn::parse_quote! {physical {
+            relation R(a:i64,c:i64);
+            r = pipe rename R {a -> x,c -> z};
+            w = pipe @ix_w bounded [] with r as [] key [] ordered z identity [0 > 1 exact]
+                rows where [0 discharged as [#historical] select (z > 1)];
+            out = let canon project w keep {x,z}; return out as answer(x,z);
+        }}
+    };
+    let source = window("w");
+    assert!(structures::executable::expand(&source).unwrap().program.is_none());
+    let renamed = structures::executable::expand(&window("v")).unwrap();
+    assert_eq!(tokens(renamed.program.as_ref().unwrap()), tokens(&source));
+    let definition = &source.program.definitions[1];
+    let select = structures::executable::selection(&definition.operator).unwrap();
+    let expected: cq_lang_physical::syntax::algebra::Select = syn::parse_quote!(select r if (z > 1));
+    assert_eq!(*select, expected);
+    let selected = compile(&source).unwrap();
+    let facts = contract(&source, &selected).unwrap();
+    assert!(facts.physical.keyed_reads["r"].iter().any(|(reader, columns, supply)| {
+        reader == "w" && columns == &["z"] && *supply == cq_lang_physical::syntax::SupplyKind::Range
+    }));
+    check(&source, &selected).unwrap();
+}
+
+/// A lossy (residual) test is not a window: it executes as an ordinary
+/// selection carrying its whole conjunction.
+#[test]
+fn residual_unary_tests_execute_as_selections() {
+    let source: physical::Program = syn::parse_quote! {physical {
+        relation R(a:i64,c:i64);
+        r = pipe rename R {a -> x,c -> z};
+        w = pipe @ix_w bounded [] with r as [] key [] ordered z identity [0 > 1 lossy]
+            rows where [0 residual as [w] select (z > 1)];
+        out = let canon project w keep {x,z}; return out as answer(x,z);
+    }};
+    let executable = structures::executable::expand(&source).unwrap();
+    let program = executable.program(&source);
+    let expected: physical::Definition = syn::parse_quote!(w = pipe select r if (z > 1););
+    assert_eq!(tokens(&program.program.definitions[1]), tokens(&expected));
+    check(&source, &compile(&source).unwrap()).unwrap();
+}
+
+/// A stored read whose only test is already enforced on its right input
+/// keeps its own identity, mode and readers through a full-heading projection.
+#[test]
+fn restriction_only_stored_reads_keep_their_identity() {
+    let source: physical::Program = syn::parse_quote! {physical {
+        relation R(a:i64,c:i64);
+        r = pipe rename R {a -> x,c -> z}; s = pipe select r if (z > 1);
+        w = let @ix_w bounded [] with s as [] key [] ordered z identity [0 > 1 exact]
+            rows where [0 discharged as [] restrict s (z > 1)];
+        out = let canon project w keep {x,z}; return out as answer(x,z);
+    }};
+    let executable = structures::executable::expand(&source).unwrap();
+    let expected: physical::Definition = syn::parse_quote!(w = let project s keep {x,z};);
+    assert_eq!(tokens(&executable.program(&source).program.definitions[2]), tokens(&expected));
+    check(&source, &compile(&source).unwrap()).unwrap();
+}
+
+/// Unit-parent membership reads its right through an explicit unit parent,
+/// so the witness is the same keyed lookup as a correlated one.
+#[test]
+fn unit_membership_probes_from_an_explicit_unit_parent() {
+    let source: physical::Program = syn::parse_quote! {physical {
+        relation L(a:i64); relation R(a:i64,c:i64);
+        l = pipe rename L {a -> x}; r = pipe rename R {a -> y,c -> z};
+        e = exists @ix_e bounded [] with r as [] key [] ordered z identity [0 > 1 exact]
+            membership where [0 discharged as [e] select (z > 1)];
+        j = pipe probe first [] l,e;
+        out = let canon project j keep {x}; return out as answer(x);
+    }};
+    let expected: physical::Program = syn::parse_quote! {physical {
+        relation L(a:i64); relation R(a:i64,c:i64);
+        l = pipe rename L {a -> x}; r = pipe rename R {a -> y,c -> z};
+        __ph_bounded_0 = pipe unit; __ph_bounded_1 = pipe probe first [] __ph_bounded_0,r;
+        __ph_bounded_2 = pipe select __ph_bounded_1 if (z > 1);
+        e = exists project __ph_bounded_2 keep {};
+        j = pipe probe first [] l,e;
+        out = let canon project j keep {x}; return out as answer(x);
+    }};
+    let selected = compile(&source).unwrap();
+    let facts = contract(&source, &selected).unwrap();
+    assert_eq!(tokens(facts.executable(&source)), tokens(&expected));
+    let witness = &facts.bounded_witnesses["e"];
+    assert_eq!((witness.probe.as_str(), witness.left.to_string()), ("__ph_bounded_1", "__ph_bounded_0".into()));
+    assert_eq!(witness.predicates, ["__ph_bounded_2"]);
+    assert_eq!(witness.discharged, ["__ph_bounded_2".to_string()].into());
+    assert!(witness.key.is_empty());
+    check(&source, &selected).unwrap();
+}
+
+/// The executable witness projection drops the right key, so Physical cannot
+/// prove the returned parents unique there; the boundary Physical lowering
+/// places for that graph is restored (stab shape: start search, end summary).
+#[test]
+fn returned_membership_keeps_a_checked_canonical_boundary() {
+    let source: physical::Program = syn::parse_quote! {physical {
+        relation P(k:i64,p:i64); relation I(k:i64,s:i64,e:i64);
+        r0 = pipe rename P {k -> k,p -> p}; r1 = let rename I {k -> k,s -> s,e -> e};
+        r4 = pipe @i0 bounded [r0] with r1 as [r2] key [k] ordered s identity [0 <= p exact]
+            summary e identity [1 > p lossy] membership
+            where [0 discharged as [r3] select (s <= p), 1 residual as [r4] select (e > p)];
+        r5 = pipe project r4 keep {k,p}; return r5 as answer(k,p);
+    }};
+    let expected: physical::Program = syn::parse_quote! {physical {
+        relation P(k:i64,p:i64); relation I(k:i64,s:i64,e:i64);
+        r0 = pipe rename P {k -> k,p -> p}; r1 = let rename I {k -> k,s -> s,e -> e};
+        r2 = pipe probe first [k] r0,r1; r3 = pipe select r2 if (s <= p);
+        __ph_bounded_0 = pipe select r3 if (e > p); r4 = pipe project __ph_bounded_0 keep {k,p};
+        r5 = let canon project r4 keep {k,p}; return r5 as answer(k,p);
+    }};
+    let selected = compile(&source).unwrap();
+    let facts = contract(&source, &selected).unwrap();
+    assert_eq!(tokens(facts.executable(&source)), tokens(&expected));
+    let witness = &facts.bounded_witnesses["r4"];
+    assert_eq!(witness.predicates, ["r3", "__ph_bounded_0"]);
+    assert_eq!(witness.discharged, ["r3".to_string()].into());
+    check(&source, &selected).unwrap();
 }

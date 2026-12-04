@@ -959,13 +959,28 @@ pub fn counted_capacity(demand: usize) -> usize {
 /// One counted intermediate store of a hole, retained so that a replay can
 /// resume after it: its metadata (read only to locate a miss) and providers.
 pub struct CountedStore {
-    meta: Buffer<u32>,
+    meta: Option<Buffer<u32>>,
+    rows: Option<Buffer<i64>>,
     capacity: usize,
     providers: Vec<PublishedRange>,
 }
 impl CountedStore {
     pub fn new(meta: Buffer<u32>, capacity: usize, providers: Vec<PublishedRange>) -> Self {
-        Self { meta, capacity, providers }
+        Self { meta: Some(meta), rows: None, capacity, providers }
+    }
+    /// A single-reader witness cut owns the flat bag, not a sorted provider.
+    pub fn witness(meta: Buffer<u32>, rows: Buffer<i64>, capacity: usize) -> Self {
+        Self { meta: Some(meta), rows: Some(rows), capacity, providers: Vec::new() }
+    }
+    pub fn empty_witness() -> Self {
+        Self { meta: None, rows: None, capacity: 0, providers: Vec::new() }
+    }
+    pub fn capacity(&self) -> usize { self.capacity }
+    pub fn cut_rows(&self) -> *const i64 {
+        self.rows.as_ref().map_or(std::ptr::null(), |rows| rows.ptr())
+    }
+    pub fn cut_meta(&self) -> *const u32 {
+        self.meta.as_ref().map_or(std::ptr::null(), |meta| meta.ptr())
     }
     pub fn provider(&self, index: usize) -> &PublishedRange {
         &self.providers[index]
@@ -987,7 +1002,8 @@ pub struct Resume {
 /// stores fit, so a sticky failure in the first invalid store is genuine.
 pub fn short_store<'a>(stores: impl IntoIterator<Item = &'a CountedStore>) -> Result<Option<(usize, usize)>> {
     for (index, store) in stores.into_iter().enumerate() {
-        let meta = store.meta.to_host_prefix(3)?;
+        let Some(meta) = &store.meta else { continue; };
+        let meta = meta.to_host_prefix(3)?;
         gpu_datalog_runtime::record_readback();
         if meta[2] != 0 {
             return Err("Sequence device count or fold overflow".into());

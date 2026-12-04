@@ -12,8 +12,12 @@
 //! A store may declare `store capacity N term`; the optional final sequence
 //! statement `output count;`, `output reserve;` or `output bounded;` selects
 //! the final store's output protocol. Bounded output takes its capacity from
-//! that store. A target needing records beyond the machine model refines a
-//! graded program in its own language (ST-Refine, [`Machine::refine`]).
+//! that store. Statements `witness w serial window N;`, after the definitions
+//! and before `output`, schedule a PH-Witness membership `w` as a serial
+//! early-stop search whose candidate extent evidence bounds by `N`
+//! (BE-WitnessSchedule); every other witness is cooperative. A target needing
+//! records beyond the machine model refines a graded program in its own
+//! language (ST-Refine, [`Machine::refine`]).
 //! Codec and provider premises are analysis obligations, not syntax.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,6 +33,8 @@ pub mod blocks;
 pub mod contract;
 mod evidence;
 mod grading;
+mod witness_schedule;
+pub use witness_schedule::{require_witness_parents, witness_extent};
 mod resources;
 pub mod task_execution;
 
@@ -69,6 +75,9 @@ mod kw {
     syn::custom_keyword!(identity);
     syn::custom_keyword!(encoded);
     syn::custom_keyword!(blocks);
+    syn::custom_keyword!(witness);
+    syn::custom_keyword!(serial);
+    syn::custom_keyword!(window);
 }
 
 /// A sequence refinement of separately supplied Physical and Structures programs.
@@ -148,9 +157,65 @@ impl ToTokens for Representation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sequence {
     pub definitions: Vec<Definition>,
+    /// Serial PH-Witness schedules; every unnamed witness is cooperative.
+    pub witnesses: Vec<WitnessStatement>,
     pub output: Option<OutputProtocol>,
 }
 
+/// `witness w serial window N;`: the recorded candidate extent bound of `w`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WitnessStatement {
+    pub name: Ident,
+    pub window: u128,
+}
+
+/// BE-WitnessSchedule: the checked execution of one PH-Witness read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WitnessSchedule {
+    /// Default: candidates of all parents are searched in parallel and each
+    /// parent position is accepted once if any candidate passes every test.
+    /// `parents` identifies those positions; `None` has no stable identity.
+    Cooperative { parents: Option<WitnessParents> },
+    /// Each parent searches its at most `window` candidates in order and stops
+    /// at the first that passes every test.
+    Serial { window: u128 },
+}
+
+/// BE-WitnessSchedule: where a cooperative witness's parent positions live.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WitnessParents {
+    /// Positions of this definition, a non-canonical store or host rows,
+    /// read through tiles and flattens of tiles only.
+    Stored(String),
+    /// Positions of the chain root `root` (a stored or host rows definition,
+    /// or an inline host rows result): every parent row is exactly one root
+    /// row through filters, scalar binds, projections, semi/anti and
+    /// membership compacts, tiles, and lookups that match at most one provider
+    /// row (a covered BE-PrefixBound key), so no cut is needed.
+    Direct { root: String },
+    /// Neither: the parents are rows of one fused chain from its dispatch
+    /// root (per-row steps and expansions, no union, choose, fold, group,
+    /// canon, partition or inline store). The witness mints one ordinal per
+    /// parent row at entry, per attempt; `site` is the checker's dense id of
+    /// this witness's ordinal domain. A target refinement must keep each
+    /// parent row visited once by one chain (ST-Refine).
+    Dynamic { site: usize },
+}
+
+/// BE-WitnessCut: the sizing proof of a dedicated cooperative witness parent
+/// cut, a fresh flat bag store read only by that witness. Its exact count is
+/// never read back by the host: the consumer validates it and replays the
+/// original terminal on overflow, whatever the variant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WitnessCutCapacity {
+    /// The cut reaches host rows `root` through filters, non-expanding maps
+    /// and length-preserving tiles only: at most the host-known `|root|` rows.
+    RootBound { root: String },
+    /// The store's declared capacity: a reservation hint, never a bound.
+    Capacity(usize),
+    /// No host-side size; the count exists only below the host.
+    Device,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Definition {
     pub name: Ident,
@@ -343,6 +408,15 @@ pub struct ResourceColumn {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResourceAllocation {
     Payload { parents: Vec<ResourceColumn> },
+    /// A cooperative PH-Witness expansion (BE-WitnessSchedule): the parent
+    /// columns it carries for its continuation and tests. The parent's stable
+    /// position is implicit; the target layout adds its fixed-width slot. Under
+    /// `WitnessParents::Direct` that slot is the root ordinal.
+    WitnessPayload { parents: Vec<ResourceColumn> },
+    /// An at-most-one-match expansion upstream of a `WitnessParents::Direct`
+    /// witness in its dispatch: like `Payload`, and the target layout adds the
+    /// fixed-width root ordinal slot carried to every later witness.
+    OrdinalPayload { parents: Vec<ResourceColumn> },
     Fold,
 }
 
@@ -581,6 +655,12 @@ pub struct Analysis {
     /// Source-preserving planning advice, never uniqueness premises.
     pub evidence: Evidence,
     pub representation: Representation,
+    /// BE-WitnessSchedule: every PH-Witness membership read by the program,
+    /// keyed by its membership projection.
+    pub witness_schedules: BTreeMap<String, WitnessSchedule>,
+    /// BE-WitnessCut: dedicated parent cuts by store name; aliases of an
+    /// existing publication or host rows have no entry.
+    pub witness_cut_publications: BTreeMap<String, WitnessCutCapacity>,
 }
 
 impl Analysis {
@@ -684,9 +764,22 @@ impl Parse for Sequence {
         let body;
         braced!(body in input);
         let mut definitions = Vec::new();
+        let mut witnesses = Vec::new();
         let mut output = None;
+        let statement = |body: ParseStream<'_>, keyword: bool| keyword && !body.peek2(Token![=]);
         while !body.is_empty() {
-            if body.peek(kw::output) && !body.peek2(Token![=]) {
+            if statement(&body, body.peek(kw::witness)) {
+                body.parse::<kw::witness>()?;
+                let name = body.parse()?;
+                body.parse::<kw::serial>()?;
+                body.parse::<kw::window>()?;
+                let window = body.parse::<LitInt>()?.base10_parse()?;
+                body.parse::<Token![;]>()?;
+                witnesses.push(WitnessStatement { name, window });
+                if !(body.is_empty() || statement(&body, body.peek(kw::witness) || body.peek(kw::output))) {
+                    return Err(body.error("witness schedules must follow every definition, before output"));
+                }
+            } else if body.peek(kw::output) && !body.peek2(Token![=]) {
                 body.parse::<kw::output>()?;
                 output = Some(body.parse()?);
                 body.parse::<Token![;]>()?;
@@ -699,6 +792,7 @@ impl Parse for Sequence {
         }
         Ok(Self {
             definitions,
+            witnesses,
             output,
         })
     }
@@ -707,12 +801,16 @@ impl Parse for Sequence {
 impl ToTokens for Sequence {
     fn to_tokens(&self, tokens: &mut TokenStream) {
         let definitions = &self.definitions;
+        let witnesses = self.witnesses.iter().map(|WitnessStatement { name, window }| {
+            let window = proc_macro2::Literal::u128_unsuffixed(*window);
+            quote! { witness #name serial window #window; }
+        });
         let output = self
             .output
             .as_ref()
             .map(|protocol| quote! { output #protocol; });
         tokens.extend(quote! { sequence {
-            #(#definitions)* #output
+            #(#definitions)* #(#witnesses)* #output
         } });
     }
 }

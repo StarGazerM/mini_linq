@@ -151,7 +151,8 @@ pub(super) fn choose(
             continue;
         }
         let input = match &d.operator {
-            Operator::Point(_, s) | Operator::Range(_, s) => Some(symbol_name(&s.input)),
+            Operator::Point(_, s) => Some(symbol_name(&s.input)),
+            Operator::Bounded(b) if b.closed_window() => Some(symbol_name(&b.read.right)),
             Operator::Semi(_, k) => Some(symbol_name(&k.left)),
             _ => None,
         };
@@ -164,12 +165,17 @@ pub(super) fn choose(
         let spine = match &d.operator {
             Operator::Rename(_) => true,
             Operator::Project(p) => spines.contains(&symbol_name(&p.input)),
-            Operator::Point(_, s) | Operator::Range(_, s) => {
+            Operator::Point(_, s) => {
                 reads.contains(&name)
                     && s.condition.columns().len() == 1
-                    && (!matches!(d.operator, Operator::Point(..))
-                        || s.condition.equalities.len() + s.condition.constraints.len() == 1)
+                    && s.condition.equalities.len() + s.condition.constraints.len() == 1
                     && spines.contains(&symbol_name(&s.input))
+            }
+            Operator::Bounded(b) if b.closed_window() => {
+                reads.contains(&name)
+                    && structures::executable::selection(&d.operator)
+                        .is_some_and(|s| s.condition.columns().len() == 1)
+                    && spines.contains(&symbol_name(&b.read.right))
             }
             Operator::Semi(_, k) => reads.contains(&name) && spines.contains(&symbol_name(&k.left)),
             _ => false,
@@ -190,10 +196,8 @@ pub(super) fn choose(
         if facts.physical.modes[&name] == ModeKind::Let
             && !facts.filtered.contains_key(&name)
             && (facts.retained.contains_key(&name) || several)
-            && matches!(
-                d.operator,
-                Operator::Point(..) | Operator::Range(..) | Operator::Semi(..)
-            )
+            && (matches!(d.operator, Operator::Point(..) | Operator::Semi(..))
+                || matches!(&d.operator, Operator::Bounded(b) if b.closed_window()))
         {
             let ident = &d.name;
             let origin = origin(&name)?;
@@ -233,7 +237,8 @@ pub(super) fn choose(
         reads.retain(|name| {
             let d = defs.iter().find(|d| symbol_name(&d.name) == *name).unwrap();
             let input = match &d.operator {
-                Operator::Point(_, s) | Operator::Range(_, s) => &s.input,
+                Operator::Point(_, s) => &s.input,
+                Operator::Bounded(b) if b.closed_window() => &b.read.right,
                 Operator::Semi(_, k) => &k.left,
                 _ => unreachable!(),
             };
@@ -261,8 +266,9 @@ pub(super) fn choose(
                 current = match &d.operator {
                     Operator::Rename(_) => return true,
                     Operator::Project(p) => symbol_name(&p.input),
-                    Operator::Point(_, s) | Operator::Range(_, s) if reads.contains(&current) => {
-                        symbol_name(&s.input)
+                    Operator::Point(_, s) if reads.contains(&current) => symbol_name(&s.input),
+                    Operator::Bounded(b) if b.closed_window() && reads.contains(&current) => {
+                        symbol_name(&b.read.right)
                     }
                     Operator::Semi(_, k) if reads.contains(&current) => symbol_name(&k.left),
                     _ => return false,

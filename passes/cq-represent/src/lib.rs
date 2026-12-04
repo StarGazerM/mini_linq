@@ -20,7 +20,7 @@ fn eligible(
 ) -> BTreeMap<String, Result<Option<String>, &'static str>> {
     let origins = structures::representation_bases(physical, source, facts);
     let mut decisions = BTreeMap::new();
-    for definition in &physical.program.definitions {
+    for definition in &facts.executable(physical).program.definitions {
         let name = symbol_name(&definition.name);
         let decision = if facts.physical.modes[&name] != ModeKind::Pipe {
             Err("retained results use tuple carriers")
@@ -29,9 +29,8 @@ fn eligible(
         } else {
             let parent = match &definition.operator {
                 Operator::Rename(_) => Ok(None),
-                Operator::Select(s) | Operator::Point(_, s) | Operator::Range(_, s) => {
-                    Ok(Some(symbol_name(&s.input)))
-                }
+                Operator::Select(s) | Operator::Point(_, s) => Ok(Some(symbol_name(&s.input))),
+                Operator::Bounded(b) if b.closed_window() => Ok(Some(symbol_name(&b.read.right))),
                 Operator::Project(p) => Ok(Some(symbol_name(&p.input))),
                 Operator::Semi(_, k) | Operator::Anti(_, k) => Ok(Some(symbol_name(&k.left))),
                 _ => Err("operator is not a direct positional scan-chain step"),
@@ -153,7 +152,7 @@ pub fn compile_with(
     }
     let origins = structures::representation_bases(physical, source, &facts);
     let mut target = source.clone();
-    for definition in &physical.program.definitions {
+    for definition in &facts.executable(physical).program.definitions {
         let name = symbol_name(&definition.name);
         if !selected.contains(&name) || facts.repr.contains_key(&name) {
             continue;

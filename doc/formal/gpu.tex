@@ -15,7 +15,8 @@ parses to equal records and is accepted only by the same checkers.
 
 \Rule{GPU-RootsAdvice}{t\text{ a checked Sequence stack}}{\mathsf{roots}:=\mathsf{spread}\text{; the construction and its support are unchanged}}
 
-\Rule{GPU-Refine}{t\text{ graded on the GPU machine}\quad a\text{ GPU advice}}
+\Rule{GPU-Refine}{t\text{ graded on the GPU machine}\quad a\text{ GPU advice}\\
+ \forall w.\ \sigma_t(w)=\mathsf{cooperative}(c)\Rightarrow c\ne\bot}
  {\mathsf{launches}(t,a)\text{ checked by GPU-Launch, then bindings, then publication storage checked by GPU-PublicationStorage, then realization}}
 \end{mathpar}
 \code{output(reserve\_previous)} sets the Sequence output to \code{reserve}
@@ -27,6 +28,13 @@ The binding-requested head terminal (\code{head;}) and \code{frontier(N);}
 are checked GPU-IR rewrites of the derived launch records
 (GPU-CallerOwned, GPU-FrontierResume); \code{factor;} is a recorded
 terminal argument (GPU-FactorRoot).
+BE-WitnessSchedule supplies the parent-position certificate $c$. GPU-Refine
+rejects a cooperative witness without one: electing a candidate must reduce
+back to exactly its own parent. A tile-local fold cannot group unresolved
+candidates above a cooperative witness; the parent results must first be
+stored. A BE-WitnessCut publishes flat parent rows, not a deferred range.
+Caller-owned output cannot replay a failed attempt: neither Dynamic ordinals
+nor a dedicated parent cut without a proven root bound admit that head cursor.
 
 The GPU \code{decompose} adapter optionally accepts
 \code{codecs [CodecToken \{ codec\_id: Some(0), codec: Some(Type), ordered: true, levels: [[host], [host, device]] \}]}.
@@ -58,6 +66,12 @@ The GPU decompose adapter records retention advice before the generic
 planner and supplies GR-RootTile as its machine's root partition advice;
 $G$ is the GPU launch machine (block width, reservation rows, retention
 threshold and root-tile count).
+After optional retention and before generic decomposition, the adapter advises
+the EXT-SeqWitness parent cut precisely for a cooperative $w$ with
+$c=\bot$ for which PL-WitnessSchedule admits no serial window. It applies
+the checked \code{witness\_cut} rewrite before grading. A small certified
+extent stays available to the generic serial policy; a cooperative witness
+with certified positions needs no new materialization.
 \begin{mathpar}
 \Rule{GR-RetainPrefix}{\varepsilon(\mathsf{root}(d))<w_M\quad
  e_1,\ldots,e_n\text{ the expansions of }d\text{ from its root}\\
@@ -135,7 +149,7 @@ sizes and the fold's implementation scope (whole domain or the first $n$
 local tiles). Omitted items cover a tile in one block pass; an untiled
 expansion batches one block of children with one item. The checker accepts
 any positive implicit strip and requires explicit tiles and fold scopes to be
-the chain's. Under the Sequence statement \code{roots spread} (EXT-SeqRoots),
+the chain's. Under the GPU advice \code{roots spread} (GPU-RootsAdvice),
 every fold-free dispatch records \textsc{Spread}$(m)$ instead: root tiles
 shrink at launch so a small driver occupies every resident block
 (GPU-RootSpread). Without this explicit policy, a potentially underfilled
@@ -230,7 +244,7 @@ raw-candidate programs; checking accepts any legal recorded alternative.
 \Rule{GPU-DistributeExpansion}{d\text{ has a chain with materialized children}\quad
  \varepsilon(\mathsf{root}(c))=\bot\ \lor\ \varepsilon(\mathsf{root}(c))\le w_d\quad
  \text{no tile-local fold scope}}
- {\text{select }\mathsf{Fanout}(w_d)\text{ and the last pre-fold materialized child of each underfilled chain}}
+ {\text{select }\mathsf{Fanout}(w_d)\text{ and the last pre-fold materialized child allowed by GPU-ElectionSlice}}
 \Rule{GPU-FanoutLegal}{d.\mathsf{partition}=\mathsf{Fanout}(w)\quad w>0\quad
  \neg\mathsf{tileLocalFold}(d)\quad \exists c.\ m_c>0}
  {\forall c.\ j_c=\bot\ \lor\ 1\le j_c\le m_c,\quad
@@ -240,6 +254,9 @@ raw-candidate programs; checking accepts any legal recorded alternative.
  q=\lfloor n/g\rfloor,\ r=n\bmod g,\ p_b=bq+\min(b,r)}
  {\text{block }b\text{ visits }[p_b,p_{b+1})\text{ and all of its descendants};
   \ \biguplus_{b<g}[p_b,p_{b+1})=[0,n)}
+\Rule{GPU-ElectionSlice}{e_c=\text{root-loop child index of the first cooperative PH-Witness lookup of }c,\text{ if any}}
+ {j_c\le e_c\text{ when }e_c\text{ exists: selection records }\min(m_c,e_c)\text{ and the checker rejects a deeper split;}\\
+ \text{a chain with a Dynamic witness admits no child split at all}}
 \Rule{DR-ScheduleOverlay}{A\text{ authored schedule}\quad P\text{ planner schedule}\quad
  \mathsf{target}(p)\notin\mathsf{targets}(A)}
  {p\in P\Rightarrow p\text{ is retained; authored geometry overrides only its own targets}}

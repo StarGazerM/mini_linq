@@ -161,7 +161,8 @@ pub(crate) fn check(physical: &crate::physical::Program, program: &Program, fact
         let input = definition.operator.input().map(symbol_name);
         let inherited = definition.operator.operands().iter().any(|i| active.contains(&symbol_name(i)));
         if !is_scan && !inherited { continue; }
-        let carry = matches!(definition.operator, Operator::Rename(_) | Operator::Select(_) | Operator::Point(..) | Operator::Range(..) | Operator::Project(_) | Operator::Bind(_) | Operator::Guard(_));
+        let carry = matches!(definition.operator, Operator::Rename(_) | Operator::Project(_) | Operator::Bind(_) | Operator::Guard(_))
+            || crate::executable::selection(&definition.operator).is_some();
         require(carry || matches!(definition.operator, Operator::Group(_)), "unsupported blocked consumer binding")?;
         if let Operator::Group(group) = &definition.operator {
             let input = symbol_name(&group.input);
@@ -178,7 +179,7 @@ pub(crate) fn check(physical: &crate::physical::Program, program: &Program, fact
             require(matches!(facts.repr.get(&name), Some(Repr::Positions { .. })), "blocked positions must remain positions")?;
             active.insert(name.clone());
         }
-        if let Operator::Select(s) | Operator::Point(_, s) | Operator::Range(_, s) = &definition.operator {
+        if let Some(s) = crate::executable::selection(&definition.operator) {
             check_predicate_operands(&s.condition)?;
             expected_predicates.insert(name.clone());
             let p = contract.predicates.get(&name).ok_or_else(|| syn::Error::new_spanned(&definition.name, "missing exact blocked predicate"))?;
@@ -191,7 +192,7 @@ pub(crate) fn check(physical: &crate::physical::Program, program: &Program, fact
             require(match p.strategy {
                 Strategy::Formula => true,
                 Strategy::Window => s.condition.range_bounds().is_some(),
-                Strategy::Point => columns.len() == 1 && s.condition.equalities.len() + s.condition.constraints.len() == 1 && columns.iter().all(|c| crate::selection_constants(s).contains_key(c)),
+                Strategy::Point => columns.len() == 1 && s.condition.equalities.len() + s.condition.constraints.len() == 1 && columns.iter().all(|c| crate::selection_constants(&s).contains_key(c)),
             }, "predicate strategy does not execute the exact formula")?;
             require(match p.prune {
                 Prune::None => true,

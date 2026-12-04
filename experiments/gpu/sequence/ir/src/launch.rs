@@ -287,7 +287,16 @@ pub(crate) fn derive(
                     InitialCapacity::DispatchCount(seed)
                 }
             };
-            let chains = linear(inner, &definitions, &sources, &analysis.capabilities);
+            let chains = linear(inner, &definitions, &sources, analysis);
+            // BE-WitnessSchedule: a Dynamic witness's ordinals are minted once
+            // per parent row, so its chain's root loop is never sliced.
+            let dynamic_chain = holds_dynamic(inner, &definitions, &sources, analysis);
+            if chains.iter().any(|steps| tile_fold_over_witness(steps)) {
+                return Err(syn::Error::new(
+                    proc_macro2::Span::call_site(),
+                    "BE-WitnessSchedule: a tile-scoped fold above a cooperative witness needs a store between them",
+                ));
+            }
             for steps in &chains {
                 let mut dimensions = Vec::new();
                 for step in steps {
@@ -315,18 +324,21 @@ pub(crate) fn derive(
                 if chains.len() == 1
                     && Some(name) != final_name.as_ref()
                     && !host_references.contains(name)
+                    // A witness cut publishes flat parent rows (BE-WitnessCut).
+                    && !analysis.witness_cut_publications.contains_key(name)
                     && analysis.results.get(name).is_some_and(|result| {
                         !structure_analysis.built.contains_key(result)
                             && !host_results.contains(result)
                     })
                 {
-                    if let Some(at) = steps.iter().rposition(|s| matches!(s, Step::Lookup(..))) {
+                    // A cooperative witness publishes its parents, never a deferred range.
+                    if let Some(at) = steps.iter().rposition(|s| matches!(s, Step::Lookup(_, _, false))) {
                         if steps[at + 1..]
                             .iter()
                             .all(|s| matches!(s, Step::Flatten | Step::Store))
                             && steps[at + 1..].iter().any(|s| matches!(s, Step::Flatten))
                         {
-                            let Step::Lookup(provider, keys) = &steps[at] else {
+                            let Step::Lookup(provider, keys, _) = &steps[at] else {
                                 unreachable!()
                             };
                             if analysis.obligations.iter().any(|o| {
@@ -368,9 +380,12 @@ pub(crate) fn derive(
                 && underfilled_expansion(&execution, &chains, analysis, width)
             {
                 execution.partition = Partition::Fanout { rows: width };
-                for (steps, chain) in chains.iter().zip(&mut execution.chains) {
+                for (steps, chain) in chains.iter().zip(&mut execution.chains).filter(|_| !dynamic_chain) {
                     if chain.strips.len() > 1 && root_estimate(steps, analysis).is_none_or(|n| n <= width as u128) {
+                        // A slice below a cooperative election would split the
+                        // elected subset again: the first witness is the latest.
                         let children = root_loop_children(steps, chain);
+                        let children = first_election(steps).map_or(children, |election| children.min(election));
                         chain.split_child = (children != 0).then_some(children);
                     }
                 }
@@ -435,6 +450,19 @@ fn root_loop_children(steps: &[Step], chain: &ChainExecution) -> usize {
     steps.iter().take_while(|s| !matches!(s, Step::Fold(_)))
         .filter(|s| matches!(s, Step::Lookup(..)))
         .take(chain.strips.len().saturating_sub(1)).count()
+}
+
+/// The root-loop child (1-based, as `split_child`) of the first cooperative
+/// witness: its candidates are elected per parent, so every CTA must reach
+/// it with the same parents and no slice may lie deeper (GPU-ChildSlice).
+/// Formal rule GPU-ElectionSlice: a child slice lies at or above the first cooperative witness lookup of its root loop; derivation records min(children, first election) and the checker rejects a deeper slice, so blocks elect disjoint parents.
+fn first_election(steps: &[Step]) -> Option<usize> {
+    steps
+        .iter()
+        .take_while(|s| !matches!(s, Step::Fold(_)))
+        .filter(|s| matches!(s, Step::Lookup(..)))
+        .position(|s| matches!(s, Step::Lookup(_, _, true)))
+        .map(|at| at + 1)
 }
 
 // Formal rule GPU-OnePart: the evidence for every source must fit a block,
@@ -585,9 +613,10 @@ fn levels<'a>(
         output: &mut Vec<(&'a [Step], bool)>,
     ) {
         for (at, step) in operations.iter().enumerate() {
-            if let Step::Lookup(provider, keys) = step {
+            if let Step::Lookup(provider, keys, witness) = step {
                 let rest = &operations[at + 1..];
-                if deferred == Some((provider, keys))
+                if !witness
+                    && deferred == Some((provider, keys))
                     && rest
                         .iter()
                         .all(|step| matches!(step, Step::Flatten | Step::Store))
@@ -630,6 +659,18 @@ fn active_tile(operations: &[Step]) -> Option<usize> {
         }
     }
     partitions.last().copied().flatten()
+}
+
+/// A fold whose open tile encloses a cooperative witness would group the
+/// witness's candidate strip, not its logical parent positions.
+fn tile_fold_over_witness(steps: &[Step]) -> bool {
+    steps.iter().enumerate().any(|(at, step)| {
+        matches!(step, Step::Fold(_))
+            && active_tile(&steps[..at]).is_some_and(|tile| {
+                steps[tile + 1..at].iter().any(|step| matches!(step, Step::Lookup(_, _, true)))
+                    && !steps[tile + 1..at].iter().any(|step| matches!(step, Step::Store))
+            })
+    })
 }
 
 /// The level's fold scope: the fold's innermost open partition is a tile of
@@ -699,12 +740,21 @@ fn resident_raw_terminal<'a>(
 /// Formal rule GPU-CallerOwned: the enclosing binding can own completion of
 /// a raw terminal append only when no subsequent Sequence operation needs
 /// its length, offsets, or partial folds. Intermediate stores stay private.
+/// Caller-owned output cannot replay an incomplete witness attempt.
+/// A witness cut without a host bound may overflow on the device and replay
+/// the original terminal, which a mutated head cursor cannot (BE-WitnessCut);
+/// so may a Dynamic witness's ordinal domain (BE-WitnessSchedule).
 fn admits_caller_owned(analysis: &crate::Analysis, index: usize) -> bool {
     use crate::publication::{Granularity, PackedKeys, PublicationStorage};
-    resident_raw_terminal(analysis, index).is_some_and(|record| {
-        matches!(&record.storage,
-            PublicationStorage::PackedKeys(PackedKeys { granularity: Granularity::Rows, .. }))
-    })
+    analysis
+        .witness_cut_publications
+        .values()
+        .all(|capacity| matches!(capacity, cq_lang_sequence::WitnessCutCapacity::RootBound { .. }))
+        && !analysis.witness_schedules.values().any(dynamic)
+        && resident_raw_terminal(analysis, index).is_some_and(|record| {
+            matches!(&record.storage,
+                PublicationStorage::PackedKeys(PackedKeys { granularity: Granularity::Rows, .. }))
+        })
 }
 
 /// Checked GPU-IR rewrite at a binding-requested head terminal: the eligible
@@ -904,7 +954,7 @@ pub fn check(program: &Program, analysis: &crate::Analysis) -> syn::Result<()> {
             Publication::DeferredRange { provider, keys } => Some((provider, keys)),
             Publication::Rows => None,
         };
-        let chains = linear(inner, &definitions, &sources, &analysis.capabilities);
+        let chains = linear(inner, &definitions, &sources, analysis);
         if chains.len() != execution.chains.len() {
             return Err(error("chain records differ from the publication's chains"));
         }
@@ -926,9 +976,16 @@ pub fn check(program: &Program, analysis: &crate::Analysis) -> syn::Result<()> {
                 return Err(error("GPU-FanoutLegal: fanout requires a materialized root-loop child"));
             }
         }
+        let dynamic_chain = holds_dynamic(inner, &definitions, &sources, analysis);
         for (steps, record) in chains.iter().zip(&execution.chains) {
             if record.split_child.is_some_and(|i| !fanout || i == 0 || i > root_loop_children(steps, record)) {
                 return Err(error("GPU-ChildSlice: split must name a materialized root-loop child of a fanout partition"));
+            }
+            if record.split_child.is_some() && dynamic_chain {
+                return Err(error("GPU-ChildSlice: a Dynamic witness's chain is never split below its root"));
+            }
+            if record.split_child.zip(first_election(steps)).is_some_and(|(split, election)| split > election) {
+                return Err(error("GPU-ChildSlice: a split may not lie below the first cooperative witness election"));
             }
             let levels = levels(steps, deferred);
             if levels.len() != record.strips.len() {
@@ -967,30 +1024,69 @@ enum Step {
     Rows(String),
     Stored(String),
     Tile { n: usize, items: Option<usize> },
-    Lookup(String, Vec<String>),
+    /// Expanding lookup; `true` for a cooperative PH-Witness, which expands its
+    /// candidates like Lookup+Flatten and then yields each parent position once.
+    Lookup(String, Vec<String>, bool),
     Flatten,
     Store,
     Fold(Monoid),
     Other,
 }
+fn dynamic(schedule: &cq_lang_sequence::WitnessSchedule) -> bool {
+    matches!(schedule, cq_lang_sequence::WitnessSchedule::Cooperative { parents: Some(cq_lang_sequence::WitnessParents::Dynamic { .. }) })
+}
+
+/// The publication's own term (through unpublished references) reads a
+/// Dynamic witness.
+fn holds_dynamic(term: &Term, defs: &BTreeMap<String, &Term>, published: &BTreeSet<String>, analysis: &Analysis) -> bool {
+    let recurse = |term: &Term| holds_dynamic(term, defs, published, analysis);
+    match term {
+        Term::Rows(_) => false,
+        Term::Ref(name) => {
+            let name = symbol_name(name);
+            !published.contains(&name) && defs.get(&name).is_some_and(|term| recurse(term))
+        }
+        Term::Compact(name, inner) if matches!(inner.as_ref(), Term::Lookup { .. }) => {
+            analysis.witness_schedules.get(&symbol_name(name)).is_some_and(dynamic) || recurse(inner)
+        }
+        Term::Map(_, inner)
+        | Term::Compact(_, inner)
+        | Term::Flatten(inner)
+        | Term::Fold(_, inner)
+        | Term::Group(_, inner)
+        | Term::Canon(inner)
+        | Term::Tile { inner, .. }
+        | Term::PartitionK { inner, .. }
+        | Term::Lookup { inner, .. }
+        | Term::Store { inner, .. } => recurse(inner),
+        Term::Choose(arms) => arms.iter().any(|(_, arm)| recurse(arm)),
+        Term::Union(arms) => arms.iter().any(recurse),
+    }
+}
+
 fn linear(
     term: &Term,
     defs: &BTreeMap<String, &Term>,
     published: &BTreeSet<String>,
-    capabilities: &BTreeMap<(String, Vec<String>), Capability>,
+    analysis: &Analysis,
 ) -> Vec<Vec<Step>> {
-    let (inner, step) = match term {
+    let lookup = |provider: &syn::Ident, keys: &[syn::Ident]| {
+        let mut keys: Vec<_> = keys.iter().map(symbol_name).collect();
+        keys.sort();
+        (symbol_name(provider), keys)
+    };
+    let (inner, steps) = match term {
         Term::Rows(name) => return vec![vec![Step::Rows(symbol_name(name))]],
         Term::Union(arms) => {
             return arms
                 .iter()
-                .flat_map(|arm| linear(arm, defs, published, capabilities))
+                .flat_map(|arm| linear(arm, defs, published, analysis))
                 .collect();
         }
         Term::Choose(arms) => {
             return arms
                 .iter()
-                .flat_map(|(_, arm)| linear(arm, defs, published, capabilities))
+                .flat_map(|(_, arm)| linear(arm, defs, published, analysis))
                 .collect();
         }
         Term::Ref(name) => {
@@ -998,51 +1094,58 @@ fn linear(
             return if published.contains(&name) {
                 vec![vec![Step::Stored(name)]]
             } else {
-                linear(defs[&name], defs, published, capabilities)
+                linear(defs[&name], defs, published, analysis)
             };
         }
-        Term::Compact(_, inner) if matches!(inner.as_ref(), Term::Lookup { .. }) => {
-            let Term::Lookup { inner, .. } = inner.as_ref() else {
+        Term::Compact(name, inner) if matches!(inner.as_ref(), Term::Lookup { .. }) => {
+            let Term::Lookup { provider, keys, inner } = inner.as_ref() else {
                 unreachable!()
             };
-            (inner.as_ref(), Step::Other)
+            // BE-WitnessSchedule: cooperative candidates are a payload expansion level.
+            if matches!(
+                analysis.witness_schedules.get(&symbol_name(name)),
+                Some(cq_lang_sequence::WitnessSchedule::Cooperative { .. })
+            ) {
+                let (provider, keys) = lookup(provider, keys);
+                (inner.as_ref(), vec![Step::Lookup(provider, keys, true), Step::Flatten])
+            } else {
+                (inner.as_ref(), vec![Step::Other])
+            }
         }
         Term::Map(_, inner)
         | Term::Compact(_, inner)
         | Term::Canon(inner)
-        | Term::Group(_, inner) => (inner.as_ref(), Step::Other),
-        Term::Flatten(inner) => (inner.as_ref(), Step::Flatten),
-        Term::Store { inner, .. } => (inner.as_ref(), Step::Store),
+        | Term::Group(_, inner) => (inner.as_ref(), vec![Step::Other]),
+        Term::Flatten(inner) => (inner.as_ref(), vec![Step::Flatten]),
+        Term::Store { inner, .. } => (inner.as_ref(), vec![Step::Store]),
         Term::Tile { inner, n, items } => (
             inner.as_ref(),
-            Step::Tile {
+            vec![Step::Tile {
                 n: *n,
                 items: *items,
-            },
+            }],
         ),
-        Term::Fold(monoid, inner) => (inner.as_ref(), Step::Fold(monoid.clone())),
+        Term::Fold(monoid, inner) => (inner.as_ref(), vec![Step::Fold(monoid.clone())]),
         Term::Lookup {
             provider,
             keys,
             inner,
         } => {
-            let provider = symbol_name(provider);
-            let mut keys: Vec<_> = keys.iter().map(symbol_name).collect();
-            keys.sort();
-            let step = if capabilities.get(&(provider.clone(), keys.clone()))
+            let (provider, keys) = lookup(provider, keys);
+            let step = if analysis.capabilities.get(&(provider.clone(), keys.clone()))
                 == Some(&Capability::Membership)
             {
                 Step::Other
             } else {
-                Step::Lookup(provider, keys)
+                Step::Lookup(provider, keys, false)
             };
-            (inner.as_ref(), step)
+            (inner.as_ref(), vec![step])
         }
-        Term::PartitionK { inner, .. } => (inner.as_ref(), Step::Other),
+        Term::PartitionK { inner, .. } => (inner.as_ref(), vec![Step::Other]),
     };
-    let mut chains = linear(inner, defs, published, capabilities);
-    for steps in &mut chains {
-        steps.push(step.clone());
+    let mut chains = linear(inner, defs, published, analysis);
+    for chain in &mut chains {
+        chain.extend(steps.iter().cloned());
     }
     chains
 }
@@ -1080,5 +1183,26 @@ fn references(
         | Term::Tile { inner, .. }
         | Term::Lookup { inner, .. }
         | Term::PartitionK { inner, .. } => references(inner, defs, sources, output),
+    }
+}
+
+#[cfg(test)]
+mod witness_tests {
+    use super::*;
+
+    #[test]
+    fn a_tile_fold_may_not_group_a_cooperative_witness_candidate_strip() {
+        let witness = |cooperative| Step::Lookup("s".into(), vec!["a".into()], cooperative);
+        let tile = || Step::Tile { n: 8, items: None };
+        let chain = |steps: Vec<Step>| [vec![Step::Rows("l".into())], steps].concat();
+        let fold = || Step::Fold(Monoid::Count);
+        assert!(tile_fold_over_witness(&chain(vec![tile(), witness(true), Step::Flatten, fold()])));
+        // A store between the witness and the fold reduces materialized parents.
+        assert!(!tile_fold_over_witness(&chain(vec![tile(), witness(true), Step::Flatten, Step::Store, fold()])));
+        // Whole-domain folds and ordinary expansions keep their scopes.
+        assert!(!tile_fold_over_witness(&chain(vec![witness(true), Step::Flatten, fold()])));
+        assert!(!tile_fold_over_witness(&chain(vec![tile(), witness(false), Step::Flatten, fold()])));
+        // A tile opened after the witness groups compacted parents only.
+        assert!(!tile_fold_over_witness(&chain(vec![witness(true), Step::Flatten, tile(), fold()])));
     }
 }

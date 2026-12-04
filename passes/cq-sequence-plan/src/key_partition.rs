@@ -198,7 +198,7 @@ pub(crate) fn apply(
         else {
             continue;
         };
-        if partial_groups && partial_group(&planned.physical, &definition.term) {
+        if partial_groups && partial_group(structures_analysis.executable(&planned.physical), &definition.term) {
             keys.clear();
         } else if keys.is_empty() {
             continue;
@@ -510,6 +510,8 @@ fn provider_store(term: &Term) -> bool {
 }
 
 fn keys(physical: &physical::Program, structures: &structures::Program, structures_analysis: &structures::Analysis, facts: &Analysis, name: &Ident, term: &Term) -> Option<Vec<Ident>> {
+    // Sequence names resolve in the executable graph Structures checked.
+    let physical = structures_analysis.executable(physical);
     match term {
         Term::Canon(_) => {
             let result = facts.results.get(&symbol_name(name))?;

@@ -181,16 +181,13 @@ fn eligible_cuts(
     facts: &Facts, sources: &BTreeMap<String, SourceRealization>,
     definition: &Definition, mut visit: impl FnMut(RangeCut),
 ) {
-    let select = match &definition.operator {
-        Operator::Select(s) | Operator::Point(_, s) | Operator::Range(_, s) => s,
-        _ => return,
-    };
+    let Some(select) = cq_lang_structures::executable::selection(&definition.operator) else { return };
     let mut input = symbol_name(&select.input);
     let keyed = loop {
         let Some(definition) = facts.definitions.get(&input) else { return };
         match &definition.operator {
             Operator::Probe(_, join) if join.columns.is_empty() => break join,
-            Operator::Select(s) | Operator::Range(_, s) | Operator::Point(_, s) => input = symbol_name(&s.input),
+            op if cq_lang_structures::executable::selection(op).is_some() => input = symbol_name(op.input().unwrap()),
             Operator::Guard(g) => input = symbol_name(&g.input),
             Operator::Project(p) => input = symbol_name(&p.input),
             _ => return,
@@ -202,7 +199,8 @@ fn eligible_cuts(
     let Some(leading) = facts.structure_analysis.host_layouts.get(host).and_then(|layout| layout.first()) else { return };
     let Some((field, _)) = source.columns.iter().find(|(_, original)| *original == leading) else { return };
     let identity = &facts.analysis.representation.identity;
-    if !identity.contains(field) || facts.codecs.column(field).is_some() { return; }
+    let read = &facts.analysis.gpu_bindings.relation_inputs[host];
+    if !identity.contains(field) || read.scalar(0).order.is_none() { return; }
     let lhs = &facts.structure_analysis.physical.headings[&symbol_name(&keyed.left)];
     for c in &select.condition.constraints {
         c.column_bounds(&mut |lo, hi, inclusive| {
@@ -216,28 +214,6 @@ fn eligible_cuts(
     }
 }
 
-/// Witness elimination is not a bag law. The result must be canonical and
-/// parent-only, reached through nothing but pure filters and projections.
-fn existence_suffix(facts: &Facts, probe: &str) -> Option<BTreeSet<String>> {
-    let body = &facts.physical.program;
-    if body.consumer_canonical.is_none() && !body.head_dedup() { return None; }
-    let Operator::Probe(_, join) = &facts.definitions[probe].operator else { return None };
-    let headings = &facts.structure_analysis.physical.headings;
-    let mut name = symbol_name(&body.returned);
-    let parent = &headings[&symbol_name(&join.left)];
-    if !headings[&name].iter().all(|c| parent.contains(c)) { return None; }
-    let mut suffix = BTreeSet::new();
-    while name != probe {
-        suffix.insert(name.clone());
-        match &facts.definitions.get(&name)?.operator {
-            Operator::Select(s) | Operator::Point(_, s) | Operator::Range(_, s) => name = symbol_name(&s.input),
-            Operator::Guard(g) => name = symbol_name(&g.input),
-            Operator::Project(p) => name = symbol_name(&p.input),
-            _ => return None,
-        }
-    }
-    Some(suffix)
-}
 
 /// Pair comparisons at the very same Physical probe. A selection is a
 /// witness only on a row-preserving continuation, and printing still needs
@@ -245,16 +221,13 @@ fn existence_suffix(facts: &Facts, probe: &str) -> Option<BTreeSet<String>> {
 fn stab_witnesses(facts: &Facts, sources: &BTreeMap<String, SourceRealization>) -> Vec<StabProbe> {
     let mut ends = BTreeMap::<_, (Vec<_>, Vec<_>)>::new();
     for (name, definition) in &facts.definitions {
-        let select = match &definition.operator {
-            Operator::Select(s) | Operator::Point(_, s) | Operator::Range(_, s) => s,
-            _ => continue,
-        };
+        let Some(select) = cq_lang_structures::executable::selection(&definition.operator) else { continue };
         let mut input = symbol_name(&select.input);
         let Some(join) = (loop {
             match facts.definitions.get(&input).map(|d| &d.operator) {
                 Some(Operator::Probe(_, j)) if j.columns.is_empty() => break Some(j),
-                Some(Operator::Select(s) | Operator::Point(_, s) | Operator::Range(_, s)) =>
-                    input = symbol_name(&s.input),
+                Some(op) if cq_lang_structures::executable::selection(op).is_some() =>
+                    input = symbol_name(op.input().unwrap()),
                 Some(Operator::Guard(g)) => input = symbol_name(&g.input),
                 Some(Operator::Project(p)) => input = symbol_name(&p.input),
                 _ => break None,
@@ -264,20 +237,19 @@ fn stab_witnesses(facts: &Facts, sources: &BTreeMap<String, SourceRealization>) 
         let Some(source) = sources.get(&provider) else { continue };
         let SourceOrigin::RadixRelation { host, .. } = &source.origin else { continue };
         let layout = &facts.structure_analysis.host_layouts[host];
-        let Some(schema) = facts.analysis.gpu_bindings.relation_inputs[host].provider.input.as_ref() else { continue };
+        let read = &facts.analysis.gpu_bindings.relation_inputs[host];
         let lhs = &facts.structure_analysis.physical.headings[&symbol_name(&join.left)];
         let identity = &facts.analysis.representation.identity;
         for condition in &select.condition.constraints {
             condition.column_bounds(&mut |lo, hi, inclusive| {
                 let (lo, hi) = (symbol_name(lo), symbol_name(hi));
                 for (point, endpoint, start) in [(&hi, &lo, true), (&lo, &hi, false)] {
-                    if !lhs.contains(point) || !identity.contains(point) || !identity.contains(endpoint)
-                        || facts.codecs.column(endpoint).is_some() { continue; }
+                    if !lhs.contains(point) || !identity.contains(point) || !identity.contains(endpoint) { continue; }
                     let Some(original) = source.columns.get(endpoint) else { continue };
                     let Some(field) = layout.iter().position(|c| c == original) else { continue };
-                    let col = &schema.columns[field];
-                    if start != (field == 0) || col.codec.is_some() || col.logical != col.storage
-                        || col.storage != schema.columns[0].storage { continue; }
+                    let scalar = read.scalar(field);
+                    if start != (field == 0) || scalar.order.is_none()
+                        || scalar != read.scalar(0) { continue; }
                     let (starts, ends) = ends.entry((input.clone(), provider.clone(), point.clone())).or_default();
                     if start { starts.push((name.clone(), inclusive)); }
                     else { ends.push((name.clone(), field, inclusive)); }
@@ -286,15 +258,13 @@ fn stab_witnesses(facts: &Facts, sources: &BTreeMap<String, SourceRealization>) 
         }
     }
     let mut probes = Vec::new();
-    for ((probe, provider, point), (starts, ends)) in ends {
-        let existence = existence_suffix(facts, &probe);
+    for ((_probe, provider, point), (starts, ends)) in ends {
         for (start_predicate, start_inclusive) in starts {
             for (end_predicate, end_field, end_inclusive) in &ends {
                 probes.push(StabProbe {
                     provider: provider.clone(), point: point.clone(),
                     start_predicate: start_predicate.clone(), start_inclusive,
                     end_predicate: end_predicate.clone(), end_field: *end_field, end_inclusive: *end_inclusive,
-                    existence: existence.clone(),
                 });
             }
         }
@@ -479,6 +449,7 @@ impl<'a> Facts<'a> {
         structure_analysis: &'a cq_lang_structures::Analysis,
         analysis: &'a Analysis,
     ) -> syn::Result<Self> {
+        let physical = structure_analysis.executable(physical);
         let definitions: BTreeMap<_, _> = physical
             .program
             .definitions
@@ -743,7 +714,8 @@ fn captures(facts: &Facts) -> syn::Result<Captures> {
                     &facts.codecs,
                 )
             }
-            Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) => {
+            op @ (Operator::Select(_) | Operator::Point(..) | Operator::Bounded(_)) => {
+                let select = cq_lang_structures::executable::selection(op).expect("executable selection");
                 let types = &structure_analysis.physical.rows[&symbol_name(&select.input)].types;
                 captures.relational(&select.condition, types, &facts.codecs)?
             }
@@ -753,8 +725,7 @@ fn captures(facts: &Facts) -> syn::Result<Captures> {
         records.device.insert(name.clone(), expression);
     }
     for (name, definition) in &facts.definitions {
-        if let Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) =
-            &definition.operator
+        if let Some(select) = cq_lang_structures::executable::selection(&definition.operator)
         {
             let types = &structure_analysis.physical.rows[&symbol_name(&select.input)].types;
             let mut condition = select.condition.clone();
@@ -810,7 +781,13 @@ pub(crate) fn host_bound(
             continue;
         };
         match &mut definition.operator {
-            Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) => {
+            Operator::Bounded(_) => {
+                let mut select = cq_lang_structures::executable::selection(&definition.operator)
+                    .expect("closed executable window").into_owned();
+                select.condition = condition.clone();
+                definition.operator = Operator::Select(Box::new(select));
+            }
+            Operator::Select(select) | Operator::Point(_, select) => {
                 select.condition = condition.clone();
             }
             Operator::Rename(rename) => {
@@ -1046,7 +1023,7 @@ fn tile_spine<'a>(
         spine.push(definition);
         match &definition.operator {
             Operator::Rename(rename) if rename.constants.is_none() => break,
-            Operator::Select(_) | Operator::Point(_, _) | Operator::Range(_, _)
+            Operator::Select(_) | Operator::Point(_, _) | Operator::Bounded(_)
             | Operator::Guard(_) | Operator::Project(_) => {}
             Operator::Bind(bind) if bind.for_token.is_none() => {}
             _ => return None,
@@ -1066,8 +1043,8 @@ fn tile_spine<'a>(
     for definition in &spine {
         match &definition.operator {
             Operator::Rename(_) | Operator::Project(_) => {}
-            Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select)
-                if tile_condition_column(&select.condition, &columns).is_some() => {}
+            op if cq_lang_structures::executable::selection(op).is_some_and(|s|
+                tile_condition_column(&s.condition, &columns).is_some()) => {}
             _ => return None,
         }
         if symbol_name(&definition.name) == source {
@@ -1126,7 +1103,7 @@ fn tile_predicate_definitions(
 ) -> BTreeMap<String, Definition> {
     let mut predicate = predicate.clone();
     match &mut predicate.operator {
-        Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) => {
+        Operator::Select(select) | Operator::Point(_, select) => {
             select.input = rename.name.clone();
         }
         _ => unreachable!("tile predicate is a relational selection"),
@@ -1161,8 +1138,7 @@ fn select_tiles(
         let mut loaded = BTreeSet::new();
         for definition in &spine {
             let consumer = symbol_name(&definition.name);
-            if let Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) =
-                &bound[&consumer].operator
+            if let Some(select) = cq_lang_structures::executable::selection(&bound[&consumer].operator)
                 && tile_condition_column(&select.condition, &source.columns).is_some()
             {
                 let isolated = tile_predicate_definitions(spine[0], &bound[&consumer]);
@@ -1174,8 +1150,7 @@ fn select_tiles(
                     column: interval.column,
                     bounds: interval.bounds,
                 });
-            } else if let Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) =
-                &definition.operator
+            } else if let Some(select) = cq_lang_structures::executable::selection(&definition.operator)
             {
                 loaded.extend(select.condition.columns().into_iter().filter(|field| source.columns.contains_key(field)));
             }
@@ -1231,8 +1206,7 @@ fn check_tiles(
     let mut loaded = BTreeSet::new();
     for definition in spine {
         let consumer = symbol_name(&definition.name);
-        if let Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) =
-            &bound[&consumer].operator
+        if let Some(select) = cq_lang_structures::executable::selection(&bound[&consumer].operator)
             && let Some(column) = tile_condition_column(&select.condition, &source.columns)
         {
             let test = tests.next().ok_or_else(fail)?;
@@ -1244,8 +1218,7 @@ fn check_tiles(
                 &consumer, host, &source.columns,
                 Some(&Interval { column: test.column.clone(), bounds: test.bounds.clone() }),
             )?;
-        } else if let Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) =
-            &definition.operator
+        } else if let Some(select) = cq_lang_structures::executable::selection(&definition.operator)
         {
             loaded.extend(select.condition.columns().into_iter().filter(|field| source.columns.contains_key(field)));
         }
@@ -2746,8 +2719,9 @@ fn check_resident_chain(
             .ok_or_else(|| error("resident source chain names an unknown definition"))?;
         match &definition.operator {
             Operator::Rename(rename) => break rename,
-            Operator::Select(select) | Operator::Point(_, select) | Operator::Range(_, select) => {
-                selections.push((current.clone(), &select.condition));
+            op @ (Operator::Select(_) | Operator::Point(..) | Operator::Bounded(_)) => {
+                let select = cq_lang_structures::executable::selection(op).expect("executable selection");
+                selections.push((current.clone(), select.condition.clone()));
                 current = symbol_name(&select.input);
             }
             Operator::Project(project) => current = symbol_name(&project.input),
@@ -2893,6 +2867,10 @@ mod tests {
     use cq_lang_gpu::realization::{Capture, IntervalBound};
 
     fn correlated_orders() -> (Stack, Analysis) {
+        correlated_storage(syn::parse_quote!(i32))
+    }
+
+    fn correlated_storage(storage: syn::Type) -> (Stack, Analysis) {
         graded(syn::parse_quote! {
             physical {
                 relation L(lo:i32,hi:i32) = (&windows);
@@ -2911,9 +2889,9 @@ mod tests {
                 l host scan = @radix_relation input { keys 2; columns [i32 => i32,i32 => i32] }
                     radix { word u64; offset u64; ratio 4; radix_bits 0; merge_tile 32 }
                     as ::gpu_datalog_runtime::RadixLayout<(i32,i32),(),u64,u64,()> [];
-                r host scan = @radix_relation input { keys 2; columns [i32 => i32,i32 => i32] }
+                r host scan = @radix_relation input { keys 2; columns [i32 => #storage,i32 => i32] }
                     radix { word u64; offset u64; ratio 4; radix_bits 0; merge_tile 32 }
-                    as ::gpu_datalog_runtime::RadixLayout<(i32,i32),(),u64,u64,()> [];
+                    as ::gpu_datalog_runtime::RadixLayout<(#storage,i32),(),u64,u64,()> [];
             }
             sequence {
                 l = store rows l; r = rows r; j = flatten lookup r [] flatten tile 256 l;
@@ -2925,13 +2903,21 @@ mod tests {
     }
 
     #[test]
+    fn unproven_scalar_order_keeps_correlated_predicates_residual() {
+        let (_, analysis) = correlated_storage(syn::parse_quote!(OtherCarrier));
+        let records = &analysis.gpu_bindings.realization;
+        assert!(records.rejection.is_none());
+        assert!(records.range_probes.is_empty());
+        assert!(records.stab_probes.is_empty());
+    }
+
+    #[test]
     fn interval_stab_rejects_wrong_endpoint() {
         rejects(correlated_orders(), &[
             &|r| r.stab_probes[0].end_field = 0,
             &|r| r.stab_probes[0].point = "lo".into(),
             &|r| r.stab_probes[0].end_inclusive = false,
             &|r| r.stab_probes[0].start_predicate = "a".into(),
-            &|r| r.stab_probes[0].existence = Some(BTreeSet::new()),
         ]);
     }
 

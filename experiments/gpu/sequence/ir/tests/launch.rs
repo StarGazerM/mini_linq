@@ -539,9 +539,121 @@ fn caller_owned_refines_only_the_checked_raw_terminal() {
     refused(|a| a.output = Some(("other".into(), OutputProtocol::Reserve)));
     refused(|a| a.gpu_publications.get_mut("a").unwrap().arena = None);
     refused(|a| {
+        a.witness_schedules.insert("w".into(), cq_lang_sequence::WitnessSchedule::Cooperative {
+            parents: Some(cq_lang_sequence::WitnessParents::Dynamic { site: 0 }),
+        });
+    });
+    refused(|a| { a.witness_cut_publications.insert("cut".into(), cq_lang_sequence::WitnessCutCapacity::Device); });
+    refused(|a| {
         a.gpu_publications.get_mut("a").unwrap().storage =
             publication::PublicationStorage::FlatRows(publication::FlatRows { columns: vec!["a".into(), "b".into()], width: 2 })
     });
+}
+
+#[test]
+fn direct_witness_allows_caller_owned_output() {
+    let (p, mut analysis) = arena_fixture();
+    analysis.witness_schedules.insert("w".into(), cq_lang_sequence::WitnessSchedule::Cooperative {
+        parents: Some(cq_lang_sequence::WitnessParents::Direct { root: "l".into() }),
+    });
+    assert!(cq_lang_gpu::request_caller_owned(&p, &mut analysis).unwrap());
+}
+
+/// A small root feeds an ordinary lookup (child 1), a witness election (2),
+/// then another lookup (3). A unique first lookup preserves the root ordinal;
+/// a fanout requires a Dynamic ordinal minted before splitting its window.
+fn witness_chain(unique: bool, parent: proc_macro2::TokenStream) -> Stack {
+    let (relation, rename) = if unique {
+        (quote!(relation R(a:u32);), quote!(r = let rename R {a -> a};))
+    } else {
+        (quote!(relation R(a:u32,b:u32);), quote!(r = let rename R {a -> a,b -> b};))
+    };
+    syn::parse2(quote! {
+        physical {
+            relation L(a:u32,x:i64); #relation relation S(a:u32,y:i64); relation T(a:u32,z:i64);
+            l = pipe rename L {a -> a,x -> x}; #rename
+            s = let rename S {a -> a,y -> y}; t = let rename T {a -> a,z -> z};
+            j = pipe probe first [a] l,r;
+            jx = pipe select j if (x > 0);
+            w = pipe @w_idx bounded [jx] with s as [wj] key [a] ordered y identity [0 < x exact]
+                membership where [0 discharged as [wt] select (y < x)];
+            k = pipe probe first [a] w,t; answer = let canon project k keep {a,z}; return answer as answer(a,z);
+        } structures { providers {
+            reader = Reader { reads [exact, range, membership], build inferred };
+            provider = Provider { reads [exact, range, membership], build inferred };
+            sort = ::cq_storage::dedup::Sort { reads [distinct, comparator_rows], build inferred, shared };
+        }
+            l host scan = @reader as Reader []; r host scan = @reader as Reader [];
+            s host scan = @reader as Reader []; t host scan = @reader as Reader [];
+            r = @provider as Provider [a]; s = @provider as Provider [a]; t = @provider as Provider [a];
+            answer rows = @sort as ::cq_storage::dedup::Sort; answer canon = rows;
+        } sequence {
+            result = store canon map answer flatten lookup t [a] compact w lookup s [a] #parent;
+        } graded target { result at device; }
+        evidence from authored("witness election split fixture") { count L = 4; }
+    }).unwrap()
+}
+
+/// Observe the checked launch before the unrelated provider binding phase.
+fn witness_launch(p: &Stack) -> syn::Result<Analysis> {
+    thread_local! { static CAPTURE: std::cell::RefCell<Option<Analysis>> = const { std::cell::RefCell::new(None) }; }
+    let target = cq_lang_gpu::Machine {
+        block_threads: 256, reserve_rows: 1024, retain_prefix_rows: 1 << 20, root_tiles: 2,
+        bindings: |_,_,_,_,a| {
+            CAPTURE.with(|slot| slot.replace(Some(a.clone())));
+            Err(syn::Error::new(proc_macro2::Span::call_site(), "launch captured"))
+        },
+        realize: |_,_,_,_,_| unreachable!(),
+    };
+    let error = cq_lang_gpu::check_grading(&p.physical, &p.structures, p, &device(), &Default::default(), &target).unwrap_err();
+    CAPTURE.with(|slot| slot.take()).ok_or(error)
+}
+
+fn split_launch(unique: bool) -> (Stack, Analysis) {
+    let p = witness_chain(unique, quote!(map jx flatten lookup r [a] rows l));
+    let analysis = witness_launch(&p).unwrap();
+    assert!(matches!(analysis.launches[0].partition, cq_lang_gpu::Partition::Fanout { .. }));
+    (p, analysis)
+}
+
+fn check_split(p: &Stack, analysis: &Analysis, split: usize) -> syn::Result<()> {
+    let mut forged = analysis.clone();
+    forged.launches[0].chains[0].split_child = Some(split);
+    cq_lang_gpu::check(&p.program, &forged)
+}
+
+#[test]
+fn a_child_slice_never_lies_below_the_first_witness_election() {
+    use cq_lang_sequence::{WitnessParents, WitnessSchedule};
+    let (p, analysis) = split_launch(true);
+    assert!(matches!(analysis.witness_schedules["w"], WitnessSchedule::Cooperative { parents: Some(WitnessParents::Direct { .. }) }));
+    assert_eq!(analysis.launches[0].chains[0].split_child, Some(2));
+    check_split(&p, &analysis, 1).unwrap();
+    check_split(&p, &analysis, 2).unwrap();
+    assert!(check_split(&p, &analysis, 3).unwrap_err().to_string().contains("below the first cooperative witness election"));
+}
+
+#[test]
+fn a_dynamic_witness_dispatch_is_never_split_below_its_root() {
+    use cq_lang_sequence::{WitnessParents, WitnessSchedule};
+    let (p, analysis) = split_launch(false);
+    assert!(matches!(analysis.witness_schedules["w"], WitnessSchedule::Cooperative { parents: Some(WitnessParents::Dynamic { .. }) }));
+    assert_eq!(analysis.launches[0].chains[0].split_child, None);
+    assert!(check_split(&p, &analysis, 1).unwrap_err().to_string().contains("a Dynamic witness's chain is never split"));
+}
+
+#[test]
+fn gpu_refinement_rejects_an_unaddressable_witness() {
+    let mut p = witness_chain(false, quote!(map jx flatten lookup r [a] rows l));
+    p.program.sequence = syn::parse_quote!(sequence {
+        l = rows l;
+        jx = map jx flatten lookup r [a] l;
+        w = compact w lookup s [a] choose [len l < 4 => jx, else => jx];
+        result = store canon map answer flatten lookup t [a] w;
+    });
+    grade(&mut p, quote!(l at host; jx at host; w at host; result at host;));
+    let message = witness_launch(&p).unwrap_err().to_string();
+    assert!(message.contains("BE-WitnessSchedule") && message.contains("a choose has no single fused chain"), "{message}");
 }
 
 #[test]

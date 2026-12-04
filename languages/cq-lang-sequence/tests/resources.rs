@@ -315,3 +315,104 @@ fn a_host_consumer_requires_expanded_rows_instead_of_virtual_ranges() {
     assert_eq!(chain.len(), 1);
     assert_eq!(parents(&chain[0]), ["a"]);
 }
+
+fn witness_program(schedule: proc_macro2::TokenStream, evidence: proc_macro2::TokenStream) -> Program {
+    syn::parse2(quote! {
+        physical {
+            relation L(a:u32,x:i64); relation R(a:u32,b:u32); relation S(b:u32,y:i64);
+            l = pipe rename L {a -> a,x -> x};
+            r = let rename R {a -> a,b -> b};
+            s = let rename S {b -> b,y -> y};
+            j = pipe probe first [a] l,r;
+            w = pipe @w_idx bounded [j] with s as [wj] key [b] ordered y identity [0 < x exact] membership where [0 discharged as [wt] select (y < x)];
+            projected = let canon project w keep {b};
+            return projected as answer(b);
+        } structures { providers { reader = Reader { reads [exact, range, membership], build inferred }; provider = Provider { reads [exact, range, membership], build inferred }; sort = ::cq_storage::dedup::Sort { reads [distinct, comparator_rows], build inferred, shared }; }
+            l host scan = @reader as Reader [];
+            r host scan = @reader as Reader [];
+            s host scan = @reader as Reader [];
+            r = @provider as Provider [a];
+            s = @provider as Provider [b];
+            projected rows = @sort as ::cq_storage::dedup::Sort; projected canon = rows;
+        } sequence {
+            result = store canon map projected compact w lookup s [b] flatten lookup r [a] rows l;
+            #schedule
+        } graded target { result at engine; }
+        #evidence
+    })
+    .unwrap()
+}
+
+#[test]
+fn witness_tests_keep_their_parent_columns_live_across_an_earlier_payload() {
+    // `x` is read only by the PH-Witness test `y < x` of `w`; its parent
+    // slot must survive the earlier expansion of `j` under either schedule.
+    let analysis = common::check_grading(&witness_program(quote!(), quote!()), &machine()).unwrap();
+    let chain = &shape(&analysis, "result").chains[0];
+    assert_eq!(chain.len(), 2);
+    assert_eq!(parents(&chain[0]), ["x"]);
+    // Cooperative: the candidates are a payload level carrying the parent's
+    // continuation (`b`) and test (`x`) columns, never the provider's `y`.
+    let ResourceAllocation::WitnessPayload { parents: carried } = &chain[1] else {
+        panic!("expected a cooperative witness payload")
+    };
+    assert_eq!(carried.iter().map(|column| column.name.as_str()).collect::<Vec<_>>(), ["b", "x"]);
+    // Serial under evidence: a membership search, with no candidate level.
+    let serial = witness_program(
+        quote!(witness w serial window 4;),
+        quote!(evidence from authored("witness resources fixture") { count S = 4; }),
+    );
+    let analysis = common::check_grading(&serial, &machine()).unwrap();
+    let chain = &shape(&analysis, "result").chains[0];
+    assert_eq!(chain.len(), 1);
+    assert_eq!(parents(&chain[0]), ["x"]);
+}
+
+#[test]
+fn a_direct_witness_carries_the_root_ordinal_through_its_unique_expansion() {
+    // `r` is keyed by `a` alone: each `l` row matches at most one `r` row, so
+    // `w`'s parents are `l` positions, carried as an ordinal by the expansion.
+    let program: Program = syn::parse2(quote! {
+        physical {
+            relation L(a:u32,x:i64); relation R(a:u32); relation S(a:u32,y:i64);
+            l = pipe rename L {a -> a,x -> x};
+            r = let rename R {a -> a};
+            s = let rename S {a -> a,y -> y};
+            j = pipe probe first [a] l,r;
+            w = pipe @w_idx bounded [j] with s as [wj] key [a] ordered y identity [0 < x exact] membership where [0 discharged as [wt] select (y < x)];
+            projected = let canon project w keep {a};
+            return projected as answer(a);
+        } structures { providers { reader = Reader { reads [exact, range, membership], build inferred }; provider = Provider { reads [exact, range, membership], build inferred }; sort = ::cq_storage::dedup::Sort { reads [distinct, comparator_rows], build inferred, shared }; }
+            l host scan = @reader as Reader [];
+            r host scan = @reader as Reader [];
+            s host scan = @reader as Reader [];
+            r = @provider as Provider [a];
+            s = @provider as Provider [a];
+            projected rows = @sort as ::cq_storage::dedup::Sort; projected canon = rows;
+        } sequence {
+            result = store canon map projected compact w lookup s [a] flatten lookup r [a] rows l;
+        } graded target { result at engine; }
+    })
+    .unwrap();
+    let analysis = common::check_grading(&program, &machine()).unwrap();
+    assert_eq!(
+        analysis.witness_schedules["w"],
+        cq_lang_sequence::WitnessSchedule::Cooperative {
+            parents: Some(cq_lang_sequence::WitnessParents::Direct { root: "l".into() })
+        },
+    );
+    let chain = &shape(&analysis, "result").chains[0];
+    assert!(matches!(chain[0], ResourceAllocation::OrdinalPayload { .. }), "{chain:?}");
+    assert!(matches!(chain[1], ResourceAllocation::WitnessPayload { .. }), "{chain:?}");
+    // The fanout of `witness_program` mints its ordinal at the witness: the
+    // expansion stays a plain payload.
+    let analysis = common::check_grading(&witness_program(quote!(), quote!()), &machine()).unwrap();
+    assert_eq!(
+        analysis.witness_schedules["w"],
+        cq_lang_sequence::WitnessSchedule::Cooperative {
+            parents: Some(cq_lang_sequence::WitnessParents::Dynamic { site: 0 })
+        },
+    );
+    assert!(matches!(shape(&analysis, "result").chains[0][0], ResourceAllocation::Payload { .. }));
+    assert!(matches!(shape(&analysis, "result").chains[0][1], ResourceAllocation::WitnessPayload { .. }));
+}
