@@ -193,20 +193,24 @@ pub(crate) fn check(
     Ok(schedules)
 }
 
-/// GPU premise of BE-WitnessSchedule: a cooperative witness reduces per
-/// stable parent position, so it reads a stored cut or direct root positions.
-pub(crate) fn check_materialized(
-    program: &Program,
+/// Target premise of BE-WitnessSchedule, checked by a refinement whose
+/// cooperative witnesses reduce per stable parent position (ST-Refine): every
+/// cooperative witness reads a stored cut, direct root positions or minted
+/// ordinals; otherwise the error names the first step hiding its parents.
+pub fn require_witness_parents(
     physical: &crate::structures::physical::Program,
-    witnesses: &BTreeMap<String, crate::structures::executable::WitnessRead>,
+    structure_analysis: &crate::structures::Analysis,
+    program: &Program,
     analysis: &crate::Analysis,
 ) -> syn::Result<()> {
+    let physical = structure_analysis.executable(physical);
+    let witnesses = &structure_analysis.bounded_witnesses;
     let blocked = analysis
         .witness_schedules
         .iter()
         .find(|(_, schedule)| matches!(schedule, WitnessSchedule::Cooperative { parents: None }));
     let Some((name, _)) = blocked else { return Ok(()) };
-    let reason = parent_positions(program, physical, witnesses, &analysis.prefix_bounds, &analysis.results)
+    let reason = parent_positions(program, &physical, witnesses, &analysis.prefix_bounds, &analysis.results)
         .remove(name)
         .and_then(Result::err)
         .unwrap_or_default();
@@ -218,7 +222,7 @@ pub(crate) fn check_materialized(
         .find(|definition| symbol_name(definition) == *name)
         .cloned()
         .unwrap_or_else(|| syn::Ident::new(name, proc_macro2::Span::call_site()));
-    fail(&ident, &format!("cooperative witness `{name}` on a GPU needs a parent cut: {reason}"))
+    fail(&ident, &format!("cooperative witness `{name}` needs a parent cut: {reason}"))
 }
 
 /// Formal rule BE-WitnessCut: a cooperative witness's parent store is a dedicated cut iff it is a fresh flat bag store (no Canon, one row level) whose only reader, by reference, length guard, statistic or output, is that witness's parent slot, and whose producer reads no Dynamic witness in its own dispatch; its capacity is RootBound when its term reaches host rows through filters, non-expanding maps and length-preserving tiles only, else its declared capacity hint, else Device. Host rows and shared stores are aliases without an entry.

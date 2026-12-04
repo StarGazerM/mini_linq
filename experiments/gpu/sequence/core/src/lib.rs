@@ -20,6 +20,7 @@ mod realize;
 mod reduce;
 mod rows;
 mod tiles;
+pub mod plan;
 pub mod runs;
 
 pub use arena::{ArenaMode, translate_arena, translate_arena_head, translate_arena_mode, translate_arena_private};
@@ -62,20 +63,43 @@ pub fn check_structures(
 /// Collective block width of every generated CUDA template.
 pub(crate) const BLOCK_THREADS: u32 = 256;
 
+/// GPU launch parameters and the target's binding and realization selectors.
+pub fn launch_machine() -> cq_lang_gpu::Machine {
+    cq_lang_gpu::Machine {
+        block_threads: BLOCK_THREADS,
+        reserve_rows: 256,
+        retain_prefix_rows: 65536,
+        // GR-RootTile: two resident blocks on each of the target's 142 SMs
+        // (RTX 6000 Ada); measured root-tile sweeps peak near this count.
+        root_tiles: 284,
+        bindings: bindings::select,
+        realize: realize::select,
+    }
+}
+
+/// ST-Refine during generic grading and planning: the unadvised GPU
+/// refinement must exist; it reports the dispatches publishing range offsets.
+fn refine(refining: &cq_lang_sequence::Refining<'_>) -> syn::Result<cq_lang_sequence::RangePublications> {
+    cq_lang_gpu::refine(refining, &cq_lang_gpu::Program::default(), &launch_machine())
+        .map(|refined| refined.range_publications())
+}
+
+/// Grade on the GPU machine and refine with the recorded GPU advice.
+pub fn check_grading(
+    physical: &cq_lang_structures::physical::Program,
+    structures: &cq_lang_structures::Program,
+    program: &cq_lang_sequence::Program,
+    refinement: &cq_lang_gpu::Program,
+) -> syn::Result<cq_lang_gpu::Analysis> {
+    cq_lang_gpu::check_grading(physical, structures, program, &machine(), refinement, &launch_machine())
+}
+
 /// Host publication over separated, dynamically scheduled device blocks.
 /// Each block is collaborative; lanes are sequential leaves (no warp level).
 pub fn machine() -> Machine {
     Machine {
-        gpu: Some(cq_lang_sequence::gpu::Machine {
-            block_threads: BLOCK_THREADS,
-            reserve_rows: 256,
-            retain_prefix_rows: 65536,
-            // GR-RootTile: two resident blocks on each of the target's 142 SMs
-            // (RTX 6000 Ada); measured root-tile sweeps peak near this count.
-            root_tiles: 284,
-            bindings: bindings::select,
-            realize: realize::select,
-        }),
+        refine: Some(refine),
+        root_partition: Some(plan::root_tile),
         name: syn::parse_quote!(gpu),
         items: 4,
         key_partition_threshold: 65536,

@@ -65,7 +65,9 @@
 //! `realization { physical { ... } structures { ... } sequence { ... } }`,
 //! omitting Sequence before its lowering. [`Annotation`] parses and checks each
 //! annotation against its separately supplied upper programs. Observers print
-//! only the selected IR.
+//! the selected IR; a Sequence boundary (`sequence`, `decompose`, `grade`)
+//! prints the complete checked `realization { .. }` stack, because a Sequence
+//! program is checked against, and means nothing without, its exact bases.
 //! Authored entry parses Physical, then Structures against Physical, then Sequence
 //! against both bases; annotations do not embed upper programs. The carrier checks
 //! these actual seams rather than comparing printed token prefixes.
@@ -88,7 +90,7 @@
 pub mod planning;
 
 mod realization;
-pub use realization::{Annotation, Sequence, Structures, Valuation};
+pub use realization::{Annotation, Refinement, Sequence, Structures, Valuation};
 
 use std::collections::BTreeSet;
 
@@ -117,7 +119,8 @@ mod kw {
 pub trait Language: Parse + ToTokens {
     fn check(&self) -> syn::Result<()>;
     fn check_rewrite(source: &Self, target: &Self) -> syn::Result<()>;
-    /// Printed selected IR, without the realization transport envelope.
+    /// Printed selected IR. Annotation carriers print only their annotation,
+    /// except [`Sequence`], which prints its complete stack.
     fn program_tokens(&self) -> TokenStream {
         self.to_token_stream()
     }

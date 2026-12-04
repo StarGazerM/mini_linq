@@ -1,0 +1,3 @@
+(executable
+ (name gpucert)
+ (libraries gpucertified unix))

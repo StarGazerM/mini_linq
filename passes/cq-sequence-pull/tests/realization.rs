@@ -550,6 +550,10 @@ fn projected_membership_probes_keep_flat_rows_inside_outer_tiles() {
             let mut program = cq_sequence_lowering::compile(&physical, &structures).unwrap();
             if tiled {
                 program.sequence.definitions[0].term = syn::parse_quote!(tile 2 rows l);
+                // BE-Output: per-tile canon proves no global key, so the tiled
+                // answer is canonicalized again after its tiles are joined.
+                program.sequence.definitions.last_mut().unwrap().term =
+                    syn::parse_quote!(store canon flatten out);
             }
             let analysis =
                 cq_lang_sequence::check_grading(&physical, &structures, &program, &cq_sequence_pull::machine()).unwrap();

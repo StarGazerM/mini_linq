@@ -27,7 +27,7 @@ enum Operation {
         membership: bool,
         /// Columns the expansion's children read from their parent besides
         /// its later uses: every PH-Smallest side's bound prefix, which each
-        /// candidate's membership tests re-read (GPU-Smallest).
+        /// candidate's membership tests re-read.
         carried: Columns,
         /// A cooperative PH-Witness: candidates expand as this level and each
         /// parent position is yielded once (BE-WitnessSchedule).
@@ -89,6 +89,7 @@ pub(crate) fn dispatch_shape(
     program: &Program,
     analysis: &Analysis,
     dispatch: &Dispatch,
+    range_publication: bool,
     machine: &Machine,
 ) -> syn::Result<DispatchShape> {
     // Sequence results name the executable graph that Structures checked.
@@ -208,12 +209,7 @@ pub(crate) fn dispatch_shape(
             .iter()
             .any(|operation| matches!(operation, Operation::Canon))
     });
-    let virtual_range = dispatch.gpu.as_ref().is_some_and(|execution| {
-        matches!(
-            execution.publication,
-            crate::gpu::Publication::DeferredRange { .. }
-        )
-    });
+    let virtual_range = range_publication;
     let outputs = if final_output {
         let returned = symbol_name(&physical.program.returned);
         physical.program.head

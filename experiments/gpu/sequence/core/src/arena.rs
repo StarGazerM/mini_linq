@@ -1,8 +1,9 @@
 //! Caller-owned candidate publication for checked GPU Sequence programs.
 
 use crate::emit::Terminal;
-use cq_lang_sequence::gpu::publication::ArenaRows;
-use cq_lang_sequence::{Analysis, Program};
+use cq_lang_gpu::publication::ArenaRows;
+use cq_lang_gpu::Analysis;
+use cq_lang_sequence::Program;
 use proc_macro2::TokenStream;
 use quote::quote;
 
@@ -48,10 +49,13 @@ pub fn translate_arena_head(
     analysis: Analysis,
     arena: &syn::Expr,
 ) -> syn::Result<syn::Expr> {
-    translate_arena_mode(physical, structures, program, analysis, arena, ArenaMode::Head, None)
+    translate_arena_mode(physical, structures, program, analysis, arena, ArenaMode::Head, None, false)
 }
 
 /// Translate the selected publication ABI with its caller's placement contract.
+/// `factor_roots` is the terminal's recorded GPU-FactorRoot argument: the
+/// hole's plan factors its delta root, so an eligible root chain is emitted
+/// factored.
 pub fn translate_arena_mode(
     physical: &cq_lang_structures::physical::Program,
     structures: &cq_lang_structures::Program,
@@ -60,14 +64,15 @@ pub fn translate_arena_mode(
     arena: &syn::Expr,
     mode: ArenaMode,
     rule: Option<&crate::DatalogRule>,
+    factor_roots: bool,
 ) -> syn::Result<syn::Expr> {
     // Refine the selected publication ABI before checking its realization.
     let counters = std::env::var_os("CQ_EXPANSION_COUNTERS").is_some();
     let append = mode == ArenaMode::Head && !counters
-        && cq_lang_sequence::gpu::request_head_cursor(program, &mut analysis);
+        && cq_lang_gpu::request_caller_owned(program, &mut analysis)?;
     let terminal = if mode == ArenaMode::Private { Terminal::Private(arena) } else { Terminal::Arena(arena) };
     let expression = crate::emit::translate_with_metadata(
-        physical, structures, program, &analysis, terminal, counters, &Default::default(), None, rule,
+        physical, structures, program, &analysis, terminal, counters, &Default::default(), None, rule, factor_roots,
     )?;
     if mode != ArenaMode::Head || append {
         Ok(expression)

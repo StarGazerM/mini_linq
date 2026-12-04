@@ -190,162 +190,6 @@ fn a_store_produced_by_a_dynamic_witness_is_never_a_cut() {
     assert!(analysis.witness_cut_publications.is_empty());
 }
 
-thread_local! {
-    /// The checked GPU executions handed to the target's bindings.
-    static DERIVED: std::cell::RefCell<Option<cq_lang_sequence::Analysis>> = const { std::cell::RefCell::new(None) };
-}
-
-/// A GPU target whose device level distributes collaborative blocks; its
-/// bindings capture the derived and checked executions, then stop grading.
-fn gpu_target() -> cq_lang_sequence::Machine {
-    let level = |name: &str, host_rust, collaborative, dynamic, width, children| cq_lang_sequence::LevelNode {
-        name: syn::parse_str(name).unwrap(),
-        host_rust,
-        collaborative,
-        dynamic,
-        width,
-        shared_bytes: None,
-        children,
-    };
-    cq_lang_sequence::Machine {
-        gpu: Some(cq_lang_sequence::gpu::Machine {
-            block_threads: 256,
-            reserve_rows: 1024,
-            retain_prefix_rows: 1 << 20,
-            root_tiles: 2,
-            bindings: |_, _, _, _, analysis| {
-                DERIVED.with(|derived| *derived.borrow_mut() = Some(analysis.clone()));
-                Err(syn::Error::new(proc_macro2::Span::call_site(), "executions captured"))
-            },
-            realize: |_, _, _, _, _| unreachable!("stopped at bindings"),
-        }),
-        name: syn::parse_quote!(target),
-        items: 4,
-        key_partition_threshold: 65536,
-        key_partition_cache_threshold: 1 << 20,
-        root: level("host", true, false, false, None, vec![level(
-            "device",
-            false,
-            false,
-            true,
-            None,
-            vec![level("block", false, true, false, Some(256), vec![level("lane", false, false, false, None, vec![])])],
-        )]),
-        layout: None,
-    }
-}
-
-/// BE-WitnessSchedule on a GPU: the ordinals of a Dynamic witness are minted
-/// once per parent row, so its dispatch is never split below the root; the
-/// same small root with Direct parents is split across blocks.
-#[test]
-fn a_dynamic_witness_dispatch_is_never_split_below_its_root() {
-    let graded = |unique| {
-        let mut stack = probed_sequence(unique, quote! {
-            result = store map answer compact w lookup s [a] map jx flatten lookup r [a] rows l;
-        });
-        stack.program.evidence = syn::parse_quote!(evidence from authored("witness split fixture") { count L = 4; });
-        stack.program.graded = Some(syn::parse_quote!(graded target { result at device; }));
-        let stopped = common::check_grading(&stack, &gpu_target()).unwrap_err().to_string();
-        assert!(stopped.contains("executions captured"), "{stopped}");
-        let analysis = DERIVED.with(|derived| derived.borrow_mut().take()).unwrap();
-        (stack, analysis)
-    };
-    let splits = |analysis: &cq_lang_sequence::Analysis| -> Vec<usize> {
-        analysis
-            .dispatches
-            .iter()
-            .filter_map(|dispatch| dispatch.gpu.as_ref())
-            .flat_map(|execution| &execution.chains)
-            .filter_map(|chain| chain.split_child)
-            .collect()
-    };
-    let (_, direct) = graded(true);
-    let split = splits(&direct);
-    assert!(!split.is_empty(), "the Direct control splits its small root");
-    let (stack, dynamic) = graded(false);
-    assert!(matches!(
-        dynamic.witness_schedules["w"],
-        WitnessSchedule::Cooperative { parents: Some(WitnessParents::Dynamic { .. }) }
-    ));
-    assert!(splits(&dynamic).is_empty(), "a Dynamic witness's dispatch is never split");
-    // A planner that split it anyway is rejected by the launch checker.
-    let mut forged = dynamic.clone();
-    for execution in forged.dispatches.iter_mut().filter_map(|dispatch| dispatch.gpu.as_mut()) {
-        if matches!(execution.partition, cq_lang_sequence::gpu::Partition::Fanout { .. }) {
-            for chain in &mut execution.chains {
-                chain.split_child = Some(split[0]);
-            }
-        }
-    }
-    assert!(!splits(&forged).is_empty(), "the fixture has a fanout dispatch to split");
-    let error = cq_lang_sequence::gpu::check(&stack, &forged).unwrap_err().to_string();
-    assert!(error.contains("a Dynamic witness's chain is never split"), "{error}");
-}
-
-/// GPU-ChildSlice below an election: each `l` row is expanded by `r` (one
-/// match, Direct parents), elected by the witness `w`, then expanded by `t`.
-/// Slicing at `w` lets each CTA elect its own parents; slicing the later `t`
-/// would repeat the election in every CTA and split only its elected subset.
-fn elected_then_expanded() -> Stack {
-    syn::parse2(quote! {
-        physical {
-            relation L(a:u32,x:i64); relation R(a:u32); relation S(a:u32,y:i64); relation T(a:u32,z:i64);
-            l = pipe rename L {a -> a,x -> x};
-            r = let rename R {a -> a};
-            s = let rename S {a -> a,y -> y};
-            t = let rename T {a -> a,z -> z};
-            j = pipe probe first [a] l,r;
-            jx = pipe select j if (x > 0);
-            w = pipe @w_idx bounded [jx] with s as [wj] key [a] ordered y identity [0 < x exact] membership where [0 discharged as [wt] select (y < x)];
-            k = pipe probe first [a] w,t;
-            answer = let canon project k keep {a,z};
-            return answer as answer(a,z);
-        } structures { providers { reader = Reader { reads [exact, range, membership], build inferred }; provider = Provider { reads [exact, range, membership], build inferred }; sort = ::cq_storage::dedup::Sort { reads [distinct, comparator_rows], build inferred, shared }; }
-            l host scan = @reader as Reader [];
-            r host scan = @reader as Reader [];
-            s host scan = @reader as Reader [];
-            t host scan = @reader as Reader [];
-            r = @provider as Provider [a];
-            s = @provider as Provider [a];
-            t = @provider as Provider [a];
-            answer rows = @sort as ::cq_storage::dedup::Sort; answer canon = rows;
-        } sequence {
-            result = store map answer flatten lookup t [a] compact w lookup s [a] map jx flatten lookup r [a] rows l;
-        }
-        evidence from authored("election split fixture") { count L = 4; }
-    })
-    .unwrap()
-}
-
-#[test]
-fn a_child_slice_never_lies_below_the_first_witness_election() {
-    let mut stack = elected_then_expanded();
-    stack.program.graded = Some(syn::parse_quote!(graded target { result at device; }));
-    let stopped = common::check_grading(&stack, &gpu_target()).unwrap_err().to_string();
-    assert!(stopped.contains("executions captured"), "{stopped}");
-    let analysis = DERIVED.with(|derived| derived.borrow_mut().take()).unwrap();
-    assert!(matches!(
-        analysis.witness_schedules["w"],
-        WitnessSchedule::Cooperative { parents: Some(WitnessParents::Direct { .. }) }
-    ));
-    // Root-loop children: `r` (1), the election `w` (2), `t` (3).
-    let execution = analysis.dispatches.iter().find_map(|dispatch| dispatch.gpu.as_ref()).unwrap();
-    assert!(matches!(execution.partition, cq_lang_sequence::gpu::Partition::Fanout { .. }));
-    assert_eq!(execution.chains[0].split_child, Some(2), "the first election is the latest split");
-    // A split at or above the election is accepted; one below it is not.
-    let with_split = |split| {
-        let mut forged = analysis.clone();
-        let execution = forged.dispatches.iter_mut().find_map(|dispatch| dispatch.gpu.as_mut()).unwrap();
-        execution.chains[0].split_child = Some(split);
-        cq_lang_sequence::gpu::check(&stack, &forged)
-    };
-    with_split(1).unwrap();
-    with_split(2).unwrap();
-    let error = with_split(3).unwrap_err().to_string();
-    assert!(error.contains("below the first cooperative witness election"), "{error}");
-}
-
 #[test]
 fn serial_witness_requires_evidence_bounding_its_candidate_extent() {
     for window in [8u128, 9] {
@@ -362,7 +206,7 @@ fn serial_witness_requires_evidence_bounding_its_candidate_extent() {
 #[test]
 fn serial_statements_follow_every_definition_and_roundtrip() {
     let program: cq_lang_sequence::Program = syn::parse2(quote! {
-        sequence { l = rows l; witness w serial window 4; roots spread; output count; }
+        sequence { l = rows l; witness w serial window 4; output count; }
     })
     .unwrap();
     assert_eq!(program, syn::parse2(quote::ToTokens::to_token_stream(&program)).unwrap());
@@ -394,41 +238,21 @@ fn a_covered_prefix_key_bounds_the_extent_by_one_across_runs() {
 }
 
 #[test]
-fn gpu_grading_rejects_a_cooperative_witness_without_a_parent_cut() {
-    let mut machine = cq_lang_sequence::Machine {
-        gpu: Some(cq_lang_sequence::gpu::Machine {
-            block_threads: 256,
-            reserve_rows: 1024,
-            retain_prefix_rows: 1024,
-            root_tiles: 2,
-            bindings: |_, _, _, _, _| unreachable!("rejected before target bindings"),
-            realize: |_, _, _, _, _| unreachable!("rejected before realization"),
-        }),
-        name: syn::parse_quote!(gpu),
-        items: 1,
-        key_partition_threshold: 65536,
-        key_partition_cache_threshold: 1 << 20,
-        root: cq_lang_sequence::LevelNode {
-            name: syn::parse_quote!(host),
-            host_rust: true,
-            collaborative: false,
-            dynamic: false,
-            width: None,
-            shared_bytes: None,
-            children: Vec::new(),
-        },
-        layout: None,
+fn a_target_requiring_parent_identity_rejects_a_witness_without_one() {
+    let require = |stack: &Stack| {
+        let analysis = common::check(stack).unwrap();
+        let structure_analysis = cq_lang_sequence::structures::contract::check(&stack.physical, &stack.structures).unwrap();
+        cq_lang_sequence::require_witness_parents(&stack.physical, &structure_analysis, &stack.program, &analysis)
     };
-    let mut unfused = probed(false, quote!(choose [len l < 4 => jx, else => jx]));
-    unfused.program.graded = Some(syn::parse_quote!(graded gpu { l at host; jx at host; w at host; result at host; }));
-    let message = common::check_grading(&unfused, &machine).unwrap_err().to_string();
+    let message = require(&probed(false, quote!(choose [len l < 4 => jx, else => jx]))).unwrap_err().to_string();
     assert!(
         message.contains("BE-WitnessSchedule") && message.contains("a choose has no single fused chain"),
         "{message}"
     );
-    // The same rule on a host machine leaves the uncut witness cooperative.
-    machine.gpu = None;
-    common::check_grading(&unfused, &machine).unwrap();
+    // Direct, Dynamic and Stored parents each have an identity.
+    require(&probed(true, quote!(jx))).unwrap();
+    require(&probed(false, quote!(jx))).unwrap();
+    require(&cooperative(quote!(flatten tile 8 cut), quote!(cut = store lx;))).unwrap();
 }
 
 fn cuts(stack: &Stack) -> std::collections::BTreeMap<String, WitnessCutCapacity> {

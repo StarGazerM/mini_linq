@@ -11,7 +11,7 @@
 //! expose their own internal boundaries. Observation preserves pass arguments
 //! and preceding rewrites; terminal Rust is captured after translation.
 //! See [`cq_stage`](https://docs.rs/cq-stage) for the protocol and decision fields.
-//! Queries denote `bottom + Set`: a panic aborts evaluation; relational equality
+//! Queries denote finite sets: a panic violates the totality premise and aborts evaluation; relational equality
 //! requires Leibniz-admissible Eq and ordered reads require total, consistent Ord.
 //! Rust binds and guards preserve their written ancestry and free variables.
 //!
@@ -91,6 +91,13 @@ pub mod passes {
         select, sequence, sequential, stage, translate_pull,
     };
 }
+
+/// Link identity of this exact facade build: its `TypeId` differs between
+/// facade artifacts compiled against different dependency graphs, so test
+/// harnesses select the artifact their own binary links rather than whichever
+/// facade build a shared target directory happens to contain.
+#[doc(hidden)]
+pub struct LinkIdentity;
 
 #[cfg(doctest)]
 mod positional_misuse;

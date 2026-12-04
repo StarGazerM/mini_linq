@@ -3,7 +3,8 @@
 
 \paragraph{Grammar.} A standalone named DAG; declarations and output are part of it.
 \begin{lstlisting}
-RA ::= relational { Decl* (r = Op;)* output r as Head; }
+RA ::= relational { Decl* Captures (r = Op;)* output r as Head; }
+Captures ::= [capture { (Let; | if RustExpr; | DomainCapture;)* }]
 Op ::= unit | rename R {source -> variable, ...} [constants {source = Const, ...}]
      | natural_join l with r | semijoin l with r
      | bounded [l?] with r as [joinResult?] key [columns]
@@ -12,6 +13,8 @@ Op ::= unit | rename R {source -> variable, ...} [constants {source = Const, ...
      | guard r if (Expr) [Environment]
      | bind r with [for] Pat [: Type] = (Expr) [Environment]
      | union r1, r2, ... [BlockOrigin] | anti [F] l, r
+     | group r by [k, ...] { (a: Type = Agg([Expr]);)* }
+Agg ::= count | sum | min | max
 Environment ::= scope[names]
 BlockOrigin ::= block free[F] interface[I]
                 [fallback] [over prefix] [domain input]
@@ -20,6 +23,16 @@ ReadPredicate ::= source (residual | discharged) as [result?]
                   (select (Theta) | restrict selection (Theta)
                    | guard [capture] (Expr) [Environment])
 \end{lstlisting}
+This is the parser grammar of \code{cq_lang_ra::Program} and \code{Plan}
+(languages/cq-lang-ra/src/lib.rs:78-104); \code{group} is
+\code{cq_syntax::algebra::Group} (languages/cq-syntax/src/algebra.rs:34-49;
+aggregate bindings :53-65; an empty argument parses as none, :115-123).
+\code{Captures} is the A-Capture list of the CQ section, carried unchanged:
+host-once values, never heading columns; the output head and group
+keys/arguments may name them (WF-Capture). Group aggregates fold over the
+distinct complete input valuations of each key, so arguments retain
+multiplicity across distinct valuations; an empty key list (global group)
+has one row.
 A \code{rename} names a declared relation; its identity is its result name.
 Its mapping and constant bindings partition the declared columns. A binding's
 \code{Const} is a literal or the closed reference \code{@(k)} of the
@@ -191,7 +204,10 @@ one input row may produce many distinct extensions (or none).
 
 \paragraph{Meaning.} Section~\ref{sec:denotation}'s total operators over the
 DAG; a name denotes an immutable set and promises neither materialization nor
-a reusable iterator. Ordered fallback chooses its first nonempty arm.
+a reusable iterator. A union of fallback origin denotes the plain union of its
+arms (RA-Union). The per-prefix-row choice of the first nonempty branch
+(Block-Else) is carried by the arms themselves: each later arm is restricted
+by an antijoin with the earlier ones, and \code{fallback} records that origin.
 Guards, scalar binds and generators are pure-total Kleisli steps.
 
 \paragraph{Recorded decisions.} Join shape and association, where each relational

@@ -1,4 +1,3 @@
-use cq_lang_sequence::check_grading;
 include!("support/stack.rs");
 use quote::quote;
 
@@ -6,10 +5,14 @@ use quote::quote;
 fn host_union_concatenates_published_dispatches_before_optional_canon() {
     for canonical in [false, true] {
         let canon = canonical.then(|| quote!(canon));
+        // BE-Output: without the union's canon, a canonical consumer owns the
+        // returned set boundary of the duplicate-bearing answer.
+        let consumer = (!canonical).then(|| quote!(consumer canonical;));
         let Stack { physical, structures, program } = syn::parse2(quote! {
             physical {
                 relation R(a:u32) = (&data.r);
                 relation S(a:u32) = (&data.s);
+                #consumer
                 r = pipe rename R {a -> a};
                 s = pipe rename S {a -> a};
                 answer = let canon union r,s;
@@ -43,10 +46,10 @@ fn host_union_concatenates_published_dispatches_before_optional_canon() {
         })
         .unwrap();
         let program = cq_gpu_sequence_core::runs::record_representation(&physical, &structures, &program).unwrap();
-        let analysis = check_grading(&physical, &structures, &program, &cq_gpu_sequence::machine()).unwrap();
+        let analysis = cq_gpu_sequence::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
         assert_eq!(analysis.dispatches.len(), 2);
-        use cq_lang_sequence::gpu::publication::{self, PublicationStorage};
+        use cq_lang_gpu::publication::{self, PublicationStorage};
         for name in ["left", "right"] {
             assert!(matches!(
                 analysis.gpu_publications[name].storage,

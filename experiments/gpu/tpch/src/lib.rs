@@ -5,6 +5,8 @@ pub mod cache;
 pub mod key_domains;
 pub mod loader;
 pub mod manifest;
+#[cfg(feature = "certificates")]
+pub mod certificate;
 #[cfg(test)]
 mod nullable;
 #[allow(warnings)]
@@ -28,6 +30,16 @@ pub fn plans() -> Result<Vec<Value>> {
 
 pub fn data_root() -> PathBuf {
     PathBuf::from(env!("TPCH_GPU_COMPILED_ROOT"))
+}
+
+/// Run `query` once on the GPU and write its per-run result certificate to
+/// `directory` (certify/gpu-cert/README.md). Returns, per stage, the
+/// `execute` and certificate-writing wall times in milliseconds; `None` when
+/// no executor was compiled for the query.
+#[cfg(feature = "certificates")]
+pub fn certify(query: &str, manifest: &Manifest, mode: &str, directory: &Path) -> Result<Option<Vec<(f64, f64)>>> {
+    let _scope = cq_gpu_sequence_runtime::QueryScope::new();
+    generated::certify(query, manifest, mode, directory)
 }
 
 pub fn run(

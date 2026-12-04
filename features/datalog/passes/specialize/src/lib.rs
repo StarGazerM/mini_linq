@@ -7,8 +7,13 @@
 //!
 //! Predicates are hoisted only in rules with step variants (the rule reads a
 //! member of its head's component), the only rules evaluated per round; a
-//! rule with seed variants only runs once and keeps its predicates. In such a
-//! rule, DL-Reflexive first drops `x <= x`,
+//! rule with seed variants only runs once and keeps its predicates. A
+//! predicate is hoisted only when each of its target atoms is read as a
+//! non-delta occurrence by some step variant (the rule has a changing
+//! occurrence other than the target): a target that is the rule's only
+//! changing occurrence is always the delta scan of the step version, where the
+//! predicate is a per-row test on fresh rows and a view would only add
+//! maintenance. In such a rule, DL-Reflexive first drops `x <= x`,
 //! `x >= x` and `x == x`; then every written H-Local predicate
 //! ([`cq_lang_cq::hypergraph::local_predicates`], the single source of truth
 //! with CQ planning) with nonempty targets and closed parameters joins the
@@ -43,20 +48,29 @@ struct Derivation {
 }
 
 impl Derivation {
-    fn of(rule: &Query, recursive: bool) -> Self {
+    /// `changing`: the rule's changing body positions (`Analysis::changing_positions`).
+    fn of(rule: &Query, changing: &[usize]) -> Self {
+        let recursive = !changing.is_empty();
         let rule_variables = views::rule_variables(rule);
-        let body: cq_syntax::CommaList<BodyItem> = if recursive {
-            rule.body
-                .iter()
-                .filter(|item| !views::reflexive(item))
-                .cloned()
-                .collect()
-        } else {
-            rule.body.clone()
-        };
+        // Changing positions renumbered past the clauses DL-Reflexive drops.
+        let mut kept_changing = BTreeSet::new();
+        let mut body = cq_syntax::CommaList::new();
+        for (position, item) in rule.body.iter().enumerate() {
+            if recursive && views::reflexive(item) {
+                continue;
+            }
+            if changing.contains(&position) {
+                kept_changing.insert(body.len());
+            }
+            body.push(item.clone());
+        }
+        // A target is read through a lookup by some step version iff another
+        // occurrence of the rule is changing (that version's delta).
+        let looked_up = |target: &usize| kept_changing.iter().any(|delta| delta != target);
         let hoisted = if recursive {
             views::hoisted(&body, &rule_variables)
                 .into_iter()
+                .filter(|local| local.targets.iter().all(looked_up))
                 .map(|local| (local.clause, local.predicate, local.targets))
                 .collect()
         } else {
@@ -85,10 +99,10 @@ impl Derivation {
     }
 }
 
-/// Whether rule `index` has step variants: some body occurrence reads a member
-/// of its head's component (`changing_positions` is aligned with the rules).
-fn recursive(analysis: &Analysis, index: usize) -> bool {
-    !analysis.changing_positions[index].is_empty()
+/// Rule `index`'s changing body positions; nonempty iff it has step variants
+/// (`changing_positions` is aligned with the rules).
+fn changing(analysis: &Analysis, index: usize) -> &[usize] {
+    &analysis.changing_positions[index]
 }
 
 /// Rename each predicate variable to the view argument at its first
@@ -118,7 +132,7 @@ pub fn compile(source: &Program) -> syn::Result<Program> {
     let mut counters = BTreeMap::new();
     let mut created: Vec<(View, &RelationDecl)> = Vec::new();
     for (index, rule) in target.source.rules.iter_mut().enumerate() {
-        let derivation = Derivation::of(rule, recursive(&analysis, index));
+        let derivation = Derivation::of(rule, changing(&analysis, index));
         let mut body = cq_syntax::CommaList::new();
         for (clause, item) in derivation.body.iter().enumerate() {
             if derivation.removed(clause) {
@@ -308,7 +322,7 @@ pub fn check(source: &Program, target: &Program) -> syn::Result<()> {
     let mut used = BTreeSet::new();
     let mut specializations = target.source.specializations.iter().peekable();
     for (index, (before, after)) in source.source.rules.iter().zip(&target.source.rules).enumerate() {
-        let derivation = Derivation::of(before, recursive(&analysis, index));
+        let derivation = Derivation::of(before, changing(&analysis, index));
         let recorded = specializations.next_if(|entry| entry.rule == index);
         ensure(
             match recorded {

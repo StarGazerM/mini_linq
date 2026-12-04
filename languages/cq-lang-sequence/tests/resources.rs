@@ -18,7 +18,8 @@ fn machine() -> Machine {
         }
     }
     Machine {
-        gpu: None,
+        refine: None,
+        root_partition: None,
         name: syn::parse_quote!(target),
         items: 3,
         key_partition_threshold: 65536,
@@ -30,7 +31,7 @@ fn machine() -> Machine {
                 vec![node("team", vec![node("item", vec![])])],
             )],
         ),
-        // Deliberately not a GPU layout: the callback sees only structural facts.
+        // Deliberately not a target layout: the callback sees only structural facts.
         layout: Some(|shape| Ok(shape.chains.iter().map(Vec::len).sum())),
     }
 }
@@ -87,7 +88,7 @@ fn predicates_survive_projection_without_carrying_dead_columns() {
             r = @provider as Provider [a];
             projected rows = @sort as ::cq_storage::dedup::Sort; projected canon = rows;
         } sequence {
-            result = store map projected compact selected flatten lookup r [a] rows l;
+            result = store canon map projected compact selected flatten lookup r [a] rows l;
         } graded target { result at engine; }
     };
     let analysis = common::check_grading(&program, &machine()).unwrap();
@@ -140,8 +141,9 @@ fn fold_scope_precedes_its_input_payload_and_uses_only_the_sum_column() {
     let program = lookup_program(
         quote! {
             result = store fold sum b flatten lookup r [a] rows l;
+            answer = store flatten lookup r [a] rows l;
         },
-        quote!(result at engine;),
+        quote!(result at engine; answer at engine;),
     );
     let analysis = common::check_grading(&program, &machine()).unwrap();
     let chain = &shape(&analysis, "result").chains[0];
@@ -155,8 +157,9 @@ fn a_fold_inside_a_child_tile_follows_the_parent_payload() {
     let program = lookup_program(
         quote! {
             result = store flatten fold sum b tile 8 items 3 flatten lookup r [a] rows l;
+            answer = store flatten lookup r [a] rows l;
         },
-        quote!(result at engine;),
+        quote!(result at engine; answer at engine;),
     );
     let analysis = common::check_grading(&program, &machine()).unwrap();
     let chain = &shape(&analysis, "result").chains[0];
@@ -233,7 +236,7 @@ fn later_lookup_keys_are_live_across_an_earlier_payload() {
             s = @provider as Provider [x];
             projected rows = @sort as ::cq_storage::dedup::Sort; projected canon = rows;
         } sequence {
-            result = store map projected flatten lookup s [x] flatten lookup r [a] rows l;
+            result = store canon map projected flatten lookup s [x] flatten lookup r [a] rows l;
         } graded target { result at engine; }
     };
     let analysis = common::check_grading(&program, &machine()).unwrap();
@@ -260,7 +263,7 @@ fn union_retains_every_arm_without_reusing_allocations() {
             j rows = @rows as Rows;
             out rows = @sort as ::cq_storage::dedup::Sort; out canon = rows;
         } sequence {
-            result = store capacity 128 union [
+            result = store capacity 128 canon union [
                 flatten lookup r [a] rows l,
                 flatten lookup r [a] rows l
             ];
@@ -332,7 +335,7 @@ fn witness_program(schedule: proc_macro2::TokenStream, evidence: proc_macro2::To
             s = @provider as Provider [b];
             projected rows = @sort as ::cq_storage::dedup::Sort; projected canon = rows;
         } sequence {
-            result = store map projected compact w lookup s [b] flatten lookup r [a] rows l;
+            result = store canon map projected compact w lookup s [b] flatten lookup r [a] rows l;
             #schedule
         } graded target { result at engine; }
         #evidence
@@ -387,7 +390,7 @@ fn a_direct_witness_carries_the_root_ordinal_through_its_unique_expansion() {
             s = @provider as Provider [a];
             projected rows = @sort as ::cq_storage::dedup::Sort; projected canon = rows;
         } sequence {
-            result = store map projected compact w lookup s [a] flatten lookup r [a] rows l;
+            result = store canon map projected compact w lookup s [a] flatten lookup r [a] rows l;
         } graded target { result at engine; }
     })
     .unwrap();

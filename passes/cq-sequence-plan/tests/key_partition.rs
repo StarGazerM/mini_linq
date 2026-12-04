@@ -11,7 +11,8 @@ use structures::Capability;
 
 fn machine(parts: Option<usize>) -> Machine {
     Machine {
-        gpu: None,
+        refine: None,
+        root_partition: None,
         name: syn::parse_quote!(tasks),
         layout: None,
         items: 1,

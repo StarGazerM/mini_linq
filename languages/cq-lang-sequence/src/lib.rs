@@ -10,19 +10,14 @@
 //! ancestor store into fixed key-disjoint parts; scheduling guards may select a cover.
 //! Constructor names are also valid references when followed by a term boundary.
 //! A store may declare `store capacity N term`; the optional final sequence
-//! statement `output count;`, `output reserve;`, `output reserve_previous;` or
-//! `output bounded;` selects the final store's output protocol. Bounded output
-//! takes its capacity from that store. `reserve_previous` is arena-terminal only:
-//! the last validated count is an initial capacity hint (zero on first use),
-//! never a bound; full counter and BE-Abort checks and overflow replay precede
-//! publication. The optional statement `roots spread;`, after the definitions
-//! and before `output`, records the root partition policy of every fold-free
-//! dispatch (EXT-SeqRoots, GPU-RootSpread): root tiles are sized at launch to
-//! fill the machine's resident blocks, never larger than the declared tile.
-//! Statements `witness w serial window N;`, after the definitions and before
-//! `roots`, schedule a PH-Witness membership `w` as a serial early-stop search
-//! whose candidate extent evidence bounds by `N` (BE-WitnessSchedule); every
-//! other witness is cooperative.
+//! statement `output count;`, `output reserve;` or `output bounded;` selects
+//! the final store's output protocol. Bounded output takes its capacity from
+//! that store. Statements `witness w serial window N;`, after the definitions
+//! and before `output`, schedule a PH-Witness membership `w` as a serial
+//! early-stop search whose candidate extent evidence bounds by `N`
+//! (BE-WitnessSchedule); every other witness is cooperative. A target needing
+//! records beyond the machine model refines a graded program in its own
+//! language (ST-Refine, [`Machine::refine`]).
 //! Codec and provider premises are analysis obligations, not syntax.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,10 +32,9 @@ pub mod bounds;
 pub mod blocks;
 pub mod contract;
 mod evidence;
-pub mod gpu;
 mod grading;
 mod witness_schedule;
-pub use witness_schedule::witness_extent;
+pub use witness_schedule::{require_witness_parents, witness_extent};
 mod resources;
 pub mod task_execution;
 
@@ -48,7 +42,7 @@ pub use contract::check_rewrite;
 pub use cq_lang_structures as structures;
 pub use evidence::{Evidence, EvidenceFact, EvidenceSource, Selectivity};
 pub mod stats;
-pub use grading::check_grading;
+pub use grading::{check_grading, check_refined};
 use structures::Capability;
 
 mod kw {
@@ -75,10 +69,7 @@ mod kw {
     syn::custom_keyword!(len);
     syn::custom_keyword!(workers);
     syn::custom_keyword!(output);
-    syn::custom_keyword!(roots);
-    syn::custom_keyword!(spread);
     syn::custom_keyword!(reserve);
-    syn::custom_keyword!(reserve_previous);
     syn::custom_keyword!(bounded);
     syn::custom_keyword!(representation);
     syn::custom_keyword!(identity);
@@ -168,7 +159,6 @@ pub struct Sequence {
     pub definitions: Vec<Definition>,
     /// Serial PH-Witness schedules; every unnamed witness is cooperative.
     pub witnesses: Vec<WitnessStatement>,
-    pub roots: Roots,
     pub output: Option<OutputProtocol>,
 }
 
@@ -207,15 +197,15 @@ pub enum WitnessParents {
     /// root (per-row steps and expansions, no union, choose, fold, group,
     /// canon, partition or inline store). The witness mints one ordinal per
     /// parent row at entry, per attempt; `site` is the checker's dense id of
-    /// this witness's ordinal domain. GPU chains holding it are never split
-    /// below the root and never publish through GPU-HeadCursor.
+    /// this witness's ordinal domain. A target refinement must keep each
+    /// parent row visited once by one chain (ST-Refine).
     Dynamic { site: usize },
 }
 
 /// BE-WitnessCut: the sizing proof of a dedicated cooperative witness parent
 /// cut, a fresh flat bag store read only by that witness. Its exact count is
-/// never read back by the host: the device validates it at the consumer and
-/// replays the original terminal on overflow, whatever the variant.
+/// never read back by the host: the consumer validates it and replays the
+/// original terminal on overflow, whatever the variant.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WitnessCutCapacity {
     /// The cut reaches host rows `root` through filters, non-expanding maps
@@ -223,21 +213,9 @@ pub enum WitnessCutCapacity {
     RootBound { root: String },
     /// The store's declared capacity: a reservation hint, never a bound.
     Capacity(usize),
-    /// No host-side size; the count exists only on the device.
+    /// No host-side size; the count exists only below the host.
     Device,
 }
-
-/// Root partition policy of the program's dispatches (EXT-SeqRoots).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Roots {
-    /// The declared distributed tile, or one part covering the source.
-    #[default]
-    Declared,
-    /// Root tiles sized at launch from the resident block count, at most the
-    /// declared tile (one block of rows when undeclared). Fold-free dispatches only.
-    Spread,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Definition {
     pub name: Ident,
@@ -362,8 +340,6 @@ pub struct Grade {
 /// A target-supplied machine tree, not an additional language construct.
 #[derive(Clone, Debug)]
 pub struct Machine {
-    /// Native GPU launch policy; absent on non-GPU machines.
-    pub gpu: Option<gpu::Machine>,
     pub name: Ident,
     /// Preferred per-lane item count; the planner also considers one item.
     pub items: usize,
@@ -377,7 +353,34 @@ pub struct Machine {
     /// Target-owned storage layout for one checked dispatch's resource demands.
     /// The language derives the shape; the machine alone assigns byte sizes.
     pub layout: Option<fn(&DispatchShape) -> syn::Result<usize>>,
+    /// Target-owned refinement below Sequence (ST-Refine), run by grading
+    /// after the dispatches and failure channels are recorded and before
+    /// BE-Resource. The target derives and checks its own records from the
+    /// checked facts; grading fails when the refinement does.
+    pub refine: Option<Refine>,
+    /// Target-owned root partition advice (PL-RootParts): the rows per root
+    /// part of a store dispatch that the planner distributes at `width`,
+    /// decided from the checked analysis. Absent, the planner uses `width`.
+    pub root_partition: Option<fn(&Program, &Analysis, &Ident, usize) -> usize>,
 }
+
+/// Checked facts a target refinement derives its records from.
+#[derive(Clone, Copy)]
+pub struct Refining<'a> {
+    pub physical: &'a cq_lang_structures::physical::Program,
+    pub structures: &'a cq_lang_structures::Program,
+    pub program: &'a Program,
+    pub structure_analysis: &'a cq_lang_structures::Analysis,
+    pub analysis: &'a Analysis,
+}
+
+/// Dispatches whose terminal contiguous-range expansion the refinement
+/// publishes as offsets into the range provider rather than as rows
+/// (BE-RangePublication). BE-Resource demands no payload for that range.
+pub type RangePublications = BTreeSet<usize>;
+
+/// A target refinement checked during grading (see [`Machine::refine`]).
+pub type Refine = fn(&Refining<'_>) -> syn::Result<RangePublications>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LevelNode {
@@ -521,8 +524,6 @@ pub struct CodecToken {
 pub enum OutputProtocol {
     Count,
     Reserve,
-    /// Arena-local previous validated count as a capacity hint, with checked replay.
-    ReservePrevious,
     Bounded,
 }
 
@@ -536,8 +537,6 @@ pub enum Tiling {
 /// A dispatch derived from the grading, including its failure path to host.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dispatch {
-    /// Checked target launch/publication steps, printed with the dispatch.
-    pub gpu: Option<gpu::Execution>,
     pub outer_store: String,
     pub members: Vec<String>,
     pub inner_stores: Vec<String>,
@@ -631,10 +630,6 @@ pub struct Analysis {
     /// Publication ownership, derived once from checked provenance and consumers.
     pub publications: BTreeMap<String, Publication>,
     pub task_execution: task_execution::Execution,
-    pub gpu_bindings: gpu::bindings::Bindings,
-    /// Concrete GPU carrier storage, ordered key-codec recipes with their
-    /// bounds sources, and packed-key equality granularity.
-    pub gpu_publications: BTreeMap<String, gpu::publication::PublicationRecord>,
     /// Pure Rows/Ref/Store provenance, before any support-equal reheading.
     pub host_sources: BTreeMap<String, String>,
     /// Borrowable base provenance of Tile inputs, in constructor preorder.
@@ -643,10 +638,6 @@ pub struct Analysis {
     /// recorded inner instance of its routed token (STR-Routed).
     pub routed_providers: BTreeMap<String, BTreeMap<usize, structures::Provider>>,
     pub capabilities: BTreeMap<(String, Vec<String>), Capability>,
-    /// GPU-FactorRoot (DL-FactorRoot): the terminal invocation records that
-    /// its hole's delta root is factored (`factor;`). Set only by
-    /// [`gpu::request_factor_roots`]; never by environment or runtime state.
-    pub factor_roots: bool,
     /// BE-NativeBind requirements of actually checked result readers.
     pub lookup_capabilities:
         BTreeMap<(String, structures::ReaderRef<String>, Vec<String>), Capability>,
@@ -774,7 +765,6 @@ impl Parse for Sequence {
         braced!(body in input);
         let mut definitions = Vec::new();
         let mut witnesses = Vec::new();
-        let mut roots = Roots::Declared;
         let mut output = None;
         let statement = |body: ParseStream<'_>, keyword: bool| keyword && !body.peek2(Token![=]);
         while !body.is_empty() {
@@ -786,18 +776,8 @@ impl Parse for Sequence {
                 let window = body.parse::<LitInt>()?.base10_parse()?;
                 body.parse::<Token![;]>()?;
                 witnesses.push(WitnessStatement { name, window });
-                if !(body.is_empty()
-                    || statement(&body, body.peek(kw::witness) || body.peek(kw::roots) || body.peek(kw::output)))
-                {
-                    return Err(body.error("witness schedules must follow every definition, before roots"));
-                }
-            } else if statement(&body, body.peek(kw::roots)) {
-                body.parse::<kw::roots>()?;
-                body.parse::<kw::spread>()?;
-                body.parse::<Token![;]>()?;
-                roots = Roots::Spread;
-                if !(body.is_empty() || body.peek(kw::output) && !body.peek2(Token![=])) {
-                    return Err(body.error("roots must follow every definition, before output"));
+                if !(body.is_empty() || statement(&body, body.peek(kw::witness) || body.peek(kw::output))) {
+                    return Err(body.error("witness schedules must follow every definition, before output"));
                 }
             } else if body.peek(kw::output) && !body.peek2(Token![=]) {
                 body.parse::<kw::output>()?;
@@ -813,7 +793,6 @@ impl Parse for Sequence {
         Ok(Self {
             definitions,
             witnesses,
-            roots,
             output,
         })
     }
@@ -826,13 +805,12 @@ impl ToTokens for Sequence {
             let window = proc_macro2::Literal::u128_unsuffixed(*window);
             quote! { witness #name serial window #window; }
         });
-        let roots = (self.roots == Roots::Spread).then(|| quote! { roots spread; });
         let output = self
             .output
             .as_ref()
             .map(|protocol| quote! { output #protocol; });
         tokens.extend(quote! { sequence {
-            #(#definitions)* #(#witnesses)* #roots #output
+            #(#definitions)* #(#witnesses)* #output
         } });
     }
 }
@@ -1202,9 +1180,6 @@ impl Parse for OutputProtocol {
         } else if lookahead.peek(kw::reserve) {
             input.parse::<kw::reserve>()?;
             Ok(Self::Reserve)
-        } else if lookahead.peek(kw::reserve_previous) {
-            input.parse::<kw::reserve_previous>()?;
-            Ok(Self::ReservePrevious)
         } else if lookahead.peek(kw::bounded) {
             input.parse::<kw::bounded>()?;
             Ok(Self::Bounded)
@@ -1219,7 +1194,6 @@ impl ToTokens for OutputProtocol {
         tokens.extend(match self {
             Self::Count => quote! { count },
             Self::Reserve => quote! { reserve },
-            Self::ReservePrevious => quote! { reserve_previous },
             Self::Bounded => quote! { bounded },
         });
     }

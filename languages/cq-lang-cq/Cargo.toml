@@ -12,3 +12,11 @@ proc-macro2.workspace = true
 quote.workspace = true
 syn.workspace = true
 syn_derive.workspace = true
+
+[dev-dependencies]
+# End-to-end A-Domain regressions: compile through the facade and link the
+# generated Rust against the same storage runtime.
+mini-linq.workspace = true
+cq-load.workspace = true
+cq-storage.workspace = true
+cq-testkit.workspace = true

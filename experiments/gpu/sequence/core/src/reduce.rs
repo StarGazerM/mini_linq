@@ -10,7 +10,7 @@
 use std::collections::BTreeSet;
 
 use cq_lang_sequence::Monoid;
-use cq_lang_sequence::gpu::realization::{Auxiliary, BlockGeometry};
+use cq_lang_gpu::realization::{Auxiliary, BlockGeometry};
 use proc_macro2::TokenStream;
 use quote::quote;
 use syn::Ident;
@@ -108,7 +108,7 @@ pub fn group(
     geometry: &BlockGeometry,
     dense_geometry: &BlockGeometry,
     rows: &crate::rows::Rows,
-    bounds: &std::collections::BTreeMap<String, cq_lang_sequence::gpu::bindings::ColumnBounds>,
+    bounds: &std::collections::BTreeMap<String, cq_lang_gpu::bindings::ColumnBounds>,
     computed_inputs: &BTreeSet<(String, usize)>,
 ) -> syn::Result<(TokenStream, TokenStream)> {
     let threads = proc_macro2::Literal::u32_unsuffixed(geometry.block_threads);
@@ -138,7 +138,7 @@ pub fn group(
     let keys = columns.len();
     let domain_keys: Vec<_> = columns.iter().map(|column| {
         matches!(bounds.get(column),
-            Some(cq_lang_sequence::gpu::bindings::ColumnBounds::Resident { sources })
+            Some(cq_lang_gpu::bindings::ColumnBounds::Resident { sources })
                 if sources.iter().any(|source| !computed_inputs.contains(source)))
     }).collect();
     let fold = match (keys, provider) {
@@ -161,8 +161,8 @@ pub fn group(
     };
     let mut arguments = columns.iter().cloned().map(Some).collect::<Vec<_>>();
     let enclosures: Vec<_> = columns.iter().map(|key| match bounds.get(key) {
-        Some(b @ cq_lang_sequence::gpu::bindings::ColumnBounds::Resident { .. }) =>
-            crate::emit::packing_bounds(&cq_lang_sequence::gpu::publication::FieldBounds::Column(b.clone())),
+        Some(b @ cq_lang_gpu::bindings::ColumnBounds::Resident { .. }) =>
+            crate::emit::packing_bounds(&cq_lang_gpu::publication::FieldBounds::Column(b.clone())),
         _ => quote!(::cq_gpu_runtime::Bounds::Empty),
     }).collect();
     let mut kinds = Vec::new();
@@ -382,7 +382,7 @@ pub fn group(
                 *partials.add(::cuda_device::thread::blockIdx_x() as usize*cells+j) = *shared.add(j);
                 j += #t;
             }
-        } }, rows, cq_lang_sequence::gpu::realization::Launch::InvocationOccupancy, dense_geometry.shared_bytes)?;
+        } }, rows, cq_lang_gpu::realization::Launch::InvocationOccupancy, dense_geometry.shared_bytes)?;
         let shape = abi.prepare(quote!(::cuda_core::LaunchConfig1D::new(1,#t,#smem)));
         let prepare = abi.prepare(quote!(::cuda_core::LaunchConfig1D::new(grid,#t,#smem)));
         let call = abi.call(quote!(__cq_pool.stream()), quote!(&prepared), quote!(grid), arguments)?;
@@ -413,7 +413,7 @@ pub fn group(
                         position+=::cuda_device::thread::gridDim_x() as usize*#threads;
                     }
                 }
-    }, rows, cq_lang_sequence::gpu::realization::Launch::InvocationOccupancy, geometry.shared_bytes)?;
+    }, rows, cq_lang_gpu::realization::Launch::InvocationOccupancy, geometry.shared_bytes)?;
     let shape = abi.prepare(quote!(::cuda_core::LaunchConfig1D::new(1,#threads,#shared)));
     let prepare = abi.prepare(quote!(::cuda_core::LaunchConfig1D::new(grid,#threads,#shared)));
     let call = abi.call(quote!(__cq_pool.stream()), quote!(&prepared), quote!(grid),
@@ -792,7 +792,7 @@ pub fn global(
                     let present = shared.add(#presence).cast::<u32>();
                     #(#reduce)*
                 }
-    }, rows, cq_lang_sequence::gpu::realization::Launch::InvocationOccupancy, geometry.shared_bytes)?;
+    }, rows, cq_lang_gpu::realization::Launch::InvocationOccupancy, geometry.shared_bytes)?;
     let shape = abi.prepare(quote!(::cuda_core::LaunchConfig1D::new(1,#threads,#shared)));
     let prepare = abi.prepare(quote!(::cuda_core::LaunchConfig1D::new(grid,#threads,#shared)));
     let call = abi.call(quote!(__cq_pool.stream()), quote!(&prepared), quote!(grid),

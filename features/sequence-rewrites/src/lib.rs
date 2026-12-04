@@ -11,8 +11,7 @@
 //! | `key_partition` | `d, publication, [keys], parts` | Publish at an ancestor, then route before Canon, Group, or provider Store. Global Group merges per-part monoids into one row; `[]` selects contiguous tiles only for globally unique input. Machine grading remains mandatory. |
 //! | `segment` | `d, n` or `d, n, items m` | Materialize a named flatten's offsets and pair tile/flatten around that store. |
 //! | `choose` | `d, len x < k => a, else => b` | Select earlier equal-Structures-result definitions (BE-Choose). |
-//! | `output` | `count`, `reserve`, `reserve_previous`, or `bounded` | Set the final store protocol; bounded requires declared capacity. |
-//! | `roots` | `spread` | Size fold-free dispatches' root tiles at launch to fill resident blocks, at most the declared tile (GPU-RootSpread). |
+//! | `output` | `count`, `reserve`, or `bounded` | Set the final store protocol; bounded requires declared capacity. |
 //! | `grade` | `machine, d at host.device, ...` | Add/update placements; preserve other grades on the same machine. |
 //! | `evidence` | `evidence from authored("origin") { ... }` | Record sourced planning advice without asserting uniqueness. |
 //!
@@ -21,10 +20,6 @@
 //! placements. The facade's grade phase checks those against the target model.
 //! Named `store_level` selections must all be flatten terms; `all` and empty
 //! advice skip other definitions. The other passes require their stated advice.
-//! `reserve_previous` is explicit advice, never a default planner selection.
-//! It requires an arena terminal: the arena/hole's last validated count seeds
-//! initial capacity (zero on first invocation), not an output bound. Full counter
-//! and BE-Abort checks and overflow replay must succeed before publication.
 //!
 //! The macro protocol is `arguments { advice }; pipeline { next, ... };` followed
 //! by the explicit Physical, Structures, and Sequence stack. Core dependencies are public packaged APIs;
@@ -80,6 +75,5 @@ sequence_rewrite!(segment, missing, 0);
 sequence_rewrite!(key_partition, missing, publication, [], 0);
 sequence_rewrite!(choose, b, len r < 4 => a, else => missing);
 sequence_rewrite!(output, bounded);
-sequence_rewrite!(roots, declared);
 sequence_rewrite!(grade, custom, missing at host);
 sequence_rewrite!(evidence, evidence from authored("sequence-rewrites syntax fixture") { count missing = 1; });

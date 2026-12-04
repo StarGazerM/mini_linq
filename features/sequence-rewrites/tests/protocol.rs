@@ -96,9 +96,9 @@ fn every_registered_macro_applies_and_round_trips() {
             quote!(bounded),
         ),
         (
-            apply_macro!(cq_sequence_rewrites::output, reserve_previous),
+            apply_macro!(cq_sequence_rewrites::output, reserve),
             output,
-            quote!(reserve_previous),
+            quote!(reserve),
         ),
         (
             apply_macro!(cq_sequence_rewrites::grade, custom, a at host, b at device.block),

@@ -8,6 +8,7 @@ publish = false
 proc-macro = true
 
 [dependencies]
+cq-lang-gpu = { path = "../../../ir" }
 cq-gpu-sequence = { path = "../../.." }
 cq-gpu-sequence-core = { path = "../../../core" }
 cq-lang-sequence = { path = "../../../../../../languages/cq-lang-sequence" }

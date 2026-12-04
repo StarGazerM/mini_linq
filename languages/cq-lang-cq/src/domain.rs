@@ -7,14 +7,19 @@
 //! a closed operand compared with the column is translated once on the host:
 //! A-Domain records the operation, interned declaration-table domain id, opaque
 //! domain payload, and operand as `Capture::Domain`; only printers realize its call.
-//! The comparison reads the capture like any closed operand. Later IRs carry captures
-//! and declarations unchanged; printers decide nothing about domains.
+//! The comparison reads the capture like any closed operand. A read of the code
+//! order with no operand to translate (an ordered comparison of two variables of
+//! the domain, a `min`/`max` over one) records the domain's `ordered`
+//! requirement instead, so an unordered domain fails in rustc as `lower`/`upper`
+//! do. Later IRs carry captures and declarations unchanged; printers decide
+//! nothing about domains.
 //! DO NOT inspect column types, recognize literal kinds, or translate per row.
 
 use super::{BodyItem, CommaList, Program, normal, rust};
 use crate::symbol_name;
 use cq_syntax::{
     CodeDomain, ColumnDecl, DomainId, EqualityValue,
+    algebra::AggregateKind,
     capture::{Capture, Captures, DomainCapture, DomainFunction},
     constraint::{Comparison, Constraint, Term},
 };
@@ -100,6 +105,35 @@ fn variables(
     Ok(columns)
 }
 
+/// Whether `captures` records the A-Domain order requirement of domain id `domain`.
+fn ordered(captures: &Captures, domain: DomainId) -> bool {
+    captures.items.iter().any(|capture| {
+        matches!(capture, Capture::Domain(capture)
+            if capture.function == DomainFunction::Ordered && capture.domain.id == Some(domain))
+    })
+}
+
+/// What a head aggregate over code-domain variable `variable` needs. The
+/// argument denotes the logical value, but the fold runs over stored codes:
+/// `count` reads no code, `min`/`max` read the code order (the domain's
+/// `ordered` requirement), and `sum` is rejected: a code domain maps values to
+/// codes only (`cq_storage::CodeDomain` has no decode), and a sum of codes is
+/// not the code or the value of the sum.
+fn coded_aggregate(kind: AggregateKind, variable: &Ident) -> syn::Result<bool> {
+    match kind {
+        AggregateKind::Count => Ok(false),
+        AggregateKind::Min | AggregateKind::Max => Ok(true),
+        AggregateKind::Sum => Err(error(
+            variable,
+            format!(
+                "`sum({variable})` would add the codes of code-domain variable `{variable}`; \
+                 a code domain has no decode (`cq_storage::CodeDomain` maps values to codes \
+                 only), so the sum of its values cannot be computed"
+            ),
+        )),
+    }
+}
+
 /// The domain function of a recorded A-Domain capture named by `term`.
 fn domain_function(term: &Term, domain: DomainId, captures: &Captures) -> Option<DomainFunction> {
     let Term::Closed(syn::Expr::Path(path)) = term else {
@@ -136,12 +170,17 @@ pub fn literal_code<'a>(
 
 /// A-Domain: translate every closed operand compared with a code-domain column
 /// once on the host. Already translated operands (A-Domain captures of the
-/// same domain) are kept, so normalization stays idempotent.
+/// same domain) are kept, so normalization stays idempotent. An ordered
+/// comparison between two variables of one domain, and a `min`/`max`
+/// (`aggregates`) over a variable of a domain, read the code order: each such
+/// domain gets one `ordered` requirement capture. A `sum` over a variable of a
+/// domain is rejected (WF-Domain).
 pub(super) fn translate(
     body: &mut CommaList<BodyItem>,
     declarations: &BTreeMap<String, &cq_syntax::RelationDecl>,
     captures: &mut Captures,
     names: &mut BTreeSet<String>,
+    aggregates: &[(AggregateKind, Option<&syn::Expr>)],
 ) -> syn::Result<()> {
     let logical = super::blocks::bound(body).into_keys().collect();
     let mut translation = Translation {
@@ -151,7 +190,24 @@ pub(super) fn translate(
         captures,
         names,
     };
-    translation.body(body)
+    translation.body(body)?;
+    for (kind, argument) in aggregates {
+        let Some(variable) = argument.and_then(rust::variable) else {
+            continue;
+        };
+        let Some(column) = translation
+            .variables
+            .get(&symbol_name(variable))
+            .filter(|column| column.key().is_some())
+            .cloned()
+        else {
+            continue;
+        };
+        if coded_aggregate(*kind, variable)? {
+            translation.require_order(&column);
+        }
+    }
+    Ok(())
 }
 
 struct Translation<'a> {
@@ -180,6 +236,33 @@ impl Translation<'_> {
                 operand: operand.clone(),
             })));
         Term::Closed(normal::path(&name))
+    }
+
+    /// Formal rule A-DomainOrder: An ordered comparison of two variables of one code domain, or a `min`/`max` over one, records the domain's `ordered` requirement once.
+    /// Record, once per domain id, that compiled code reads the code order of
+    /// `column`'s domain: realized as an `OrderedCodeDomain` witness, so rustc
+    /// rejects an unordered domain. Columns without a domain need nothing.
+    fn require_order(&mut self, column: &Column) {
+        let Some(domain) = column.key() else {
+            return;
+        };
+        if ordered(self.captures, domain) {
+            return;
+        }
+        let name = normal::fresh_capture(self.names);
+        self.captures
+            .items
+            .push(Capture::Domain(Box::new(DomainCapture {
+                domain_token: Default::default(),
+                name,
+                colon_token: Default::default(),
+                ty: syn::parse_quote!(::cq_storage::domain::Ordered),
+                domain: column.domain.clone().expect("a code-domain column"),
+                eq_token: Default::default(),
+                function: DomainFunction::Ordered,
+                paren_token: Default::default(),
+                operand: syn::parse_quote!(_),
+            })));
     }
 
     fn operand(&mut self, column: &Column, term: Term, function: DomainFunction) -> Term {
@@ -226,6 +309,11 @@ impl Translation<'_> {
                             && self.logical.contains(&symbol_name(&right)) =>
                     {
                         self.same_domain(&left, &right)?;
+                        if comparison.ordered() {
+                            if let Some(column) = self.column(&Term::Variable(left.clone())) {
+                                self.require_order(&column);
+                            }
+                        }
                         return Ok(vec![Constraint::Compare {
                             left: Term::Variable(left),
                             comparison,
@@ -322,8 +410,15 @@ impl Translation<'_> {
         for (clause, item) in std::mem::take(body).into_iter().enumerate() {
             match item {
                 BodyItem::Block(mut block) => {
+                    // A branch sees the enclosing query binders and its own
+                    // (branch-local and interface) binders, as constraint
+                    // resolution does (blocks.rs `resolve_constraints`).
                     for branch in &mut block.branches {
+                        let enclosing = self.logical.clone();
+                        self.logical
+                            .extend(super::blocks::bound(&branch.body).into_keys());
                         self.body(&mut branch.body)?;
+                        self.logical = enclosing;
                     }
                     translated.push(BodyItem::Block(block));
                 }
@@ -449,8 +544,11 @@ impl Translation<'_> {
 /// operand compared with a code-domain column is an A-Domain capture of that
 /// domain (`exact` for equality, `lower`/`upper` for `<`/`>=`, no `<=`/`>`,
 /// ranges or literal membership), a positive-atom literal at a code-domain
-/// column has its exact capture (A-DomainLiteral), and a declared output
-/// domain is its head variable's domain.
+/// column has its exact capture (A-DomainLiteral), an ordered comparison of two
+/// variables of a domain and a `min`/`max` over one have the domain's
+/// `ordered` capture, no `sum` reads a variable of a domain, and a declared
+/// output domain is its head variable's domain. Variables are the query
+/// binders visible at each clause.
 pub(super) fn check(module: &Program) -> syn::Result<()> {
     let declarations: BTreeMap<_, _> = module
         .declarations
@@ -471,19 +569,37 @@ pub(super) fn check(module: &Program) -> syn::Result<()> {
     }
     let body = &module.query.body;
     let columns = variables(body, &declarations)?;
-    let logical: BTreeSet<String> = super::blocks::bound(body).into_keys().collect();
     let captures = &module.query.captures;
     let key = |name: &Ident| columns.get(&symbol_name(name)).and_then(Column::key);
-    let operand = |variable: &Ident, comparison: Comparison, term: &Term| -> syn::Result<()> {
+    // A read of a domain's code order carries the domain's `ordered` requirement.
+    let order = |variable: &Ident| -> syn::Result<()> {
+        match key(variable) {
+            Some(domain) if !ordered(captures, domain) => Err(error(
+                variable,
+                format!(
+                    "the code order of `{variable}` is read without its domain's `ordered` requirement"
+                ),
+            )),
+            _ => Ok(()),
+        }
+    };
+    let operand = |logical: &BTreeSet<String>,
+                   variable: &Ident,
+                   comparison: Comparison,
+                   term: &Term|
+     -> syn::Result<()> {
         if let Term::Variable(other) = term {
             if logical.contains(&symbol_name(other)) {
-                return if key(variable) == key(other) {
-                    Ok(())
-                } else {
-                    Err(error(
+                if key(variable) != key(other) {
+                    return Err(error(
                         variable,
                         format!("`{variable}` and `{other}` are compared across code domains"),
-                    ))
+                    ));
+                }
+                return if comparison.ordered() {
+                    order(variable)
+                } else {
+                    Ok(())
                 };
             }
         }
@@ -544,7 +660,27 @@ pub(super) fn check(module: &Program) -> syn::Result<()> {
                 .try_for_each(|constraint| constraints(constraint, domain, operand)),
         }
     }
-    for item in super::blocks::walk(body) {
+    /// Visit every clause with the query binders visible at it: the enclosing
+    /// binders plus, inside a branch, the branch's own (A-Domain's scope).
+    fn scoped(
+        body: &CommaList<BodyItem>,
+        logical: &BTreeSet<String>,
+        visit: &mut dyn FnMut(&BodyItem, &BTreeSet<String>) -> syn::Result<()>,
+    ) -> syn::Result<()> {
+        for item in body {
+            visit(item, logical)?;
+            if let BodyItem::Block(block) = item {
+                for branch in &block.branches {
+                    let mut inner = logical.clone();
+                    inner.extend(super::blocks::bound(&branch.body).into_keys());
+                    scoped(&branch.body, &inner, visit)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    let logical: BTreeSet<String> = super::blocks::bound(body).into_keys().collect();
+    scoped(body, &logical, &mut |item, logical| {
         match item {
             BodyItem::Positive { atom } => {
                 let declaration = declarations[&symbol_name(&atom.relation)];
@@ -601,7 +737,11 @@ pub(super) fn check(module: &Program) -> syn::Result<()> {
                     }
                 }
             }
-            BodyItem::Constraint(constraint) => constraints(constraint, &key, &operand)?,
+            BodyItem::Constraint(constraint) => {
+                constraints(constraint, &key, &|variable, comparison, term| {
+                    operand(logical, variable, comparison, term)
+                })?
+            }
             BodyItem::Equality(equality) => match &equality.right {
                 EqualityValue::Variable(right) => {
                     if key(&equality.left) != key(right) {
@@ -623,6 +763,17 @@ pub(super) fn check(module: &Program) -> syn::Result<()> {
                 EqualityValue::Literal(_) => {}
             },
             _ => {}
+        }
+        Ok(())
+    })?;
+    if let Some(group) = &module.query.group {
+        for aggregate in &group.aggregates {
+            let Some(variable) = aggregate.expression.as_ref().and_then(rust::variable) else {
+                continue;
+            };
+            if key(variable).is_some() && coded_aggregate(aggregate.kind, variable)? {
+                order(variable)?;
+            }
         }
     }
     if let Some(output) = module.output() {

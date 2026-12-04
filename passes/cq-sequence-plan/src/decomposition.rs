@@ -70,7 +70,7 @@ pub(crate) fn advise(
         }
         if let Some(name) = unstored_input(&planned.program, &definition.term) {
             crate::push(checker, &mut planned, Advice::Store(name))?;
-            // GR-RootTile reads the root through the planned program's results.
+            // Root partition advice reads the root through the planned program's results.
             analysis = checker.check_shared(&planned.physical, &planned.structures, &planned.program)?;
         }
         let n = if let Some(tile) = blocked_vector_rows(&planned.structures, &planned.program, &definition.term) {
@@ -78,8 +78,10 @@ pub(crate) fn advise(
                 syn::Error::new_spanned(&definition.name, "BE-Blocks: source tile width overflows usize")
             })?
         } else {
-            // GR-RootTile: an estimated root of a few tiles fills the device.
-            crate::root_tile::tile(&planned.program, &analysis, machine, &definition.name, width)
+            // PL-RootParts: the machine may size the root parts from the checked analysis.
+            machine
+                .root_partition
+                .map_or(width, |partition| partition(&planned.program, &analysis, &definition.name, width))
         };
         let step = Advice::Partition {
             name: definition.name.clone(),

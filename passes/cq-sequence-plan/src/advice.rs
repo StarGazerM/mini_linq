@@ -20,20 +20,6 @@ impl Parse for Advice {
             "store" => Self::Store(arguments.parse()?),
             "key_partition" => Self::KeyPartition(arguments.parse()?),
             "store_level" => Self::StoreLevel(arguments.parse()?),
-            "retain" => {
-                let name = arguments.parse()?;
-                arguments.parse::<Token![,]>()?;
-                let rows = arguments.parse::<LitInt>()?.base10_parse()?;
-                arguments.parse::<Token![,]>()?;
-                let tile = arguments.parse::<LitInt>()?.base10_parse()?;
-                arguments.parse::<Token![,]>()?;
-                Self::Retain {
-                    name,
-                    rows,
-                    tile,
-                    minimum: arguments.parse::<LitInt>()?.base10_parse()?,
-                }
-            }
             "publish" => {
                 let name = arguments.parse()?;
                 arguments.parse::<Token![,]>()?;
@@ -112,17 +98,6 @@ impl ToTokens for Advice {
             Self::Evidence(evidence) => quote!(#evidence),
             Self::Store(name) => quote!(store(#name)),
             Self::StoreLevel(name) => quote!(store_level(#name)),
-            Self::Retain {
-                name,
-                rows,
-                tile,
-                minimum,
-            } => {
-                let rows = LitInt::new(&rows.to_string(), name.span());
-                let tile = LitInt::new(&tile.to_string(), name.span());
-                let minimum = LitInt::new(&minimum.to_string(), name.span());
-                quote!(retain(#name, #rows, #tile, #minimum))
-            }
             Self::KeyPartition(arguments) => quote!(key_partition(#arguments)),
             Self::Publish { name, producer } => quote!(publish(#name, #producer)),
             Self::Tile { name, n, items }
@@ -166,7 +141,6 @@ mod tests {
         for invocation in [
             "store(result)",
             "store_level(joined)",
-            "retain(joined, 150000, 1024, 10000)",
             "publish(result, producer)",
             "tile(result, 256)",
             "partition(result, 256, items 4)",
@@ -174,7 +148,7 @@ mod tests {
             "output(reserve)",
             "witness_serial(member, 8)",
             "witness_cut(member, parents)",
-            "grade(gpu, result at host.device)",
+            "grade(target, result at host.device)",
             "evidence from authored(\"advice parser fixture\") { count R = 42; }",
             "key_partition(grouped, published, [region, year], 8)",
             "key_partition(provider, published, [key], 8, threshold 65536)",

@@ -86,7 +86,8 @@ pub fn machine_with(config: Config) -> Machine {
 pub fn machine_with_width(parts: usize) -> Machine {
     assert!(parts > 0, "task machine partition count must be positive");
     Machine {
-        gpu: None,
+        refine: None,
+        root_partition: None,
         layout: None,
         name: syn::parse_quote!(tasks),
         items: 1,

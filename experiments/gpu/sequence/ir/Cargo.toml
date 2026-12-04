@@ -1,0 +1,13 @@
+[package]
+name = "cq-lang-gpu"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+cq-lang-sequence = { path = "../../../../languages/cq-lang-sequence" }
+cq-lang-structures = { path = "../../../../languages/cq-lang-structures" }
+cq-stage = { path = "../../../../facade/cq-stage" }
+cq-syntax = { path = "../../../../languages/cq-syntax" }
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full", "extra-traits"] }

@@ -1,4 +1,3 @@
-use cq_lang_sequence::check_grading;
 include!("support/stack.rs");
 use quote::{ToTokens, quote};
 
@@ -49,7 +48,7 @@ fn filtered_probe(condition: proc_macro2::TokenStream) -> Stack {
 fn translate(stack: &Stack) -> String {
     let Stack { physical, structures, program } = stack;
     let program = cq_gpu_sequence_core::runs::record_representation(physical, structures, program).unwrap();
-    let analysis = check_grading(physical, structures, &program, &cq_gpu_sequence::machine()).unwrap();
+    let analysis = cq_gpu_sequence::check_grading(physical, structures, &program, &Default::default()).unwrap();
     cq_gpu_sequence::translate(physical, structures, &program, &analysis)
         .unwrap()
         .to_token_stream()
@@ -78,12 +77,12 @@ fn primitive_host_provider_uploads_columns_without_tuple_reencoding() {
     // cannot be reached by a GPU Datalog seed, even on an empty relation.
     let Stack { physical, structures, program } = program;
     let program = cq_gpu_sequence_core::runs::record_representation(&physical, &structures, &program).unwrap();
-    let analysis = check_grading(&physical, &structures, &program, &cq_gpu_sequence::machine()).unwrap();
+    let analysis = cq_gpu_sequence::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
     let rule: cq_gpu_sequence_core::DatalogRule = syn::parse_quote!(
         "rule `Seed@seed`: `Out(x) :- R(x), where x != cutoff`", encoded []
     );
     let err = cq_gpu_sequence_core::translate_arena_mode(&physical, &structures, &program, analysis,
-        &syn::parse_quote!(arena), cq_gpu_sequence_core::ArenaMode::Batch, Some(&rule)).unwrap_err();
+        &syn::parse_quote!(arena), cq_gpu_sequence_core::ArenaMode::Batch, Some(&rule), false).unwrap_err();
     let message = rule.diagnostic(err).to_string();
     for part in ["Seed@seed", "where x != cutoff", "requires a host row adapter", "provider"] {
         assert!(message.contains(part), "{message}");
@@ -234,8 +233,8 @@ fn planned_retained_provider_filter_evaluates_row_columns_before_build() {
     let machine = cq_gpu_sequence::machine();
     let source = cq_gpu_sequence_core::runs::record_representation(&physical, &structures, &source).unwrap();
     let planned =
-        cq_sequence_plan::decompose(&physical, &structures, &source, &machine, &cq_gpu_sequence::catalog()).unwrap();
-    let analysis = check_grading(&planned.physical, &planned.structures, &planned.program, &machine).unwrap();
+        cq_gpu_sequence::plan::decompose(&physical, &structures, &source, &machine, &cq_gpu_sequence::catalog()).unwrap();
+    let analysis = cq_gpu_sequence::check_grading(&planned.physical, &planned.structures, &planned.program, &Default::default()).unwrap();
     assert_eq!(analysis.levels["index"], ["host", "device"]);
     let generated = translate(&Stack { physical: planned.physical, structures: planned.structures, program: planned.program });
     assert!(generated.contains("let value = &"));
@@ -395,5 +394,67 @@ fn row_regression_contradictory_provider_intervals_are_empty() -> cq_gpu_sequenc
         chained.is_empty() && combined.is_empty(),
         "chained selects returned {chained:?}; same-select intersection returned {combined:?}",
     );
+    Ok(())
+}
+
+/// BE-Alpha: a `map`/`compact` row path through a semi or anti runs the
+/// step's membership test on the device, like the lowered one-step form
+/// `compact s lookup b [K] t`; skipping it returned every input row.
+#[test]
+fn row_paths_through_membership_steps_test_the_provider() -> cq_gpu_sequence_runtime::Result<()> {
+    use cq_gpu_runtime::{Codec, DeviceColumns, Dictionary, Pool};
+    let pool = Pool::new(0, 0, 0)?;
+    let raw = vec![(0i64, 7i64), (0, 8), (1, 7), (2, 9)];
+    let edges = DeviceColumns::from_rows(pool.clone(), &raw, &mut Dictionary::default(), &[Codec::For, Codec::For])?;
+    let stored = DeviceColumns::from_rows(pool.clone(), &raw[..1], &mut Dictionary::default(), &[Codec::For, Codec::For])?;
+    macro_rules! run {
+        ([$($checked:tt)*] $($term:tt)*) => {{
+            let output = cq_gpu_sequence_test_macros::sequence! {
+            physical {
+                relation R(a:i64,c:i64) = (&edges);
+                relation S(a:i64,c:i64) = (&stored);
+                $($checked)*
+                return checked as answer(a,c);
+            }
+            structures { providers { device_columns = ::cq_gpu_runtime::DeviceColumns<_> { reads [], build typed, abi columns, bounds resident_columns }; range_provider = ::cq_gpu_sequence_runtime::RangeProvider { reads [exact, range, membership], build inferred, abi range, contiguous_range }; radix_set = ::gpu_datalog_runtime::RadixLayout<::gpu_datalog_runtime::radix_run::EncodedRow, (), ::gpu_datalog_runtime::radix_run::PackedRow, u64, ()> { reads [distinct, resident], build inferred }; }
+                l host scan = @device_columns input { keys 0; columns [i64 => i64, i64 => i64] } as ::cq_gpu_runtime::DeviceColumns<'static,(i64,i64)> [];
+                s host scan = @device_columns input { keys 0; columns [i64 => i64, i64 => i64] } as ::cq_gpu_runtime::DeviceColumns<'static,(i64,i64)> [];
+                s = @range_provider as ::cq_gpu_sequence_runtime::RangeProvider [a][c];
+                s rows = @range_provider as ::cq_gpu_sequence_runtime::RangeProvider;
+                checked rows = @radix_set as ::gpu_datalog_runtime::RadixLayout<::gpu_datalog_runtime::radix_run::EncodedRow, (), ::gpu_datalog_runtime::radix_run::PackedRow, u64, ()>;
+                checked canon = rows;
+            }
+            sequence {
+                Edges = store rows l;
+                ByA = store rows s;
+                result = store capacity 0 canon $($term)* flatten tile 1024 items 4 Edges;
+                output count;
+            }
+            graded gpu { Edges at host; ByA at host; result at device; }
+            };
+            let mut actual: Vec<(i64, i64)> = output.to_host()?;
+            actual.sort_unstable();
+            actual
+        }};
+    }
+    // Macro hygiene: a select's columns and the renames binding them are
+    // spelled at the same (call) site.
+    let semi = [(0i64, 7i64)];
+    let anti = [(0i64, 8i64), (1, 7), (2, 9)];
+    let lowered = run!([l = pipe rename R {a -> a,c -> c}; s = let rename S {a -> a,c -> c};
+        checked = let canon semi eager [a,c] l,s;] compact checked lookup s [a,c]);
+    assert_eq!(lowered, semi);
+    let mapped = run!([l = pipe rename R {a -> a,c -> c}; s = let rename S {a -> a,c -> c};
+        checked = let canon semi eager [a,c] l,s;] map checked);
+    assert_eq!(mapped, semi);
+    let mapped = run!([l = pipe rename R {a -> a,c -> c}; s = let rename S {a -> a,c -> c};
+        checked = let canon anti eager [a,c] l,s;] map checked);
+    assert_eq!(mapped, anti);
+    let kept = run!([l = pipe rename R {a -> a,c -> c}; s = let rename S {a -> a,c -> c};
+        kept = pipe semi eager [a,c] l,s; checked = let canon select kept if (a = 0i64);] compact checked);
+    assert_eq!(kept, semi);
+    let dropped = run!([l = pipe rename R {a -> a,c -> c}; s = let rename S {a -> a,c -> c};
+        kept = pipe anti eager [a,c] l,s; checked = let canon select kept if (a = 0i64);] compact checked);
+    assert_eq!(dropped, [(0i64, 8i64)]);
     Ok(())
 }

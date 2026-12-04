@@ -134,12 +134,18 @@ pub fn normalize(module: &Program) -> syn::Result<Program> {
         .map(|d| (symbol_name(&d.name), d))
         .collect();
     let mut names = reserved(module);
-    if module.query.group.is_some() {
+    if let Some(group) = &module.query.group {
+        let aggregates: Vec<_> = group
+            .aggregates
+            .iter()
+            .map(|aggregate| (aggregate.kind, aggregate.expression.as_ref()))
+            .collect();
         super::domain::translate(
             &mut normal.query.body,
             &declarations,
             &mut normal.query.captures,
             &mut names,
+            &aggregates,
         )?;
         check(&normal)?;
         return Ok(normal);
@@ -166,22 +172,25 @@ pub fn normalize(module: &Program) -> syn::Result<Program> {
     )?;
     normal.query.captures.items.extend(branch_captures);
     let mut translated: super::CommaList<BodyItem> = body.into_iter().collect();
-    super::domain::translate(
-        &mut translated,
-        &declarations,
-        &mut normal.query.captures,
-        &mut names,
-    )?;
-    let mut body: Vec<BodyItem> = translated.into_iter().collect();
-    let grouped = module
+    let aggregates: Vec<_> = module
         .query
         .head
         .args
         .iter()
         .map(super::group::aggregate)
         .collect::<syn::Result<Vec<_>>>()?
-        .iter()
-        .any(Option::is_some);
+        .into_iter()
+        .flatten()
+        .collect();
+    super::domain::translate(
+        &mut translated,
+        &declarations,
+        &mut normal.query.captures,
+        &mut names,
+        &aggregates,
+    )?;
+    let mut body: Vec<BodyItem> = translated.into_iter().collect();
+    let grouped = !aggregates.is_empty();
     if grouped {
         let mut valuation: BTreeMap<_, _> = super::blocks::bound(&normal.query.body);
         let mut keys = Vec::new();
@@ -449,14 +458,17 @@ pub(super) fn capture(item: BodyItem) -> cq_syntax::Capture {
 }
 
 /// A-Capture: a top-level `let` or `if` is a capture when its
-/// expression reads no query variable and its binders are bound nowhere else.
+/// expression reads no query binder and its binders are bound nowhere else.
+/// As in WF-Capture, both sides range over every query binder, including
+/// branch-local ones: hoisting `let k` would turn a branch atom's use of `k`
+/// into a fresh binder.
 /// Captures are found in dependency order; references to them then resolve
 /// like any host name (`where` operands become closed terms).
 fn capturable(item: &BodyItem, body: &super::CommaList<BodyItem>, position: usize) -> bool {
-    let logical: BTreeSet<_> = super::blocks::bound(body).into_keys().collect();
+    let query = super::blocks::binders(body);
     let closed = |expression: &syn::Expr| {
         rust::free_variables(expression)
-            .dependencies(&logical)
+            .dependencies(&query)
             .is_empty()
     };
     match item {
@@ -468,11 +480,11 @@ fn capturable(item: &BodyItem, body: &super::CommaList<BodyItem>, position: usiz
                 .filter(|(index, _)| *index != position)
                 .map(|(_, item)| item.clone())
                 .collect();
-            let elsewhere = super::blocks::bound(&others);
+            let elsewhere = super::blocks::binders(&others);
             closed(&binding.expression)
                 && rust::bindings(&binding.pattern)
                     .iter()
-                    .all(|binder| !elsewhere.contains_key(&symbol_name(binder)))
+                    .all(|binder| !elsewhere.contains(&symbol_name(binder)))
         }
         _ => false,
     }

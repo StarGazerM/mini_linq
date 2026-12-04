@@ -1300,7 +1300,7 @@ fn predicate_views() -> (storage::Program, round::Program) {
         relation R(x:i32,y:i32);
         output R;
         R(*x,*y) :- E(x,y), where x > 0;
-        R(*x,*z) :- R(x,y), E(y,z), where y != 3;
+        R(*x,*z) :- R(x,y), R(y,w), E(w,z), where x != 3, where z != 3;
     };
     let strata = cq_datalog_stratify::compile(&source).unwrap();
     let strata = cq_datalog_specialize::compile(&strata).unwrap();

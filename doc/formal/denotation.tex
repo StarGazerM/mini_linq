@@ -142,14 +142,17 @@ it by analyzing arithmetic, types or expressions.
 \label{sec:blocks}
 A block runs at a prefix row $\rho$. Let $F$ be the prefix names used inside it
 and $I$ the names bound in every branch; other branch bindings are local. Write
-$L_j(\rho)=\pi_{F\cup I}\sem{B_j}(\rho)$.
+$L_j(\rho)=\pi_{F\cup I}\sem{B_j}(\rho)$. The block extends the prefix row:
+written-order composition continues with $\{\rho\}\bowtie L_j(\rho)
+=\pi_{\dom\rho\cup I}\sem{B_j}(\rho)$, so prefix names the block does not use
+are kept.
 \begin{mathpar}
 \Rule{Block-Union}{\forall j,\ \sem{B_j}(\rho)\text{ is finite}}
- {\sem{\{B_1\}\mid\cdots\mid\{B_n\}}(\rho)=\bigcup_j L_j(\rho)}
+ {\sem{\{B_1\}\mid\cdots\mid\{B_n\}}(\rho)=\{\rho\}\bowtie\bigcup_j L_j(\rho)}
 
 \Rule{Block-Else}{\forall j<k,\ \sem{B_j}(\rho)=\emptyset\quad
  \sem{B_k}(\rho)\ne\emptyset}
- {\sem{\{B_1\}\ \mathsf{else}\ \cdots\ \mathsf{else}\ \{B_n\}}(\rho)=L_k(\rho)}
+ {\sem{\{B_1\}\ \mathsf{else}\ \cdots\ \mathsf{else}\ \{B_n\}}(\rho)=\{\rho\}\bowtie L_k(\rho)}
 \end{mathpar}
 Union branch order is not meaning, so any permutation or answer-determined
 witness short circuit preserves the result. Fallback order is meaning: a

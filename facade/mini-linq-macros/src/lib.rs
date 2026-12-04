@@ -288,12 +288,14 @@ mod smallest_resolution_tests {
     }
 }
 
-/// RA′ → IX exact demand analysis.
+/// RA′ → IX exact demand analysis, checked by CK-Index on every invocation.
 #[proc_macro]
 pub fn index_demands(input: TokenStream) -> TokenStream {
     cq_stage::pass::<cq_lang_ra::Program, cq_lang_ix::Program>(input.into(), |source, args| {
         no_arguments(args)?;
-        cq_index_policy::compile(source)
+        let target = cq_index_policy::compile(source)?;
+        cq_index_policy::check(source, &target)?;
+        Ok(target)
     })
     .into()
 }

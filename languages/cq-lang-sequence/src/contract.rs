@@ -222,8 +222,23 @@ impl Checker {
         program: &Program,
         machine: &crate::Machine,
     ) -> syn::Result<Analysis> {
+        let refine = |refining: &crate::Refining<'_>| {
+            Ok(((), machine.refine.map_or(Ok(crate::RangePublications::new()), |refine| refine(refining))?))
+        };
+        self.check_refined(physical, structures, program, machine, refine).map(|(analysis, ())| analysis)
+    }
+
+    /// Grade with a caller-supplied refinement in place of `machine.refine`.
+    pub fn check_refined<R>(
+        &mut self,
+        physical: &physical::Program,
+        structures: &cq_lang_structures::Program,
+        program: &Program,
+        machine: &crate::Machine,
+        refine: impl FnOnce(&crate::Refining<'_>) -> syn::Result<(R, crate::RangePublications)>,
+    ) -> syn::Result<(Analysis, R)> {
         let proof = analyze(physical, structures, program, self)?;
-        crate::grading::check_grading_in(physical, structures, program, machine, (*proof.analysis).clone(), &proof.prefix.analysis)
+        crate::grading::check_grading_in(physical, structures, program, machine, (*proof.analysis).clone(), &proof.prefix.analysis, refine)
     }
 }
 
@@ -341,13 +356,10 @@ fn analyze_in(
             stores: BTreeMap::new(),
             publications: BTreeMap::new(),
             task_execution: Default::default(),
-            gpu_bindings: Default::default(),
-            gpu_publications: BTreeMap::new(),
             host_sources: BTreeMap::new(),
             host_tiles: BTreeMap::new(),
             routed_providers: BTreeMap::new(),
             capabilities: BTreeMap::new(),
-            factor_roots: false,
             lookup_capabilities: BTreeMap::new(),
             lookup_readers: BTreeMap::new(),
             provider_reads: BTreeMap::new(),
@@ -429,6 +441,33 @@ fn analyze_in(
             checker.analysis.views.insert(name.clone());
         }
         checker.facts.insert(name, fact);
+    }
+    // Formal rule BE-Output: the final definition publishes Physical's returned
+    // result, duplicate-free unless its recorded answer index deduplicates it
+    // or a canonical consumer owns the returned set boundary (CTX-Consumer).
+    {
+        let returned = symbol_name(&prefix.physical_program.program.returned);
+        let answer = Meaning::Result(returned.clone());
+        let Some(last) = program.sequence.definitions.last() else {
+            return fail(program, "BE-Output", "a Sequence program must publish its returned result");
+        };
+        let fact = &checker.facts[&symbol_name(&last.name)];
+        let indexed = prefix.analysis.head_dedup.contains_key(&returned);
+        if !checker.same_meaning(&fact.meaning, &answer) || (indexed && fact.meaning != answer) {
+            return fail(
+                &last.term,
+                "BE-Output",
+                "the final definition must denote Physical's returned result",
+            );
+        }
+        let consumer = prefix.physical_program.program.consumer_canonical.is_some();
+        if fact.unique.is_none() && !indexed && !consumer {
+            return fail(
+                &last.term,
+                "BE-Output",
+                "the returned answer must be duplicate-free: an executed canon, a published canonical rows record or a key proved by Physical transfer",
+            );
+        }
     }
     if let Some(last) = program.sequence.definitions.last() {
         let name = symbol_name(&last.name);
@@ -622,6 +661,53 @@ impl Checked<'_> {
                 self.result_keys.get(&result).map(|(_, key)| key.as_slice())
             },
         )
+    }
+
+    /// BE-CanonUnique: whether every printer's realization of
+    /// `canon` over this meaning executes a complete distinct-row build at the
+    /// constructor itself. A host carrier is uniqued in verified order, a `let`
+    /// result's canonical rows record is built by its PL-Distinct provider,
+    /// and a blocked canonical read compares global ordinal keys. Other
+    /// references (an existence-only Built index, a rows record of a non-`let`
+    /// result, or the returned answer index) leave the stream unchanged.
+    fn canon_executes(&self, meaning: &Meaning) -> bool {
+        let Meaning::Result(name) = meaning else {
+            return false;
+        };
+        if self
+            .prefix
+            .program
+            .encoded
+            .blocks
+            .reads
+            .contains_key(&format!("canon:{name}"))
+        {
+            return true;
+        }
+        match self.prefix.analysis.canonical.get(name) {
+            Some(cq_lang_structures::CanonSource::Host) => true,
+            Some(cq_lang_structures::CanonSource::Rows(_)) => {
+                self.prefix.analysis.physical.modes.get(name) == Some(&ModeKind::Let)
+            }
+            Some(cq_lang_structures::CanonSource::Index(_)) | None => false,
+        }
+    }
+
+    /// BE-CanonPublished: a flat Store of `canon` publishes a result
+    /// whose canonical rows record is held, so later reads scan that record's
+    /// distinct rows rather than the canonicalized stream.
+    fn canon_published(&self, meaning: &Meaning) -> bool {
+        let Meaning::Result(name) = meaning else {
+            return false;
+        };
+        let analysis = &self.prefix.analysis;
+        matches!(
+            analysis.canonical.get(name),
+            Some(cq_lang_structures::CanonSource::Rows(_))
+        ) && analysis.physical.modes.get(name).is_some_and(|mode| *mode != ModeKind::Pipe)
+            && analysis.retained.contains_key(name)
+            && analysis.rows_held(name)
+            && !analysis.selections.contains_key(name)
     }
 
     // Formal rule BE-Alpha: Validate named total segments and their input provenance.
@@ -1340,9 +1426,20 @@ impl Checked<'_> {
                         "complete valuation must determine the routing key",
                     );
                 }
-                fact.unique = (fact.depth == 0
+                // Formal rule BE-CanonUnique: positions are distinct only where a
+                // printer executes the distinct-row build at this constructor.
+                // Other references deduplicate at their Store publication, or
+                // are read for existence only (Index): the stream passes through
+                // unchanged and keeps only the key its input already proved.
+                // A canon below a tile or other subdivision forgets the stream's
+                // global key: per-part canon cannot certify it.
+                if !(fact.depth == 0
                     || (fact.depth == 1 && fact.max_depth == 1 && fact.partition.is_some()))
-                .then_some(heading);
+                {
+                    fact.unique = None;
+                } else if self.canon_executes(&fact.meaning) {
+                    fact.unique = Some(heading);
+                }
                 *fact.shape.last_mut().expect("row level") = fact.len.clone();
                 Ok(fact)
             }
@@ -1366,6 +1463,15 @@ impl Checked<'_> {
                     let capacity = capacity.or(carried);
                     fact.len = Len::Unknown(capacity);
                     *fact.shape.last_mut().expect("row level") = fact.len.clone();
+                }
+                // Formal rule BE-CanonPublished: publishing a canon of a held
+                // canonical rows record scans that record's distinct rows.
+                if matches!(inner.as_ref(), Term::Canon(_))
+                    && fact.depth == 0
+                    && !fact.partitioned
+                    && self.canon_published(&fact.meaning)
+                {
+                    fact.unique = Some(self.heading(&fact.meaning));
                 }
                 fact.materializes = true;
                 self.analysis.stores.insert(owner.into(), fact.len.clone());
@@ -1894,13 +2000,13 @@ mod tests {
             physical {
                 relation R(k:i32, value:i64);
                 r = let canon rename R {k -> k, value -> value};
-                grouped = let group r by [k] { n: usize = count(); };
+                grouped = let canon group r by [k] { n: usize = count(); };
                 return grouped as answer(k,n);
             }
-            structures { providers { reader = Reader { reads [exact, range, membership], build inferred }; sort = ::cq_storage::dedup::Sort { reads [distinct], build inferred, shared }; rows = Rows { reads [exact, range, membership], build inferred }; group_map = ::std::collections::HashMap<_, _, ::cq_storage::HashState> { reads [], build typed }; }
+            structures { providers { reader = Reader { reads [exact, range, membership], build inferred }; sort = ::cq_storage::dedup::Sort { reads [distinct], build inferred, shared }; group_map = ::std::collections::HashMap<_, _, ::cq_storage::HashState> { reads [], build typed }; }
                 r host scan = @reader as Reader [];
                 r rows = @sort as ::cq_storage::dedup::Sort; r canon = rows;
-                grouped rows = @rows as Rows;
+                grouped rows = @sort as ::cq_storage::dedup::Sort; grouped canon = rows;
                 grouped group = @group_map as ::std::collections::HashMap<_, (usize,)>;
             }
             sequence {
@@ -1926,11 +2032,11 @@ mod tests {
             physical {
                 relation R(a:i32, b:i32);
                 raw = pipe rename R {a -> a, b -> b};
-                r = let project raw keep {a};
+                r = let canon project raw keep {a};
                 output = let canon project r keep {a};
                 return output as answer(a);
             }
-            structures { providers { reader = Reader { reads [exact, range, membership], build inferred }; sort = ::cq_storage::dedup::Sort { reads [distinct], build inferred, shared }; } raw host scan = @reader as Reader []; r rows = @sort as ::cq_storage::dedup::Sort; output rows = @sort as ::cq_storage::dedup::Sort; output canon = rows; }
+            structures { providers { reader = Reader { reads [exact, range, membership], build inferred }; sort = ::cq_storage::dedup::Sort { reads [distinct], build inferred, shared }; } raw host scan = @reader as Reader []; r rows = @sort as ::cq_storage::dedup::Sort; r canon = rows; output rows = @sort as ::cq_storage::dedup::Sort; output canon = rows; }
             sequence {
                 a_view = canon map r rows raw;
                 before = map r rows raw;

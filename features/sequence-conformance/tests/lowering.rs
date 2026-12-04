@@ -12,7 +12,8 @@ fn accept(physical: &cq_lang_structures::physical::Program, source: &cq_lang_str
         source,
         &target,
         &Machine {
-            gpu: None,
+            refine: None,
+            root_partition: None,
             layout: None,
             name: syn::parse_quote!(sequential),
             items: 1,

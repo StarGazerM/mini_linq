@@ -538,8 +538,8 @@ fn native_host_lookup_accepts_a_leading_full_key_column() {
     let machine = cq_gpu_sequence::machine();
     let sequence = cq_gpu_sequence_core::runs::record_representation(physical, &bound, &sequence).unwrap();
     let planned =
-        cq_sequence_plan::decompose(physical, &bound, &sequence, &machine, &cq_gpu_sequence::catalog()).unwrap();
-    let analysis = cq_lang_sequence::check_grading(&planned.physical, &planned.structures, &planned.program, &machine).unwrap();
+        cq_gpu_sequence::plan::decompose(physical, &bound, &sequence, &machine, &cq_gpu_sequence::catalog()).unwrap();
+    let analysis = cq_gpu_sequence::check_grading(&planned.physical, &planned.structures, &planned.program, &Default::default()).unwrap();
     cq_gpu_sequence_core::translate_arena(
         &planned.physical,
         &planned.structures,
@@ -593,7 +593,7 @@ fn host_captures_are_lazy_once_per_invocation_and_survive_retry() -> Result {
 
 #[test]
 fn packed_filter_publishes_device_rows_for_whole_lookup() {
-    use cq_lang_sequence::gpu::realization::{SourceOrigin, Step};
+    use cq_lang_gpu::realization::{SourceOrigin, Step};
     let fixtures::StructuresStack { physical, structures } = fixtures::fixture("encoded_filtered_whole");
     let structures = cq_gpu_sequence_core::runs::bind(&physical, &structures).unwrap();
     let source = cq_sequence_lowering::compile(&physical, &structures).unwrap();
@@ -606,8 +606,8 @@ fn packed_filter_publishes_device_rows_for_whole_lookup() {
         codec: Some(syn::parse_quote!(TagCodec)),
         ..catalog.codecs[0].clone()
     });
-    let plan = cq_sequence_plan::decompose(&physical, &structures, &source, &machine, &catalog).unwrap();
-    let analysis = cq_lang_sequence::check_grading(&plan.physical, &plan.structures, &plan.program, &machine).unwrap();
+    let plan = cq_gpu_sequence::plan::decompose(&physical, &structures, &source, &machine, &catalog).unwrap();
+    let analysis = cq_gpu_sequence::check_grading(&plan.physical, &plan.structures, &plan.program, &Default::default()).unwrap();
     let realized = &analysis.gpu_bindings.realization;
     assert_eq!(realized.rejection, None);
     assert!(realized.whole_lookups.contains("selected"));

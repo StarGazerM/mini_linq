@@ -53,13 +53,14 @@ fn machine() -> Machine {
         children,
     };
     Machine {
-        gpu: None,
         name: syn::parse_quote!(tasks),
         layout: None,
         items: 1,
         key_partition_threshold: 65536,
         key_partition_cache_threshold: 1 << 20,
         root: level("host", vec![level("pool", vec![level("task", vec![])])]),
+        refine: None,
+        root_partition: None,
     }
 }
 

@@ -128,7 +128,6 @@ pub fn compile(physical: &cq_lang_structures::physical::Program, source: &cq_lan
         sequence: Sequence {
             definitions,
             witnesses: Vec::new(),
-            roots: Default::default(),
             output: Some(OutputProtocol::Count),
         },
         graded: None,

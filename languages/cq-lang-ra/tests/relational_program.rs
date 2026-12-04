@@ -928,6 +928,45 @@ fn split_views_preserve_correlations_not_join_association() {
     assert!(ra::check_rewrite(&correlated, &source).is_err());
 }
 
+/// Fine plans of `union_project`: inside a correlated union branch, a Rust
+/// bind of a projected read precedes the join back to that read's own
+/// restricted row. `rejoin` names the row joined back (`s` restricted, `a`
+/// unrestricted); `None` is the written, unsplit branch.
+fn union_split_after_rust(keep: &str, rejoin: Option<&str>) -> ra::Program {
+    let mut text = String::from("relational { relation A(x:i32,y:i32); relation B(x:i32,y:i32); u = unit;");
+    for (i, relation) in ["A", "B"].into_iter().enumerate() {
+        text += &format!("a{i} = rename {relation} {{x -> x{i}, y -> y}}; s{i} = select a{i} if (y > 0);");
+        let bind = format!("b{i} = bind j{i} with v: i32 = (*x{i}) scope [x{i}];");
+        text += &match rejoin {
+            None => format!("j{i} = natural_join u with s{i}; {bind} p{i} = project b{i} keep {{{keep}}};"),
+            Some(row) => format!(
+                "q{i} = project s{i} keep {{x{i}}}; j{i} = natural_join u with q{i}; {bind}
+                 k{i} = natural_join b{i} with {row}{i}; p{i} = project k{i} keep {{{keep}}};"
+            ),
+        };
+    }
+    text += &format!(
+        "w = union p0, p1 block free [] interface [{keep}] over u;
+         out = project w keep {{{keep}}}; output out as answer({keep}); }}"
+    );
+    syn::parse_str(&text).unwrap()
+}
+
+#[test]
+fn union_branch_rust_keeps_the_row_view_of_its_split_read() {
+    for keep in ["v", "v, y"] {
+        let written = union_split_after_rust(keep, None);
+        let split = union_split_after_rust(keep, Some("s"));
+        ra::check_rewrite(&written, &split).unwrap();
+        ra::check_rewrite(&split, &written).unwrap();
+    }
+    // Joining back an unrestricted row exposes `y <= 0`: not the same witness.
+    let written = union_split_after_rust("v, y", None);
+    let unrestricted = union_split_after_rust("v, y", Some("a"));
+    assert!(ra::check_rewrite(&written, &unrestricted).is_err());
+    assert!(ra::check_rewrite(&unrestricted, &written).is_err());
+}
+
 #[test]
 fn relational_constraints_use_equality_classes_across_total_rust() {
     let source: ra::Program = syn::parse_quote! { relational {

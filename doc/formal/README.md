@@ -17,6 +17,7 @@ refinement statement). Build `build/compiler.pdf` with the command below.
 | Guards and relational negation | [guards.tex](guards.tex) |
 | Incremental execution | [incremental.tex](incremental.tex) |
 | Datalog and parallel rounds | [datalog.tex](datalog.tex) |
+| Mechanized proofs (Rocq) and independent models | [proofs/](proofs/) |
 | Validation | [validation.tex](validation.tex) |
 | Rule classification and implementing source markers | [rules.tsv](rules.tsv) |
 | Rule-by-rule conformance (premises vs code, invariants, missing rules) | [CONFORMANCE.md](CONFORMANCE.md), [conformance/](conformance/) |
@@ -25,6 +26,7 @@ refinement statement). Build `build/compiler.pdf` with the command below.
 make -C doc/formal pdf
 make -C doc/formal check
 make -C doc/formal example
+make -C doc/formal proofs
 ```
 
 `check.py` checks rule inventory and unique marker presence, and that every
@@ -35,7 +37,8 @@ premises such as Eq/Ord admissibility are not proved by them; abstract rules sta
 metalinguistic judgments. Marker presence alone is not evidence of that match;
 the conformance tables record, per rule, whether the code checks exactly the
 written premises (`exact`), less (`weaker`), more (`stronger`), nothing
-(`unimplemented`), or makes a decision no rule governs (`no-rule`).
+(`unimplemented`), makes a decision no rule governs (`no-rule`), or
+contradicts a rule that constrains the code itself (`failing`).
 
 [TERMINOLOGY.md](TERMINOLOGY.md) maps the specification's terms to the
 textbook and course notes; [PLANNING-COVERAGE.md](PLANNING-COVERAGE.md) maps

@@ -19,8 +19,9 @@ fn machine() -> Machine {
         }
     }
     Machine {
-        gpu: None,
-        name: syn::parse_quote!(gpu),
+        refine: None,
+        root_partition: None,
+        name: syn::parse_quote!(target),
         items: 1,
         key_partition_threshold: 65536,
         key_partition_cache_threshold: 6 * 1024 * 1024,
@@ -413,7 +414,7 @@ fn admitted_storage_type_does_not_move_unretained_host_membership_to_workers() {
     check_rewrite(&physical, &structures, &source, &planned.physical, &planned.structures, &planned.program).unwrap();
 
     let authored =
-        cq_sequence_plan::rewrites::grade(&physical, &structures, &source, quote::quote!(gpu, answer at device)).unwrap();
+        cq_sequence_plan::rewrites::grade(&physical, &structures, &source, quote::quote!(target, answer at device)).unwrap();
     assert!(decompose(&physical, &structures, &authored, &machine(), &available).is_err());
 }
 

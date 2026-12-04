@@ -19,9 +19,6 @@ mod decomposition;
 mod key_partition;
 mod placement;
 mod planner;
-mod retain;
-mod root_tile;
-pub use root_tile::authored_tile;
 pub use key_partition::{KeyPartitionPolicy, decompose_with_key_partitions};
 pub mod rewrites;
 pub use planner::Planner;
@@ -35,13 +32,6 @@ pub enum Advice {
     KeyPartition(crate::rewrites::KeyPartition),
     Store(Ident),
     StoreLevel(Ident),
-    /// GR-RetainPrefix: store an expansion whose evidence bound is `rows`.
-    Retain {
-        name: Ident,
-        rows: u128,
-        tile: usize,
-        minimum: usize,
-    },
     Publish {
         name: Ident,
         producer: Ident,
@@ -116,12 +106,6 @@ impl Advice {
             Self::KeyPartition(_) => unreachable!("handled above"),
             Self::Store(name) => rewrites::store_in(checker, physical, structures, source, quote!(#name)),
             Self::StoreLevel(name) => rewrites::store_level_in(checker, physical, structures, source, quote!(#name)),
-            Self::Retain {
-                name,
-                rows,
-                tile,
-                minimum,
-            } => retain::apply_in(checker, physical, structures, source, name, *rows, *tile, *minimum),
             Self::Publish { name, producer } => {
                 rewrites::publish_in(checker, physical, structures, source, name, producer)
             }
@@ -212,7 +196,7 @@ fn decompose_in(
     catalog: &Catalog,
     policies: &[KeyPartitionPolicy],
 ) -> syn::Result<Planned> {
-    let analysis = checker.check_shared(physical, structures, program)?;
+    checker.check_shared(physical, structures, program)?;
     key_partition::validate(program, policies)?;
     let mut prepared = Planned {
         physical: physical.clone(),
@@ -220,11 +204,8 @@ fn decompose_in(
         program: program.clone(),
         trace: Vec::new(),
     };
-    for advice in retain::advise(&prepared.program, &analysis, machine) {
-        push(checker, &mut prepared, advice)?;
-    }
     let facts = checker.check_shared(&prepared.physical, &prepared.structures, &prepared.program)?;
-    for advice in witness_advice(&prepared, &facts, machine)? {
+    for advice in witness_advice(&prepared, &facts)? {
         push(checker, &mut prepared, advice)?;
     }
     let physical = &prepared.physical;
@@ -650,7 +631,7 @@ fn candidate(
             }
         ) {
             OutputProtocol::Bounded
-        } else if machine.gpu.is_some() || variable_output(&planned.physical, &last.term, &planned.program) {
+        } else if reserving(&machine.root) || variable_output(&planned.physical, &last.term, &planned.program) {
             OutputProtocol::Reserve
         } else {
             OutputProtocol::Count
@@ -746,6 +727,13 @@ fn push(
     Ok(())
 }
 
+/// Formal rule PL-Reserve: a level that executes no host Rust publishes by
+/// reservation (counting and writing together), never by a host replay of its
+/// producer, so a machine with such a level reserves its unbounded final store.
+pub(crate) fn reserving(level: &cq_lang_sequence::LevelNode) -> bool {
+    !level.host_rust || level.children.iter().any(reserving)
+}
+
 fn variable_output(physical: &physical::Program, term: &Term, program: &Program) -> bool {
     match term {
         Term::Canon(_) | Term::Compact(_, _) => true,
@@ -781,28 +769,29 @@ fn variable_output(physical: &physical::Program, term: &Term, program: &Program)
     }
 }
 
-/// Largest checked candidate extent searched serially per parent: one warp.
+/// Largest checked candidate extent searched serially per parent.
 const SERIAL_WITNESS_WINDOW: u128 = 32;
 
-/// Formal rule PL-WitnessSchedule: A PH-Witness whose checked candidate extent is at most the serial window is scheduled serial at that extent; every other witness stays cooperative and, on a GPU machine, gets a stored parent cut when it reads none.
-fn witness_advice(planned: &Planned, facts: &Analysis, machine: &Machine) -> syn::Result<Vec<Advice>> {
+/// The serial window PL-WitnessSchedule records for `witness`: its checked
+/// candidate extent, at least one, when that is at most the serial window.
+pub fn serial_witness_window(
+    witness: &structures::executable::WitnessRead,
+    prefix_bounds: &std::collections::BTreeMap<String, cq_lang_sequence::bounds::Bound>,
+) -> Option<u128> {
+    cq_lang_sequence::witness_extent(witness, prefix_bounds)
+        .filter(|extent| *extent <= SERIAL_WITNESS_WINDOW)
+        .map(|extent| extent.max(1))
+}
+
+/// Formal rule PL-WitnessSchedule: A PH-Witness whose checked candidate extent is at most the serial window is scheduled serial at that extent; every other witness stays cooperative. A target refinement that needs parent identity cuts a parentless cooperative witness by the checked witness_cut rewrite in its own plan pass.
+fn witness_advice(planned: &Planned, facts: &Analysis) -> syn::Result<Vec<Advice>> {
     let witnesses = structures::contract::check(&planned.physical, &planned.structures)?.bounded_witnesses;
-    let mut names: std::collections::BTreeSet<_> =
-        planned.program.sequence.definitions.iter().map(|definition| symbol_name(&definition.name)).collect();
     let mut advice = Vec::new();
     for (name, schedule) in &facts.witness_schedules {
-        let cq_lang_sequence::WitnessSchedule::Cooperative { parents } = schedule else { continue };
-        let ident = Ident::new(name, planned.program.sequence.definitions[0].name.span());
-        let extent = cq_lang_sequence::witness_extent(&witnesses[name], &facts.prefix_bounds)
-            .filter(|extent| *extent <= SERIAL_WITNESS_WINDOW);
-        if let Some(extent) = extent {
-            advice.push(Advice::WitnessSerial { name: ident, window: extent.max(1) });
-        } else if parents.is_none() && machine.gpu.is_some() {
-            let mut producer = format!("__sequence_witness_{name}");
-            while !names.insert(producer.clone()) {
-                producer.push('_');
-            }
-            advice.push(Advice::WitnessCut { name: ident.clone(), producer: Ident::new(&producer, ident.span()) });
+        let cq_lang_sequence::WitnessSchedule::Cooperative { .. } = schedule else { continue };
+        if let Some(window) = serial_witness_window(&witnesses[name], &facts.prefix_bounds) {
+            let name = Ident::new(name, planned.program.sequence.definitions[0].name.span());
+            advice.push(Advice::WitnessSerial { name, window });
         }
     }
     Ok(advice)
@@ -848,80 +837,30 @@ mod witness_tests {
         Planned { physical, structures, program, trace: Vec::new() }
     }
 
-    fn machine(gpu: bool) -> Machine {
-        Machine {
-            gpu: gpu.then_some(cq_lang_sequence::gpu::Machine {
-                block_threads: 256,
-                reserve_rows: 1024,
-                retain_prefix_rows: 1024,
-                root_tiles: 2,
-                bindings: |_, _, _, _, _| unreachable!("planning advice only"),
-                realize: |_, _, _, _, _| unreachable!("planning advice only"),
-            }),
-            name: syn::parse_quote!(gpu),
-            items: 1,
-            key_partition_threshold: 65536,
-            key_partition_cache_threshold: 1 << 20,
-            root: cq_lang_sequence::LevelNode {
-                name: syn::parse_quote!(host),
-                host_rust: true,
-                collaborative: false,
-                dynamic: false,
-                width: None,
-                shared_bytes: None,
-                children: Vec::new(),
-            },
-            layout: None,
-        }
-    }
-
-    fn advice(planned: &Planned, gpu: bool) -> Vec<Advice> {
+    fn advice(planned: &Planned) -> Vec<Advice> {
         let facts = cq_lang_sequence::contract::check(&planned.physical, &planned.structures, &planned.program).unwrap();
-        witness_advice(planned, &facts, &machine(gpu)).unwrap()
+        witness_advice(planned, &facts).unwrap()
     }
 
     #[test]
-    fn gpu_plans_cut_only_an_unaddressable_cooperative_witness() {
-        // A filter keeps `l` positions: Direct, no cut on any machine.
+    fn only_evidence_within_the_serial_window_plans_a_witness_schedule() {
+        // Direct, Dynamic and Stored parents alike stay cooperative without evidence.
         let direct = planned(false, quote! {
             sequence { l = rows l; lx = map lx l; w = compact w lookup s [a] lx; result = store canon map answer w; }
         });
-        assert!(advice(&direct, false).is_empty());
-        assert!(advice(&direct, true).is_empty());
-        // `r` rows sharing `a` repeat `l` positions, but one fused chain
-        // mints Dynamic ordinals at the witness: no cut either.
+        assert!(advice(&direct).is_empty());
         let fanout = planned(true, quote! {
             sequence { l = rows l; w = compact w lookup s [a] flatten lookup r [a] l; result = store canon map answer w; }
         });
-        assert!(advice(&fanout, true).is_empty());
-        // A choose has no fused chain: a GPU plan cuts it.
-        let uncut = planned(true, quote! {
-            sequence {
-                l = rows l;
-                w = compact w lookup s [a] choose [len l < 4 => flatten lookup r [a] l, else => flatten lookup r [a] l];
-                result = store canon map answer w;
-            }
-        });
-        assert!(advice(&uncut, false).is_empty());
-        let cut = advice(&uncut, true);
-        assert_eq!(cut, vec![syn::parse_quote!(witness_cut(w, __sequence_witness_w))]);
-        let mut applied = uncut.clone();
-        applied.program = cut[0].apply(&uncut.physical, &uncut.structures, &uncut.program).unwrap().2;
-        assert!(advice(&applied, true).is_empty());
+        assert!(advice(&fanout).is_empty());
         let stored = planned(false, quote! {
             sequence { l = rows l; lx = map lx l; parents = store lx; w = compact w lookup s [a] flatten tile 8 parents; result = store canon map answer w; }
         });
-        assert!(advice(&stored, true).is_empty());
-    }
-
-    #[test]
-    fn evidence_within_one_warp_plans_serial_on_any_machine() {
+        assert!(advice(&stored).is_empty());
         let bounded = planned(false, quote! {
             sequence { l = rows l; lx = map lx l; w = compact w lookup s [a] lx; result = store canon map answer w; }
             evidence from authored("witness advice fixture") { count S = 32; }
         });
-        for gpu in [false, true] {
-            assert_eq!(advice(&bounded, gpu), vec![syn::parse_quote!(witness_serial(w, 32))]);
-        }
+        assert_eq!(advice(&bounded), vec![syn::parse_quote!(witness_serial(w, 32))]);
     }
 }

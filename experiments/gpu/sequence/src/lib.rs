@@ -8,7 +8,7 @@
 //! counting/reservation and metadata-driven capacity retries remain in effect.
 //! Terminal canon, group, fold, and host-only output are rejected by this terminal;
 //! intermediate publications retain their existing semantics.
-//! `translate_arena(head; &mut arena)` requests GPU-HeadCursor. It returns
+//! `translate_arena(head; &mut arena)` requests GPU-CallerOwned. It returns
 //! `None` after a grouped append (or a closed gate), otherwise `Some(batch)`
 //! from the ordinary arena terminal. The binding owns grouped completion.
 //! `translate_arena(private; &mut arena)` returns `None` after parking a
@@ -18,11 +18,11 @@
 
 pub use cq_gpu_sequence_core::runs::record_representation;
 pub use cq_gpu_sequence_core::{
-    bind_structures, catalog, machine, providers, translate, translate_arena, translate_arena_head,
+    bind_structures, catalog, check_grading, launch_machine, machine, plan, providers, translate, translate_arena, translate_arena_head,
     translate_arena_private, translate_with_origins,
     CaptureHandle, DeviceCaptureBindings,
 };
 pub use cq_gpu_sequence_macros::{
-    bind_runs, capture_constants, decompose, machine_grade, select_catalog, stage, translate,
+    bind_runs, capture_constants, decompose, machine_grade, output, roots, select_catalog, stage, translate,
     translate_arena,
 };

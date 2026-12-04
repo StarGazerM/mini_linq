@@ -3,7 +3,19 @@ name = "cq-gpu-tpch"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# Per-run result certificates (certify/gpu-cert/README.md): a separate driver
+# binary and one certificate writer per stage. Without it the generated
+# production code is unchanged.
+certificates = []
+
+[[bin]]
+name = "cq-gpu-tpch-certify"
+path = "src/bin/cq-gpu-tpch-certify.rs"
+required-features = ["certificates"]
+
 [dependencies]
+cq-lang-gpu = { path = "../sequence/ir" }
 bench-check = { path = "../../../testkit/bench-check" }
 cq-load = { path = "../../../io/cq-load", default-features = false }
 cq-gpu-runtime = { path = "../printer-runtime" }
@@ -23,6 +35,7 @@ csv = "1"
 sha2 = "0.10"
 
 [build-dependencies]
+cq-lang-gpu = { path = "../sequence/ir" }
 cq-workload-authored = { path = "../../../features/workloads/authored" }
 sha2 = "0.10"
 cq-stage = { path = "../../../facade/cq-stage" }

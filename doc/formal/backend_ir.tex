@@ -65,14 +65,17 @@ column. A \emph{space} is a shape considered on its own: a finite index set
 with lexicographic order and nesting.
 
 \subsection{Terms}
-$f$ ranges over per-position Physical maps, including unchanged Rust
-expressions under the totality premise; device execution additionally requires
-BE-RustRepresentation. $b$ ranges over providers.
+$r$ ranges over Physical result names and $b$ over providers. \code{map} and
+\code{compact} name a Physical result rather than carry a function: the name
+stands for the row path of Physical operators from the input's result to it
+(Map and compact, below), including unchanged Rust expressions under the
+totality premise; device execution additionally requires BE-RustRepresentation.
 \begin{lstlisting}
 t ::= rows r                     // the positions of a retained result or host
-    | map f t                    // per-position total map
+    | map r t                    // row path from t's result to r, per row
     | flatten t                  // join; offsets are the scan of lengths
-    | compact p t                // total filter, order-preserving
+    | compact r t                // map whose path ends in a select; or
+                                 // r a membership read of lookup b [K] t
     | tile n t                   // view: regroup into runs of n
     | partition_k[K](P) t        // key-disjoint redistribution into P parts
     | lookup b [K] t             // per-position bucket of provider b
@@ -94,7 +97,7 @@ each source identity fact remains identity and each source encoded fact
 remains encoded, while an unlisted column may acquire either fact.
 The two sets remain disjoint and every listed column must exist.
 \code{tile}, \code{flatten} over known offsets, \code{lookup} over a range
-cursor and the gathers inside $f$ are \emph{views}: bijections on positions
+cursor and the gathers inside a row function are \emph{views}: bijections on positions
 that change addressing and materialize nothing (Lift's layout patterns,
 Descend's views~\cite{paper-lift,paper-descend}). \code{store} materializes,
 and \code{partition\_k} redistributes an ancestor store into owned parts;
@@ -134,11 +137,90 @@ the provider cursor's order, not the order of an arbitrary tile of its row
 stream. Therefore neither reopening that complete cursor once per tile nor
 silently treating the tile as sorted is admissible. The existing legal
 schedule evaluates the complete merge before tiling its output.
+
+\paragraph{Map and compact.}
+Every Physical operator except \code{unit}, \code{union} and \code{group}
+reads one row stream $\mathsf{in}(r)$: its input, the left operand of a keyed
+operator, or the host relation of a \code{rename}
+(\code{Operator::input}, languages/cq-lang-physical/src/lib.rs).
+Its RA$'$ erasure (Section~\ref{sec:physical}, Meaning) is therefore a
+Kleisli extension in the written-order monad of
+Section~\ref{sec:denotation}, $\sem r=\sem{\mathsf{in}(r)}\bind\rho_r$, for
+the \emph{row function} $\rho_r:X\to T\,Y$ of $r$:
+\[
+\rho_r(x)=\begin{cases}
+\{\delta_m(\pi_{\operatorname{dom}m}x)\mid x\models C\} & \text{rename with column map }m\text{ and constants }C\\
+\eta(f_r(x)) & \text{project, scalar bind}\\
+\{x\mid c_r(x)\} & \text{select, point, range, guard}\\
+G_{p,e}(x) & \text{generator bind}\\
+\{x\mid \exists y\in\sem b.\ y|_K=x|_K\} & \text{semi }[K]\,l,b\text{; anti negates the test, with }K=F\\
+\{x\bowtie y\mid y\in\sem b,\ y|_K=x|_K\} & \text{probe, merge }[K]\,l,b
+\end{cases}
+\]
+The right operand $b$ of a keyed operator is closed over through the provider
+read the checker records, not streamed. A realization evaluates $\rho_r$ as
+$\rho^{\rm Seq}_r:X\to\mathrm{Seq}\,Y$ with
+$\mathrm{supp}\circ\alpha\circ\rho^{\rm Seq}_r=\rho_r$; this is the obligation
+of every translation's realization adapters (T-Pull here).
+
+The \emph{row path} of \code{map r t} or \code{compact r t} is
+$\pi=\langle r_1,\ldots,r_k\rangle$ with $r_k=r$ and
+$r_i=\mathsf{in}(r_{i+1})$. Its start $s_0=\mathsf{in}(r_1)$ is the nearest
+ancestor of $r$, possibly $r$ itself ($k=0$), whose support equals that of the
+meaning of $t$ (mutual CQ containment, as for BE-Choose), or the relation $R$
+of a first \code{rename} when $t$ reads host $R$. No $r_i$ is a union or a group;
+those require explicit \code{union} and \code{group} terms. For \code{compact},
+$\mathrm{op}(r)$ is a select. A membership \code{compact r (lookup b [K] t)}
+instead has the one-step path $\langle r\rangle$: $\mathrm{op}(r)$ is a semi,
+an anti, or a probe whose provider $b$ on $K$ is a membership build
+(STR-Existential, STR-FullKey), with $\mathsf{left}(r)$ support-equal to $t$'s
+meaning, $\mathsf{right}(r)=b$ and key set $K$; then $|\rho_r(x)|\le 1$
+(membership case of \code{Checked::term}, languages/cq-lang-sequence/src/contract.rs). The path's row function
+is the Kleisli composite
+\[
+\rho^{\rm Seq}_\pi=\rho^{\rm Seq}_{r_k}\circ_K\cdots\circ_K\rho^{\rm Seq}_{r_1},\qquad
+(g\circ_K f)(x)=\mathsf{flatten}(\mathsf{map}\,g\,(f\,x)),\qquad
+\rho^{\rm Seq}_{\langle\rangle}=\eta,
+\]
+where $\mathsf{map}$ is the functor action of $\mathrm{Seq}$, as in BE-Bind and
+BE-Partition, not the Sequence term.
+
+\emph{Meaning.} BE-Alpha gives
+$\alpha(\mathsf{map}\,r\,t)=\biguplus_{x\in\alpha t}\alpha(\rho^{\rm Seq}_\pi x)$,
+and the same for \code{compact}, except a membership compact over a probe (Section~\ref{sec:membership-probe}). Since $\alpha$ and $\mathrm{supp}$ are monad
+morphisms, $\mathrm{supp}\,\alpha(\mathsf{map}\,r\,t)
+=\sem{s_0}\bind\rho_{r_1}\bind\cdots\bind\rho_{r_k}=\sem r$ whenever
+$\mathrm{supp}\,\alpha t=\sem{s_0}$: \code{map r t} and \code{compact r t}
+erase to $r$, the meaning the checker assigns (\code{Checked::term}).
+Per-position maps and
+filters are the special cases $\rho_r=\eta\circ f$, giving
+$\mathrm{Bag}(f)(\alpha t)$, and $\rho_r(x)=\{x\mid c(x)\}$, giving
+$\alpha t|_c$; BE-Bind is the one-step probe case, flattened. Associativity of
+$\circ_K$ gives the path law: for $s=\mathsf{in}(r)$ on a path of length at
+least two,
+\[
+\alpha(\mathsf{map}\,r\,t)=\alpha(\mathsf{map}\,r\,(\mathsf{map}\,s\,t)),\qquad
+\alpha(\mathsf{compact}\,r\,t)=\alpha(\mathsf{compact}\,r\,(\mathsf{map}\,s\,t)),
+\]
+with equal erasure. A path is thus the composite of the one-step maps that
+L-Sequence emits, one per Physical definition, and needs no fused construct:
+one-step maps joined by unstored references already evaluate as one per-row
+pipeline (pull inlines the reference's iterator, \code{Emitter::reference} in
+passes/cq-sequence-pull/src/lib.rs), and every translation must realize a
+multi-step term as that same pipeline. Only \code{store}
+materializes.
+
+\emph{Shape.} A path containing a probe or merge adds one inner partition
+level of unknown length, which \code{flatten} removes and $\alpha$ forgets.
+The level is added once per term, however many expanding steps the path has.
+Otherwise a map whose path has only projections and constant-free renames
+keeps its input length; every other map, and every compact, has the scan
+length of its owner (\code{Checked::term}).
 \begin{mathpar}
-\Rule{BE-Alpha}{}
- {\alpha(\mathsf{map}\,f\,t)=\mathrm{Bag}(f)(\alpha t)\quad
+\Rule{BE-Alpha}{\pi\text{ the row path of }\mathsf{map}\,r\,t\text{ or }\mathsf{compact}\,r\,t}
+ {\alpha(\mathsf{map}\,r\,t)=\alpha(\mathsf{compact}\,r\,t)=\textstyle\biguplus_{x\in\alpha t}\alpha(\rho^{\rm Seq}_\pi\,x)\quad
   \alpha(\mathsf{flatten}\,t)=\alpha t\quad\alpha(\mathsf{tile}_n t)=\alpha t\quad
-  \alpha(\mathsf{compact}\,p\,t)=\alpha t|_p\quad\alpha(\mathsf{store}\,t)=\alpha t}
+  \alpha(\mathsf{store}\,t)=\alpha t}
 
 \Rule{BE-Bind}{}
  {\sem{\mathsf{probe}[K](l,b)}=\mathrm{supp}\,\alpha\big(\mathsf{flatten}(\mathsf{map}\,(x\mapsto x\bowtie\mathsf{lookup}_b[K]\,x)\,l)\big)}
@@ -181,6 +263,26 @@ schedule evaluates the complete merge before tiling its output.
  {\alpha\big(\textstyle\mathsf{concat}_i
    \mathsf{unique}_{=}(\mathsf{sortUnstable}_{\preceq}(R_i))\big)
    =\iota(\mathrm{supp}\,\alpha t)}
+
+\Rule{BE-CanonUnique}{d=\mathsf{canon}\,t\quad \mathsf{meaning}(t)=r\quad
+ \mathsf{depth}(t)=0\ \lor\ t\text{ is one key-disjoint partition level}\\
+ \mathsf{canonical}(r)=\mathsf{host}\ \lor\
+ (\mathsf{canonical}(r)=\mathsf{rows}\land\mathsf{mode}(r)=\mathsf{let})\ \lor\
+ \mathsf{blockedCanonRead}(r)}
+ {\mathsf{unique}(d)=\mathsf{heading}(r)}
+
+\Rule{BE-CanonPublished}{d=\mathsf{store}\,(\mathsf{canon}\,t)\quad \mathsf{meaning}(t)=r\quad
+ \mathsf{depth}(t)=0\quad \neg\mathsf{partitioned}(t)\\
+ \mathsf{canonical}(r)=\mathsf{rows}\quad \mathsf{mode}(r)\ne\mathsf{pipe}\quad
+ \mathsf{rowsHeld}(r)\quad r\notin\mathrm{dom}(\mathsf{selections})}
+ {\mathsf{unique}(d)=\mathsf{heading}(r)}
+
+\Rule{BE-Output}{d\text{ is the final definition}\quad
+ \mathsf{meaning}(d)\equiv\mathsf{returned}(P)\quad
+ \mathsf{headDedup}(\mathsf{returned}(P))\Rightarrow\mathsf{meaning}(d)=\mathsf{returned}(P)\\
+ \mathsf{unique}(d)\ne\bot\ \lor\ \mathsf{headDedup}(\mathsf{returned}(P))\ \lor\
+ \mathsf{consumerCanonical}(P)}
+ {\text{the printed answer is }\mathsf{head}(\llbracket P\rrbracket(\mathsf{returned}(P)))\text{, duplicate-free unless }\mathsf{consumerCanonical}(P)}
 
 \Rule{BE-Code}{\mathsf{dec}\text{ injective on }K\text{ (both sides)}\quad
  \mathsf{enc}\text{ monotone on }c}
@@ -251,6 +353,39 @@ Push consumers obey the same whole-stream provider-build barrier: publication
 callbacks begin only after its input is collected and canonicalized. A push
 printer may not substitute per-element hash insertion to preserve earlier
 callback timing; that would ignore the recorded canonical index.
+
+Uniqueness is a property of the positions a printer emits, not of the
+recorded canonical reference. A \code{canon} term proves a key only where every
+printer executes a complete distinct-row build at that constructor
+(\textsc{BE-CanonUnique}). Sequential pull and Tasks sort a
+\code{let} result's canonical rows record in the stream, sort a verified host
+carrier per equal-prefix run, or compare cached global ordinals for a blocked
+canonical read. GPU dispatches realize \code{canon} only at their recorded
+canonical publication and reject any other placement. An existence-only
+\code{[K]} reference and the rows record of an \code{exists} result leave the
+stream unchanged at the constructor. The \code{exists} rows record is built when a
+flat \code{store (canon t)} publishes the result and its rows record is held:
+later readers scan the distinct record, not the canonicalized stream
+(\textsc{BE-CanonPublished}). A pass-through canon keeps only the key its input
+already proved, and a canon below a tile forgets the global key. No other
+constructor creates uniqueness. Physical transfer keys
+(\textsc{BE-GroupKey}) still apply. Thus \code{group} and partial folds
+(\textsc{BE-Group}, \textsc{BE-GroupPartial}) consume only executed
+boundaries.
+
+The checker also ties the printed answer to Physical
+(\textsc{BE-Output}). The final definition must denote Physical's
+\code{return} result under the support equivalence of \textsc{BE-Choose},
+and it must be duplicate-free. A recorded answer index (\code{head},
+\textsc{PH-HeadDedup}) deduplicates the projected answer itself, and then the
+final definition must name that result exactly. Under \code{consumer canonical}
+(\textsc{CTX-Consumer}) the invoking consumer owns the returned set boundary.
+Duplicate-freeness is then not required, but the output must still be the
+returned result. A program whose last term is a \code{fold}, an unflattened
+\code{lookup} or a non-returned result is not a query program. Because both
+endpoints of \code{check\_rewrite} are checked, a rewrite can neither retarget
+the output nor remove the answer's canonicalization where the set boundary is
+the program's own.
 
 \paragraph{Key-disjoint partitions.}
 Let $B=\alpha t$ be a bag of complete valuations $V$, $K$ a tuple of
@@ -478,12 +613,13 @@ A printer carries exactly the recorded live parent columns across each payload
 lookup; it does not recompute their liveness from generated code.
 BE-Publication's ordinary owned-row publication stores expanded rows.
 A terminal lookup does not by itself denote a deferred range: that
-representation requires the explicit GPU-Launch refinement and a supported
-contiguous-range provider. Without that record (including machines with no
-GPU refinement), BE-Resource charges the lookup's live-parent payload scratch.
-A later read of any completed publication does not charge its producer's
-scratch again. This keeps the generic machine's expansion costs distinct
-from the GPU's recorded deferred-range execution.
+representation is a range publication reported by the machine's checked
+refinement (ST-Refine) for a supported contiguous-range provider. Without that
+report (including machines with no refinement), BE-Resource charges the
+lookup's live-parent payload scratch. A later read of any completed
+publication does not charge its producer's scratch again. This keeps the
+generic machine's expansion costs distinct from a target's recorded
+range publication.
 An unbounded level imposes no capacity premise. A bounded level without a
 layout model, arithmetic overflow, or an oversized layout is rejected before
 translation, including for explicitly advised programs. Resource recovery
@@ -631,30 +767,6 @@ Canon obligations are discharged only at their recorded level through their
 recorded token; a missing token or level is unmet.
 Builtin syntactic \code{Dense} codec tokens are absent: they cannot authorize
 arbitrary declaration-local ids. Custom codecs require explicit tokens.
-The GPU \code{decompose} adapter optionally accepts
-\code{codecs [CodecToken \{ codec\_id: Some(0), codec: Some(Type), ordered: true, levels: [[host], [host, device]] \}]}.
-The fields occur in the order shown: \code{codec\_id} is \code{Some(u32)} or
-\code{None}; \code{codec} is \code{Some(Type)} or \code{None} (identity pairs
-both fields as \code{None}); \code{ordered} is a Boolean; and \code{levels}
-lists explicit level paths. These tokens extend the target catalog; omitted
-arguments add no tokens. No codec capability is inferred from an input schema
-or a Rust type spelling.
-The 26-output DOOP pipeline records \code{DoopSymbols} as codec id 0 in its
-storage declaration and explicitly supplies that id's ordered catalog token
-at host, device, block and lane levels. The integer-only SRD DOOP pipeline
-uses the identity codec instead; a symbol type spelling grants no admission.
-Closed answer captures are absent from Physical row layouts, but their
-authored answer slots still supply logical identities. GPU codec lookup uses
-those ids when recording capture carriers and arena metadata; it never treats
-the logical symbol type as an identity scalar merely because no row binds it.
-GPU publication provider-build records also name the exact device-layout
-indices they construct. The checker requires every non-host layout exactly
-once in order; host-only layouts retain their host construction. Printers
-consume the recorded indices and never rebuild a host provider from device rows.
-GPU realization records \code{whole\_lookups} for complete-relation lookup
-operands. Checking requires exactly the zero-key reads of the Sequence term;
-printing resolves the recorded whole-relation access to its source or completed
-publication, without requiring or constructing an empty-key index.
 The catalog is data: shared planning and checking
 do not depend on a target implementation, and no rule reads a provider's Rust
 spelling. A successful result is a graded
@@ -712,7 +824,9 @@ Let $t_0=t$, $t_i=r_i(t_{i-1})$, and let $A(t)$ record authored choices.
 BE-Length consumes the structural checker's recorded store length, never a
 second syntactic size analysis. A reference to a completed store with an
 unknown construction length has the runtime length of that publication.
-Maps preserve their input length; choices join the checked lengths of their
+A map whose row path has only projections and constant-free renames keeps its
+input length, and other maps and compacts record their owner's scan length;
+choices join the checked lengths of their
 arms. Host stores may grow, and a completed host producer supplies its length
 before downward publication.
 Group work and host merge costs consume the constructor-preorder mode in
@@ -971,8 +1085,9 @@ rewrites cannot express this decomposition, the checked \code{segment}
 rewrite pairs an inner-flatten store with an outer tile, justified by
 BE-Offsets and BE-Partition and exposed through both the library and macro.
 Recorded output protocols, including count inserted by lowering, are preserved. Only absent
-protocols are filled: bounded for a declared capacity, reserve for a GPU
-machine or a variable final length, otherwise count.
+protocols are filled: bounded for a declared capacity, reserve for a variable
+final length or a machine with a level that executes no host Rust
+(PL-Reserve), otherwise count.
 Reported provider, canon and codec obligations are validated
 against catalog capabilities at their levels. Structures already records
 provider types and canonical references; a canonical rows provider must carry
@@ -1000,11 +1115,32 @@ construct without a translation is rejected. Lift derives allocation and
 barriers from its types~\cite{paper-lift}; here they are derived from the
 grading, lengths and views.
 
+A target whose execution needs records beyond the machine model refines a
+graded program in its own language instead of extending Sequence. Its
+records form an annotation $A$ checked against the complete base stack $B$;
+the \code{Refinement} carrier of \code{cq-stage} transports both, and a
+rewrite of the stack is a rewrite of both levels:
+\begin{mathpar}
+\Rule{ST-Refine}{\vdash B\ \mathsf{ok}\qquad \vdash_B A\ \mathsf{ok}}{\vdash \mathsf{Refinement}(B,A)\ \mathsf{ok}}
+
+\Rule{ST-RefineRewrite}{\mathsf{rw}_B(B,B')\qquad \mathsf{rw}_A((B,A),(B',A'))}{\mathsf{Refinement}(B,A)\rightsquigarrow\mathsf{Refinement}(B',A')}
+
+\Rule{PL-Reserve}{M\text{ has a level executing no host Rust}\quad\text{the final store is unbounded}}{\text{an absent output protocol is filled with }\mathsf{reserve}\text{; PL-Cost charges no host Count replay at such a level}}
+\end{mathpar}
+Grading runs the machine's refinement after recording dispatches and failure
+channels and before BE-Resource; grading fails when the refinement does, and
+the refinement reports which dispatches publish a terminal contiguous range as
+offsets (the range publications read by BE-Resource). The refinement obligation
+stays $\mathrm{supp}\,\alpha(\mathsf{run}_{M_A}(B,A))=\sem s$. A level that
+executes no host Rust cannot replay its producer on the host to count, so it
+publishes by reservation (PL-Reserve). The GPU refinement is described in its
+dialect document (Section~\ref{sec:gpu}).
+
 \paragraph{Sequential translation.}
 \begin{mathpar}
 \Rule{T-Pull}{t\text{ checked}\quad\text{every grade is }\mathsf{host}}
  {\mathsf{run}_{\rm seq}(t)=\text{the fold: }\mathsf{rows}\mapsto\text{host rows},\
-  \mathsf{map}/\mathsf{compact}\mapsto\text{the Physical row function},\
+  \mathsf{map}/\mathsf{compact}\mapsto\text{the row path's adapters, in order},\
   \mathsf{lookup}\mapsto\text{the recorded capability},\
   \mathsf{flatten}\mapsto\text{iterator concatenation},\
   \mathsf{tile}\mapsto\text{contiguous groups},\
@@ -1044,9 +1180,9 @@ propagates Rust failure by unwinding.
 \begin{mathpar}
 \Rule{L-Sequence}{P,S\text{ checked Physical and Structures}}
  {\mathsf{lower}(P,S):\ \text{host rename}\mapsto\mathsf{rows};\
-  \text{unary step}\mapsto\mathsf{map}/\mathsf{compact};\
-  \text{probe, merge}\mapsto\mathsf{flatten}(\mathsf{lookup});\
-  \text{semi, anti}\mapsto\mathsf{compact}(\mathsf{lookup}_{\rm membership});\
+  \text{unary step }r\mapsto\mathsf{map}/\mathsf{compact}\,r\,\mathsf{in}(r);\
+  \text{other probe, merge}\mapsto\mathsf{flatten}(\mathsf{lookup});\
+  \text{semi, anti, membership probe}\mapsto\mathsf{compact}(\mathsf{lookup});\
   \text{union}\mapsto\mathsf{union};\
   \text{let}\mapsto\mathsf{store}\ (\text{except a canon let whose rows record moves by value, STR-RowsByValue});\
   \text{canon}\mapsto\mathsf{canon};\
@@ -1081,9 +1217,7 @@ construction-based support equality:
 
 \Rule{EXT-SeqChoose}{a,b\text{ have checked equal support}\quad\text{guards exhaustive}}{d:=\mathsf{choose}[g\Rightarrow a,\ \mathsf{else}\Rightarrow b]\quad\text{(BE-Choose)}}
 
-\Rule{EXT-SeqOutput}{p\in\{\mathsf{count},\mathsf{reserve},\mathsf{reserve\_previous},\mathsf{bounded}\}\quad p=\mathsf{bounded}\Rightarrow\text{capacity declared}}{\mathsf{output}:=p}
-
-\Rule{EXT-SeqRoots}{\text{every definition precedes }\mathsf{roots}}{\mathsf{roots}:=\mathsf{spread}\text{; the construction and its support are unchanged}}
+\Rule{EXT-SeqOutput}{p\in\{\mathsf{count},\mathsf{reserve},\mathsf{bounded}\}\quad p=\mathsf{bounded}\Rightarrow\text{capacity declared}}{\mathsf{output}:=p}
 
 \Rule{EXT-SeqGrade}{\text{machine }M\text{ named}\quad\text{placements }d_i\ \mathsf{at}\ \ell_i}{\mathsf{graded}\ M\{\ldots\}\text{ extended; the construction is unchanged}}
 
@@ -1145,6 +1279,11 @@ same mask. Unrequested accumulated scalars remain absent while cheap lengths
 remain available. Lazy demanded-initializer dispatch is outside the ordinary
 \code{OnceCell} closure, preserving its capture and hot-loop register shape.
 
+A Sequence program may record \code{witness w serial window N;} after
+its definitions and before \code{output}. Each such statement names a
+different PH-Witness compact; BE-WitnessSchedule checks its window.
+Omitting the statement leaves the read cooperative.
+
 \begin{mathpar}
 \Rule{PL-Evidence}{E\text{ is syntactically well-formed advice}\quad
  (t',\rho)=\mathsf{plan}(t,M,K,E)}
@@ -1183,11 +1322,10 @@ remain available. Lazy demanded-initializer dispatch is outside the ordinary
  \text{(one-to-one Physical steps, semi/anti, membership and witness compacts, tiles, and flattened lookups whose keys cover}\\
  \text{a BE-PrefixBound key of the provider over all runs); else }c=\mathsf{dynamic}(s)\text{ when the parent path is one fused chain}\\
  \text{from its dispatch root (per-row steps, tiles and flattened expansions; no union, choose, fold, group, canon, partition or}\\
- \text{inline store), }s\text{ the dense site of }w\text{ in name order, whose ordinal is minted once per parent row and attempt; else }c=\bot;\\
- M.gpu\Rightarrow c\ne\bot;\ c=\mathsf{dynamic}(s)\Rightarrow\text{no GPU-ChildSlice split of its chain and no GPU-HeadCursor}}
+ \text{inline store), }s\text{ the dense site of }w\text{ in name order, whose ordinal is minted once per parent row and attempt; else }c=\bot}
 
 \Rule{PL-WitnessSchedule}{\sigma(w)=\mathsf{cooperative}(c)\quad\kappa(w)\ne\bot\wedge\kappa(w)\le 32}
- {\mathsf{plan}\text{ records }\mathsf{witness\_serial}(w,\max(1,\kappa(w)))\text{; else }M.gpu\wedge c=\bot\Rightarrow\mathsf{witness\_cut}(w,p)}
+ {\mathsf{plan}\text{ records }\mathsf{witness\_serial}(w,\max(1,\kappa(w)))\text{; without a certified small extent the witness stays cooperative}}
 
 \Rule{BE-WitnessCut}{\sigma(w)=\mathsf{cooperative}(p)\quad p=\mathsf{store}\ t\text{ not canonical, one row level}\\
  p\text{ has exactly one reader: the parent slot of }w\text{ (no reference, length guard, statistic or output besides)}\\
@@ -1195,26 +1333,7 @@ remain available. Lazy demanded-initializer dispatch is outside the ordinary
  {\mathsf{cut}(p)={\begin{cases}\mathsf{rootBound}(r)&t\text{ reaches host rows }r\text{ through filters, one-to-one maps and tiles only}\\
  \mathsf{capacity}(n)&\text{else, }p\text{ declares capacity }n\text{ (a reservation hint)}\\
  \mathsf{device}&\text{otherwise}\end{cases}}\\
- p\text{ is exempt from BE-Length's separated capacity premise; the host never reads its count;}\\
- \text{only }\mathsf{rootBound}\text{ cuts admit GPU-HeadCursor; a cut publishes flat rows, never a deferred range}}
-
-\Rule{GR-RetainPrefix}{M.gpu\quad \varepsilon(\mathsf{root}(d))<w_M\quad
- e_1,\ldots,e_n\text{ the expansions of }d\text{ from its root}\\
- j=\min\{j\mid \varepsilon(e_j)\ge M.retain\_prefix\_rows\}\quad
- \forall i\le j.\ \varepsilon(e_i)\ne\bot\quad j<n}
- {\mathsf{plan}\text{ records }\mathsf{retain}(e_j,\varepsilon(e_j),w_M,M.retain\_prefix\_rows);\ \mathsf{partition}(\mathsf{consumer}(d),w_M)}
-
-\Rule{GR-RootTile}{M.gpu\quad d\text{ a device store dispatch with authored or preferred width }w\quad
- F=M.gpu.root\_tiles\quad w<\varepsilon(\mathsf{root}(d))<w\cdot F}
- {\mathsf{partition}(d,\lceil\varepsilon(\mathsf{root}(d))/F\rceil)\text{ instead of }\mathsf{partition}(d,w)}
-
-\Rule{GPU-FilteredCount}{r=\mathsf{rename}\ R\ \mathsf{constants}\ C\text{ in a GPU TPC-H stage}\quad
- R\text{ loads table }T\quad v(c)=\text{the literal of }C(c)\text{, or its A-DomainLiteral operand}}
- {E\text{ records }\mathsf{count}(r)=|\{t\in T\mid\forall c\in\dom C.\ t.c=v(c)\}|\text{, dictionary columns comparing text ids}}
-
-\Rule{GR-SegmentFanout}{\mathsf{retain}(e_j,\_,\_,\_)\text{ recorded}\quad j<i\le n\quad
- \neg\exists K\in\mathsf{keys}(\mathsf{provider}(e_i)).\ K\subseteq\mathsf{lookupKeys}(e_i)}
- {\mathsf{plan}\text{ records }\mathsf{segment}(e_i,w_M\cdot M.items,\ \mathsf{items}\ M.items)}
+ p\text{ is exempt from BE-Length's separated capacity premise; the host never reads its count}}
 \end{mathpar}
 
 Sequence Analysis records $\beta$ as \code{prefix\_bounds}, with explicit
@@ -1225,28 +1344,16 @@ bounds, omitted keys, and either justified keyed-join side are legal; an
 estimate is either unknown or exactly its BE-PrefixEstimate transfer.
 Merge uses the same transfer as Probe; generating binds and Union are unknown.
 A recorded count for a result is a measured filtered size, such as a
-literal-restricted occurrence (GPU-FilteredCount); it is advice: it changes
+literal-restricted occurrence; it is advice: it changes
 estimates and PL-Cost input sizes, never a bound.
 A key-covered probe scales the matched side's estimate by the fraction of the
 keyed side's bound that its estimate keeps, assuming independent keys.
-A recorded \code{retain(e, n, w, R)} is the checked \code{store\_level(e)} rewrite.
-Replay consumes these checked facts and requires $\varepsilon(e)=n$,
-$w,R>0$, a root estimate below $w$, $n\ge R$, a following expansion, and
-known earlier estimates below $R$. Width and threshold are explicit policy
-parameters, like ordinary tile advice; replay never reruns advice selection.
-The GR-RetainPrefix search stops at the first unknown estimate; it never skips
-it to retain a later estimated expansion.
-GR-RootTile sizes a root that spans more than one but fewer than $F$ tiles so
-that it spans about $F$ tiles: two resident blocks per SM. A root that fits one
-tile keeps width $w$ and GPU-DistributeExpansion's child slicing; a root of at
-least $wF$ rows keeps full tiles. Tile size never changes the published bag.
-GR-RetainPrefix and GR-SegmentFanout change only execution shape (stores, tiles and offsets
-publication), never the recorded relational plan, and apply before
-placement, so ordinary decomposition, grading and PL-Cost continue from the
-result. They reproduce the authored H05 recipe R from the preserved step-R
-order: the one-row region root fills less than one tile, the Customer prefix is
-bounded by its customer count, and the Orders and Lineitem expansions, whose
-lookups cover no provider key, publish offsets before distribution.
+A target may record execution-shape advice before planning, which the
+planner honors (PL-Precedence), and may size root parts through its
+machine's root partition advice (PL-RootParts): the rows per root part of
+a store dispatch distributed at width $w$, decided from the checked
+analysis; absent advice keeps $w$. The GPU target's advice rules are in its
+dialect document (Section~\ref{sec:gpu}).
 
 Evidence records row counts, keys, foreign keys, selectivities, bounds and
 sortedness beside analysis obligations. Keys are explicit author assertions
@@ -1411,841 +1518,6 @@ ranges, not through \code{Rows} or \code{PositionalRows}; its published
 length comes from the immutable source extent without traversing predicates.
 The original positional carrier is retained in each destination buffer.
 
-\paragraph{GPU translation.}
-\begin{mathpar}
-\Rule{T-Gpu}{t\text{ checked against }\mathsf{host}>\mathsf{device}(\text{separated, dynamic})>\mathsf{block}(\text{collaborative})>\mathsf{lane}}
- {\mathsf{run}_{\rm gpu}(t)=
-  \text{one query kernel plus recorded completion steps per BE-Boundary dispatch};\
-  \mathsf{tile}\mapsto\text{recorded distribution or strip-mining};\
-  \mathsf{flatten}\mapsto\text{block scan and owner search};\
-  \mathsf{store}\mapsto\text{recorded storage and key codec};\
-  \mathsf{canon}\mapsto\text{recorded provider}}
-\end{mathpar}
-Provider construction consumes the recorded catalog ABI and provider type.
-Range providers own their ordering and directory algorithms; native run
-lookups consume recorded complete permutations. The output protocol and sticky failure flags discharge
-BE-Length and BE-Abort; bounded output retries rather than publishing a
-truncated result. No target-side join order, uniqueness or tile choice is
-inferred by the translation.
-
-\paragraph{Checked GPU launch refinement.}
-The GPU machine records its collective block width. Grading records every
-dispatch's partition, publication, offset scan, fold completion and required
-host synchronization points; target realization records its launch preparation
-and grid. These records are part of printable analysis. One-part is explicit,
-not a fallback triggered by a deferred range or a whole-input fold. The native contiguous-range predicate
-is supplied by catalog identity, not by generated names or type suffixes.
-GPU launch refinement precedes BE-Resource: shared-memory accounting and CUDA
-emission consume the same recorded publication kind, never independent
-deferred-range recognizers. Host references stop at completed publication
-boundaries; a host consumer of a later expanded store is not a host consumer
-of that store's deferred-range input.
-The same record fixes the first attempt's output capacity
-(\textsc{GPU-DispatchReservation}, or the arena's previous count),
-the output compaction (each lane gathers its stripe items; the block reserves
-one range per stripe batch), and one strip per strip-mined level of every
-chain in pre-order: rows per expansion batch, items per lane, nested tile
-sizes and the fold's implementation scope (whole domain or the first $n$
-local tiles). Omitted items cover a tile in one block pass; an untiled
-expansion batches one block of children with one item. The checker accepts
-any positive implicit strip and requires explicit tiles and fold scopes to be
-the chain's. Under the Sequence statement \code{roots spread} (EXT-SeqRoots),
-every fold-free dispatch records \textsc{Spread}$(m)$ instead: root tiles
-shrink at launch so a small driver occupies every resident block
-(GPU-RootSpread). Without this explicit policy, a potentially underfilled
-expanding driver records a materialized child level. If the actual domain is
-nonempty and fits one tile, every resident block reads it and visits a disjoint
-interval of that level's children (GPU-ChildSlice). Larger domains keep the
-ordinary root-ticket loop; no expansion descriptors are allocated. A whole
-fold combines disjoint partials; a tile-local fold keeps its exact tile cover.
-A spread single-chain dispatch that expands also records an expansion share (GPU-ExpansionShare):
-once some block waits with nothing to steal, a block running an expansion with
-more than $k$ batches left publishes that expansion's block state (parents,
-range begins, offsets and the run it reads) and its remaining batch range to
-a free pool slot. The owner keeps claiming one batch at a time; an idle block
-copies the state and claims half of what is left, and may publish the rest of
-its range again. Without a free slot the owner expands alone. The kernel holds
-one copy of the chain: a block resuming a published range passes once through
-the enclosing levels with every lane dead until it reaches that site, then
-runs its claimed batches. A block therefore no longer exhausts the descendants of the
-roots it claims. A shared dispatch without a whole reduction first limits its
-participating blocks to the launch's root count plus 32 helpers (at least one);
-blocks past that cohort return before touching root tickets, busy, hungry or
-finish words, and the count is fixed for the launch, so all participants agree
-on the finishing count. A recorded share on a chain with a single expansion
-whose roots are not selected (no GPU-RootSelect) and that is not an authored
-frontier is printed without the pool: its roots are distributed directly,
-since there is no deeper expansion to hand off and the share path raises
-register use (measured 40--48 to 72--80 per thread). Only the assignment
-of roots and batches to blocks changes; the multiset of published rows is the
-declared partition's. The checker accepts any positive $m$ (the declared
-distributed tile when there is one), an optional expansion share on a spread
-single-chain dispatch that expands, with 1 to 65,536 slots and any u32 $k$,
-and fresh metadata anywhere; it never recomputes the producer's bound, share
-or metadata choice. An arena terminal (\code{reserve\_previous}) with a local
-fold may keep its count, failure, claim-cursor and pool words in its arena's
-resident words
-(GPU-ResidentMeta): they are zero on entry, the last block to finish
-publishes count and failure and re-zeroes them, so a launch attempt neither
-allocates nor clears metadata. A spread single-chain dispatch whose first step
-expands a radix or run lookup keyed by root columns first runs a select kernel
-(GPU-RootSelect): it decodes only the key columns of each root row, tests
-membership in that lookup's provider over all its runs, and appends the
-positions that match to a position list (one atomic per warp). The dispatch
-reads its root through that list; its domain is the list's device count and
-its spread tile is recomputed from it on the device, so no count is read back.
-A dropped row would have expanded to no children, so the published multiset is
-unchanged; only the order of roots may differ.
-\begin{mathpar}
-\Rule{GPU-RootSelect}{d.\mathsf{partition}=\mathsf{Spread}(m)\quad d\text{ has one chain}\quad
- \text{its first step expands }\mathsf{lookup}(P,K)\text{, }P\text{ a radix or run provider, }K\text{ root columns}}
- {\mathsf{roots}(d)=\{\,i<|D|\mid \exists\,\text{run }r\text{ of }P:\ P_r[K(D_i)]\neq\emptyset\,\}\quad
-  \mathsf{tile}=\min(m,\max(1,\lceil|\mathsf{roots}(d)|/g\rceil))\quad
-  \text{the published multiset equals the unselected dispatch's}}
-\end{mathpar}
-GPU-ProgramLaunch records either invocation occupancy (capped by root parts),
-program one-block preparation, or a program resident launch envelope. One-block
-preparation requires the one-part partition. Each kernel owns one optional
-preparation for its fixed compiled specialization, without a symbol-keyed
-collection. Only a cache miss resolves the symbol and validates function/device
-attributes and the ordinary one-dimensional envelope. The cache retains the
-function and configuration, not a Rust type tag. Kernel planning records
-structured scalar parameter identities and types, argument identities, and
-semantic uses from demanded source slots and provider/map/output read facts;
-fold-completion facts determine partial-buffer uses. It never derives liveness
-from identifiers in a printed body. The final ABI records live scalar
-positions, parameter-to-witness identities and the preparation entry.
-Its independent checker verifies parameter and argument identity coverage,
-live-use coverage and witness dependencies against the canonical row ABI;
-witness bounds belong to that canonical record, not unchecked copies in a
-kernel. Definitions, preparations and calls print the checked records directly,
-without inspecting types or reparsing generated declarations, kernels or calls.
-A launch checks its context and positive grid against the envelope without
-symbol lookup, allocation or CUDA queries;
-the recorded part cap and spread/share policy determine that grid as before.
-The module and slots live on their worker thread until query-scope release;
-context replacement discards them. No count/failure readback, replay, launch
-grid, or synchronization changes. The selector uses program preparation for
-raw-candidate programs; checking accepts any legal recorded alternative.
-\begin{mathpar}
-\Rule{GPU-Launch}{d\text{ is a checked dispatch}\quad M.\mathsf{gpu}\text{ supplied}}
- {\mathsf{execution}(d)=
-  (\mathsf{partition},\mathsf{publication},
-   \mathsf{offsetScan},\mathsf{foldCompletion},\mathsf{synchronizations},
-   \mathsf{capacity},\mathsf{reservation},\mathsf{strips})}
-\Rule{GPU-LAUNCH-OCCUPANCY}{P=\text{domain tile count, or }\infty\text{ for an active GPU-ChildSlice}\quad
- S=\text{device SM count}\quad R=\mathsf{residentBlocks}(K,\mathsf{threads},\mathsf{shared})>0}
- {\mathsf{grid}(K,P)=\min(\max(1,P),S R)}
-\Rule{GPU-OnePart}{d.\mathsf{partition}=\mathsf{One}(b)\quad
-  d.\mathsf{parts}=\bot\quad b\le w_M\quad
-  \forall c\in d.\mathsf{chains}.\ \beta(\mathsf{root}(c)).rows\le b
-  \ \land\ c\text{ has no materialized expansion}}
- {d\text{ may launch one root part; an absent or unknown bound is not evidence}}
-\Rule{GPU-DistributeExpansion}{d\text{ has a chain with materialized children}\quad
- \varepsilon(\mathsf{root}(c))=\bot\ \lor\ \varepsilon(\mathsf{root}(c))\le w_d\quad
- \text{no tile-local fold scope}}
- {\text{select }\mathsf{Fanout}(w_d)\text{ and the last pre-fold materialized child of each underfilled chain}}
-\Rule{GPU-FanoutLegal}{d.\mathsf{partition}=\mathsf{Fanout}(w)\quad w>0\quad
- \neg\mathsf{tileLocalFold}(d)\quad \exists c.\ m_c>0}
- {\forall c.\ j_c=\bot\ \lor\ 1\le j_c\le m_c,\quad
- m_c=\text{number of materialized children in }c\text{'s root loop}}
-\Rule{GPU-ChildSlice}{0<|D_c|\le w_d\quad j_c\text{ recorded}\quad
- i\le j_c\text{ the first scan on this path with } n\ge g \text{ children or }i=j_c\quad
- q=\lfloor n/g\rfloor,\ r=n\bmod g,\ p_b=bq+\min(b,r)}
- {\text{block }b\text{ visits }[p_b,p_{b+1})\text{ and all of its descendants};
-  \ \biguplus_{b<g}[p_b,p_{b+1})=[0,n)}
-\Rule{GPU-ElectionSlice}{e_c=\text{the root-loop index of the first cooperative PH-Witness lookup of }c,\text{ if any}}
- {j_c\le e_c\text{: derivation records }\min(m_c,e_c)\text{ and the checker rejects a deeper }j_c\text{; blocks then elect disjoint parents,}\\
- \text{whereas a slice below }e_c\text{ would repeat the election in every block and split only one block's elected subset}}
-\Rule{DR-ScheduleOverlay}{A\text{ authored schedule}\quad P\text{ planner schedule}\quad
- \mathsf{target}(p)\notin\mathsf{targets}(A)}
- {p\in P\Rightarrow p\text{ is retained; authored geometry overrides only its own targets}}
-\Rule{GPU-ProgramLaunch}{L(d)\text{ recorded}\quad
- L(d)=\mathsf{ProgramOne}\Rightarrow \exists b.\ d.\mathsf{partition}=\mathsf{One}(b)\quad
- (K,C,B)\text{ is the entry's validated ordinary 1-D envelope}\quad 1\le g\le B}
- {\mathsf{launch}(K,C,g)\text{ reuses that program entry's function and attributes;
- only its grid cap varies, with the same scalar ABI and synchronization}}
-\Rule{GPU-RootSpread}{\mathsf{roots}=\mathsf{spread}\quad d\text{ fold-free}\quad
- m>0\text{, the declared tile when present}\quad
- R'=S R\text{ (GPU-LAUNCH-OCCUPANCY)}}
- {d.\mathsf{partition}=\mathsf{Spread}(m)\quad
-  \mathsf{tile}_i=\min(m,\max(1,\lceil|D_i|/R'\rceil))\quad
-  \mathsf{grid}=\min(\max(1,\max_i\lceil|D_i|/\mathsf{tile}_i\rceil),R')\text{, or }R'\text{ when shared (GPU-ExpansionShare)}}
-\Rule{GPU-ExpansionShare}{d.\mathsf{partition}=\mathsf{Spread}(m)\quad d\text{ has one chain and it expands}\quad
- 1\le s\le 65536\quad
- \text{inputs immutable during the launch}}
- {\text{an expansion with more than }k\text{ batches left may publish that range to one of }s\text{ slots; each batch is claimed once by its owner or by a block that copied the published state; a slot is freed only after its claims fail and no block copies it; blocks stop when none is busy; the published multiset is unchanged}}
-\Rule{GPU-FrontierResume}{d.\mathsf{share}=\mathsf{Frontier}(256,k),\ 1\le k<2^{32}\quad
-  \text{one spread fold-free terminal arena chain with resident metadata}\quad
-  \text{inputs immutable through both launches}\quad p_0=0,\ p_{j+1}=p_j+n_j,\ |p|\le257}
- {\text{after its first batch a producer may transfer its }n_j\ge k\text{ unprocessed batches, with all live parents, range begins, offsets, site and run, to a bounded slot; a full pool continues inline; a second launch partitions }[0,p_{|p|-1})\text{ disjointly and resumes each batch; the same output cursor and failure flag are validated only after both launches; the published bag is unchanged}}
-\Rule{GPU-ResidentMeta}{d.\mathsf{capacity}=\mathsf{PreviousCount}\quad
- d.\mathsf{foldCompletion}=\mathsf{Local}\quad
- \text{the arena's resident words are zero before the launch}}
- {d.\mathsf{meta}=\mathsf{Resident}\quad
-  \text{blocks fence, then count themselves finished; the last copies count and failure to the result words and zeroes every used word}\quad
-  \text{the readback equals the fresh-words protocol's, and the words are zero again}}
-\Rule{GPU-OffsetScan}{d.\mathsf{publication}=\mathsf{DeferredRange}(p)\quad
- \ell_0,\ldots,\ell_{n-1}\text{ initialized}\quad \ell_n=0}
- {d.\mathsf{offsetScan}=\mathsf{DeviceExclusive}\quad
-  o=\mathsf{exclusiveScan}_{+,0}(\ell_0,\ldots,\ell_n)\quad |d|=o_n}
-\Rule{GPU-FoldCompletion}{d.\mathsf{foldCompletion}=\mathsf{BlockPartials}(\oplus,e)\quad
- B=\biguplus_b B_b}
- {\mathsf{fold}(B)=\bigoplus_b\mathsf{fold}(B_b)\quad
-  \mathsf{publish}\text{ occurs only after the combine step}}
-\end{mathpar}
-The deferred-range publication refinement applies only to a nonterminal,
-noncanonical, non-provider-building publication with one chain whose last
-contiguous lookup is followed only by stores and at least one flatten.
-Host row consumers exclude this representation. The producer writes parent
-rows, range beginnings and lengths on all scheduled blocks; a separate
-device-wide scan completes offsets before consumers run. Wrapping offsets
-are detected by adjacent-prefix decreases and abort publication.
-The launch checker validates the recorded offset and synchronization
-obligations directly, without replaying their producer, and rejects a
-zero-sized tile partition.
-Whole folds retain one scalar per block and combine on the producing stream;
-the empty domain still produces the monoid identity. Checked arithmetic and
-the existing monoid-law premises remain in force.
-Count/failure readback for capacity replay is an explicit synchronization
-record. Deferred offsets additionally record their total/failure readback.
-There is no unrecorded per-dispatch fence.
-Scan modules and workspaces may be retained per pool identity across invocations;
-their context, stream and allocator owner outlive every borrowed resource.
-Reuse changes neither the recorded scan step nor its failure/readback contract.
-
-\paragraph{Ordinary full-row device sets.}
-Let an injective recorded codec pack a row into $N=\max(1,\lceil b/64\rceil)$
-low-first lanes, where $b$ is the sum of recorded field widths.
-\begin{mathpar}
-\Rule{GPU-RadixSet}{\mathsf{pack}\text{ injective on the complete heading}\quad
-  P=\mathsf{stableRadix}_{N-1}\circ\cdots\circ\mathsf{stableRadix}_{0}}
- {\mathsf{decode}(\mathsf{unique}_{=\,\text{all lanes}}(P(\mathsf{pack}(B))))
-   =\iota(\mathrm{supp}\,B)\quad O_i=i}
-\end{mathpar}
-This instance of BE-Canon is the ordinary full-key/unit-item form of
-\code{RadixLayout}, not a separate canonical store. Only its constrained
-\code{radix\_set} token promises \code{Distinct}; the occurrence-preserving
-five-hole family does not. Shared stable radix passes order every lane,
-including middle and high lanes beyond 128 bits. Empty headings retain
-one zero lane and at most one live key.
-The consumed FOR codec records scalar trait domains or immutable resident
-domains, which determine the exact lane extent at setup; no duplicate width
-classification is recorded. \code{SetBuild} records construction parameters,
-including the compiled block width. The checker validates these obligations,
-not the selector's defaults, and the printer emits them without type inspection.
-Sort, permutation, compaction and count scratch is reused per thread and pool,
-separate from immutable result owners; shorter calls use only their live prefix.
-Query teardown frees scratch in stream order without a host wait. Unique counts remain
-resident and gate initialized prefixes; constructing a set introduces no
-host count download. Certified sorted unique owned prefixes can be adopted
-without sorting or copying, with their owners retained through stream users.
-CQ's low-first equality codec is not reinterpreted as the typed layout's
-most-significant-first lexicographic embedding.
-
-The CUDA machine bounds block shared storage by 101,376 bytes. Its single
-layout implementation starts with 48 bytes, records each materialized lookup's
-256 begins and 257 offsets as four-byte entries, and stores each live parent
-column for 256 members using its target carrier width (four-byte certified
-narrow codes, otherwise eight bytes). A fold reserves 256 eight-byte values.
-Every allocation retains its alignment and every choice arm is represented;
-the final size is aligned to sixteen bytes. The same layout implementation
-supplies BE-Resource and emitted offsets, so resource failure cannot select
-an alternative algorithm inside the interpreter.
-
-For the GPU instance of RL-Neg (and RA-Anti), the checked Physical provenance
-of \code{compact(lookup)} records the negative polarity. Let
-$m(\rho)$ be the provider's membership result on the recorded key columns.
-The lane keep bit is $\mathsf{live}(\rho)\land\neg m(\rho)$ for anti,
-and $\mathsf{live}(\rho)\land m(\rho)$ for semi. Both polarities use the
-same membership probe; neither expands witnesses. Empty provider ranges,
-absent directory keys, and existential wildcard columns follow the same
-equation. The translator reads this polarity, rather than choosing it.
-
-\paragraph{Radix relation inputs and candidate arenas.}
-A checked binding records a \code{radix\_relation} input with
-\code{NativeAbi::RadixRelation}: a typed full-key radix set in a stated
-complete column permutation (\textsc{DL-DevicePacking}), not an item-payload
-index inferred from Rust syntax. Scanning visits every run; lookup encodes
-the logical key prefix once and searches one inclusive complete-key interval
-per run. Expansion loops over runs uniformly across the block, flattening
-each run's ranges as in the segmented-flatten lemma and decoding only demanded
-key fields. Membership is the disjunction over runs. Logical global offsets
-are not addresses into a fictitious contiguous item allocation.
-\begin{mathpar}
-\Rule{GPU-Runs}{\text{input bound to full-key radix runs }\rho_1\ldots\rho_m\text{ with packing }p\quad
- \textsc{DL-DevicePacking}\quad\textsc{STR-RunRead}}
- {\mathsf{lookup}(k)=\biguplus_j\mathrm{unpack}_p(\rho_j[\mathrm{range}_p(k)])\quad
-  \mathsf{member}(k)=\bigvee_j\rho_j[\mathrm{range}_p(k)]\neq\emptyset}
-\end{mathpar}
-A radix input provider may carry fixed leading values,
-\code{input \{ keys }$N$\code{; columns [}\ldots\code{]; fixed [}$v_0,\ldots$\code{] \}}:
-typed, codec-encoded capture values passed by value as kernel arguments like
-other captures. Its physical order is the fixed fields, then the logical
-columns; it is the subtree of its base selected by the fixed prefix
-(\textsc{DL-SubtreeView}; \code{subtree\_contiguous}, \code{subtree\_suffix\_order}
-in \code{/data/design-notes/filter-view-proof/FilterView.v}). Only a view whose
-pattern has constants, no repeat and no predicate is such an alias.
-\begin{mathpar}
-\Rule{GPU-FixedPrefix}{\text{input over runs }\rho_1\ldots\rho_m\text{ with }\mathsf{fixed}=\bar v\quad
- \textsc{GPU-Runs}\quad I_j=\mathrm{range}_p(\bar v)\text{ in }\rho_j}
- {\mathsf{lookup}(k)=\biguplus_j\mathrm{unpack}_p(\rho_j[\mathrm{range}_p(\bar v\mathbin{+\!\!+}k)])\quad
-  \mathsf{member}(k)=\mathsf{contains}(\bar v\mathbin{+\!\!+}k)\\
-  \mathrm{root}=\biguplus_j\rho_j[I_j]\quad
-  \bar v=[\,]\Rightarrow\text{generated code byte-identical to the input without }\mathsf{fixed}}
-\end{mathpar}
-Keyed reads encode \code{encode\_prefix(fixed ++ key)} once, with per-run
-intervals as before; membership takes a complete key. A root read's domain is
-the union of the per-run intervals $I_j$ of \code{fixed}: each block computes
-the bounds by binary search over \code{run\_count} in the kernel, with no host
-synchronization and no extra kernel, and tiles cover the concatenated interval
-lengths.
-
-\paragraph{Correlated range reads.}
-When an unkeyed occurrence compares a fresh column $c$ to an already
-bound variable, Storage may select $c$ as its first varying field; the
-equality key remains empty. In each full-key radix run, after any fixed
-prefix, $c$ is monotone in its scalar order. For a parent $p$ write $I_j$
-for its fixed-prefix interval in run $j$ (the entire run without a prefix).
-\begin{mathpar}
-\Rule{GPU-RangeProbe}{\mathsf{flatten}(\mathsf{lookup}(R,[],p))\quad
- R\text{ sorted on }c\text{ in each }I_j\quad
- C(p,c)\text{ a conjunction of necessary, scalar-order-compatible bounds}}
- {\sigma_{C(p,c)}(p\times R)=
-   \biguplus_j\{p\}\times \rho_j[I_j\cap\mathrm{range}_c(C,p)]}
-\end{mathpar}
-Intersect each lower (upper) bound by advancing the begin (reducing the
-end) with binary search. Use lower-bound for $\ge$ and $<$, upper-bound
-for $>$ and $\le$; thus no sentinel or endpoint successor is needed.
-Each run-local half-open interval feeds the ordinary segmented expansion,
-including shared child work. Residual predicates still execute; opaque
-guards, disjunctions and codecs without an order witness imply no bound.
-
-\paragraph{Point inside an interval.}
-Let $s_i,e_i$ be the start and end at slot $i$ of a full-key run.
-Within the current fixed-prefix extent $[a,b)$, $s$ is nondecreasing;
-$e$ need not be. For block width $B$, store
-$M_k=\max_{0\le i<\min((k+1)B,n)} e_i$. For a bound point $p$, let
-$h$ be the first start failing the start predicate (or $b$).
-Let $\ell$ be the start of the first block in $[a,h)$ whose $M_k$
-satisfies the end predicate, clamped to $[a,h]$, or $h$ if none.
-\begin{mathpar}
-\Rule{GPU-IntervalStab}{C(p,i)=(s_i\mathrel{\triangleleft}p)
- \land(p\mathrel{\triangleleft'}e_i)\quad
- \triangleleft,\triangleleft'\in\{<,\le\}\quad
- [a,b)\text{ in the matching scalar order}}
- {\{i\in[a,b):C(p,i)\}=\{i\in[\ell,h):C(p,i)\}}
-\end{mathpar}
-Every discarded prefix block has all ends too small. Overlap, nesting
-and unsorted ends in the retained window require residual checks.
-Intersect windows for multiple points; never intersect logical occurrences
-across runs. Where W31B endpoint columns are static, the generator can
-add inclusive necessary bounds at the decoded point's static insertion
-rank: window words map directly, exceptional words use lower bound in the
-sorted static band. An absent word and its successor may share a rank, so
-the original decoded comparisons (including strictness) still execute.
-Dynamic endpoint columns give no such certificate.
-If the entire continuation consists of pure filters and projections, its
-terminal returns only parent columns, and its consumer canonicalizes the
-answer, then $\delta\pi_p\sigma_C(p\times R)$ returns $p$ iff there is
-a witness. Evaluate every residual in order until the first such witness
-in any run, publish once, and skip the remaining runs for that parent.
-Without the complete continuation or set witness retain bag expansion.
-
-\paragraph{Filtered views.} A view whose pattern has a repeat or a
-predicate is not a subtree of any base order; the GPU realizes it as a
-filtered view layout, \code{ViewLayout \{ base: None \}}, whose rows come
-only from its compiled view hole and view load (\textsc{DL-ViewHole}). Inside
-the base's publication transaction, after the base's own operations, the
-printer invokes the view hole over the base's fresh admitted batch
-$\delta R_t$ like any other hole of the stratum (outside waves); the hole's
-arena batch, packed in the view's relation order and packing, is
-concatenated and sorted by the known-unique sort, with no admission. An empty
-delta invokes nothing. No hand-written kernel tests constants, repeats or
-predicates; closed operands of code-domain columns are translated by the
-hole's own CQ lowering (A-Domain).
-\begin{mathpar}
-\Rule{GPU-ViewHole}{\ell.\mathrm{view}=\mathrm{some}(\mathrm{none})\quad
- (v,h,\Delta R)\in\mathrm{Stratum}.\mathrm{view\_holes}\\
- \delta R_t\text{ admitted and published by }R\text{'s operations}\quad
- \delta R_t\neq\emptyset}
- {F=\mathrm{sort}_{\mathrm{unique}}(\mathrm{concat}(\mathsf{run}_{\rm gpu}(h)(\delta R_t)))
-   =\Delta R_P\\
-  F\text{ feeds }R_P\text{'s full layouts, direct delta and delta layouts}\\
-  \text{by order, append, republish and rebuild}}
-\end{mathpar}
-The fresh batch $F$ is then treated exactly as a relation's admitted batch:
-each full layout of $R_P$ orders and appends it and republishes, the direct
-delta takes it, and every delta layout is rebuilt from it. No admission of
-$F$ is needed: by \textsc{DL-FilterView} it is disjoint from the old view and
-by \code{hole\_rows\_nodup} duplicate-free, so the known-unique sort is exact,
-and by \code{view\_invariant\_pred} the view equals
-$\mathrm{proj}_{\bar c}(\sigma_P(R_t))$ after the transaction
-(\code{/data/design-notes/maintained-proof/Maintained.v}). The view load
-does the same once where the base's state is first published (EDB binding,
-initial rows), over the base's canonical full layout.
-An arena terminal writes the hole's head rows, packed by the arena encoding
-its publication storage records (\textsc{GPU-PublicationStorage}), into a
-caller-owned device buffer. The validated prefix is returned at the dispatch
-or head publication barrier; canonicalization belongs to admission (\textsc{DL-DeviceRuns}). Sizing
-follows the dispatch's recorded output protocol, so a batch is never truncated.
-\begin{mathpar}
-\Rule{GPU-Arena}{\mathsf{run}_{\rm gpu}(t)\text{ as T-Gpu}\quad
- \text{output protocol discharges BE-Length}}
- {\mathrm{unpack}(\mathrm{arena})\equiv_{\mathrm{bag}}\sem{t}}
-\end{mathpar}
-Publishing an arena batch needs no terminal stream fence. Every recorded
-dispatch metadata check and BE-Abort flag is still read before publication;
-the batch retains its owners, and all later use, reuse and destruction are
-ordered on the same pool stream, so a consumer can never observe an incomplete
-batch. Timing events and the fence that reads them are opt-in and do not
-change the result.
-\begin{mathpar}
-\Rule{GPU-Arena-Timing}{\text{metadata and BE-Abort checked before publication}\quad
- \text{all uses ordered on the producing stream}}
- {\text{omitting the terminal fence preserves }\textsc{GPU-Arena}}
-\end{mathpar}
-Outside GPU-HeadCursor, the arena terminal's \code{reserve\_previous}
-protocol uses a hint for the selected Round hole. It starts at zero. After a
-successful invocation, the hint is the larger of (i) the last validated count
-plus half that count, with the extra rows limited to 256 MiB, and (ii) twice
-the highest validated count, limited to 8 MiB of rows. Grouped heads instead
-keep a hint per head and phase, as described below. A keys-only attempt uses
-the entire capacity of the leased slot, which is at least the hint. This is an
-initial capacity, not a bound: the kernel counts every candidate and writes
-only in bounds; an arithmetic failure aborts (BE-Abort); a capacity shortfall
-discards the attempt and reruns it with the full required capacity against the
-same immutable snapshot. Only a fully validated, initialized prefix is
-published, so the batch equals the Count protocol's.
-\begin{mathpar}
-\Rule{GPU-ReservePrevious}{\text{inputs immutable during the invocation}\quad
- \text{count}\le\text{capacity checked before publication}}
- {\text{published batch}=\text{the }\mathsf{count}\text{ protocol's batch}}
-\end{mathpar}
-
-Ordinary GPU stores count and write in the same attempt, including
-intermediate stores and stores whose logical protocol is \code{count}.
-The first reservation is the store's declared capacity, otherwise a
-representable conditional BE-PrefixBound for the physical result, otherwise
-zero for count or the machine reservation for reserve. No estimate licenses
-truncation. Each dispatch's compiled module, scoped to its CUDA context and
-query lifetime, remembers its last validated \emph{physical} output count
-(range descriptors, not the length after expanding them). No output buffer
-or data survives solely for this hint. PL-Cost charges no mandatory replay
-of such a final producer.
-\begin{mathpar}
-\Rule{GPU-DispatchReservation}{C=\mathsf{lastValidated}(d)\mathbin{??}\mathsf{first}(d)\quad
- N=\mathsf{count}(d,I)\quad I\text{ unchanged during attempts}}
- {\mathsf{failure}\Rightarrow\bot;\quad
- N>C\Rightarrow\mathsf{discardAndReplay}(d,I,N);\quad
- \neg\mathsf{failure}\land N\le C\Rightarrow
- \mathsf{publishPrefix}(N),\ \mathsf{lastValidated}(d)\gets N}
-\end{mathpar}
-
-Round may assign a head's producers to a common reservation when their inputs
-remain unchanged through the publication barrier and any replay. Sequence
-refines only a final raw arena dispatch with \code{reserve\_previous}, local
-fold completion, and no range-offset or other intermediate consumer.
-Dispatch-local claim cursors are still reset by the last block; the head's
-cursor and sticky failure bit are not. A failed count (including a wrapped
-reservation) rejects the whole attempt before admission. Head and phase
-determine the initial hint; retry capacity and the next hint allow bounded
-headroom over the observed total. All rows in the leased slot are writable.
-Intermediate stores retain their own protocol.
-\begin{mathpar}
-\Rule{GPU-HeadCursor}{H=\text{grouped head member of the epoch cut}\quad
- B_i=\text{bag appended by producer }i\text{ on unchanged inputs}}
- {\text{reservations partition }[0,N_H),\quad N_H=\sum_i|B_i|;\quad
- \neg f_H\land N_H\le C_H\Rightarrow
- \mathsf{prefix}(H,N_H)=_{\rm bag}\biguplus_i B_i}
-\end{mathpar}
-
-Each publication cut has two kinds of member on one stream. A grouped head
-shares a two-word cursor/failure pair across its producers (GPU-HeadCursor).
-An independent replay-safe final writer with no immediate consumer can use
-a private eight-word Sequence result header and its per-hole reservation.
-The arena retains the unpublished lease and its owners. Manual or observed
-holes are not replayed by the cut; per-hole diagnostics validate private
-outputs immediately instead.
-
-In each validation pass, one stream-ordered download snapshots the prefix
-covering all active slots. Head pairs precede private headers, so a pass
-with only heads active downloads no private headers; an empty pass needs
-no download. For either kind of member $m$, the snapshot supplies the count
-$N_m$ and sticky failure bit $f_m$ to check against its leased capacity $C_m$:
-\begin{mathpar}
-\Rule{GPU-EpochValidation}{m\in\mathsf{active}(\mathit{cut})\quad
- (N_m,f_m)=\mathsf{snapshot}(\mathit{cut})[m]\quad I=\text{unchanged inputs}}
- {\begin{cases}
- \bot & f_m \\
- \mathsf{discardAndReplay}(m,I,N_m) & \neg f_m\land N_m>C_m \\
- \mathsf{accept}(\mathsf{prefix}(m,N_m)) & \neg f_m\land N_m\le C_m
- \end{cases}}
-\end{mathpar}
-A failure aborts before admission. A short member restarts from zero with
-capacity at least its observed count: rerun all producers of that head, or
-just that private writer, without rerunning successful members. Admission
-waits for the whole cut to succeed and sees only initialized prefixes.
-Private batches retain their producer's position among the relation's
-batches, even on replay; a nonempty grouped prefix follows its head's
-individual fallback batches.
-
-\paragraph{Closed host captures.}
-A query-closed operand of an explicit relational \code{where} predicate is
-evaluated once on the host per invocation and encoded through the column's
-recorded provider/codec. Equality requires an equality-preserving encoding;
-ordered predicates additionally require an order-preserving encoding.
-No type spelling supplies either law. The capture is evaluated before its
-first enabled, nonempty consuming dispatch and cached across capacity retries.
-Rust guards, bindings and iterator expressions remain verbatim: they are not
-split into recognized comparisons or rewritten to operate on dictionary IDs.
-Their row reads must all have recorded identity device representation; their
-other inputs are closed captures. Unknown or codec-encoded row reads require
-host Rust execution, independently of the common pure-total premise.
-Closed-subexpression extraction treats every query-closed subexpression of
-device Rust uniformly: a literal is extracted into the same host-once closure
-witness as any other closed value, with no \code{Expr::Lit} exemption.
-\begin{mathpar}
-\Rule{GPU-Capture}{e\text{ query-closed}\quad e\text{ deterministic and total}\quad
- \phi\text{ a relational predicate}\quad
- \mathrm{enc}\text{ preserves the predicate's equality/order}\quad
- C(e)=\text{recorded consuming definitions}\quad
- D(e)=\{(d,b)\mid C(e)\cap\mathrm{definitions}(d,b)\ne\varnothing\}}
- {\sem{\phi[\mathrm{enc}(e)/e]}_{\mathrm{device}}=\sem{\phi}_{\mathrm{host}}
- \quad\mathrm{evaluate}(e)\iff\bigvee_{(d,b)\in D(e)}(|d|>0\land b)}
-\end{mathpar}
-The capture record retains parameter indices and definition dependencies before
-emission. Launch construction supplies the recorded domain length and branch
-enable expression; generated names and kernel argument offsets carry no meaning.
-The invocation-local cache is shared across capacity retries.
-Query-level capture items are a separate ordered record: bindings evaluate once
-in invocation scope and answer gates short-circuit before later captures,
-input evaluation or query kernels. A false gate returns an empty row publication
-or an empty arena batch with asynchronous metadata uploads. Query inputs bind once after the gates;
-host upload evaluators reuse those input and capture bindings rather than
-evaluating their expressions again. A relational
-constraint with no row operands is one closed Boolean capture; it does not
-need an artificial column or scalar-type guess. Grouped publication with a
-query answer gate currently has no empty-output adapter and is rejected by
-realization production and checking before printing.
-A mixed range may have a closed subject and row-valued bounds. Its closed
-operands record the available row-column codec context, selected from subject,
-lower bound, then upper bound; checking validates that recorded context against
-the source range rather than requiring the subject to be a column.
-
-\paragraph{Resident FOR-native tiles (P6 C).}
-This realization uses the existing resident 1024-row vectors, not S1 blocks.
-One 256-thread block visits a vector, grid-striding over vectors; each thread
-visits four physical transposed positions. The same physical position names
-the same occurrence in every column. Tail positions outside the live row
-prefix do not participate. Physical traversal is admissible only for a
-row-order-insensitive keyless grid fold.
-\begin{mathpar}
-\Rule{GPU-TilePredicate}{s\text{ resident}\quad
- \pi\text{ a positional Rename/Select/Point/Range/Guard/Bind/Project spine}\quad
- t\text{ a keyless grid fold}\quad
- \text{every partial and combine addition is checked}}
- {\mathsf{SourceAccess}(s)=\mathsf{Tiles}(\mathsf{TileScan}(s,\pi,t))}
-\Rule{GPU-NarrowCarrier}{h\text{ a resident vector header}\quad
- [\ell,u]\text{ the closed predicate interval}\quad
- c\text{ the packed code of a live physical position}}
- {\mathsf{test}_h(c,[\ell,u])\iff
-   \ell\leq\mathsf{value}_h(c)\leq u}
-\end{mathpar}
-The realization checker validates the source, positional lineage, capture
-bounds, consumers and terminal independently, without replaying selection.
-Select, Point and Range tests retain Physical order. FOR translates interval
-endpoints relative to its signed base, clipping to the code domain with
-explicit empty/full cases, never overflowing endpoint subtraction or adding
-the base per tested lane. Plain compares its code directly; Delta and native
-headerless columns use their correct logical decode. Open endpoints retain
-their strictness, including at integer extrema. Width zero, width 64 and
-partial vectors obey the same equivalence.
-
-A surviving lane's first consuming Guard or Bind reconstructs demanded source
-fields under that consumer's recorded \code{rust_reads} (DECODE R).
-Residual relational predicates and direct aggregate operands reconstruct only
-their demanded surviving fields at registered DECODE V sites; the shared
-inverse helper itself grants no opaque read authorization. Existing semantic identity
-and capture obligations remain unchanged. Every partial and combine addition
-uses checked addition: an unflagged result is the exact sum, never a wrapped
-sum. Overflow flagging is incomplete; as with the existing occupancy-dependent
-partition, physical traversal can change which cancellation-heavy sums flag.
-No envelope or rejection premise is added. Selection is
-automatic for admitted shapes, introduces no advice knob, and leaves every
-other expansion unchanged.
-
-\paragraph{GPU realization records.}
-Native ABI is a declared provider-token fact. Input instances record the ordered
-logical/storage column schema and optional codec explicitly; every Rust type is
-opaque. Neither constructor paths nor generic arguments confer native residency,
-and neither do catalog read levels: placement treats a scanned Host provider as
-native row work exactly when its token declares an ABI other than Columns.
-Columns scans retain a host publication boundary for descriptor-based index builds
-unless other row work requires a descendant grade.
-Host row subplans record separate collection adapters by Structures entry:
-device-native range/run/radix rows use a host vector, and their keyed builds
-use a host sorted run with the same key layout. The binding checker validates
-complete adapter coverage and the rewritten host Structures contract before
-printing. Device providers remain unchanged for device consumers; a host
-materialization never collects or iterates a device provider's Rust type.
-\begin{mathpar}
-\Rule{GPU-Representation}{\rho=\text{recorded provider/codec facts}\quad
- R=\mathrm{fv}(e)\cap\text{row columns}\quad R\subseteq\rho.\mathrm{identity}\quad
- \mathrm{fv}(e)\setminus R\text{ are closed captures}}
- {\mathrm{deviceRust}(e)\text{ emits the authored }e\text{ verbatim}}
-\end{mathpar}
-Binding records identity or encoded columns from the selected provider;
-unrecorded columns are unknown. Encoded or unknown Rust reads execute at host,
-and encoded relational operands follow \textsc{GPU-Capture}.
-\begin{mathpar}
-\Rule{GPU-NativeAbi}{p.\mathrm{token}=t\quad \Delta(t).\mathrm{abi}=a\quad
- a\in\{\mathrm{range},\mathrm{radix\_relation},\mathrm{columns},\mathrm{radix}\}\quad
- I=p.\mathrm{input}\quad I\ne\bot\Longrightarrow I.\mathrm{keys}\leq |I.\mathrm{columns}|}
- {\mathrm{abi}(p)=a\quad\mathrm{schema}(p)=I\quad
- \mathrm{encoded}(I_i)\iff I_i.\mathrm{codecId}\ne\varnothing}
-\Rule{GPU-CodecIdentity}{\forall(\ell,T,i,c),(\ell,T',i',c')\in\mathrm{declaredSymbols}.\ i=i'}
- {\mathrm{codecId}(\ell)=i\quad\mathrm{captureCodecId}(x:\ell)=\mathrm{codecId}(\ell)}
-\Rule{GPU-ProviderLayout}{T=\text{recorded built provider}\quad
- a=\text{checked catalog ABI of }T\quad K=\mathrm{concat}(\mathrm{levels})\quad
- P=\text{recorded complete scan or reconstructed lookup payload}}
- {\mathrm{layout}=(T,a,K,P,\text{provider directory policy})}
-\Rule{GPU-RangePayload}{\pi=\operatorname{stableArgsort}_{K}(\operatorname{select}(S))\quad
- c\in P\quad i<|\pi|}
- {\operatorname{read}(c,i)=
-  \begin{cases}
-   \operatorname{decode}(c,\pi_i)&c\text{ owns immutable resident storage}\\
-   A_c[i],\quad A_c=\bigl[\operatorname{decode}(c,j)\mid j\in\pi\bigr]
-      &c\text{ projects build-time storage}
-  \end{cases}}
-\Rule{GPU-RadixAdvice}{\Delta(t).\mathrm{abi}=\mathrm{radix}\iff p.\mathrm{radix}=(W,O,\rho,r,m)\quad
- \rho\geq 2\quad r\leq 32\quad m\geq 1}
- {\mathrm{advice}(p)=(W,O,\rho,r,m)\text{ authored per instance; nothing chooses it}}
-\Rule{GPU-RadixProvider}{\mathrm{layout}(T)=(T,\mathrm{radix},K,P,\bot)\quad
- K_i,P_j\text{ carriers of the recorded column types}\quad
- R=\text{every lookup prefix of }K\text{ and every PH-Smallest side served by }T}
- {\mathrm{radix}(T)=(K,P,\mathrm{advice}(T),R)\text{, checked against its sources}}
-\Rule{GPU-RadixCandidates}{[\ell,h]=\text{encoded interval of a bound prefix}\quad
- \mathrm{runs}=\rho_0,\dots,\rho_{n-1}}
- {\mathsf{distinct}(\ell,h)=\bigl|\bigcup_i \{k\in\rho_i\mid \ell\le k\le h\}\bigr|\quad
- \mathsf{distinctAt}\text{ enumerates each key once, in its oldest run}}
-\Rule{GPU-RadixEncodedProbe}{v_1..v_q\text{ bound leading fields}\quad
- v_i\in\mathrm{dom}(f_i)}
- {[\ell,h]=[\mathsf{enc}(v)\cdot 0^{*},\ \mathsf{enc}(v)\cdot 1^{*}]\text{ formed once; whole-word compares, no }h{+}1}
-\Rule{GPU-RadixExactMember}{q=|K_{\mathrm{physical}}|\quad \ell=h=\mathsf{enc}(v)\quad
- \mathrm{read}=\mathsf{membership}}
- {\mathsf{found}\iff \exists i.\ \ell\in\rho_i\quad
- \text{one exact search per visited run; stop at first hit}}
-\Rule{GPU-RadixSourceBuild}{S_K,S_V\text{ resident sources of }K,V\quad
- \pi\text{ recorded selection or identity}}
- {\mathsf{fromSources}=\mathsf{publish}(\mathsf{pack}_K(S_K\circ\pi),\ \mathsf{lanes}_V(S_V\circ\pi))}
-\Rule{GPU-Smallest}{\mathsf{probe\ smallest}\text{ with sides }(T_j,\mathit{pre}_j)_{j<k}\text{ over }c\quad
- \mathrm{radix}(T_j)\ni(\mathit{pre}_j,\mathrm{Candidates}\ c)}
- {n_j=\mathsf{distinct}_j\quad j^{*}=\min\{j\mid n_j=\min n\}\quad
- \text{emit }x\in\mathsf{distinctAt}_{j^{*}}\text{ iff }\forall j\ne j^{*}.\ (\mathit{pre}_j,x)\in T_j}
-\Rule{GPU-GroupProvider}{G.\mathrm{ty}=\text{recorded GPU accumulator provider}\quad
- G\text{ is keyed}}
- {\mathsf{group}_{\rm gpu}(G)=G.\mathrm{ty}::\mathsf{fold}(G)}
-\Rule{GPU-PublicationStorage}{S=\text{recorded compact flat rows or packed-key recipe}\quad
- C=\text{recorded canonical-publication obligation}\quad
- \text{flat fields are the publication's resident heading, unique, stride }\max(1,|\mathit{fields}|)\quad
- \text{each consumer reads only published fields at their recorded offsets}\quad
- \text{packed fields cover the complete published heading in recorded order}\quad
- \text{each field names its bounds provenance}}
- {\mathsf{publish}_{\rm gpu}\text{ consumes }(S,C)\text{ without selecting storage, codec or canonicality}}
-\Rule{GPU-AnswerTransfer}{n=\mathsf{checkedCount}(T)\quad
- (W_j,[l_j,h_j],f_j)=\mathsf{hostCodec}(\tau_j)\quad v_{ij}=\mathsf{decode}(T_j,i)}
- {\mathsf{download}(T)=[(f_j(W_j(v_{ij})))_j]_{i<n}
- \quad\text{reject if any }v_{ij}\notin[l_j,h_j]}
-\end{mathpar}
-Native run and column Host scans require an input schema whose arity and
-recorded logical-type ids match the source relation's ordered declaration;
-catalog templates may omit it. Contiguous ranges require the range ABI and range read capability;
-resident-column bounds require the columns ABI. Codec lookup uses recorded
-\code{LogicalTypeId}; codec identities are compared by recorded \code{CodecId}
-across input schemas before translating expressions. A mismatch or conflict
-is rejected, never overwritten. Logical and codec types are printing payloads;
-equal spelling does not equate explicitly different ids.
-Thus a compared column and its closed capture use the same declared encoding.
-The GPU binding pass records one catalog-backed provider realization for both
-resident and computed paths; the checker validates supplied records without
-rerunning selection. Range providers record a dense u32-addressed domain after
-signed-base normalization, with one terminal entry (zero entries for keyless
-providers). The first key is
-reconstructed from the probe, later keys remain payload, and scans retain their
-complete payload. The domain is symbolic until bounds are available; the runtime
-checks and consumes the allocation rather than selecting its policy.
-Native lookups borrow their host's view in its maintained order; a lookup
-whose keys are not a leading prefix of that order is rejected, never
-re-sorted per call (Storage binds a leading layout, \textsc{DL-LookupDemand}):
-\begin{mathpar}
-\Rule{GPU-LeadingLookup}{h\text{ a native radix host in order }\bar c\quad
- \text{lookup of }h\text{ on keys }K}
- {\{\bar c[0..|K|)\}=K\ \Rightarrow\ \text{borrowed view of }h\qquad
-  \text{otherwise rejected}}
-\end{mathpar}
-Printers cannot invent a sorted provider.
-Downloaded host scans consume a recorded host adapter replacement; every
-resident scan has exactly one such record. Uploads consume the recorded
-empty-row or numeric-column adapter and its declared carrier tuple.
-Keyed terminal groups print the accumulator recorded in Structures; keyless
-global folds have no keyed accumulator record. Terminal-group execution and
-input realization are recorded separately (\textsc{GPU-TerminalGroup}).
-GPU publication refinement records flat carrier columns and stride, or a
-frame-of-reference equality-key recipe with ordered fields and bounds sources.
-Each packed field uses its minimum as base and its range bit width; fields and
-u64 lanes are low-first, with at least one lane for a zero-bit key. Runtime
-bounds instantiate this recorded recipe. Column fields name the complete union
-of their immutable original resident input domains, or their declared Scalar
-carrier metadata; scalar folds record their monoid's fixed bounds.
-An uploaded host publication does not mutate a recorded packing domain, so
-early and late emission use the same source. Host unions separately record
-their flat staging carrier. A raw-candidate terminal dispatch (no group,
-scalar fold or canonical granularity) also records its arena encoding: the
-head columns in order at their recorded device carriers; an arena translation
-prints that record and rejects any terminal without one. The checker traverses
-Sequence constructors and checks coverage, canonical obligations, field
-provenance, stride, staging and arena encoding without calling the producer's
-context/selection helpers. A codec does not select a canonicalization provider.
-
-\paragraph{GPU realization selection.}
-After publication storage, the target selects one realization of the graded
-program and records it with the bindings; printers consume only these
-records, and an independent checker validates them without calling the
-selection. A selection failure is a recorded fact raised only when that
-candidate is printed: planner candidates are graded, not printed.
-\emph{Sources} record, per Physical result read by a dispatch, its origin
-(resident columns, packed runs with their native lookups, or a host
-evaluation uploaded during the build), its column map, its access (scan, an
-interval's materialized positions, or the recorded Range provider restricted
-to an optional interval) and its construction phase. An interval records
-every explicit relational selection bound on one column, including equality;
-contradictory bounds therefore retain an empty interval. The checker verifies
-the recorded bounds as a set against the constraints of the source's
-selection chain without rerunning origin selection. Runs never take an
-interval. A provider has one owner, and the owner precedes every reader: a
-nonterminal dispatch or host-union publication builds its result's providers
-unless an earlier definition looks them up, in which case the source builds
-them and the publication does not; the exclusion is derived from the produced
-steps.
-The checker also validates union arms against the union's operands in order,
-transfer coverage, provider origins, capture records and the runtime-supported
-auxiliary geometry. \emph{Steps} record,
-per Sequence definition in order, whether it is a terminal-group alias, the
-terminal group, a dispatch, a host union, a host upload, or host-only.
-Host evaluations record the completed publications bound to their results and
-their transfers, each of complete rows. Provider builds over a completed
-publication record each descriptor column's bounds: the union of the resident
-input columns renamed into it or of upload metadata, merged pairwise with later
-uploads, or the Scalar carrier range; a key over packed runs records one
-measured reduction with its readback. Auxiliary element kernels (union decode
-and pack, host-output pack) record one-thread-per-element geometry.
-Closed captures and device Rust callables are extracted once into records:
-values with their column codec, callables with their reads and closed host
-subexpressions, the captures each definition uses, the device expression of
-each row function and the host-bound selection conditions.
-\begin{mathpar}
-\Rule{GPU-Realization}{R=\mathsf{select}(P,A)\text{ after }\textsc{GPU-PublicationStorage}\quad
- \mathsf{check}(P,A,R)}
- {\mathsf{print}_{\rm gpu}(P)\text{ consumes }R\text{ (sources, steps, transfers, captures, geometry)}}
-\Rule{GPU-SourceAccess}{\rho=\text{recorded source of }r\quad
- \rho.\mathsf{interval}=\mathsf{fold}(\text{contiguous selections of }r)}
- {\mathsf{read}_{\rm gpu}(r)=\rho.\mathsf{access}(\rho.\mathsf{origin})}
-\Rule{GPU-SelectRows}{\rho.\mathsf{access}=\mathsf{positions}(I)\quad
- \text{warp }w\text{ owns the 256-row chunk }[256c,256c+256)\text{ of the source}}
- {w\text{ appends the chunk's row ids }i\text{ with }v_i\in I\text{ in ascending order at one reserved offset};\
- \text{chunks follow in unspecified order; the positions are a set of rows, read only as dispatch roots}}
-\Rule{GPU-SelectedCount}{\rho.\mathsf{access}=\mathsf{positions}(I)\quad d\text{ a dispatch rooted at }\rho\quad n=|\rho.\mathsf{origin}|}
- {\text{the host launches }d\text{ over }n\text{ rows; its kernel's domain is the device count }|\{i\mid v_i\in I\}|;\
- \text{only host code needing the exact length reads the count back}}
-\Rule{GPU-Transfer}{e=\text{recorded host evaluation}\quad
- \tau\in e.\mathsf{transfers}\quad \tau.\mathsf{granularity}=\mathsf{completeRows}}
- {\mathsf{host}(e)\text{ reads }\tau.\mathsf{source}\text{ downloaded once per invocation}}
-\Rule{GPU-ProviderDomain}{B=\text{recorded descriptor bounds of column }c\quad
- \text{every source of }B\text{ publishes }c}
- {\mathsf{descriptor}(c).\mathsf{bounds}=B,\quad c\in B;\quad
- B\text{ is inherited from a packed field, resident column, upload, or scalar carrier}}
-\Rule{GPU-DenseDirectory}{K\text{ is a validated sorted leading-key prefix of length }n\le 2^{32}-1}
- {\begin{cases}
- n=0:&\text{no directory};\\
- \text{dense span and end sentinel fit}:&\mathsf{offset}[d]=|\{i:k_i<\min K+d\}|;\\
- \text{otherwise}:&\mathsf{index}=K,\quad\mathsf{probe}(k)=[\mathrm{lower}(K,k),\mathrm{upper}(K,k)).
- \end{cases}}
-\Rule{GPU-TerminalGroup}{G=\text{recorded terminal group of the final publication}\quad
- \text{aliases are transparent stores of }G}
- {\mathsf{group}_{\rm gpu}=G.\mathsf{completion}(G.\mathsf{input})}
-\Rule{GPU-GroupGridFold}{G\text{ keyless}\quad
- B=\biguplus_b B_b\text{ over an occupancy grid}\quad
- p_b=(\mathsf{fold}_a(B_b),\mathsf{present}_a(B_b))_a}
- {\mathsf{group}_{\rm gpu}(G)_a=\bigoplus_b (p_b)_a\text{ in one stream-ordered combine block per aggregate }a}
-\Rule{GPU-KeyedGridFold}{G.\mathrm{ty}=\mathsf{SegmentedGroup}\quad K\ne\varnothing\quad
- D=\prod_{k\in K}(1+\max k-\min k)\quad W=1+|A|}
- {\begin{cases}
- DW\le S/8: &\text{one occupancy-grid histogram of live arguments, then combine occupied bins;}\\
- \text{otherwise}:&\text{stable radix order, prefix warp head counts, fold all run fragments in parallel.}
- \end{cases}}
-\end{mathpar}
-Here $S$ is the recorded group-reduction scratch size. Enclosing recorded
-resident bounds permit the dense histogram to consume argument evaluation
-directly; otherwise the provider measures the live keys. Dense bins use
-lexicographic mixed-radix order. Sorted run heads supply keys directly;
-continuations combine on the producing stream. Every sum combine checks
-machine overflow; only final occupied cells are checked against the result
-carrier. An empty keyed relation publishes zero rows.
-Whole-relation (zero-key) lookups also demand a recorded source or completed
-publication, including its row count; they do not require a keyed provider.
-Filtered host Cartesian operands are uploaded with the predicate applied,
-and consumers read the uploaded count rather than the unfiltered input length.
-A source interval is available only when every folded bound restricts the
-same source column. Independent literal restrictions remain row predicates;
-they are not an illegal multi-column interval. Dense range providers normalize
-signed keys by their recorded lower bound before
-directory addressing. Domain size and its sentinel are checked with widened
-arithmetic; payload values retain their original signed representation.
-For \textsc{GPU-DenseDirectory}, an empty keyed input has $D+1$ zero ranks;
-a keyless provider has no directory. A warp locates the two endpoint ranks of
-one directory tile. If their difference is $s$, it fills the gaps between
-adjacent sorted keys, except when searching the $t$ tile entries within that
-span costs less ($s>t\lceil\log_2(s+1)\rceil$). A zero span is a constant tile.
-An inferred answer binder's declared head type supplies its carrier inference
-constraint before publication storage records scalar bounds and arena metadata.
-The carrier checker validates that constraint independently; printing does not
-recover a type from expression or type spelling.
-The terminal group record names the Physical group, its input realization and
-its completion. The input is the packed canonical publication (whose recorded
-fields extraction decodes), a completed flat publication or device source
-fused with the chain's row maps under a live mask, or a host evaluation of the
-Physical input, uploaded unless already a device source. Store aliases that
-wrap the same group are realized by its fold rather than published. Keyed
-groups call their recorded accumulator with live key enclosures. When the
-frame fits the block table the occupancy-grid argument kernel folds directly;
-otherwise the provider measures the extracted live arguments and applies
-\textsc{GPU-KeyedGridFold}. Keyless groups fold in one fused pass: each block accumulates its
-grid-stride live rows into typed per-aggregate partials (count and checked sum,
-extrema with presence) at its recorded block geometry, and one block per
-aggregate combines the partials on the producing stream at the recorded
-combine geometry. The empty input keeps one row with zero counts and sums and absent
-extrema; overflow and representation-range failures set the published row's
-sticky failure word.
-
-A literal atom argument such as \code{method\_modifier(sym("abstract"), m)}
-reaches the translator as a constant inside a rename. The checked Physical
-rewrite \code{capture\_constants} turns each such argument into a fresh column,
-an equality selection against the same constant, and a projection
-that drops the fresh column. Its checker inspects the recorded rename--select--project
-chain: intermediate pipes are private single-use results, original mappings
-are preserved, added equalities bind only the source constants, and the final
-projection is exact. It does not regenerate fresh names or rerun the rewrite.
-A constant at a code-domain column arrives as its A-DomainLiteral capture
-reference \code{@(k)} and is compared as that closed operand; no string literal
-reaches this rewrite. The rewrite is opt-in: without it a literal-bearing
-rename stays an occurrence restriction.
-\begin{mathpar}
-\Rule{PH-ConstantGuard}{a=\mathsf{rename}(R,(\ldots,c,\ldots))\quad c\text{ closed}\quad x\text{ fresh}}
- {\sem a=\sem{\mathsf{project}_{\neg x}(\mathsf{select}_{x=c}(\mathsf{rename}(R,(\ldots,x,\ldots))))}}
-\end{mathpar}
-
-
 \subsection{Grouped folds}
 \label{sec:grouped-fold}
 A rule head may contain \code{count()}, \code{sum(e)}, \code{min(e)}, and
@@ -2311,22 +1583,6 @@ decision and checks group input uniqueness; it does not remove canonicalizers
 using a second key-based decision. GPU interpretation may read resident
 columns directly and evaluate only the group arguments when the preserved
 input permits it.
-
-\paragraph{GPU machine instance of BE-Group.}
-The target canonicalization implementation publishes the distinct complete valuations
-before the grouped boundary. Stable radix ordering of their key codes gives
-a permutation $\pi$; adjacent unequal keys mark owner offsets. Thus each
-half-open segment of $\pi$ enumerates exactly $D_k$, and the same BE-Group
-equation applies, without a new rewrite or a translator-selected plan.
-Each owner is reduced collaboratively using the declared integer monoid:
-count and sum have zero identity; extrema carry a separate validity bit
-and retain the full-width value, including both signed endpoints.
-Codec widths constrain the result (in particular unsigned 32-bit sums
-cannot silently become signed 64-bit sums). Runtime capacity or offset failure
-is reported through output status, together with ancestor failures.
-Empty keyed input publishes zero owners; an empty global key publishes one
-owner with count/sum zero and invalid extrema. Values, validity, and logical
-output count remain resident until the explicit typed host decode.
 
 \subsection{The H05 reference as a term}
 The hand-written kernels (\code{experiments/gpu/h05-reference}) are
@@ -2426,3 +1682,57 @@ rule labels when present and retain variant, round and hole identities.
 The prior arena-timing mode is restored after each observation. These fenced,
 instrumented event times are diagnostic attribution, not the uninstrumented
 fixpoint measurements used for performance comparisons.
+
+\subsection{Membership compact over a probe}\label{sec:membership-probe}
+For a semi or an anti,
+$\rho_r(x)\subseteq\{x\}$ and the meaning of paragraph ``Map and compact''
+holds as stated. For a probe
+$r=\mathsf{probe}\,[K]\,l,b$, $\rho_r(x)=\{x\bowtie y\mid y\in\sem b,\
+y|_K=x|_K\}$, but its membership compact tests only whether the bucket is
+nonempty and streams $x$ itself: the membership lookup enumerates no payload
+and the compact evaluates the probe as a test (\code{Emitter::lookup},
+\code{Emitter::compact}, passes/cq-sequence-pull/src/lib.rs:552-556,
+710-736). Let $h_l$, $h_b$, $h_r$ be the headings, so that $K=h_l\cap h_b$
+(PH-H-Keys), and let $D=h_b\setminus K$ be the provider's non-key columns.
+Because $(x\bowtie y)|_{h_l}=x$,
+\[
+\mathrm{supp}\,\alpha(\mathsf{compact}\,r\,(\mathsf{lookup}\,b\,[K]\,t))
+=\{z|_{h_r\setminus D}\mid z\in\sem r\}=:\sem r\setminus D
+\quad\text{whenever }\mathrm{supp}\,\alpha t=\sem l .
+\]
+This is $\sem r$ only when $D=\varnothing$, which is STR-FullKey
+($K=\mathsf{heading}(b)$). Otherwise the columns of $D$ are \emph{dead}.
+The checker still assigns the term the meaning \code{Result(r)}
+(languages/cq-lang-sequence/src/contract.rs:823-882), and that is valid
+only when no later consumer of the stream, or of any stream computed from
+it, reads a column of $D$. A consumer reads the following columns:
+\begin{itemize}
+\item a row-path step: the columns of its equalities and constraints, the
+  free variables of its Rust payload, and the target of a bind;
+\item a membership compact or a \code{flatten (lookup ..)}: its key; a
+  flatten also merges the other side's columns into each row, so a column
+  one side has dropped must not belong to the other side;
+\item \code{group}: its whole input heading, since multiplicity is over
+  complete valuations;
+\item the answer: the head.
+\end{itemize}
+A projection reads no column, and a dead column outside its keep list is no
+longer a column of the result. Along a row path that reads no column of $D$,
+$\mathrm{supp}\,\alpha(\mathsf{map}\,r'\,t')=\sem{r'}\setminus D$, and the
+same holds through \code{flatten}, \code{canon}, \code{store}, the levels
+and \code{choose}. If the head reads no column of $D$, the printed answer
+is $\pi_{\mathrm{head}}(\sem{r_{\mathrm{out}}}\setminus D)
+=\pi_{\mathrm{head}}\sem{r_{\mathrm{out}}}$, the Physical answer. Rust checks
+the condition in Structures, with the backward demand
+$\mathsf{required}(t,A,b)$ of \code{filtered::required\_columns}
+(languages/cq-lang-structures/src/filtered.rs:8-94). A provider $b$ that is a
+membership build is either a full key ($D=\varnothing$;
+languages/cq-lang-structures/src/lib.rs:1161-1187,
+1335-1366) or a filtered build. A filtered build has payload $P_b\subseteq K$
+(STR-Existential), and STR-E-Filtered requires
+$\mathsf{required}(t,A,b)\subseteq P_b\cup\mathrm{dom}(C_b)$
+(filtered.rs:258-305). So every downstream demand on a column of $b$ is a
+key or a constant reconstructed from $b$'s selection. certify proves the
+condition itself, forward over the Sequence program, and counts a constant
+of $b$ outside $K$ as dead (certify/README.md, section "Dead columns of a
+membership compact").

@@ -7,6 +7,7 @@
 //!
 mod bench;
 mod cargo;
+mod certify;
 mod explain;
 mod extended;
 mod fuzz;
@@ -74,6 +75,7 @@ fn run() -> Result<()> {
             fuzz::run(arguments, &repository_root())
         }
         "explain" => explain::run(arguments, &repository_root()),
+        "certify" => certify::run(arguments, &repository_root()),
         "bench" => bench::run(arguments),
         "tpch-manifest" => {
             #[cfg(feature = "oracle")]
@@ -568,6 +570,8 @@ MiniLinq workload tasks
   cargo xtask fuzz-quick|fuzz-full [--cases N] [--seed S] [--duckdb]
   cargo xtask fuzz|differential [--quick|--full] [--cases N] [--seed S] [--duckdb]
   cargo xtask explain CASE [--through STAGE]
+  cargo xtask certify CASE...|--all [--planner PATH(ARGS)]...
+  cargo xtask certify --tpch [KERNEL...] [--planner PATH(ARGS)]...
   cargo xtask bench [--scale N] [--seed N]
   cargo xtask bench --tpch --sf 0.1|1|10 [--runs N] [--cap-seconds N] [--query NAME] [--config NAME[,NAME...] | --reduction-comparison | --index-comparison]
   cargo xtask compile-tpch
@@ -600,7 +604,20 @@ and host kind) compile seeded random CQs and compare every route with the
 typed model reference; `fuzz` and `differential` default to quick. `--duckdb`
 (needs `--features oracle`) adds the DuckDB CLI as a second SQL reference.
 `explain` observes checked facade boundaries from CQ and VO through Sequence,
-decomposition, grading and final Rust; it does not execute the query."
+decomposition, grading and final Rust; it does not execute the query.
+`certify` observes the `cq` and `relational_plan` boundaries of each case's
+real compile (the authored pipeline; each `--planner` replaces `plan`, e.g.
+`--planner 'cq_planners::order(le)'`), normalises the CQ with cq::normal and
+runs the Rocq-verified `certify ra-validate` (60 s bound) on the CQ_NF and the
+RA′ plan. Verdicts per case: accept, reject, out-of-fragment,
+observation-failure, timeout, malformed; written to
+target/mini-linq-certify/summary.tsv. It builds certify/ with dune (opam switch
+mini-linq) unless CERTIFY names the binary. See certify/README.md
+\"Real compiles\" for what this certifies and what stays trusted.
+`certify --tpch` does the same for every configuration module of the TPC-H
+kernels (each `--planner` replaces the `default` module's plan), observing the
+worker crate through a copy of tpch_runtime.rs whose compile sites carry the
+observer; output in target/mini-linq-certify/tpch/ (README \"TPC-H kernels\")."
     );
 }
 

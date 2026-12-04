@@ -2,15 +2,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use cq_lang_sequence::gpu::publication::{
+use cq_lang_gpu::publication::{
     ColumnBounds, FieldBounds, FlatRows, KeyCodec, KeyField, PublicationRecord, PublicationStorage,
 };
-use cq_lang_sequence::gpu::realization::{
+use cq_lang_gpu::realization::{
     Granularity, GroupCompletion, GroupInput, HostEvaluation, HostOutput, Step, TransferSource,
     UnionArm, Launch,
 };
-use cq_lang_sequence::gpu::{FoldScope, Grid, Share, Strip};
-use cq_lang_sequence::{Analysis, Guard, Len, Monoid, OutputProtocol, Program, Term};
+use cq_lang_gpu::{FoldScope, Grid, Share, Strip};
+use cq_lang_gpu::Analysis;
+use cq_lang_sequence::{Guard, Len, Monoid, Program, Term};
 use cq_lang_structures::Capability;
 use cq_lang_structures::physical::{Operator, symbol_name};
 use proc_macro2::{Span, TokenStream};
@@ -129,7 +130,7 @@ impl<'a> PackingSources<'a> {
         analysis: &'a Analysis,
         computed_inputs: &'a BTreeSet<(String, usize)>,
     ) -> Self {
-        use cq_lang_sequence::gpu::realization::SourceOrigin;
+        use cq_lang_gpu::realization::SourceOrigin;
         let uploads = analysis.gpu_bindings.realization.sources.iter()
             .filter_map(|(name, source)| matches!(source.origin, SourceOrigin::Uploaded { .. })
                 .then(|| name.clone()))
@@ -159,7 +160,7 @@ impl<'a> PackingSources<'a> {
     /// Walk value provenance only as far as an already measured publication.
     /// Never borrow a later upload or another union arm's narrower interval.
     fn measured(&self, result: &str, column: &str) -> Option<TokenStream> {
-        use cq_lang_sequence::gpu::bindings::{UploadAdapter, UploadBounds};
+        use cq_lang_gpu::bindings::{UploadAdapter, UploadBounds};
         if self.uploads.contains(result) {
             let index = self.structures.layouts[result].iter().position(|name| name == column)?;
             if let UploadAdapter::NumericColumns { columns, .. } = &self.analysis.gpu_bindings.uploads[result]
@@ -274,7 +275,7 @@ fn key_lanes(codec: &KeyCodec) -> TokenStream {
 }
 
 fn set_params(
-    record: &cq_lang_sequence::gpu::publication::PublicationRecord,
+    record: &cq_lang_gpu::publication::PublicationRecord,
 ) -> Option<TokenStream> {
     record.set_build.as_ref().map(|build| {
         let ratio = build.ratio;
@@ -670,6 +671,8 @@ struct Compiler<'a> {
     rows: Rows,
     stored: Vec<Stored>,
     definitions: BTreeMap<String, &'a Term>,
+    /// GPU-FactorRoot: the arena terminal's recorded `factor;` argument.
+    factor_roots: bool,
 }
 
 impl<'a> Compiler<'a> {
@@ -788,12 +791,30 @@ impl<'a> Compiler<'a> {
                 "T-Gpu: group requires an explicit host publication boundary",
             )),
             Term::Map(name, inner) | Term::Compact(name, inner) => {
+                // BE-Alpha: the row path runs every step, keyed ones included.
+                let name = symbol_name(name);
                 let mut chains = self.fold(inner)?;
                 for chain in &mut chains {
-                    chain
-                        .operations
-                        .push(Operation::Map(symbol_name(name), chain.result.clone()));
-                    chain.result = symbol_name(name);
+                    for step in self.rows.map_steps(&name, &chain.result)? {
+                        chain.operations.push(match step {
+                            crate::rows::PathStep::Map(result, input) => {
+                                Operation::Map(result, input)
+                            }
+                            crate::rows::PathStep::Member {
+                                provider,
+                                keys,
+                                negated,
+                            } => Operation::Lookup {
+                                provider,
+                                keys,
+                                membership: true,
+                                negated,
+                                witness: None,
+                                smallest: None,
+                            },
+                        });
+                    }
+                    chain.result.clone_from(&name);
                 }
                 Ok(chains)
             }
@@ -1057,7 +1078,7 @@ impl<'a> Compiler<'a> {
     /// choice mask)` (ChoiceCarrier::PositionTag).
     fn smallest_tag(&self, probe: &str) -> (u32, u32) {
         let record = &self.analysis.gpu_bindings.realization.smallest[probe];
-        let cq_lang_sequence::gpu::realization::ChoiceCarrier::PositionTag { choice_bits } =
+        let cq_lang_gpu::realization::ChoiceCarrier::PositionTag { choice_bits } =
             record.carrier;
         (31 - choice_bits, (1u32 << choice_bits) - 1)
     }
@@ -1379,7 +1400,7 @@ impl<'a> Compiler<'a> {
                         if let Some(cuts) = records.get(&symbol_name(&definition.name)) {
                             for cut in cuts.iter().filter(|cut| cut.provider == *source) {
                                 let other = self.slot(&cut.parent)?;
-                                let lower = cut.side == cq_lang_sequence::gpu::realization::Side::Lower;
+                                let lower = cut.side == cq_lang_gpu::realization::Side::Lower;
                                 if parent.0.contains_key(&other) {
                                     bounds.push((lower, other, lower != cut.inclusive));
                                     if witness {
@@ -2245,7 +2266,7 @@ impl Kernel<'_, '_> {
     /// a set). Product mode also needs a plain gathered terminal (no sink or
     /// virtual range); distinct mode keeps the ordinary terminal.
     fn factor_root(&self, operations: &[Operation], source: &str) -> syn::Result<Option<FactorRoot>> {
-        if !self.compiler.analysis.factor_roots || self.sink.is_some() || self.virtual_range.is_some() {
+        if !self.compiler.factor_roots || self.sink.is_some() || self.virtual_range.is_some() {
             return Ok(None);
         }
         if operations.iter().any(|op| matches!(op, Operation::Store | Operation::Fold(_) | Operation::Canon
@@ -3253,8 +3274,36 @@ pub fn translate_with_origins(
     }
     translate_with_metadata(
         physical, structures, program, analysis, Terminal::Columns,
-        std::env::var_os("CQ_EXPANSION_COUNTERS").is_some(), computed_inputs, Some(device_captures), None,
+        std::env::var_os("CQ_EXPANSION_COUNTERS").is_some(), computed_inputs, Some(device_captures), None, false,
     )
+}
+
+/// The stack as the GPU dialect spells it: the refinement's statements close
+/// the Sequence body (`roots spread;`, then `output reserve_previous;` in place
+/// of the refined `output reserve;`). Kernel module fingerprints and program
+/// dumps name this text.
+fn refined_stack(
+    physical: impl quote::ToTokens,
+    structures: &cq_lang_structures::Program,
+    program: &Program,
+    refinement: &cq_lang_gpu::Program,
+) -> proc_macro2::TokenStream {
+    let definitions = &program.sequence.definitions;
+    let witnesses = program.sequence.witnesses.iter().map(|statement| {
+        let name = &statement.name;
+        let window = proc_macro2::Literal::u128_unsuffixed(statement.window);
+        quote!(witness #name serial window #window;)
+    });
+    let roots = (refinement.roots == cq_lang_gpu::Roots::Spread).then(|| quote!(roots spread;));
+    let output = if refinement.previous {
+        Some(quote!(output reserve_previous;))
+    } else {
+        program.sequence.output.as_ref().map(|protocol| quote!(output #protocol;))
+    };
+    let graded = &program.graded;
+    let evidence = (!program.evidence.facts.is_empty()).then_some(&program.evidence);
+    let representation = &program.representation;
+    quote!(#physical #structures sequence { #(#definitions)* #(#witnesses)* #roots #output } #graded #evidence #representation)
 }
 
 pub(crate) enum Terminal<'a> {
@@ -3288,7 +3337,7 @@ pub(crate) fn translate_observed(
     terminal: Terminal<'_>,
     expansion_counters: bool,
 ) -> syn::Result<syn::Expr> {
-    translate_with_metadata(physical, structures, program, analysis, terminal, expansion_counters, &BTreeSet::new(), None, None)
+    translate_with_metadata(physical, structures, program, analysis, terminal, expansion_counters, &BTreeSet::new(), None, None, false)
 }
 
 pub(crate) fn translate_with_metadata(
@@ -3301,6 +3350,7 @@ pub(crate) fn translate_with_metadata(
     computed_inputs: &BTreeSet<(String, usize)>,
     device_captures: Option<&crate::DeviceCaptureBindings>,
     rule: Option<&crate::DatalogRule>,
+    factor_roots: bool,
 ) -> syn::Result<syn::Expr> {
     let (arena, private) = match terminal {
         Terminal::Columns => (None, false),
@@ -3322,9 +3372,9 @@ pub(crate) fn translate_with_metadata(
     let mut packing_sources = PackingSources::new(physical, structure_analysis, analysis, computed_inputs);
     // The target-owned Structures stage and terminal enforce the same boundary.
     crate::check_structures(physical, structures, structure_analysis)?;
-    cq_lang_sequence::gpu::publication::check(physical, program, structure_analysis, analysis, &analysis.gpu_publications)?;
-    cq_lang_sequence::gpu::check(program, analysis)?;
-    if arena.is_none() && program.sequence.output == Some(OutputProtocol::ReservePrevious) {
+    cq_lang_gpu::publication::check(physical, program, structure_analysis, analysis, &analysis.gpu_publications)?;
+    cq_lang_gpu::check(program, analysis)?;
+    if arena.is_none() && analysis.refinement.previous {
         return Err(error("reserve_previous requires the GPU arena terminal"));
     }
     for (_, _, level) in &analysis.collectives {
@@ -3337,13 +3387,13 @@ pub(crate) fn translate_with_metadata(
     if let Some(directory) = std::env::var_os("CQ_GPU_SEQUENCE_DUMP") {
         // Dump before row translation so an unrealizable program is still visible.
         let mut fingerprint = std::collections::hash_map::DefaultHasher::new();
-        let dump = quote!(#original #structures #program).to_string();
-        std::hash::Hash::hash(&dump, &mut fingerprint);
+        let stack = refined_stack(original, structures, program, &analysis.refinement).to_string();
+        std::hash::Hash::hash(&stack, &mut fingerprint);
         let path = std::path::PathBuf::from(directory).join(format!(
             "{:016x}.input.sequence",
             std::hash::Hasher::finish(&fingerprint)
         ));
-        std::fs::write(&path, dump).map_err(|err| {
+        std::fs::write(&path, &stack).map_err(|err| {
             error(format!(
                 "cannot dump Sequence program to {}: {err}",
                 path.display()
@@ -3371,6 +3421,7 @@ pub(crate) fn translate_with_metadata(
             .iter()
             .map(|d| (symbol_name(&d.name), &d.term))
             .collect(),
+        factor_roots,
     };
     let mut kernels = Vec::new();
     let mut launches = Vec::new();
@@ -3441,8 +3492,7 @@ pub(crate) fn translate_with_metadata(
     // each expansion its own module, including repeated identical programs.
     static NEXT_MODULE: AtomicUsize = AtomicUsize::new(0);
     let mut fingerprint = std::collections::hash_map::DefaultHasher::new();
-    let body = kernel_body_tokens(physical);
-    quote!(#body #structures #program).to_string().hash(&mut fingerprint);
+    refined_stack(kernel_body_tokens(physical), structures, program, &analysis.refinement).to_string().hash(&mut fingerprint);
     if !structure_analysis.bounded_witnesses.is_empty() {
         quote!(#original).to_string().hash(&mut fingerprint);
     }
@@ -3459,7 +3509,7 @@ pub(crate) fn translate_with_metadata(
     let partition = format_ident!("partition_{}", expansion % 16);
     if let Some(directory) = std::env::var_os("CQ_GPU_SEQUENCE_DUMP") {
         let path = std::path::PathBuf::from(directory).join(format!("{module_name}.sequence"));
-        std::fs::write(&path, quote!(#original #structures #program).to_string()).map_err(|err| {
+        std::fs::write(&path, refined_stack(original, structures, program, &analysis.refinement).to_string()).map_err(|err| {
             error(format!(
                 "cannot dump Sequence program to {}: {err}",
                 path.display()
@@ -3590,7 +3640,7 @@ pub(crate) fn translate_with_metadata(
                 let tile_record = if chain.stored.is_none() {
                     analysis.gpu_bindings.realization.sources.get(&chain.source)
                         .and_then(|source| match &source.access {
-                            cq_lang_sequence::gpu::realization::SourceAccess::Tiles(tiles) => Some((source, tiles)),
+                            cq_lang_gpu::realization::SourceAccess::Tiles(tiles) => Some((source, tiles)),
                             _ => None,
                         })
                 } else { None };
@@ -4188,17 +4238,17 @@ pub(crate) fn translate_with_metadata(
                 "GPU-PublicationStorage: canon operation lacks a recorded canonical publication",
             ));
         }
-        let execution = dispatch
-            .gpu
-            .as_ref()
+        let execution = analysis
+            .launches
+            .get(dispatch_index)
             .ok_or_else(|| error("GPU dispatch lacks checked launch refinement"))?;
-        let head = execution.synchronization == [cq_lang_sequence::gpu::Synchronization::HeadCursor];
+        let head = execution.synchronization == [cq_lang_gpu::Synchronization::CallerOwned];
         // Formal rule GPU-FrontierResume: the checked record selects both
         // launches of one arena attempt; neither launch chooses a schedule.
         let frontier = matches!(execution.share, Share::Frontier { .. });
         if head {
             if expansion_counters {
-                return Err(error("GPU-HeadCursor is incompatible with per-hole expansion counters"));
+                return Err(error("GPU-CallerOwned is incompatible with per-hole expansion counters"));
             }
             head_terminal = true;
         }
@@ -4208,15 +4258,15 @@ pub(crate) fn translate_with_metadata(
                 "GPU-Launch: this collective template requires 256 lanes",
             ));
         }
-        let cq_lang_sequence::gpu::Reservation::StripeBatch = execution.reservation;
+        let cq_lang_gpu::Reservation::StripeBatch = execution.reservation;
         if execution.chains.len() != chains.len() {
             return Err(error(
                 "GPU-Launch: chain records differ from the publication",
             ));
         }
         let virtual_range = match &execution.publication {
-            cq_lang_sequence::gpu::Publication::Rows => None,
-            cq_lang_sequence::gpu::Publication::DeferredRange { provider, keys } => {
+            cq_lang_gpu::Publication::Rows => None,
+            cq_lang_gpu::Publication::DeferredRange { provider, keys } => {
                 Some(compiler.rows.provider_name(provider, keys)?)
             }
         };
@@ -4576,7 +4626,7 @@ pub(crate) fn translate_with_metadata(
             // the dispatch's root reads those positions only.
             let select_test = if chains.len() == 1
                 && chain.stored.is_none()
-                && matches!(execution.partition, cq_lang_sequence::gpu::Partition::Spread { .. })
+                && matches!(execution.partition, cq_lang_gpu::Partition::Spread { .. })
             {
                 // The select kernel's uses are the row planner's facts for its
                 // own test; the dispatch keeps its own (and also reads them).
@@ -4659,11 +4709,11 @@ pub(crate) fn translate_with_metadata(
                 ));
             }
             let tile = match execution.partition {
-                cq_lang_sequence::gpu::Partition::Tiles { rows }
-                | cq_lang_sequence::gpu::Partition::Fanout { rows } => quote!(#rows),
-                cq_lang_sequence::gpu::Partition::One { .. } => quote!((#domain as u64).max(1)),
+                cq_lang_gpu::Partition::Tiles { rows }
+                | cq_lang_gpu::Partition::Fanout { rows } => quote!(#rows),
+                cq_lang_gpu::Partition::One { .. } => quote!((#domain as u64).max(1)),
                 // GPU-RootSpread: the launch passes the tile sized from occupancy.
-                cq_lang_sequence::gpu::Partition::Spread { .. } => {
+                cq_lang_gpu::Partition::Spread { .. } => {
                     let tile = format_ident!("__cq_tile_{chain_index}");
                     parameters.push(abi_parameter(tile.clone(), syn::parse_quote!(u32)));
                     arguments.push(abi_argument(tile.clone(), quote!(#tile)));
@@ -4948,14 +4998,14 @@ pub(crate) fn translate_with_metadata(
             // GPU-RootSelect / GPU-SelectedCount: the root domain is a device
             // count, so the spread tile is resized from it (GPU-RootSpread's formula).
             let select_shadow = match (&root_select, &execution.partition) {
-                (Some(_), cq_lang_sequence::gpu::Partition::Spread { max_rows }) => {
+                (Some(_), cq_lang_gpu::Partition::Spread { max_rows }) => {
                     let max_rows = *max_rows as u64;
                     quote! {
                         let #domain: u32 = *__cq_select_count;
                         let #tile: u32 = ((#domain as u64).div_ceil((__blocks as u64).max(1)).clamp(1, #max_rows)) as u32;
                     }
                 }
-                (None, cq_lang_sequence::gpu::Partition::Spread { max_rows }) if count.is_some() || fixed_shadow.is_some() => {
+                (None, cq_lang_gpu::Partition::Spread { max_rows }) if count.is_some() || fixed_shadow.is_some() => {
                     let max_rows = *max_rows as u64;
                     quote! {
                         let #tile: u32 = ((#domain as u64).div_ceil((__blocks as u64).max(1)).clamp(1, #max_rows)) as u32;
@@ -5001,7 +5051,7 @@ pub(crate) fn translate_with_metadata(
         // resident words, zero on entry. Every block fences its metadata
         // updates before counting itself finished; the last block publishes
         // the count and failure words and re-zeroes every word the launch used.
-        let resident = execution.meta == cq_lang_sequence::gpu::Meta::Resident;
+        let resident = execution.meta == cq_lang_gpu::Meta::Resident;
         if resident && !(arena.is_some() && final_output) {
             return Err(error(
                 "GPU-ResidentMeta: resident metadata requires a final GPU arena dispatch",
@@ -5138,7 +5188,7 @@ pub(crate) fn translate_with_metadata(
         uses.insert("__blocks".into());
         let whole_reduction = matches!(
             execution.fold,
-            cq_lang_sequence::gpu::FoldCompletion::BlockPartials { .. }
+            cq_lang_gpu::FoldCompletion::BlockPartials { .. }
         );
         if whole_reduction {
             uses.insert("__partials".into());
@@ -5422,9 +5472,9 @@ pub(crate) fn translate_with_metadata(
         let output_keys = format_ident!("__cq_store_keys_{index}");
         let meta_words = 4 + chains.len();
         let parts = match execution.partition {
-            cq_lang_sequence::gpu::Partition::One { .. } => quote!(1usize),
-            cq_lang_sequence::gpu::Partition::Tiles { rows }
-            | cq_lang_sequence::gpu::Partition::Fanout { rows } => {
+            cq_lang_gpu::Partition::One { .. } => quote!(1usize),
+            cq_lang_gpu::Partition::Tiles { rows }
+            | cq_lang_gpu::Partition::Fanout { rows } => {
                 let domains = execution.chains.iter().enumerate().map(|(i, chain)| {
                     let domain = format_ident!("__cq_domain_{i}");
                     if chain.split_child.is_some() {
@@ -5438,12 +5488,12 @@ pub(crate) fn translate_with_metadata(
                 quote!(0usize #(.max(#domains))*)
             }
             // Ask the occupancy query for the full resident capacity first.
-            cq_lang_sequence::gpu::Partition::Spread { .. } => quote!(usize::MAX),
+            cq_lang_gpu::Partition::Spread { .. } => quote!(usize::MAX),
         };
         // GPU-RootSpread: size each chain's root tile from the resident block
         // count, then launch one block per tile up to that capacity.
         let spread = match execution.partition {
-            cq_lang_sequence::gpu::Partition::Spread { max_rows } => {
+            cq_lang_gpu::Partition::Spread { max_rows } => {
                 let tiles = (0..chains.len()).map(|i| {
                     let domain = format_ident!("__cq_domain_{i}");
                     let tile = format_ident!("__cq_tile_{i}");
@@ -5477,7 +5527,7 @@ pub(crate) fn translate_with_metadata(
             let words = share.words(meta_words);
             quote!(+ #words)
         });
-        use cq_lang_sequence::gpu::{InitialCapacity, ReservationSeed};
+        use cq_lang_gpu::{InitialCapacity, ReservationSeed};
         let (initial, validated_count, reservation_slot) = match &execution.capacity {
             InitialCapacity::NoStore => return Err(error("GPU publication lacks a capacity")),
             InitialCapacity::DispatchCount(seed) => {
@@ -5516,8 +5566,8 @@ pub(crate) fn translate_with_metadata(
         };
         let range_width = usize::from(virtual_range.is_some());
         let complete_offsets = match execution.offsets {
-            cq_lang_sequence::gpu::OffsetScan::None => quote!(__cq_required),
-            cq_lang_sequence::gpu::OffsetScan::DeviceExclusive => quote!(
+            cq_lang_gpu::OffsetScan::None => quote!(__cq_required),
+            cq_lang_gpu::OffsetScan::DeviceExclusive => quote!(
                 ::cq_gpu_sequence_runtime::offsets::scan(&__cq_pool, &#store_offsets, __cq_required, &#store_meta, __cq_auxiliary.offsets)?
             ),
         };
@@ -5572,7 +5622,7 @@ pub(crate) fn translate_with_metadata(
                     stringify!(#module_name), stringify!(#kernel_name), __cq_capacity, __cq_required);
             }
         });
-        let remember_count = (dispatch.concatenation == OutputProtocol::ReservePrevious)
+        let remember_count = analysis.previous(dispatch)
             .then(|| quote!(__cq_arena.record_count(#store_length);));
         let (stores, allocations, pointers) = if arena_final && row_width == 0 && range_width == 0 {
             (
@@ -5668,7 +5718,7 @@ pub(crate) fn translate_with_metadata(
             .synchronization
             .iter()
             .find_map(|point| match point {
-                cq_lang_sequence::gpu::Synchronization::CountAndFailure => Some(if resident {
+                cq_lang_gpu::Synchronization::CountAndFailure => Some(if resident {
                     // GPU-ResidentMeta: the last block published the result words.
                     quote!(__cq_resident.to_host_prefix(#RESIDENT_RESULT)?)
                 } else if share_words.is_some() {
@@ -5677,8 +5727,8 @@ pub(crate) fn translate_with_metadata(
                 } else {
                     quote!(#store_meta.to_host()?)
                 }),
-                cq_lang_sequence::gpu::Synchronization::HeadCursor => Some(quote!()),
-                cq_lang_sequence::gpu::Synchronization::RangeOffsets => None,
+                cq_lang_gpu::Synchronization::CallerOwned => Some(quote!()),
+                cq_lang_gpu::Synchronization::RangeOffsets => None,
             })
             .ok_or_else(|| {
                 error("GPU-Launch: output protocol lacks a count/failure synchronization")
@@ -5686,7 +5736,7 @@ pub(crate) fn translate_with_metadata(
         // GPU-ResidentMeta: a resident dispatch neither allocates nor clears
         // per-attempt metadata, and its local fold has no block partials.
         let defer_terminal = resident && arena_final && !head && row_width == 0 && range_width == 0
-            && !expansion_counters && dispatch.concatenation == OutputProtocol::ReservePrevious;
+            && !expansion_counters && analysis.previous(dispatch);
         let defer_private = private && defer_terminal;
         let private_result = defer_private.then(|| quote! {
             let __cq_private_result = __cq_arena.private_result();
@@ -5949,7 +5999,7 @@ pub(crate) fn translate_with_metadata(
         let counted_body = (!final_output && !head && !canonical && !resident && !expansion_counters && ticket_slot.is_none()
             && arena.is_some() && dispatch_provider.is_some() && virtual_range.is_none() && chunk_call.is_none()
             && matches!(record.storage, PublicationStorage::FlatRows(_))
-            && matches!(execution.offsets, cq_lang_sequence::gpu::OffsetScan::None))
+            && matches!(execution.offsets, cq_lang_gpu::OffsetScan::None))
             .then_some(reservation_slot).flatten()
             .map(|slot| (slot, quote! {
                 #packing_setup
@@ -6661,7 +6711,7 @@ mod tests {
             graded gpu { input at host; index at host; result_rows at host.device; }
         };
         let program = crate::runs::record_representation(&physical, &structures, &program).unwrap();
-        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         let plain = super::translate_observed(&physical, &structures, &program, &analysis, Terminal::Columns, false).unwrap();
         let observed = super::translate_observed(&physical, &structures, &program, &analysis, Terminal::Columns, true).unwrap();
         let plain = quote::quote!(#plain).to_string();
@@ -6686,7 +6736,7 @@ mod tests {
     }
 
     use super::*;
-    use cq_lang_sequence::gpu::publication::{Granularity, PackedKeys};
+    use cq_lang_gpu::publication::{Granularity, PackedKeys};
     use quote::ToTokens;
 
     #[test]
@@ -6720,7 +6770,7 @@ mod tests {
             graded gpu { index at host; input at host; output_rows at device; }
         };
         let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
-        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         let compiler = Compiler {
             original: &physical,
             physical: &physical,
@@ -6731,6 +6781,7 @@ mod tests {
             rows: Rows::new(&physical, &structures, &program, &structure_analysis, &analysis).unwrap(),
             stored: Vec::new(),
             definitions: BTreeMap::new(),
+            factor_roots: false,
         };
         let slot = compiler.slot("b").unwrap();
         let layout = FlatRows { columns: vec!["b".into()], width: 1 };
@@ -6802,7 +6853,7 @@ mod tests {
 
     #[test]
     fn expanding_root_uses_declared_tile_only_when_domain_fills_it() {
-        use cq_lang_sequence::gpu::Partition;
+        use cq_lang_gpu::Partition;
         let Stack { physical, structures, mut program } = arena_program(false);
         for (rows, partition, child) in [
             (None, Partition::Fanout { rows: 256 }, Some(1)),
@@ -6812,8 +6863,8 @@ mod tests {
             if let Some(rows) = rows {
                 program.evidence = syn::parse_quote!(evidence from authored("launch fixture") { count R = #rows; });
             }
-            let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
-            let launch = analysis.dispatches[0].gpu.as_ref().unwrap();
+            let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
+            let launch = &analysis.launches[0];
             assert_eq!((&launch.partition, launch.chains[0].split_child), (&partition, child));
             for (alternative, split, legal) in [
                 (Partition::Tiles { rows: 256 }, None, true),
@@ -6824,10 +6875,10 @@ mod tests {
                 (Partition::Fanout { rows: 256 }, Some(2), false),
             ] {
                 let mut supplied = analysis.clone();
-                let execution = supplied.dispatches[0].gpu.as_mut().unwrap();
+                let execution = &mut supplied.launches[0];
                 execution.partition = alternative;
                 execution.chains[0].split_child = split;
-                assert_eq!(cq_lang_sequence::gpu::check(&program, &supplied).is_ok(), legal);
+                assert_eq!(cq_lang_gpu::check(&program, &supplied).is_ok(), legal);
             }
         }
     }
@@ -6835,17 +6886,17 @@ mod tests {
     #[test]
     fn datalog_allows_resident_inputs_even_when_their_stores_are_host_graded() {
         let Stack { physical, structures, program } = arena_program(false);
-        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         let rule = syn::parse_quote!("Join@0", encoded []);
         crate::translate_arena_mode(&physical, &structures, &program, analysis, &syn::parse_quote!(arena),
-            crate::ArenaMode::Batch, Some(&rule)).unwrap();
+            crate::ArenaMode::Batch, Some(&rule), false).unwrap();
     }
 
     #[test]
     fn program_launch_preparation_is_recorded_checked_and_printed() {
         let Stack { physical, structures, program } = arena_program(false);
         let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
-        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         assert_eq!(analysis.gpu_bindings.realization.launches, [Launch::ProgramOccupancy]);
         let arena: syn::Expr = syn::parse_quote!(arena);
         let printed = translate_observed(&physical, &structures, &program, &analysis, Terminal::Arena(&arena), false)
@@ -6880,14 +6931,16 @@ mod tests {
         let Stack { mut physical, structures, mut program } = arena_program(false);
         physical.program.captures.items.push(syn::parse_quote!(if (publish)));
         let arena = syn::parse_quote!(&mut *arena);
-        for (protocol, private, counters, parks) in [
-            (OutputProtocol::ReservePrevious, true, false, true),
-            (OutputProtocol::ReservePrevious, false, false, false),
-            (OutputProtocol::ReservePrevious, true, true, false),
-            (OutputProtocol::Count, true, false, false),
+        use cq_lang_sequence::OutputProtocol;
+        for (protocol, previous, private, counters, parks) in [
+            (OutputProtocol::Reserve, true, true, false, true),
+            (OutputProtocol::Reserve, true, false, false, false),
+            (OutputProtocol::Reserve, true, true, true, false),
+            (OutputProtocol::Count, false, true, false, false),
         ] {
             program.sequence.output = Some(protocol);
-            let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+            let refinement = cq_lang_gpu::Program { previous, ..Default::default() };
+            let analysis = crate::check_grading(&physical, &structures, &program, &refinement).unwrap();
             let terminal = if private { Terminal::Private(&arena) } else { Terminal::Arena(&arena) };
             let printed = translate_observed(&physical, &structures, &program, &analysis, terminal, counters)
                 .unwrap().to_token_stream().to_string();
@@ -6905,10 +6958,10 @@ mod tests {
 
     #[test]
     fn arena_encoding_is_recorded_for_raw_terminals_only() {
-        use cq_lang_sequence::gpu::publication::{self, ArenaColumn, ArenaRows};
+        use cq_lang_gpu::publication::{self, ArenaColumn, ArenaRows};
         let Stack { physical, structures, program } = arena_program(false);
         let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
-        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         let records = &analysis.gpu_publications;
         let arena = records["output_rows"].arena.clone().unwrap();
         let i64: syn::Type = syn::parse_quote!(i64);
@@ -6959,7 +7012,7 @@ mod tests {
         translate_observed(&physical, &structures, &program, &analysis, Terminal::Arena(&arena_expr), false).unwrap();
         // A canonical terminal publishes no raw candidates into an arena.
         let Stack { physical, structures, program } = arena_program(true);
-        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         assert_eq!(analysis.gpu_publications["output_rows"].arena, None);
         assert!(translate_observed(&physical, &structures, &program, &analysis, Terminal::Arena(&arena_expr), false).is_err());
     }
@@ -7060,7 +7113,7 @@ mod tests {
             })
             .unwrap();
             let program = crate::runs::record_representation(&physical, &structures, &program).unwrap();
-            let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+            let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
             let generated = translate(&physical, &structures, &program, &analysis).unwrap();
 
             struct Bindings<'a> {
@@ -7091,7 +7144,7 @@ mod tests {
     fn abi_rows() -> Rows {
         let Stack { physical, structures, program } = arena_program(false);
         let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
-        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         Rows::new(&physical, &structures, &program, &structure_analysis, &analysis).unwrap()
     }
 
@@ -7381,7 +7434,7 @@ mod tests {
         };
         let program = crate::runs::record_representation(&physical, &structures, &program).unwrap();
         let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
-        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         let records = &analysis.gpu_publications;
         let radix_set: syn::Type = syn::parse_quote!(::gpu_datalog_runtime::RadixLayout<::gpu_datalog_runtime::radix_run::EncodedRow, (), ::gpu_datalog_runtime::radix_run::PackedRow, u64, ()>);
         assert!(!records.contains_key("packed_feed"));
@@ -7417,7 +7470,7 @@ mod tests {
             let mut corrupted = analysis.clone();
             corrupted.gpu_publications = records;
             assert!(
-                cq_lang_sequence::gpu::publication::check(
+                cq_lang_gpu::publication::check(
                     &physical,
                     &program,
                     &structure_analysis,
@@ -7494,7 +7547,7 @@ mod tests {
         assert!(printed.contains("merge_tile_rows : 512"));
         assert!(printed.contains("block_threads : 256"));
         assert!(!printed.contains("__cq_auxiliary"));
-        cq_lang_sequence::gpu::publication::check(
+        cq_lang_gpu::publication::check(
             &physical,
             &program,
             &structure_analysis,
@@ -7534,18 +7587,15 @@ mod tests {
         rejects(missing);
         let mut deferred = analysis.clone();
         deferred
-            .dispatches
+            .launches
             .last_mut()
             .unwrap()
-            .gpu
-            .as_mut()
-            .unwrap()
-            .publication = cq_lang_sequence::gpu::Publication::DeferredRange {
+            .publication = cq_lang_gpu::Publication::DeferredRange {
             provider: "r".into(),
             keys: vec![],
         };
         assert!(
-            cq_lang_sequence::gpu::publication::check(
+            cq_lang_gpu::publication::check(
                 &physical,
                 &program,
                 &structure_analysis,
@@ -7600,7 +7650,7 @@ mod tests {
     fn canonical_loaded_scalar_fields_use_measured_domain_bounds() {
         let Stack { physical, structures, program } = uploaded_host_program(false);
         let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
-        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         let computed_inputs = BTreeSet::new();
         let mut sources = PackingSources::new(&physical, &structure_analysis, &analysis, &computed_inputs);
         let field = KeyField {
@@ -7636,7 +7686,7 @@ mod tests {
     fn canonical_computed_fields_use_only_already_published_measurements() {
         let Stack { physical, structures, program } = uploaded_host_program(false);
         let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
-        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         let computed_inputs = BTreeSet::from([("Resident".into(), 0), ("Host".into(), 0)]);
         let mut sources = PackingSources::new(&physical, &structure_analysis, &analysis, &computed_inputs);
         let field = KeyField {
@@ -7663,74 +7713,6 @@ mod tests {
         let (bounds, computed) = sources.field("host", &fold);
         assert!(computed);
         assert_eq!(bounds.to_string(), packing_bounds(&fold.bounds).to_string());
-    }
-
-    #[test]
-    fn scalar_fold_codec_bounds_are_recorded_not_guessed_from_column_types() {
-        for (fold, min, max) in [
-            (quote!(count), 0, i64::MAX),
-            (quote!(or), 0, 1),
-            (quote!(sum a), i64::MIN, i64::MAX),
-        ] {
-            let Stack { physical, structures, program } = syn::parse2(quote! {
-                physical {
-                    relation R(a:i64) = (&data);
-                    r = let canon rename R {a -> a};
-                    return r as answer(a);
-                }
-                structures { providers { device_columns = ::cq_gpu_runtime::DeviceColumns<_> { reads [], build typed, abi columns, bounds resident_columns }; radix_set = ::gpu_datalog_runtime::RadixLayout<::gpu_datalog_runtime::radix_run::EncodedRow, (), ::gpu_datalog_runtime::radix_run::PackedRow, u64, ()> { reads [distinct, resident], build inferred }; }
-                    r host scan = @device_columns input { keys 0; columns [i64 => i64] } as ::cq_gpu_runtime::DeviceColumns<'static,(i64,)> [];
-                    r rows = @radix_set as ::gpu_datalog_runtime::RadixLayout<::gpu_datalog_runtime::radix_run::EncodedRow, (), ::gpu_datalog_runtime::radix_run::PackedRow, u64, ()>;
-                    r canon = rows;
-                }
-                sequence {
-                    input = store rows r;
-                    result = store capacity 1 fold #fold input;
-                    output bounded;
-                }
-                graded gpu { input at host; result at device.block; }
-            })
-            .unwrap();
-            let program = crate::runs::record_representation(&physical, &structures, &program).unwrap();
-            let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
-            let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
-            let codec = analysis.gpu_publications["result"].storage.codec().unwrap();
-            assert_eq!(
-                codec.fields()[0].bounds,
-                FieldBounds::Inclusive { min, max }
-            );
-            let names = idents(translate(&physical, &structures, &program, &analysis).unwrap().to_token_stream());
-            assert!(!names.contains("build_set"));
-            let accepts = |bounds: FieldBounds| {
-                let mut corrupt = analysis.clone();
-                let PublicationStorage::PackedKeys(PackedKeys {
-                    codec: KeyCodec::FrameOfReference { fields },
-                    ..
-                }) = &mut corrupt.gpu_publications.get_mut("result").unwrap().storage
-                else {
-                    unreachable!()
-                };
-                fields[0].bounds = bounds;
-                cq_lang_sequence::gpu::publication::check(
-                    &physical,
-                    &program,
-                    &structure_analysis,
-                    &corrupt,
-                    &corrupt.gpu_publications,
-                )
-                .is_ok()
-            };
-            assert!(!accepts(FieldBounds::Column(ColumnBounds::Scalar {
-                ty: syn::parse_quote!(i64)
-            })));
-            // Fold bounds must contain every fold value; any containing range is sound.
-            assert!(!accepts(FieldBounds::Inclusive { min: min + 1, max }));
-            assert!(!accepts(FieldBounds::Inclusive { min, max: max - 1 }));
-            assert!(accepts(FieldBounds::Inclusive {
-                min: i64::MIN,
-                max: i64::MAX
-            }));
-        }
     }
 
     fn uploaded_host_program(canonical: bool) -> Stack {
@@ -7772,13 +7754,13 @@ mod tests {
     #[test]
     fn structures_staging_cannot_be_silently_dropped_by_target_switch() {
         let Stack { physical, mut structures, program } = uploaded_host_program(false);
-        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         assert!(translate(&physical, &structures, &program, &analysis).is_ok());
         structures
             .structures
             .entries
             .push(syn::parse_quote!(host_input stage = batch 2;));
-        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         assert!(translate(&physical, &structures, &program, &analysis).is_err());
     }
 
@@ -7829,7 +7811,7 @@ mod tests {
             })
             .unwrap();
             let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
-            let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+            let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
             let expression = translate(&physical, &structures, &program, &analysis).unwrap();
             let generated = expression.to_token_stream().to_string();
             let expected = keyed.then(|| structure_analysis.groups["grouped"].ty.clone());
@@ -7868,7 +7850,7 @@ mod tests {
             graded gpu { input at host; valuations at host; groups at host; }
         };
         let program = crate::runs::record_representation(&physical, &structures, &program).unwrap();
-        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         let expression = translate(&physical, &structures, &program, &analysis).unwrap();
         let names = idents(expression.to_token_stream());
         assert_eq!(
@@ -7920,7 +7902,7 @@ mod tests {
                 graded gpu { input at host; valuations at host; groups at host; }
             }).unwrap();
             let program = crate::runs::record_representation(&physical, &structures, &program).unwrap();
-            let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+            let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
             assert!(analysis.gpu_bindings.uploads.contains_key("valuation"));
             let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
             let computed_inputs = BTreeSet::new();
@@ -7991,7 +7973,7 @@ mod tests {
     fn host_guard_lengths_use_the_uploaded_publication_count() {
         let Stack { physical, structures, program } = uploaded_host_program(false);
         let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
-        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         let mut compiler = Compiler {
             original: &physical,
             physical: &physical,
@@ -8002,6 +7984,7 @@ mod tests {
             rows: Rows::new(&physical, &structures, &program, &structure_analysis, &analysis).unwrap(),
             stored: Vec::new(),
             definitions: BTreeMap::new(),
+            factor_roots: false,
         };
         for length in [
             Len::Input("published_host".into()),
@@ -8031,7 +8014,7 @@ mod tests {
     fn host_output_transfer_publishes_without_a_row_dispatch() {
         for canonical in [false, true] {
             let Stack { physical, structures, program } = uploaded_host_program(canonical);
-            let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+            let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
             assert!(analysis.dispatches.is_empty());
             let record = &analysis.gpu_publications["result"];
             assert_eq!(
@@ -8117,7 +8100,7 @@ mod tests {
         };
         let program = crate::runs::record_representation(&physical, &structures, &program).unwrap();
         let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
-        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         let adapters = &analysis.gpu_bindings.host_materializations;
         assert_eq!(
             adapters.get(&2),
@@ -8181,7 +8164,7 @@ mod tests {
             })
             .unwrap();
             let program = crate::runs::record_representation(&physical, &structures, &program).unwrap();
-            let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+            let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
             let expression = translate(&physical, &structures, &program, &analysis).unwrap();
             let generated = quote!(#expression).to_string();
             let publication = generated.find("let (__cq_store_rows_0").unwrap();
@@ -8229,7 +8212,7 @@ mod tests {
                 result at host.device;
             }
         };
-        let mut analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let mut analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         analysis.resources.get_mut("result").unwrap().required_bytes += 16;
         let error = translate(&physical, &structures, &program, &analysis).unwrap_err().to_string();
         assert!(
@@ -8286,7 +8269,7 @@ mod tests {
                 graded gpu { input at host; }
             };
             let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
-            let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+            let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
             let compiler = Compiler {
                 original: &physical,
                 physical: &physical,
@@ -8297,6 +8280,7 @@ mod tests {
                 rows: Rows::new(&physical, &structures, &program, &structure_analysis, &analysis).unwrap(),
                 stored: Vec::new(),
                 definitions: BTreeMap::new(),
+                factor_roots: false,
             };
             for monoid in [Monoid::Count, Monoid::Sum(syn::parse_quote!(a))] {
                 for tiled in [false, true] {
@@ -8369,7 +8353,7 @@ mod tests {
     fn emitted(stack: Stack) -> String {
         let Stack { physical, structures, program } = stack;
         let program = crate::runs::record_representation(&physical, &structures, &program).unwrap();
-        let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).unwrap();
+        let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         let tokens = super::translate_observed(&physical, &structures, &program, &analysis, Terminal::Columns, false).unwrap();
         let text = quote::quote!(#tokens).to_string();
         let mut normalized = String::with_capacity(text.len());
@@ -8545,7 +8529,7 @@ mod tests {
             let structure_analysis = cq_lang_structures::contract::check(&physical, &structures).unwrap();
             let message = crate::runs::record_representation(&physical, &structures, &program)
                 .and_then(|program| {
-                    let analysis = cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine())?;
+                    let analysis = crate::check_grading(&physical, &structures, &program, &Default::default())?;
                     crate::rows::Rows::new(&physical, &structures, &program, &structure_analysis, &analysis).map(|_| ())
                 })
                 .err().expect("nonleading lookup rejected").to_string();
@@ -8574,7 +8558,7 @@ mod tests {
         let check = |stack: Stack| {
             let Stack { physical, structures, program } = stack;
             let program = crate::runs::record_representation(&physical, &structures, &program)?;
-            cq_lang_sequence::check_grading(&physical, &structures, &program, &crate::machine()).map(|_| ())
+            crate::check_grading(&physical, &structures, &program, &Default::default()).map(|_| ())
         };
         check(radix_stack("root", true)).unwrap();
         fn input(stack: &mut Stack) -> &mut cq_lang_structures::provider::InputSchema {

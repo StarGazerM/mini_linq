@@ -8,7 +8,7 @@ use quote::{format_ident, quote, ToTokens};
 use std::collections::{BTreeMap, BTreeSet};
 use syn::{Expr, Ident, Type};
 
-pub use cq_lang_sequence::gpu::publication::{check_presence_slots as check, presence_slots};
+pub use cq_lang_gpu::publication::{check_presence_slots as check, presence_slots};
 
 pub fn row_type(types: &[&Type], presence: &[usize]) -> TokenStream {
     let values = types.iter().enumerate().map(|(i, ty)| {
