@@ -2302,18 +2302,39 @@ impl Kernel<'_, '_> {
         let load = self.compiler.rows.source_columns(source, quote!(__position), quote!(__row), Some(&live))?;
         let load = row.rewrite(load)?;
         let lookup = row.rewrite(self.compiler.lookup(provider, keys, true)?)?;
-        let first = match self.factor.clone() {
-            Some(factor) => {
-                let previous = row.rewrite(self.factor_same(&factor, quote!(__position - 1))?)?;
-                quote! { if __live && __position != 0 && #previous { __member_found = false; } }
-            }
-            None => TokenStream::new(),
+        let Some(factor) = self.factor.clone() else {
+            return Ok(quote! {
+                #declarations
+                if __live { #load }
+                #lookup
+            });
         };
+        // GPU-FactorRoot: the first-row test runs before the membership search, which only a group's
+        // first row needs (the others are discarded whatever it finds). The previous row of lane L > 0
+        // is lane L - 1's row (warp positions are consecutive), so its J values come by shuffle; lane 0
+        // decodes `__position - 1`.
+        let previous = row.rewrite(self.factor_same(&factor, quote!(__position - 1))?)?;
+        let mut shuffled = TokenStream::new();
+        let mut same = Vec::new();
+        for &slot in &factor.keys {
+            let code = format_ident!("__code_{slot}");
+            let up = format_ident!("__fk_up_{slot}");
+            shuffled.extend(quote! {
+                let #up = ::cuda_device::warp::shuffle_up_u64_sync(u32::MAX, #code as u64, 1) as i64;
+            });
+            same.push(quote!(#up == #code));
+        }
         Ok(quote! {
             #declarations
             if __live { #load }
-            #lookup
-            #first
+            #shuffled
+            let __cq_first_row = !(__live && __position != 0
+                && if ::cuda_device::warp::lane_id() != 0 { #(#same)&&* } else { #previous });
+            let __member_found = {
+                let __live = __live && __cq_first_row;
+                #lookup
+                __member_found
+            };
         })
     }
 
