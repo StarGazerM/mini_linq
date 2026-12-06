@@ -1912,8 +1912,8 @@ struct Kernel<'c, 'p> {
     split_remaining: Option<usize>,
     /// GPU-FactorRoot (D1): the current chain's key-factored root, if any.
     factor: Option<FactorRoot>,
-    /// GPU-FactorSplit: the product terminal's list entry row, once emitted.
-    split: Option<FactorSplit>,
+    /// GPU-OutputSplit: the split list's entry row, once emitted.
+    split: Option<OutputSplit>,
 }
 
 /// The device slots of a chain's recorded GPU-FactorRoot
@@ -1933,37 +1933,47 @@ struct FactorRoot {
     group: Option<usize>,
 }
 
-/// GPU-FactorSplit: the output-space split of a GPU-FactorRoot product. A leaf
-/// row whose product has more than `FACTOR_SPLIT_TINY` group rows (and starts
-/// inside the capacity) is not written by its warp: its lane appends one list
+/// GPU-OutputSplit: the output-space split of a terminal expansion. Two
+/// shapes are split: a GPU-FactorRoot product (a leaf row times its root
+/// group) and a terminal range expansion (a parent lane's provider range
+/// whose children are written straight to the output). A unit of more than
+/// `SPLIT_TINY` rows is not written by its block: its lane appends one list
 /// entry (first row in the list's concatenated row space, reserved
-/// destination, packed group interval, leaf output values), reserving
-/// (entry index, first row) with one warp-aggregated 64-bit `fetch_add` of
+/// destination, packed `(begin << 32) | end` interval, the output values the
+/// unit's rows share, and for a range its provider run), reserving (entry
+/// index, first row) with one warp-aggregated 64-bit `fetch_add` of
 /// `(entries << 32) | rows`, so first rows are monotone in the entry index.
 /// The split kernel, launched right after the dispatch, gives every block an
 /// equal contiguous slice of the stored entries' rows (each row exactly once,
-/// found by binary search over first rows): no product sits on one warp. An
-/// append past `FACTOR_SPLIT_ENTRIES` is written in place by its warp; the
-/// reader ends the list at the last stored entry. The list is a per-attempt
-/// allocation behind a zeroed counter: no grid barrier, no reset.
-struct FactorSplit {
-    /// Output slots that are not P: one `u64` column per entry each.
+/// found by binary search over first rows): no unit sits on one warp or block.
+/// An append past `SPLIT_ENTRIES` keeps the ordinary write; the reader ends
+/// the list at the last stored entry. The list is a per-attempt allocation
+/// behind a zeroed counter: no grid barrier, no reset.
+struct OutputSplit {
+    /// Output slots every row of a unit shares: one `u64` column per entry each.
     leaves: Vec<usize>,
-    /// One output row from `__fk_at` (group position), `__destination` and
-    /// the `__fk_leaf_*` values: P declarations, decode and the write.
+    /// One output row from `__fk_at` (interval position), `__entry`,
+    /// `__destination` and the `__fk_leaf_*` values: decode and the write.
     row: TokenStream,
     /// The row planner's parameter uses of `row`.
     uses: BTreeSet<String>,
+    /// A range entry's `u32` run column follows the leaf columns.
+    run: bool,
 }
 
-const FACTOR_SPLIT_TINY: u32 = 32;
-const FACTOR_SPLIT_ENTRIES: usize = 1 << 18;
+const SPLIT_TINY: u32 = 32;
+const SPLIT_ENTRIES: usize = 1 << 18;
 
-impl FactorSplit {
-    /// List words: first rows and destinations (`u32`), then the groups and
-    /// each leaf column (`u64`).
+impl OutputSplit {
+    /// First word of the `u64` leaf column `column`.
+    fn leaf_word(column: usize) -> usize {
+        SPLIT_ENTRIES * (4 + 2 * column)
+    }
+
+    /// List words: first rows and destinations (`u32`), then the intervals
+    /// and each leaf column (`u64`), then a range's runs (`u32`).
     fn words(&self) -> usize {
-        FACTOR_SPLIT_ENTRIES * (4 + 2 * self.leaves.len())
+        Self::leaf_word(self.leaves.len()) + if self.run { SPLIT_ENTRIES } else { 0 }
     }
 }
 
@@ -2204,7 +2214,7 @@ impl Kernel<'_, '_> {
                     }
                 }
                 // Only output-read P are decoded; unread P (wildcards) stay dead.
-                // GPU-FactorSplit: the split kernel writes the same row from
+                // GPU-OutputSplit: the split kernel writes the same row from
                 // the same tokens, so their planner uses are recorded apart.
                 let outer_uses = self.compiler.rows.abi_uses();
                 self.compiler.rows.begin_abi_uses();
@@ -2218,20 +2228,21 @@ impl Kernel<'_, '_> {
                 }
                 let leaves: Vec<usize> = self.output_slots()?.into_iter()
                     .filter(|slot| !factor.payload.contains(slot)).collect();
-                // GPU-FactorSplit: entry columns (see `FactorSplit::words`).
-                let entries = FACTOR_SPLIT_ENTRIES;
+                // GPU-OutputSplit: entry columns (see `OutputSplit::words`).
+                let entries = SPLIT_ENTRIES;
                 let store_leaves: Vec<TokenStream> = leaves.iter().enumerate().map(|(column, slot)| {
                     let found = format_ident!("__found_code_{slot}");
-                    let at = entries * (4 + 2 * column);
+                    let at = OutputSplit::leaf_word(column);
                     quote!(*__cq_fsplit.add(#at).cast::<u64>().add(__fs_index as usize) = #found[__item] as u64;)
                 }).collect();
-                let tiny = FACTOR_SPLIT_TINY;
+                let tiny = SPLIT_TINY;
                 let (destinations, groups) = (entries, 2 * entries);
                 let entries = entries as u32;
-                self.split.get_or_insert(FactorSplit {
+                self.split.get_or_insert(OutputSplit {
                     leaves,
                     row: quote!(#declare #decode #write),
                     uses: row_uses,
+                    run: false,
                 });
                 let found_group = format_ident!("__found_code_{group}");
                 emit = Self::reserve(
@@ -2243,7 +2254,7 @@ impl Kernel<'_, '_> {
                         while __item < #items {
                             let __fk_mine = if __found[__item] { #found_group[__item] as u64 } else { 0u64 };
                             let __fk_rows = ((__fk_mine & 0xffff_ffff) - (__fk_mine >> 32)) as u32;
-                            // GPU-FactorSplit: heavy products go to the split list.
+                            // GPU-OutputSplit: heavy products go to the split list.
                             let __fs_heavy = __fk_rows > #tiny && __fk_next < __capacity;
                             let __fs_mask = ::cuda_device::warp::ballot_sync(u32::MAX, __fs_heavy);
                             let mut __fs_listed = false;
@@ -2514,6 +2525,143 @@ impl Kernel<'_, '_> {
         })
     }
 
+    /// GPU-OutputSplit, terminal range expansion: the append that follows the
+    /// level's lookup (every lane holds `__begin..__end` of the current run
+    /// for its parent `row`), and the split kernel's row: the provider payload,
+    /// the level's maps (`rest`), the write. A listed range reserves its
+    /// destinations itself and leaves the block's batches (`__end = __begin`).
+    /// `None` when a map can drop a row (its reserved rows would stay
+    /// unwritten) or a column the row reads is neither produced here nor a
+    /// parent value.
+    fn terminal_split(&mut self, provider: &str, keys: &[String], rest: &[Operation], row: &DeviceRow)
+        -> syn::Result<Option<TokenStream>> {
+        let outer_uses = self.compiler.rows.abi_uses();
+        self.compiler.rows.begin_abi_uses();
+        let generated = (|| -> syn::Result<_> {
+            let payload = self.compiler.payload(provider, keys, quote!(__child_position))?;
+            let maps = rest.iter().filter_map(|operation| match operation {
+                Operation::Map(name, input) => Some(self.compiler.rows.map(name, input, quote!(__row), quote!(__live))),
+                _ => None,
+            }).collect::<syn::Result<Vec<_>>>()?;
+            Ok((payload, maps, self.output_write()?))
+        })();
+        let row_uses = self.compiler.rows.abi_uses();
+        for name in &outer_uses {
+            self.compiler.rows.use_parameter(&format_ident!("{name}"));
+        }
+        let (payload, maps, write) = generated?;
+        if maps.iter().any(|map| map.to_string().contains("__live =")) {
+            return Ok(None);
+        }
+        let mut produced = DeviceRow::writes(payload.clone())?;
+        let mut read = DeviceRow::uses(write.clone())?;
+        for map in &maps {
+            produced.extend(DeviceRow::writes(map.clone())?);
+            read.extend(DeviceRow::uses(map.clone())?);
+        }
+        let mut split_row = DeviceRow::default();
+        let mut declare = TokenStream::new();
+        for &slot in &produced {
+            let id = format_ident!("__ts_code_{slot}");
+            declare.extend(quote!(let mut #id: i64 = 0;));
+            split_row.0.insert(slot, quote!(#id));
+        }
+        let mut leaves = Vec::new();
+        let mut values = Vec::new();
+        for slot in read.difference(&produced) {
+            let Some(value) = row.0.get(slot) else { return Ok(None) };
+            let id = format_ident!("__fk_leaf_{slot}");
+            split_row.0.insert(*slot, quote!(#id));
+            leaves.push(*slot);
+            values.push(value.clone());
+        }
+        let load = split_row.rewrite(payload)?;
+        let maps = maps.into_iter().map(|map| split_row.rewrite(map)).collect::<syn::Result<Vec<_>>>()?;
+        let write = split_row.rewrite(write)?;
+        let run = format_ident!("__cq_run_{provider}");
+        let run_word = OutputSplit::leaf_word(leaves.len());
+        let store_leaves = values.iter().enumerate().map(|(column, value)| {
+            let at = OutputSplit::leaf_word(column);
+            quote!(*__cq_fsplit.add(#at).cast::<u64>().add(__ts_index as usize) = (#value) as u64;)
+        });
+        let tiny = SPLIT_TINY;
+        let (destinations, intervals) = (SPLIT_ENTRIES, 2 * SPLIT_ENTRIES);
+        let entries = SPLIT_ENTRIES as u32;
+        self.split = Some(OutputSplit {
+            leaves,
+            row: quote! {
+                let __child_position = __fk_at;
+                let #run = *__cq_fsplit.add(#run_word + __entry as usize);
+                let __live = true;
+                #declare
+                #load
+                #(#maps)*
+                #write
+            },
+            uses: row_uses,
+            run: true,
+        });
+        // The listed lanes are a prefix of the heavy lanes (indices grow with
+        // the lane), so one inclusive scan gives both first rows and offsets
+        // into the listed lanes' destination reservation.
+        Ok(Some(quote! {
+            {
+                let __ts_lane = ::cuda_device::warp::lane_id();
+                let __ts_rows = if __live { __end - __begin } else { 0u32 };
+                let __ts_heavy = __ts_rows > #tiny;
+                let __ts_mask = ::cuda_device::warp::ballot_sync(u32::MAX, __ts_heavy);
+                if __ts_mask != 0 {
+                    let __ts_mine = if __ts_heavy { __ts_rows } else { 0u32 };
+                    let mut __ts_inclusive = __ts_mine;
+                    let mut __ts_step = 1u32;
+                    while __ts_step < 32 {
+                        let __ts_up = ::cuda_device::warp::shuffle_up_sync(u32::MAX, __ts_inclusive, __ts_step);
+                        if __ts_lane >= __ts_step { __ts_inclusive = __ts_inclusive.wrapping_add(__ts_up); }
+                        __ts_step <<= 1;
+                    }
+                    let __ts_sum = ::cuda_device::warp::shuffle_sync(u32::MAX, __ts_inclusive, 31);
+                    let mut __ts_old = 0u64;
+                    if __ts_lane == 0 {
+                        __ts_old = ::cuda_device::atomic::DeviceAtomicU64::from_ptr(__cq_fsplit_head)
+                            .fetch_add(((__ts_mask.count_ones() as u64) << 32) | __ts_sum as u64,
+                                ::cuda_device::atomic::AtomicOrdering::Relaxed);
+                        if (__ts_old & 0xffff_ffff) + __ts_sum as u64 > u32::MAX as u64 {
+                            ::cq_gpu_sequence_runtime::device::flag_overflow(__meta.add(2));
+                        }
+                    }
+                    let __ts_old = ::cuda_device::warp::shuffle_u64_sync(u32::MAX, __ts_old, 0);
+                    let __ts_index = (__ts_old >> 32) as u32
+                        + (__ts_mask & ::cuda_device::warp::lanemask_lt()).count_ones();
+                    let __ts_listed = __ts_heavy && __ts_index < #entries;
+                    let __ts_listed_mask = ::cuda_device::warp::ballot_sync(u32::MAX, __ts_listed);
+                    if __ts_listed_mask != 0 {
+                        let __ts_total = ::cuda_device::warp::shuffle_sync(
+                            u32::MAX, __ts_inclusive, 31 - __ts_listed_mask.leading_zeros());
+                        let mut __ts_base = 0u32;
+                        if __ts_lane == 0 {
+                            __ts_base = ::cuda_device::atomic::DeviceAtomicU32::from_ptr(__output_cursor)
+                                .fetch_add(__ts_total, ::cuda_device::atomic::AtomicOrdering::Relaxed);
+                            if __ts_base.checked_add(__ts_total).is_none() {
+                                ::cq_gpu_sequence_runtime::device::flag_overflow(__meta.add(2));
+                            }
+                        }
+                        let __ts_base = ::cuda_device::warp::shuffle_sync(u32::MAX, __ts_base, 0);
+                        if __ts_listed {
+                            let __ts_before = __ts_inclusive - __ts_rows;
+                            *__cq_fsplit.add(__ts_index as usize) = (__ts_old as u32).wrapping_add(__ts_before);
+                            *__cq_fsplit.add(#destinations + __ts_index as usize) = __ts_base.wrapping_add(__ts_before);
+                            *__cq_fsplit.add(#intervals).cast::<u64>().add(__ts_index as usize) =
+                                ((__begin as u64) << 32) | __end as u64;
+                            #(#store_leaves)*
+                            *__cq_fsplit.add(#run_word + __ts_index as usize) = #run;
+                            __end = __begin;
+                        }
+                    }
+                }
+            }
+        }))
+    }
+
     fn scalar_operations(
         &mut self,
         operations: &[Operation],
@@ -2610,6 +2758,21 @@ impl Kernel<'_, '_> {
                         "range lookup must be flattened or published as offsets",
                     ));
                 }
+                // GPU-OutputSplit: a terminal expansion of a run or radix
+                // provider lists its heavy ranges instead of batching them.
+                let split_append = if self.split.is_none() && cursor.is_none() && smallest.is_none()
+                    && range.is_none() && witness.is_none() && !keys.is_empty()
+                    && self.sink.is_none() && self.virtual_range.is_none()
+                    && self.split_remaining.is_none() && !self.expansion_counters
+                    && self.factor.as_ref().is_none_or(|factor| factor.group.is_none())
+                    && !self.compiler.rows.whole_lookups.contains_key(provider)
+                    && (self.compiler.rows.run_provider(provider) || self.compiler.rows.radix_provider(provider).is_some())
+                    && rest.iter().all(|op| matches!(op, Operation::Flatten | Operation::Tile | Operation::Map(..)))
+                {
+                    self.terminal_split(provider, keys, rest, row)?
+                } else {
+                    None
+                };
                 let (begin_offset, offsets_offset) = self.shared.payload()?;
                 let begins = format_ident!("__begins_{begin_offset}");
                 let offsets = format_ident!("__offsets_{offsets_offset}");
@@ -2766,6 +2929,7 @@ impl Kernel<'_, '_> {
                     // short. Never read/write election bits beyond capacity.
                     #ticket_live
                     #lookup
+                    #split_append
                     #stores
                     *#begins.add(__tid) = __begin;
                     let (__offset, __children) = ::cq_gpu_sequence_runtime::device::checked_scan(
@@ -5193,10 +5357,10 @@ pub(crate) fn translate_with_metadata(
             });
             dispatch_share = share;
         }
-        // GPU-FactorSplit: the product's list counter and entries, allocated
+        // GPU-OutputSplit: the split list's counter and entries, allocated
         // per attempt by the launcher (`launch_passes`).
-        let factor_split = generator.split.take();
-        if factor_split.is_some() {
+        let output_split = generator.split.take();
+        if output_split.is_some() {
             for (name, ty) in [("__cq_fsplit_head", syn::parse_quote!(*mut u64)), ("__cq_fsplit", syn::parse_quote!(*mut u32))] {
                 let id = format_ident!("{name}");
                 parameters.push(abi_parameter(id.clone(), ty));
@@ -5485,12 +5649,12 @@ pub(crate) fn translate_with_metadata(
             let __cq_chunk_first = 0u32;
             let __cq_chunk_last = u32::MAX;
         });
-        // GPU-FactorSplit: the split kernel expands the dispatch's list over
+        // GPU-OutputSplit: the split kernel expands the dispatch's list over
         // the output space. Every block takes one equal contiguous slice of
         // the stored entries' rows; a row's entry is the last one whose first
         // row is not after it (first rows are monotone in the entry index).
         // Destinations were reserved by the dispatch: no counter changes here.
-        let split_abi = factor_split.as_ref().map(|split| -> syn::Result<CheckedKernel> {
+        let split_abi = output_split.as_ref().map(|split| -> syn::Result<CheckedKernel> {
             let name = format_ident!("__cq_sequence_split_{index}_{module_name}");
             let mut split_uses = split.uses.clone();
             split_uses.extend(["__cq_fsplit_head", "__cq_fsplit", "__capacity"].map(str::to_owned));
@@ -5506,11 +5670,11 @@ pub(crate) fn translate_with_metadata(
                     split_uses.insert(format!("__cq_pack_shift_{i}"));
                 }
             }
-            let entries = FACTOR_SPLIT_ENTRIES;
+            let entries = SPLIT_ENTRIES;
             let (destinations, groups) = (entries, 2 * entries);
             let leaves = split.leaves.iter().enumerate().map(|(column, slot)| {
                 let id = format_ident!("__fk_leaf_{slot}");
-                let at = entries * (4 + 2 * column);
+                let at = OutputSplit::leaf_word(column);
                 quote!(let #id = *__cq_fsplit.add(#at).cast::<u64>().add(__entry as usize) as i64;)
             });
             let row = &split.row;
@@ -5955,7 +6119,7 @@ pub(crate) fn translate_with_metadata(
                 }
             }
         };
-        // GPU-FactorSplit: the split kernel runs at full residency.
+        // GPU-OutputSplit: the split kernel runs at full residency.
         let launch_setup = match &split_abi {
             None => launch_setup,
             Some(abi) if launch == Launch::InvocationOccupancy => {
@@ -6112,11 +6276,11 @@ pub(crate) fn translate_with_metadata(
         });
         // An ordinary attempt and each bounded retry must finish the same
         // pass sequence before the count readback or reuse of either pool.
-        // GPU-FactorSplit: every attempt (and chunk) starts an empty list and
+        // GPU-OutputSplit: every attempt (and chunk) starts an empty list and
         // expands it right after the dispatch's passes, on the same stream.
         let split_call = split_abi.as_ref().map(|abi| abi.call(quote!(__cq_pool.stream()),
             quote!(&__cq_split_prepared), quote!(__cq_split_grid), dispatch_arguments.clone())).transpose()?;
-        let split_words = factor_split.as_ref().map_or(0, FactorSplit::words);
+        let split_words = output_split.as_ref().map_or(0, OutputSplit::words);
         let launch_passes = |dispatch_call: TokenStream| {
             let passes = if !frontier { quote! { #dispatch_call?; } } else {
                 let pools = dispatch_share.as_ref().expect("a frontier dispatch has a pool");
