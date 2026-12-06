@@ -1912,6 +1912,8 @@ struct Kernel<'c, 'p> {
     split_remaining: Option<usize>,
     /// GPU-FactorRoot (D1): the current chain's key-factored root, if any.
     factor: Option<FactorRoot>,
+    /// GPU-FactorSplit: the product terminal's list entry row, once emitted.
+    split: Option<FactorSplit>,
 }
 
 /// The device slots of a chain's recorded GPU-FactorRoot
@@ -1931,6 +1933,39 @@ struct FactorRoot {
     group: Option<usize>,
 }
 
+/// GPU-FactorSplit: the output-space split of a GPU-FactorRoot product. A leaf
+/// row whose product has more than `FACTOR_SPLIT_TINY` group rows (and starts
+/// inside the capacity) is not written by its warp: its lane appends one list
+/// entry (first row in the list's concatenated row space, reserved
+/// destination, packed group interval, leaf output values), reserving
+/// (entry index, first row) with one warp-aggregated 64-bit `fetch_add` of
+/// `(entries << 32) | rows`, so first rows are monotone in the entry index.
+/// The split kernel, launched right after the dispatch, gives every block an
+/// equal contiguous slice of the stored entries' rows (each row exactly once,
+/// found by binary search over first rows): no product sits on one warp. An
+/// append past `FACTOR_SPLIT_ENTRIES` is written in place by its warp; the
+/// reader ends the list at the last stored entry. The list is a per-attempt
+/// allocation behind a zeroed counter: no grid barrier, no reset.
+struct FactorSplit {
+    /// Output slots that are not P: one `u64` column per entry each.
+    leaves: Vec<usize>,
+    /// One output row from `__fk_at` (group position), `__destination` and
+    /// the `__fk_leaf_*` values: P declarations, decode and the write.
+    row: TokenStream,
+    /// The row planner's parameter uses of `row`.
+    uses: BTreeSet<String>,
+}
+
+const FACTOR_SPLIT_TINY: u32 = 32;
+const FACTOR_SPLIT_ENTRIES: usize = 1 << 18;
+
+impl FactorSplit {
+    /// List words: first rows and destinations (`u32`), then the groups and
+    /// each leaf column (`u64`).
+    fn words(&self) -> usize {
+        FACTOR_SPLIT_ENTRIES * (4 + 2 * self.leaves.len())
+    }
+}
 
 /// GPU-ExpansionShare: the dispatch's pool words and the expansion sites.
 struct ShareSites {
@@ -2169,10 +2204,35 @@ impl Kernel<'_, '_> {
                     }
                 }
                 // Only output-read P are decoded; unread P (wildcards) stay dead.
+                // GPU-FactorSplit: the split kernel writes the same row from
+                // the same tokens, so their planner uses are recorded apart.
+                let outer_uses = self.compiler.rows.abi_uses();
+                self.compiler.rows.begin_abi_uses();
                 let written: BTreeSet<usize> = decoded.0.keys().copied().collect();
                 let decode = decoded.rewrite(self.compiler.rows.source_columns(
                     &factor.source, quote!(__fk_at), quote!(__row), Some(&written))?)?;
                 let write = product.rewrite(self.output_write()?)?;
+                let row_uses = self.compiler.rows.abi_uses();
+                for name in &outer_uses {
+                    self.compiler.rows.use_parameter(&format_ident!("{name}"));
+                }
+                let leaves: Vec<usize> = self.output_slots()?.into_iter()
+                    .filter(|slot| !factor.payload.contains(slot)).collect();
+                // GPU-FactorSplit: entry columns (see `FactorSplit::words`).
+                let entries = FACTOR_SPLIT_ENTRIES;
+                let store_leaves: Vec<TokenStream> = leaves.iter().enumerate().map(|(column, slot)| {
+                    let found = format_ident!("__found_code_{slot}");
+                    let at = entries * (4 + 2 * column);
+                    quote!(*__cq_fsplit.add(#at).cast::<u64>().add(__fs_index as usize) = #found[__item] as u64;)
+                }).collect();
+                let tiny = FACTOR_SPLIT_TINY;
+                let (destinations, groups) = (entries, 2 * entries);
+                let entries = entries as u32;
+                self.split.get_or_insert(FactorSplit {
+                    leaves,
+                    row: quote!(#declare #decode #write),
+                    uses: row_uses,
+                });
                 let found_group = format_ident!("__found_code_{group}");
                 emit = Self::reserve(
                     quote!(__found_count),
@@ -2183,7 +2243,42 @@ impl Kernel<'_, '_> {
                         while __item < #items {
                             let __fk_mine = if __found[__item] { #found_group[__item] as u64 } else { 0u64 };
                             let __fk_rows = ((__fk_mine & 0xffff_ffff) - (__fk_mine >> 32)) as u32;
-                            let mut __fk_pending = ::cuda_device::warp::ballot_sync(u32::MAX, __fk_rows != 0);
+                            // GPU-FactorSplit: heavy products go to the split list.
+                            let __fs_heavy = __fk_rows > #tiny && __fk_next < __capacity;
+                            let __fs_mask = ::cuda_device::warp::ballot_sync(u32::MAX, __fs_heavy);
+                            let mut __fs_listed = false;
+                            if __fs_mask != 0 {
+                                let __fs_rows = if __fs_heavy { __fk_rows } else { 0u32 };
+                                let mut __fs_inclusive = __fs_rows;
+                                let mut __fs_step = 1u32;
+                                while __fs_step < 32 {
+                                    let __fs_up = ::cuda_device::warp::shuffle_up_sync(u32::MAX, __fs_inclusive, __fs_step);
+                                    if __fk_lane >= __fs_step { __fs_inclusive = __fs_inclusive.wrapping_add(__fs_up); }
+                                    __fs_step <<= 1;
+                                }
+                                let __fs_sum = ::cuda_device::warp::shuffle_sync(u32::MAX, __fs_inclusive, 31);
+                                let mut __fs_old = 0u64;
+                                if __fk_lane == 0 {
+                                    __fs_old = ::cuda_device::atomic::DeviceAtomicU64::from_ptr(__cq_fsplit_head)
+                                        .fetch_add(((__fs_mask.count_ones() as u64) << 32) | __fs_sum as u64,
+                                            ::cuda_device::atomic::AtomicOrdering::Relaxed);
+                                    if (__fs_old & 0xffff_ffff) + __fs_sum as u64 > u32::MAX as u64 {
+                                        ::cq_gpu_sequence_runtime::device::flag_overflow(__meta.add(2));
+                                    }
+                                }
+                                let __fs_old = ::cuda_device::warp::shuffle_u64_sync(u32::MAX, __fs_old, 0);
+                                let __fs_index = (__fs_old >> 32) as u32
+                                    + (__fs_mask & ::cuda_device::warp::lanemask_lt()).count_ones();
+                                if __fs_heavy && __fs_index < #entries {
+                                    *__cq_fsplit.add(__fs_index as usize) =
+                                        (__fs_old as u32).wrapping_add(__fs_inclusive - __fs_rows);
+                                    *__cq_fsplit.add(#destinations + __fs_index as usize) = __fk_next;
+                                    *__cq_fsplit.add(#groups).cast::<u64>().add(__fs_index as usize) = __fk_mine;
+                                    #(#store_leaves)*
+                                    __fs_listed = true;
+                                }
+                            }
+                            let mut __fk_pending = ::cuda_device::warp::ballot_sync(u32::MAX, __fk_rows != 0 && !__fs_listed);
                             while __fk_pending != 0 {
                                 let __fk_source = __fk_pending.trailing_zeros();
                                 __fk_pending &= __fk_pending - 1;
@@ -4496,6 +4591,7 @@ pub(crate) fn translate_with_metadata(
             share: None,
             split_remaining: None,
             factor: None,
+            split: None,
         };
         let mut bodies = Vec::new();
         let mut host_domains = Vec::new();
@@ -5097,6 +5193,16 @@ pub(crate) fn translate_with_metadata(
             });
             dispatch_share = share;
         }
+        // GPU-FactorSplit: the product's list counter and entries, allocated
+        // per attempt by the launcher (`launch_passes`).
+        let factor_split = generator.split.take();
+        if factor_split.is_some() {
+            for (name, ty) in [("__cq_fsplit_head", syn::parse_quote!(*mut u64)), ("__cq_fsplit", syn::parse_quote!(*mut u32))] {
+                let id = format_ident!("{name}");
+                parameters.push(abi_parameter(id.clone(), ty));
+                arguments.push(abi_argument(id.clone(), quote!(#id.ptr())));
+            }
+        }
         let shared = generator.shared.bytes()?;
         if let Some(resource) = analysis.resources.get(&publication)
             && shared != resource.required_bytes
@@ -5379,6 +5485,102 @@ pub(crate) fn translate_with_metadata(
             let __cq_chunk_first = 0u32;
             let __cq_chunk_last = u32::MAX;
         });
+        // GPU-FactorSplit: the split kernel expands the dispatch's list over
+        // the output space. Every block takes one equal contiguous slice of
+        // the stored entries' rows; a row's entry is the last one whose first
+        // row is not after it (first rows are monotone in the entry index).
+        // Destinations were reserved by the dispatch: no counter changes here.
+        let split_abi = factor_split.as_ref().map(|split| -> syn::Result<CheckedKernel> {
+            let name = format_ident!("__cq_sequence_split_{index}_{module_name}");
+            let mut split_uses = split.uses.clone();
+            split_uses.extend(["__cq_fsplit_head", "__cq_fsplit", "__capacity"].map(str::to_owned));
+            if generator.arena_packing.is_some() || packed_columns.is_some() {
+                split_uses.insert("__output_keys".into());
+            } else {
+                split_uses.insert("__output_rows".into());
+            }
+            if generator.arena_packing.is_none() && packed_columns.is_some() {
+                split_uses.insert("__cq_key_lanes".into());
+                for i in 0..packed_columns.as_ref().map_or(0, Vec::len) {
+                    split_uses.insert(format!("__cq_pack_base_{i}"));
+                    split_uses.insert(format!("__cq_pack_shift_{i}"));
+                }
+            }
+            let entries = FACTOR_SPLIT_ENTRIES;
+            let (destinations, groups) = (entries, 2 * entries);
+            let leaves = split.leaves.iter().enumerate().map(|(column, slot)| {
+                let id = format_ident!("__fk_leaf_{slot}");
+                let at = entries * (4 + 2 * column);
+                quote!(let #id = *__cq_fsplit.add(#at).cast::<u64>().add(__entry as usize) as i64;)
+            });
+            let row = &split.row;
+            let entries = entries as u32;
+            let body = quote! {
+                unsafe {
+                    let __tid = ::cuda_device::thread::threadIdx_x() as u64;
+                    // The list ends at its last stored entry.
+                    let __count = ((*__cq_fsplit_head >> 32) as u32).min(#entries);
+                    if __count == 0 { return; }
+                    let __destinations = __cq_fsplit.add(#destinations);
+                    let __groups = __cq_fsplit.add(#groups).cast::<u64>();
+                    let __last = *__groups.add(__count as usize - 1);
+                    let __total = *__cq_fsplit.add(__count as usize - 1) as u64
+                        + ((__last & 0xffff_ffff) - (__last >> 32));
+                    let __slice = __total.div_ceil(::cuda_device::thread::gridDim_x() as u64).div_ceil(256).max(1) * 256;
+                    let __start = ::cuda_device::thread::blockIdx_x() as u64 * __slice;
+                    if __start >= __total { return; }
+                    let __end = (__start + __slice).min(__total);
+                    // The entries holding the slice's first and last rows.
+                    let mut __low = 0u32;
+                    let mut __high = __count;
+                    while __high - __low > 1 {
+                        let __middle = __low + (__high - __low) / 2;
+                        if *__cq_fsplit.add(__middle as usize) as u64 <= __start { __low = __middle; } else { __high = __middle; }
+                    }
+                    let mut __entry = __low;
+                    __high = __count;
+                    while __high - __low > 1 {
+                        let __middle = __low + (__high - __low) / 2;
+                        if *__cq_fsplit.add(__middle as usize) as u64 <= __end - 1 { __low = __middle; } else { __high = __middle; }
+                    }
+                    let __stop = __low + 1;
+                    let mut __split_row = __start + __tid;
+                    while __split_row < __end {
+                        let mut __low = __entry;
+                        let mut __high = __stop;
+                        while __high - __low > 1 {
+                            let __middle = __low + (__high - __low) / 2;
+                            if *__cq_fsplit.add(__middle as usize) as u64 <= __split_row { __low = __middle; } else { __high = __middle; }
+                        }
+                        __entry = __low;
+                        let __group = *__groups.add(__entry as usize);
+                        let __local = __split_row - *__cq_fsplit.add(__entry as usize) as u64;
+                        // Only a flagged (failed) count can break monotone first rows.
+                        if __local < (__group & 0xffff_ffff) - (__group >> 32) {
+                            let __destination = (*__destinations.add(__entry as usize)).wrapping_add(__local as u32);
+                            if __destination < __capacity {
+                                let __fk_at = (__group >> 32) + __local;
+                                #(#leaves)*
+                                #row
+                            }
+                        }
+                        __split_row += 256;
+                    }
+                }
+            };
+            let split_launch = if launch == Launch::InvocationOccupancy {
+                Launch::InvocationOccupancy
+            } else {
+                Launch::ProgramOccupancy
+            };
+            let abi = CheckedKernel::lower(&name, quote! {
+                #[kernel]
+                #[launch_bounds(256)]
+                #[launch_contract(domain=1,block=(256,1,1))]
+            }, dispatch_parameters.clone(), split_uses, body, &compiler.rows, split_launch, 0)?;
+            kernels.push(abi.definition());
+            Ok(abi)
+        }).transpose()?;
         let dispatch_abi = CheckedKernel::lower(&kernel_name, attributes, dispatch_parameters, uses,
             quote!({ #whole_domain #dispatch_body }), &compiler.rows, launch, shared_u32)?;
         kernels.push(dispatch_abi.definition());
@@ -5753,6 +5955,31 @@ pub(crate) fn translate_with_metadata(
                 }
             }
         };
+        // GPU-FactorSplit: the split kernel runs at full residency.
+        let launch_setup = match &split_abi {
+            None => launch_setup,
+            Some(abi) if launch == Launch::InvocationOccupancy => {
+                let probe = abi.prepare(quote!(::cuda_core::LaunchConfig1D::new(1,256,0)));
+                let prepare = abi.prepare(quote!(::cuda_core::LaunchConfig1D::new(__cq_split_grid,256,0)));
+                quote! {
+                    #launch_setup
+                    let __cq_split_probe = #probe?;
+                    let __cq_split_grid = ::cq_gpu_runtime::launch_grid_for_kernel(
+                        __cq_split_probe.function(), usize::MAX, 256, 0)?;
+                    let __cq_split_prepared = #prepare?;
+                }
+            }
+            Some(abi) => {
+                let cache = format_ident!("__cq_launch_cache_{}", program_preparations.len());
+                let cached = abi.cached(&cache);
+                program_preparations.push(abi.program_helpers(&module_name));
+                quote! {
+                    #launch_setup
+                    let __cq_split_prepared = #cached?;
+                    let __cq_split_grid = __cq_split_prepared.resident_blocks();
+                }
+            }
+        };
         let combine_launch = if let Some(abi) = &combine_abi {
             let preparation = if launch == Launch::InvocationOccupancy {
                 abi.prepare(quote!(::cuda_core::LaunchConfig1D::new(1,256,#shared_u32)))
@@ -5885,21 +6112,36 @@ pub(crate) fn translate_with_metadata(
         });
         // An ordinary attempt and each bounded retry must finish the same
         // pass sequence before the count readback or reuse of either pool.
+        // GPU-FactorSplit: every attempt (and chunk) starts an empty list and
+        // expands it right after the dispatch's passes, on the same stream.
+        let split_call = split_abi.as_ref().map(|abi| abi.call(quote!(__cq_pool.stream()),
+            quote!(&__cq_split_prepared), quote!(__cq_split_grid), dispatch_arguments.clone())).transpose()?;
+        let split_words = factor_split.as_ref().map_or(0, FactorSplit::words);
         let launch_passes = |dispatch_call: TokenStream| {
-            if !frontier { return quote! { #dispatch_call?; }; }
-            let pools = dispatch_share.as_ref().expect("a frontier dispatch has a pool");
-            let (pool_headers, pool_words, pool_bodies) = (pools.headers, pools.pool_words(), pools.slots * pools.stride);
-            let passes = pools.passes;
-            quote! {
-                for __cq_frontier_pass in 0u32..#passes {
-                    let __cq_meta_words = __cq_resident.ptr().wrapping_add(#RESIDENT_HEADER + #pool_headers);
-                    let __cq_odd = (__cq_frontier_pass & 1) as usize;
-                    let __cq_offer_pool = __cq_meta_words.wrapping_add(__cq_odd * #pool_words);
-                    let __cq_resume_pool = __cq_meta_words.wrapping_add((1 - __cq_odd) * #pool_words);
-                    let __cq_offer_share = __cq_share.wrapping_add(__cq_odd * #pool_bodies);
-                    let __cq_resume_share = __cq_share.wrapping_add((1 - __cq_odd) * #pool_bodies);
-                    #dispatch_call?;
+            let passes = if !frontier { quote! { #dispatch_call?; } } else {
+                let pools = dispatch_share.as_ref().expect("a frontier dispatch has a pool");
+                let (pool_headers, pool_words, pool_bodies) = (pools.headers, pools.pool_words(), pools.slots * pools.stride);
+                let passes = pools.passes;
+                quote! {
+                    for __cq_frontier_pass in 0u32..#passes {
+                        let __cq_meta_words = __cq_resident.ptr().wrapping_add(#RESIDENT_HEADER + #pool_headers);
+                        let __cq_odd = (__cq_frontier_pass & 1) as usize;
+                        let __cq_offer_pool = __cq_meta_words.wrapping_add(__cq_odd * #pool_words);
+                        let __cq_resume_pool = __cq_meta_words.wrapping_add((1 - __cq_odd) * #pool_words);
+                        let __cq_offer_share = __cq_share.wrapping_add(__cq_odd * #pool_bodies);
+                        let __cq_resume_share = __cq_share.wrapping_add((1 - __cq_odd) * #pool_bodies);
+                        #dispatch_call?;
+                    }
                 }
+            };
+            match &split_call {
+                None => passes,
+                Some(split) => quote! {
+                    let __cq_fsplit_head = ::cq_gpu_runtime::Buffer::<u64>::zeroed(__cq_pool.clone(), 1)?;
+                    let __cq_fsplit = unsafe { ::cq_gpu_runtime::Buffer::<u32>::uninitialized(__cq_pool.clone(), #split_words)? };
+                    #passes
+                    #split?;
+                },
             }
         };
         let chunk_call = if let Some(abi) = chunk_abi {
@@ -6264,6 +6506,7 @@ pub(crate) fn translate_with_metadata(
                 share: None,
                 split_remaining: None,
                 factor: None,
+                split: None,
             };
             let write = row.rewrite(generator.output_write()?)?;
             let kernel = format_ident!("__cq_host_output_{module_name}");
@@ -6871,6 +7114,7 @@ mod tests {
             share: None,
             split_remaining: None,
             factor: None,
+            split: None,
         };
         let write = kernel.output_write().unwrap();
         assert_eq!(
@@ -8374,6 +8618,7 @@ mod tests {
                         share: None,
                         split_remaining: None,
                         factor: None,
+                        split: None,
                     };
                     let strip = Strip {
                         rows: None,
