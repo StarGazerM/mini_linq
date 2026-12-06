@@ -712,6 +712,9 @@ pub struct HoleHooks {
     pub observe: BTreeMap<String, syn::Path>,
     /// `recursion(sweep)`: run linear-recursion strata as per-key sweeps.
     pub sweep: bool,
+    /// GPU-LevelSplit / GPU-OutputSplit: versions whose generated terminal
+    /// splits its first-level and terminal expansions over the grid (`split;`).
+    pub split: BTreeSet<String>,
 }
 
 /// A hand-written hole and the inputs it takes, in its parameter order, as
@@ -874,6 +877,7 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
     // The relation whose candidate arena each hole's terminal fills.
     let mut owners = vec![0usize; program.holes.len()];
     let mut scans = BTreeMap::new();
+    let mut split_holes = BTreeSet::new();
     let mut replaced = BTreeMap::new();
     let mut frontier = BTreeMap::new();
     for stratum in &context.strata {
@@ -902,6 +906,12 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                     return Err(syn::Error::new_spanned(rule, format!("rule version `{label}` cannot be both manual and frontier")));
                 }
                 frontier.insert(rule.hole, passes);
+            }
+            if hooks.split.contains(&label) {
+                if manual.is_some() {
+                    return Err(syn::Error::new_spanned(rule, format!("rule version `{label}` cannot be both manual and split")));
+                }
+                split_holes.insert(rule.hole);
             }
             if manual.is_some() && crate::bindings::head_argument(&program.holes[rule.hole]) {
                 return Err(syn::Error::new_spanned(rule, format!(
@@ -939,7 +949,7 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
         scans.insert(entry.hole, (&entry.scan.binding, ty));
         view_labels.insert(entry.hole, (format!("view:{}", relation_name(entry.view)), phase));
     }
-    if let Some(unknown) = hooks.manual.keys().chain(hooks.frontier.keys()).find(|key| {
+    if let Some(unknown) = hooks.manual.keys().chain(hooks.frontier.keys()).chain(&hooks.split).find(|key| {
         !context.strata.iter().flat_map(|stratum| stratum.seeds.iter().chain(&stratum.steps))
             .any(|rule| &version_label(program, rule.variant, rule.head) == *key)
     }) {
@@ -1112,6 +1122,10 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                     let passes = proc_macro2::Literal::u32_unsuffixed(passes);
                     quote!(frontier(#passes); #arena)
                 };
+            }
+            if split_holes.contains(&index) {
+                let arena = &terminal.arguments;
+                terminal.arguments = quote!(split; #arena);
             }
             if factored.contains(&index) {
                 let arena = &terminal.arguments;

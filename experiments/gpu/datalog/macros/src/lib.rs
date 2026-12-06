@@ -10,7 +10,7 @@ pub fn device_storage(input: TokenStream) -> TokenStream {
     .into()
 }
 
-/// `print_rounds(frontier("rule@delta", "rule@delta" => passes, ...), manual("rule@delta" => path["read", ...], ...), observe("rule@delta" => path, ...), recursion(sweep))`.
+/// `print_rounds(frontier("rule@delta", "rule@delta" => passes, ...), split("rule@delta", ...), manual("rule@delta" => path["read", ...], ...), observe("rule@delta" => path, ...), recursion(sweep))`.
 /// Each section is optional. `frontier` selects the generated GPU frontier plan
 /// (two passes unless `=> passes`, at least two) and cannot replace a manual
 /// version. Observers may accompany either. A manual hook lists the hole inputs
@@ -18,6 +18,8 @@ pub fn device_storage(input: TokenStream) -> TokenStream {
 /// `R[columns]`, `keys R`; the scan first): the printer binds them by description
 /// and rejects a missing or undeclared input.
 /// `recursion(sweep)` evaluates every linear-recursion stratum by per-key sweep.
+/// `split` lists the versions whose generated terminal splits its first-level
+/// and terminal expansions over the grid (GPU-LevelSplit, GPU-OutputSplit).
 #[proc_macro]
 pub fn print_rounds(input: TokenStream) -> TokenStream {
     cq_stage::pass::<cq_lang_datalog_round::Program, syn::Expr>(input.into(), |source, args| {
@@ -45,15 +47,17 @@ fn hooks(args: proc_macro2::TokenStream) -> syn::Result<cq_gpu_datalog_core::pri
                 }
                 continue;
             }
-            if name != "frontier" && name != "manual" && name != "observe" {
-                return Err(syn::Error::new_spanned(name, "expected frontier(...), manual(...), observe(...) or recursion(sweep)"));
+            if name != "frontier" && name != "manual" && name != "observe" && name != "split" {
+                return Err(syn::Error::new_spanned(name, "expected frontier(...), split(...), manual(...), observe(...) or recursion(sweep)"));
             }
             let content;
             syn::parenthesized!(content in input);
             while !content.is_empty() {
                 let label: syn::LitStr = content.parse()?;
                 let key = label.value();
-                let duplicate = if name == "frontier" {
+                let duplicate = if name == "split" {
+                    !hooks.split.insert(key)
+                } else if name == "frontier" {
                     let passes = if content.peek(syn::Token![=>]) {
                         content.parse::<syn::Token![=>]>()?;
                         let passes: syn::LitInt = content.parse()?;

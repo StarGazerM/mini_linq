@@ -675,6 +675,9 @@ struct Compiler<'a> {
     definitions: BTreeMap<String, &'a Term>,
     /// GPU-FactorRoot: the arena terminal's recorded `factor;` argument.
     factor_roots: bool,
+    /// GPU-OutputSplit / GPU-LevelSplit: the arena terminal's recorded
+    /// `split;` argument (an authored rule list until the planner decides).
+    output_split: bool,
 }
 
 impl<'a> Compiler<'a> {
@@ -1914,6 +1917,13 @@ struct Kernel<'c, 'p> {
     factor: Option<FactorRoot>,
     /// GPU-OutputSplit: the split list's entry row, once emitted.
     split: Option<OutputSplit>,
+    /// GPU-LevelSplit: this dispatch may split its first range expansion
+    /// (the arena terminal's `split;`, a grouped head, one chain).
+    level_split: bool,
+    /// Range expansions emitted so far in pre-order (GPU-LevelSplit takes the first).
+    expansions: usize,
+    /// GPU-LevelSplit: the first expansion's descriptor list and split kernel body.
+    level: Option<LevelSplit>,
 }
 
 /// The device slots of a chain's recorded GPU-FactorRoot
@@ -1959,6 +1969,49 @@ struct OutputSplit {
     uses: BTreeSet<String>,
     /// A range entry's `u32` run column follows the leaf columns.
     run: bool,
+    /// A terminal range expansion's provider and remaining strips: the
+    /// dispatch and the GPU-LevelSplit kernel append the same entries.
+    key: Option<(String, usize)>,
+}
+
+/// GPU-LevelSplit: a level-synchronous split of the first range expansion.
+/// A lane whose range (children in the current run) is longer than
+/// `SPLIT_TINY` appends a descriptor (first child in the list's concatenated
+/// child space, run, packed `(begin << 32) | end` interval, the payload
+/// parents later levels and the head read), reserving (entry index, first
+/// child) with one warp-aggregated 64-bit `fetch_add`, and leaves the block's
+/// batches (`__end = __begin`); shorter ranges stay inline. The level kernel,
+/// launched after the dispatch's passes, hands out batch-sized chunks of the
+/// stored descriptors' children by an atomic ticket, and every chunk runs the
+/// rest of the plan (the same tokens as the dispatch's batches, its terminal
+/// GPU-OutputSplit appends included) before the terminal split kernel. An
+/// append past `LEVEL_ENTRIES` stays inline; the reader ends the list at the
+/// last stored entry. Its failure word is forwarded to the head's result.
+struct LevelSplit {
+    /// Payload parent columns: one `u64` column per descriptor each.
+    parents: usize,
+    /// One chunk `__partition_begin..__partition_end` of the list's children.
+    partition: TokenStream,
+    /// The row planner's parameter uses of `partition`.
+    uses: BTreeSet<String>,
+    /// Dynamic shared bytes of the level kernel.
+    shared: usize,
+    /// Children per ticket: one batch of the level's strip.
+    chunk: u64,
+}
+
+const LEVEL_ENTRIES: usize = 1 << 16;
+
+impl LevelSplit {
+    /// First word of the `u64` parent column `column`, after the first
+    /// children and runs (`u32`) and the intervals (`u64`).
+    fn parent_word(column: usize) -> usize {
+        LEVEL_ENTRIES * (4 + 2 * column)
+    }
+
+    fn words(&self) -> usize {
+        Self::parent_word(self.parents)
+    }
 }
 
 const SPLIT_TINY: u32 = 32;
@@ -2243,6 +2296,7 @@ impl Kernel<'_, '_> {
                     row: quote!(#declare #decode #write),
                     uses: row_uses,
                     run: false,
+                    key: None,
                 });
                 let found_group = format_ident!("__found_code_{group}");
                 emit = Self::reserve(
@@ -2533,7 +2587,8 @@ impl Kernel<'_, '_> {
     /// `None` when a map can drop a row (its reserved rows would stay
     /// unwritten) or a column the row reads is neither produced here nor a
     /// parent value.
-    fn terminal_split(&mut self, provider: &str, keys: &[String], rest: &[Operation], row: &DeviceRow)
+    fn terminal_split(&mut self, provider: &str, keys: &[String], rest: &[Operation], row: &DeviceRow,
+        key: (String, usize))
         -> syn::Result<Option<TokenStream>> {
         let outer_uses = self.compiler.rows.abi_uses();
         self.compiler.rows.begin_abi_uses();
@@ -2600,6 +2655,7 @@ impl Kernel<'_, '_> {
             },
             uses: row_uses,
             run: true,
+            key: Some(key),
         });
         // The listed lanes are a prefix of the heavy lanes (indices grow with
         // the lane), so one inclusive scan gives both first rows and offsets
@@ -2656,6 +2712,120 @@ impl Kernel<'_, '_> {
                             *__cq_fsplit.add(#run_word + __ts_index as usize) = #run;
                             __end = __begin;
                         }
+                    }
+                }
+            }
+        }))
+    }
+
+    /// GPU-LevelSplit: the descriptor append that follows the first
+    /// expansion's lookup (every lane holds `__begin..__end` of the current run
+    /// for its parent `row`), and the level kernel's chunk body: this level's
+    /// batches with each child's descriptor (binary search over first children
+    /// within the chunk's entries `__ls_low..__ls_high`) in place of the
+    /// block's shared parent tile. The body is generated from this level's
+    /// strips, parents and shared layout, restored afterwards for the
+    /// dispatch's own copy; it never shares (the level kernel has no pool).
+    fn split_level(&mut self, provider: &str, keys: &[String], rest: &[Operation], row: &DeviceRow,
+        parents: &BTreeSet<usize>, strip: &Strip) -> syn::Result<Option<TokenStream>> {
+        let run = format_ident!("__cq_run_{provider}");
+        let (runs, intervals) = (LEVEL_ENTRIES, 2 * LEVEL_ENTRIES);
+        let mut child = DeviceRow::default();
+        let mut load_parents = TokenStream::new();
+        let mut store_parents = TokenStream::new();
+        for (column, slot) in parents.iter().enumerate() {
+            let id = format_ident!("__ls_parent_{slot}");
+            let at = LevelSplit::parent_word(column);
+            let value = row.0.get(slot).ok_or_else(|| error("live parent column lacks checked provenance"))?;
+            load_parents.extend(quote! {
+                let #id: i64 = if __live { *__cq_lsplit.add(#at).cast::<u64>().add(__ls_entry as usize) as i64 } else { 0 };
+            });
+            store_parents.extend(quote!(*__cq_lsplit.add(#at).cast::<u64>().add(__ls_index as usize) = (#value) as u64;));
+            child.0.insert(*slot, quote!(#id));
+        }
+        let outer_uses = self.compiler.rows.abi_uses();
+        self.compiler.rows.begin_abi_uses();
+        let saved = (self.strips.clone(), self.parents.clone(), self.shared.clone(), self.expansions);
+        let share = self.share.take();
+        let generated = match self.compiler.payload(provider, keys, quote!(__child_position)) {
+            Ok(payload) => self.partition_rows(rest, strip, StripeInput {
+                items: strip.items,
+                inherited: child,
+                prelude: quote! {
+                    let mut __ls_entry = __ls_low;
+                    if __live {
+                        let mut __ls_up = __ls_high;
+                        while __ls_up - __ls_entry > 1 {
+                            let __ls_middle = __ls_entry + (__ls_up - __ls_entry) / 2;
+                            if *__cq_lsplit.add(__ls_middle as usize) as u64 <= __position {
+                                __ls_entry = __ls_middle;
+                            } else {
+                                __ls_up = __ls_middle;
+                            }
+                        }
+                    }
+                    let #run: u32 = if __live { *__cq_lsplit.add(#runs + __ls_entry as usize) } else { 0 };
+                    #load_parents
+                },
+                load: quote! {
+                    let __child_position = ((*__cq_lsplit.add(#intervals).cast::<u64>().add(__ls_entry as usize) >> 32)
+                        + (__position - *__cq_lsplit.add(__ls_entry as usize) as u64)) as u32;
+                    #payload
+                },
+            }).map(|(_, partition, _, _)| partition),
+            Err(error) => Err(error),
+        };
+        let shared = self.shared.bytes();
+        (self.strips, self.parents, self.shared, self.expansions) = saved;
+        self.share = share;
+        let uses = self.compiler.rows.abi_uses();
+        for name in &outer_uses {
+            self.compiler.rows.use_parameter(&format_ident!("{name}"));
+        }
+        self.level = Some(LevelSplit {
+            parents: parents.len(),
+            partition: generated?,
+            uses,
+            shared: shared?,
+            chunk: strip.items as u64 * 256,
+        });
+        let tiny = SPLIT_TINY;
+        let entries = LEVEL_ENTRIES as u32;
+        Ok(Some(quote! {
+            {
+                let __ls_lane = ::cuda_device::warp::lane_id();
+                let __ls_rows = if __live { __end - __begin } else { 0u32 };
+                let __ls_heavy = __ls_rows > #tiny;
+                let __ls_mask = ::cuda_device::warp::ballot_sync(u32::MAX, __ls_heavy);
+                if __ls_mask != 0 {
+                    let __ls_mine = if __ls_heavy { __ls_rows } else { 0u32 };
+                    let mut __ls_inclusive = __ls_mine;
+                    let mut __ls_step = 1u32;
+                    while __ls_step < 32 {
+                        let __ls_up = ::cuda_device::warp::shuffle_up_sync(u32::MAX, __ls_inclusive, __ls_step);
+                        if __ls_lane >= __ls_step { __ls_inclusive = __ls_inclusive.wrapping_add(__ls_up); }
+                        __ls_step <<= 1;
+                    }
+                    let __ls_sum = ::cuda_device::warp::shuffle_sync(u32::MAX, __ls_inclusive, 31);
+                    let mut __ls_old = 0u64;
+                    if __ls_lane == 0 {
+                        __ls_old = ::cuda_device::atomic::DeviceAtomicU64::from_ptr(__cq_lsplit_head.cast::<u64>())
+                            .fetch_add(((__ls_mask.count_ones() as u64) << 32) | __ls_sum as u64,
+                                ::cuda_device::atomic::AtomicOrdering::Relaxed);
+                        if (__ls_old & 0xffff_ffff) + __ls_sum as u64 > u32::MAX as u64 {
+                            ::cq_gpu_sequence_runtime::device::flag_overflow(__meta.add(2));
+                        }
+                    }
+                    let __ls_old = ::cuda_device::warp::shuffle_u64_sync(u32::MAX, __ls_old, 0);
+                    let __ls_index = (__ls_old >> 32) as u32
+                        + (__ls_mask & ::cuda_device::warp::lanemask_lt()).count_ones();
+                    if __ls_heavy && __ls_index < #entries {
+                        *__cq_lsplit.add(__ls_index as usize) = (__ls_old as u32).wrapping_add(__ls_inclusive - __ls_rows);
+                        *__cq_lsplit.add(#runs + __ls_index as usize) = #run;
+                        *__cq_lsplit.add(#intervals).cast::<u64>().add(__ls_index as usize) =
+                            ((__begin as u64) << 32) | __end as u64;
+                        #store_parents
+                        __end = __begin;
                     }
                 }
             }
@@ -2758,21 +2928,34 @@ impl Kernel<'_, '_> {
                         "range lookup must be flattened or published as offsets",
                     ));
                 }
-                // GPU-OutputSplit: a terminal expansion of a run or radix
-                // provider lists its heavy ranges instead of batching them.
-                let split_append = if self.split.is_none() && cursor.is_none() && smallest.is_none()
+                // GPU-OutputSplit / GPU-LevelSplit: a run or radix provider's
+                // expansion with nothing below it that needs a lane's own
+                // state (no witness, fold, ChildSlice, virtual range).
+                let splittable = self.compiler.output_split && cursor.is_none() && smallest.is_none()
                     && range.is_none() && witness.is_none() && !keys.is_empty()
                     && self.sink.is_none() && self.virtual_range.is_none()
                     && self.split_remaining.is_none() && !self.expansion_counters
                     && self.factor.as_ref().is_none_or(|factor| factor.group.is_none())
                     && !self.compiler.rows.whole_lookups.contains_key(provider)
-                    && (self.compiler.rows.run_provider(provider) || self.compiler.rows.radix_provider(provider).is_some())
+                    && (self.compiler.rows.run_provider(provider) || self.compiler.rows.radix_provider(provider).is_some());
+                let first_level = self.expansions == 0;
+                self.expansions += 1;
+                // A terminal expansion lists its heavy ranges instead of
+                // batching them. Its key lets the dispatch and the level
+                // kernel append to the one list.
+                let terminal_key = (provider.clone(), self.strips.len());
+                let split_append = if splittable
+                    && self.split.as_ref().is_none_or(|split| split.key.as_ref() == Some(&terminal_key))
                     && rest.iter().all(|op| matches!(op, Operation::Flatten | Operation::Tile | Operation::Map(..)))
                 {
-                    self.terminal_split(provider, keys, rest, row)?
+                    self.terminal_split(provider, keys, rest, row, terminal_key)?
                 } else {
                     None
                 };
+                // The first expansion of a level-split dispatch, when a range
+                // expansion follows it.
+                let level_eligible = splittable && first_level && self.level_split && split_append.is_none()
+                    && rest.iter().any(|op| matches!(op, Operation::Lookup { membership: false, .. }));
                 let (begin_offset, offsets_offset) = self.shared.payload()?;
                 let begins = format_ident!("__begins_{begin_offset}");
                 let offsets = format_ident!("__offsets_{offsets_offset}");
@@ -2898,6 +3081,14 @@ impl Kernel<'_, '_> {
                     (_, Some(probe), _) => self.compiler.smallest_payload(probe, quote!(__child_position))?,
                     _ => self.compiler.payload(provider, keys, quote!(__child_position))?,
                 };
+                // GPU-LevelSplit: the level kernel runs this level's rest of
+                // the plan from the descriptor list, generated before the
+                // dispatch's own copy (same strips, parents and shared layout).
+                let level_append = if level_eligible && !carry_ordinal {
+                    self.split_level(provider, keys, rest, row, &parents, &strip)?
+                } else {
+                    None
+                };
                 let (_, partition, _, _) = self.partition_rows(rest, &strip, StripeInput {
                         items: strip.items,
                         inherited: child,
@@ -2929,6 +3120,7 @@ impl Kernel<'_, '_> {
                     // short. Never read/write election bits beyond capacity.
                     #ticket_live
                     #lookup
+                    #level_append
                     #split_append
                     #stores
                     *#begins.add(__tid) = __begin;
@@ -3587,7 +3779,7 @@ pub fn translate_with_origins(
     }
     translate_with_metadata(
         physical, structures, program, analysis, Terminal::Columns,
-        std::env::var_os("CQ_EXPANSION_COUNTERS").is_some(), computed_inputs, Some(device_captures), None, false,
+        std::env::var_os("CQ_EXPANSION_COUNTERS").is_some(), computed_inputs, Some(device_captures), None, false, false,
     )
 }
 
@@ -3650,7 +3842,7 @@ pub(crate) fn translate_observed(
     terminal: Terminal<'_>,
     expansion_counters: bool,
 ) -> syn::Result<syn::Expr> {
-    translate_with_metadata(physical, structures, program, analysis, terminal, expansion_counters, &BTreeSet::new(), None, None, false)
+    translate_with_metadata(physical, structures, program, analysis, terminal, expansion_counters, &BTreeSet::new(), None, None, false, false)
 }
 
 pub(crate) fn translate_with_metadata(
@@ -3664,6 +3856,7 @@ pub(crate) fn translate_with_metadata(
     device_captures: Option<&crate::DeviceCaptureBindings>,
     rule: Option<&crate::DatalogRule>,
     factor_roots: bool,
+    output_split: bool,
 ) -> syn::Result<syn::Expr> {
     let (arena, private) = match terminal {
         Terminal::Columns => (None, false),
@@ -3738,6 +3931,7 @@ pub(crate) fn translate_with_metadata(
             .map(|d| (symbol_name(&d.name), &d.term))
             .collect(),
         factor_roots,
+        output_split,
     };
     let mut kernels = Vec::new();
     // The launch record of each dispatch with its selected balance.
@@ -4756,6 +4950,10 @@ pub(crate) fn translate_with_metadata(
             split_remaining: None,
             factor: None,
             split: None,
+            // The level kernel publishes its count through the head cursor.
+            level_split: compiler.output_split && head && chains.len() == 1,
+            expansions: 0,
+            level: None,
         };
         let mut bodies = Vec::new();
         let mut host_domains = Vec::new();
@@ -5367,6 +5565,16 @@ pub(crate) fn translate_with_metadata(
                 arguments.push(abi_argument(id.clone(), quote!(#id.ptr())));
             }
         }
+        // GPU-LevelSplit: the descriptor list's header (counter, ticket, the
+        // level kernel's own failure words) and entries, per attempt.
+        let level_split = generator.level.take();
+        if level_split.is_some() {
+            for name in ["__cq_lsplit_head", "__cq_lsplit"] {
+                let id = format_ident!("{name}");
+                parameters.push(abi_parameter(id.clone(), syn::parse_quote!(*mut u32)));
+                arguments.push(abi_argument(id.clone(), quote!(#id.ptr())));
+            }
+        }
         let shared = generator.shared.bytes()?;
         if let Some(resource) = analysis.resources.get(&publication)
             && shared != resource.required_bytes
@@ -5744,6 +5952,110 @@ pub(crate) fn translate_with_metadata(
             }, dispatch_parameters.clone(), split_uses, body, &compiler.rows, split_launch, 0)?;
             kernels.push(abi.definition());
             Ok(abi)
+        }).transpose()?;
+        // GPU-LevelSplit: the level kernel. Blocks take batch-sized chunks of
+        // the stored descriptors' children by ticket until none is left; a
+        // chunk runs the dispatch's batch body for that level (its reservations
+        // go to the head cursor). Its failure words are its own (`__meta`), and
+        // a block that sees one flags the head's result word.
+        let level_abi = level_split.as_ref().map(|level| -> syn::Result<(CheckedKernel, u32)> {
+            let name = format_ident!("__cq_sequence_level_{index}_{module_name}");
+            let mut level_uses = level.uses.clone();
+            level_uses.extend(["__cq_lsplit_head", "__cq_lsplit", "__capacity", "__output_cursor"].map(str::to_owned));
+            if output_split.is_some() {
+                level_uses.extend(["__cq_fsplit_head", "__cq_fsplit"].map(str::to_owned));
+            }
+            if generator.arena_packing.is_some() || packed_columns.is_some() {
+                level_uses.insert("__output_keys".into());
+            } else {
+                level_uses.insert("__output_rows".into());
+            }
+            if generator.arena_packing.is_none() && packed_columns.is_some() {
+                level_uses.insert("__cq_key_lanes".into());
+                for i in 0..packed_columns.as_ref().map_or(0, Vec::len) {
+                    level_uses.insert(format!("__cq_pack_base_{i}"));
+                    level_uses.insert(format!("__cq_pack_shift_{i}"));
+                }
+            }
+            let entries = LEVEL_ENTRIES as u32;
+            let intervals = 2 * LEVEL_ENTRIES;
+            let chunk = level.chunk;
+            let partition = &level.partition;
+            let body = quote! {
+                unsafe {
+                    let __tid = ::cuda_device::thread::threadIdx_x() as usize;
+                    let __shared = ::cuda_device::DynamicSharedArray::<u8, 16>::get_raw();
+                    let __scratch = __shared.cast::<u32>();
+                    let __reservation = __shared.add(32).cast::<u32>();
+                    let __tile_slot = __shared.add(36).cast::<u32>();
+                    let __abort_slot = __shared.add(40).cast::<u32>();
+                    let __meta = __cq_lsplit_head.add(4);
+                    if __tid == 0 { *__abort_slot = 0; }
+                    ::cuda_device::thread::sync_threads();
+                    // The list ends at its last stored descriptor.
+                    let __ls_count = ((*__cq_lsplit_head.cast::<u64>() >> 32) as u32).min(#entries);
+                    '__cq_dispatch: {
+                        if __ls_count == 0 { break '__cq_dispatch; }
+                        let __ls_last = *__cq_lsplit.add(#intervals).cast::<u64>().add(__ls_count as usize - 1);
+                        let __ls_total = *__cq_lsplit.add(__ls_count as usize - 1) as u64
+                            + ((__ls_last & 0xffff_ffff) - (__ls_last >> 32));
+                        loop {
+                            if __tid == 0 {
+                                *__tile_slot = ::cuda_device::atomic::DeviceAtomicU32::from_ptr(__cq_lsplit_head.add(2))
+                                    .fetch_add(1, ::cuda_device::atomic::AtomicOrdering::Relaxed);
+                            }
+                            ::cuda_device::thread::sync_threads();
+                            let __partition_begin = *__tile_slot as u64 * #chunk;
+                            ::cuda_device::thread::sync_threads();
+                            if __partition_begin >= __ls_total { break; }
+                            let __partition_end = (__partition_begin + #chunk).min(__ls_total);
+                            // The descriptors holding the chunk's first and last children.
+                            let mut __ls_low = 0u32;
+                            let mut __ls_high = __ls_count;
+                            while __ls_high - __ls_low > 1 {
+                                let __ls_middle = __ls_low + (__ls_high - __ls_low) / 2;
+                                if *__cq_lsplit.add(__ls_middle as usize) as u64 <= __partition_begin {
+                                    __ls_low = __ls_middle;
+                                } else {
+                                    __ls_high = __ls_middle;
+                                }
+                            }
+                            let mut __ls_stop = __ls_low;
+                            __ls_high = __ls_count;
+                            while __ls_high - __ls_stop > 1 {
+                                let __ls_middle = __ls_stop + (__ls_high - __ls_stop) / 2;
+                                if *__cq_lsplit.add(__ls_middle as usize) as u64 <= __partition_end - 1 {
+                                    __ls_stop = __ls_middle;
+                                } else {
+                                    __ls_high = __ls_middle;
+                                }
+                            }
+                            let __ls_high = __ls_stop + 1;
+                            let __ls_low = __ls_low;
+                            #partition
+                        }
+                    }
+                    ::cuda_device::threadfence();
+                    ::cuda_device::thread::sync_threads();
+                    if __tid == 0 && ::cuda_device::atomic::DeviceAtomicU32::from_ptr(__meta.add(2))
+                        .load(::cuda_device::atomic::AtomicOrdering::Relaxed) != 0 {
+                        ::cq_gpu_sequence_runtime::device::flag_overflow(__output_cursor.add(1));
+                    }
+                }
+            };
+            let shared = u32::try_from(level.shared).map_err(|_| error("Sequence shared memory exceeds u32"))?;
+            let level_launch = if launch == Launch::InvocationOccupancy {
+                Launch::InvocationOccupancy
+            } else {
+                Launch::ProgramOccupancy
+            };
+            let abi = CheckedKernel::lower(&name, quote! {
+                #[kernel]
+                #[launch_bounds(256)]
+                #[launch_contract(domain=1,block=(256,1,1),dynamic_shared_range=(#shared,#shared))]
+            }, dispatch_parameters.clone(), level_uses, body, &compiler.rows, level_launch, shared)?;
+            kernels.push(abi.definition());
+            Ok((abi, shared))
         }).transpose()?;
         let dispatch_abi = CheckedKernel::lower(&kernel_name, attributes, dispatch_parameters, uses,
             quote!({ #whole_domain #dispatch_body }), &compiler.rows, launch, shared_u32)?;
@@ -6144,6 +6456,32 @@ pub(crate) fn translate_with_metadata(
                 }
             }
         };
+        // GPU-LevelSplit: the level kernel runs at full residency with the
+        // dispatch's level body's shared bytes.
+        let launch_setup = match &level_abi {
+            None => launch_setup,
+            Some((abi, shared)) if launch == Launch::InvocationOccupancy => {
+                let probe = abi.prepare(quote!(::cuda_core::LaunchConfig1D::new(1,256,#shared)));
+                let prepare = abi.prepare(quote!(::cuda_core::LaunchConfig1D::new(__cq_level_grid,256,#shared)));
+                quote! {
+                    #launch_setup
+                    let __cq_level_probe = #probe?;
+                    let __cq_level_grid = ::cq_gpu_runtime::launch_grid_for_kernel(
+                        __cq_level_probe.function(), usize::MAX, 256, #shared)?;
+                    let __cq_level_prepared = #prepare?;
+                }
+            }
+            Some((abi, _)) => {
+                let cache = format_ident!("__cq_launch_cache_{}", program_preparations.len());
+                let cached = abi.cached(&cache);
+                program_preparations.push(abi.program_helpers(&module_name));
+                quote! {
+                    #launch_setup
+                    let __cq_level_prepared = #cached?;
+                    let __cq_level_grid = __cq_level_prepared.resident_blocks();
+                }
+            }
+        };
         let combine_launch = if let Some(abi) = &combine_abi {
             let preparation = if launch == Launch::InvocationOccupancy {
                 abi.prepare(quote!(::cuda_core::LaunchConfig1D::new(1,256,#shared_u32)))
@@ -6276,11 +6614,16 @@ pub(crate) fn translate_with_metadata(
         });
         // An ordinary attempt and each bounded retry must finish the same
         // pass sequence before the count readback or reuse of either pool.
-        // GPU-OutputSplit: every attempt (and chunk) starts an empty list and
-        // expands it right after the dispatch's passes, on the same stream.
+        // GPU-OutputSplit / GPU-LevelSplit: every attempt (and chunk) starts
+        // empty lists; after the dispatch's passes the level kernel expands
+        // its descriptors (appending terminal entries), then the split kernel
+        // expands the terminal entries, all on the same stream.
         let split_call = split_abi.as_ref().map(|abi| abi.call(quote!(__cq_pool.stream()),
             quote!(&__cq_split_prepared), quote!(__cq_split_grid), dispatch_arguments.clone())).transpose()?;
         let split_words = output_split.as_ref().map_or(0, OutputSplit::words);
+        let level_call = level_abi.as_ref().map(|(abi, _)| abi.call(quote!(__cq_pool.stream()),
+            quote!(&__cq_level_prepared), quote!(__cq_level_grid), dispatch_arguments.clone())).transpose()?;
+        let level_words = level_split.as_ref().map_or(0, LevelSplit::words);
         let launch_passes = |dispatch_call: TokenStream| {
             let passes = if !frontier { quote! { #dispatch_call?; } } else {
                 let pools = dispatch_share.as_ref().expect("a frontier dispatch has a pool");
@@ -6297,6 +6640,15 @@ pub(crate) fn translate_with_metadata(
                         #dispatch_call?;
                     }
                 }
+            };
+            let passes = match &level_call {
+                None => passes,
+                Some(level) => quote! {
+                    let __cq_lsplit_head = ::cq_gpu_runtime::Buffer::<u32>::zeroed(__cq_pool.clone(), 16)?;
+                    let __cq_lsplit = unsafe { ::cq_gpu_runtime::Buffer::<u32>::uninitialized(__cq_pool.clone(), #level_words)? };
+                    #passes
+                    #level?;
+                },
             };
             match &split_call {
                 None => passes,
@@ -6671,6 +7023,9 @@ pub(crate) fn translate_with_metadata(
                 split_remaining: None,
                 factor: None,
                 split: None,
+                level_split: false,
+                expansions: 0,
+                level: None,
             };
             let write = row.rewrite(generator.output_write()?)?;
             let kernel = format_ident!("__cq_host_output_{module_name}");
@@ -7258,6 +7613,7 @@ mod tests {
             stored: Vec::new(),
             definitions: BTreeMap::new(),
             factor_roots: false,
+            output_split: false,
         };
         let slot = compiler.slot("b").unwrap();
         let layout = FlatRows { columns: vec!["b".into()], width: 1 };
@@ -7279,6 +7635,9 @@ mod tests {
             split_remaining: None,
             factor: None,
             split: None,
+            level_split: false,
+            expansions: 0,
+            level: None,
         };
         let write = kernel.output_write().unwrap();
         assert_eq!(
@@ -7366,7 +7725,7 @@ mod tests {
         let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         let rule = syn::parse_quote!("Join@0", encoded []);
         crate::translate_arena_mode(&physical, &structures, &program, analysis, &syn::parse_quote!(arena),
-            crate::ArenaMode::Batch, Some(&rule), false).unwrap();
+            crate::ArenaMode::Batch, Some(&rule), false, false).unwrap();
     }
 
     #[test]
@@ -8462,6 +8821,7 @@ mod tests {
             stored: Vec::new(),
             definitions: BTreeMap::new(),
             factor_roots: false,
+            output_split: false,
         };
         for length in [
             Len::Input("published_host".into()),
@@ -8758,6 +9118,7 @@ mod tests {
                 stored: Vec::new(),
                 definitions: BTreeMap::new(),
                 factor_roots: false,
+                output_split: false,
             };
             for monoid in [Monoid::Count, Monoid::Sum(syn::parse_quote!(a))] {
                 for tiled in [false, true] {
@@ -8783,6 +9144,9 @@ mod tests {
                         split_remaining: None,
                         factor: None,
                         split: None,
+                        level_split: false,
+                        expansions: 0,
+                        level: None,
                     };
                     let strip = Strip {
                         rows: None,

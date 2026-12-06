@@ -17,6 +17,7 @@ use proc_macro2::Span;
 const LANES: usize = 256;
 
 /// The same cursor places actual kernel buffers and sizes the machine premise.
+#[derive(Clone)]
 pub(crate) struct SharedLayout {
     bytes: usize,
 }

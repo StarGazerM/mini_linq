@@ -49,13 +49,14 @@ pub fn translate_arena_head(
     analysis: Analysis,
     arena: &syn::Expr,
 ) -> syn::Result<syn::Expr> {
-    translate_arena_mode(physical, structures, program, analysis, arena, ArenaMode::Head, None, false)
+    translate_arena_mode(physical, structures, program, analysis, arena, ArenaMode::Head, None, false, false)
 }
 
 /// Translate the selected publication ABI with its caller's placement contract.
 /// `factor_roots` is the terminal's recorded GPU-FactorRoot argument: the
 /// hole's plan factors its delta root, so an eligible root chain is emitted
-/// factored.
+/// factored. `output_split` is its recorded `split;` argument: eligible
+/// first-level and terminal expansions get GPU-LevelSplit / GPU-OutputSplit.
 pub fn translate_arena_mode(
     physical: &cq_lang_structures::physical::Program,
     structures: &cq_lang_structures::Program,
@@ -65,6 +66,7 @@ pub fn translate_arena_mode(
     mode: ArenaMode,
     rule: Option<&crate::DatalogRule>,
     factor_roots: bool,
+    output_split: bool,
 ) -> syn::Result<syn::Expr> {
     // Refine the selected publication ABI before checking its realization.
     let counters = std::env::var_os("CQ_EXPANSION_COUNTERS").is_some();
@@ -73,6 +75,7 @@ pub fn translate_arena_mode(
     let terminal = if mode == ArenaMode::Private { Terminal::Private(arena) } else { Terminal::Arena(arena) };
     let expression = crate::emit::translate_with_metadata(
         physical, structures, program, &analysis, terminal, counters, &Default::default(), None, rule, factor_roots,
+        output_split,
     )?;
     if mode != ArenaMode::Head || append {
         Ok(expression)

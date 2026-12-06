@@ -82,7 +82,7 @@ fn primitive_host_provider_uploads_columns_without_tuple_reencoding() {
         "rule `Seed@seed`: `Out(x) :- R(x), where x != cutoff`", encoded []
     );
     let err = cq_gpu_sequence_core::translate_arena_mode(&physical, &structures, &program, analysis,
-        &syn::parse_quote!(arena), cq_gpu_sequence_core::ArenaMode::Batch, Some(&rule), false).unwrap_err();
+        &syn::parse_quote!(arena), cq_gpu_sequence_core::ArenaMode::Batch, Some(&rule), false, false).unwrap_err();
     let message = rule.diagnostic(err).to_string();
     for part in ["Seed@seed", "where x != cutoff", "requires a host row adapter", "provider"] {
         assert!(message.contains(part), "{message}");

@@ -226,6 +226,9 @@ struct ArenaArgument {
     rule: Option<DatalogRule>,
     /// GPU-FactorRoot: `factor;` marks a hole whose plan factors its delta root.
     factor: bool,
+    /// GPU-LevelSplit / GPU-OutputSplit: `split;` marks a hole whose
+    /// first-level and terminal expansions are split over the grid.
+    split: bool,
     /// Frontier pass count: `frontier;` = 2, `frontier(N);` = N.
     frontier: Option<u32>,
     mode: ArenaMode,
@@ -236,6 +239,7 @@ impl syn::parse::Parse for ArenaArgument {
     fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
         mod keyword {
             syn::custom_keyword!(factor);
+            syn::custom_keyword!(split);
             syn::custom_keyword!(frontier);
             syn::custom_keyword!(head);
             syn::custom_keyword!(private);
@@ -254,6 +258,11 @@ impl syn::parse::Parse for ArenaArgument {
         let factor = input.peek(keyword::factor) && input.peek2(syn::Token![;]);
         if factor {
             input.parse::<keyword::factor>()?;
+            input.parse::<syn::Token![;]>()?;
+        }
+        let split = input.peek(keyword::split) && input.peek2(syn::Token![;]);
+        if split {
+            input.parse::<keyword::split>()?;
             input.parse::<syn::Token![;]>()?;
         }
         let fork = input.fork();
@@ -290,7 +299,7 @@ impl syn::parse::Parse for ArenaArgument {
             ArenaMode::Batch
         };
         // A Datalog origin changes legality, never the frontier or result ABI.
-        Ok(Self { rule, factor, frontier, mode, arena: input.parse()? })
+        Ok(Self { rule, factor, split, frontier, mode, arena: input.parse()? })
     }
 }
 
@@ -303,7 +312,9 @@ impl syn::parse::Parse for ArenaArgument {
 /// `translate_arena(private; &mut arena)` returns `None` for a parked private
 /// lease, `Some` for a ready batch (including a closed gate).
 /// Prefix with `factor;` (after any `datalog_rule(…);` origin, before any
-/// frontier prefix) for a hole whose plan factors its delta root (GPU-FactorRoot).
+/// frontier prefix) for a hole whose plan factors its delta root (GPU-FactorRoot),
+/// then `split;` for a hole whose first-level and terminal expansions are split
+/// over the grid (GPU-LevelSplit, GPU-OutputSplit).
 /// Prefix any arena terminal with `frontier;` (two passes) or `frontier(N);`
 /// to require checked N-pass expansion. An ineligible terminal is an error,
 /// not a scheduling fallback.
@@ -317,14 +328,14 @@ pub fn translate_arena(input: TokenStream) -> TokenStream {
                 "GPU Sequence translate_arena requires an explicit arena expression",
             ));
         }
-        let ArenaArgument { rule, factor, frontier, mode, arena } = syn::parse2(arguments)?;
+        let ArenaArgument { rule, factor, split, frontier, mode, arena } = syn::parse2(arguments)?;
         let translate = || {
             let source = cq_gpu_sequence_core::runs::record_representation(physical, structures, source)?;
             let mut analysis = cq_gpu_sequence_core::check_grading(physical, structures, &source, refinement)?;
             if let Some(passes) = frontier {
                 cq_lang_gpu::request_frontier(&source, &mut analysis, passes)?;
             }
-            cq_gpu_sequence_core::translate_arena_mode(physical, structures, &source, analysis, &arena, mode, rule.as_ref(), factor)
+            cq_gpu_sequence_core::translate_arena_mode(physical, structures, &source, analysis, &arena, mode, rule.as_ref(), factor, split)
         };
         translate().map_err(|err| match &rule {
             Some(rule) => rule.diagnostic(err),
