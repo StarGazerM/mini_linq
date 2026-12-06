@@ -3673,10 +3673,47 @@ pub mod device {
         if run.unit_offsets >= super::PACKED_UNIT {
             return unsafe { packed_interval(*run.offsets.cast::<crate::packed_run::PackedView<W>>(), low, high) };
         }
-        let (first, _) = unsafe { search(run, low) };
-        let (last, found) = unsafe { search(run, high) };
-        let last = if found { last + 1 } else { last };
-        (first, if last < first { first } else { last })
+        // Lower bound of `low` and upper bound of `high` (keys are distinct) bisect in lockstep: one chain.
+        let len = run.keys_len;
+        if len == 0 {
+            return (0, 0);
+        }
+        let min = unsafe { *run.keys };
+        let max = unsafe { *run.keys.add(len as usize - 1) };
+        let window = |key: W, upper: bool| -> (u64, u64) {
+            let below = if upper { key.compare(&min).is_lt() } else { key.compare(&min).is_le() };
+            if below {
+                return (0, 0);
+            }
+            let last = key.compare(&max);
+            if last.is_gt() || (upper && last.is_eq()) {
+                return (len, len);
+            }
+            if last.is_eq() {
+                return (len - 1, len - 1);
+            }
+            if run.radix_bits == 0 {
+                (0, len)
+            } else {
+                let bucket = prefix(key, min, max, run.radix_bits) as usize;
+                unsafe { ((*run.directory.add(bucket)).to_u64(), (*run.directory.add(bucket + 1)).to_u64()) }
+            }
+        };
+        let (mut a_low, mut a_high) = window(low, false);
+        let (mut b_low, mut b_high) = window(high, true);
+        while a_low < a_high || b_low < b_high {
+            let a_middle = a_low + (a_high - a_low) / 2;
+            let b_middle = b_low + (b_high - b_low) / 2;
+            let a_key = if a_low < a_high { unsafe { *run.keys.add(a_middle as usize) } } else { low };
+            let b_key = if b_low < b_high { unsafe { *run.keys.add(b_middle as usize) } } else { high };
+            if a_low < a_high {
+                if a_key.compare(&low).is_lt() { a_low = a_middle + 1; } else { a_high = a_middle; }
+            }
+            if b_low < b_high {
+                if b_key.compare(&high).is_le() { b_low = b_middle + 1; } else { b_high = b_middle; }
+            }
+        }
+        (a_low, if b_low < a_low { a_low } else { b_low })
     }
 
     /// Read one item of column `column` at a run position.
