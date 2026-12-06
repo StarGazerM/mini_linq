@@ -522,7 +522,7 @@ impl CheckedKernel {
                 cache: &'__cq_launch mut ::cq_gpu_runtime::ProgramLaunchCache,
                 #(#witness_parameters,)*
             ) -> ::cq_gpu_runtime::Result<&'__cq_launch ::cq_gpu_runtime::ProgramLaunch> {
-                cache.get_or_prepare(|| {
+                cache.get_or_prepare(| | {
                     #resident
                     ::cq_gpu_runtime::ProgramLaunch::from_prepared(&prepared)
                 })
@@ -3340,6 +3340,7 @@ pub(crate) fn translate_observed(
     translate_with_metadata(physical, structures, program, analysis, terminal, expansion_counters, &BTreeSet::new(), None, None, false)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn translate_with_metadata(
     physical: &cq_lang_structures::physical::Program,
     structures: &cq_lang_structures::Program,
@@ -3352,6 +3353,30 @@ pub(crate) fn translate_with_metadata(
     rule: Option<&crate::DatalogRule>,
     factor_roots: bool,
 ) -> syn::Result<syn::Expr> {
+    syn::parse2(translate_tokens(
+        physical, structures, program, analysis, terminal, expansion_counters, computed_inputs,
+        device_captures, rule, factor_roots,
+    )?)
+}
+
+/// The printed block of [`translate_with_metadata`], for a terminal that emits
+/// it verbatim rather than through a parsed `syn::Expr`. Templates spell
+/// punctuation as that expression prints it (`| |` for an empty closure
+/// parameter list, `> >` for adjacent generic closers), so both forms emit the
+/// same tokens.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn translate_tokens(
+    physical: &cq_lang_structures::physical::Program,
+    structures: &cq_lang_structures::Program,
+    program: &Program,
+    analysis: &Analysis,
+    terminal: Terminal<'_>,
+    expansion_counters: bool,
+    computed_inputs: &BTreeSet<(String, usize)>,
+    device_captures: Option<&crate::DeviceCaptureBindings>,
+    rule: Option<&crate::DatalogRule>,
+    factor_roots: bool,
+) -> syn::Result<TokenStream> {
     let (arena, private) = match terminal {
         Terminal::Columns => (None, false),
         Terminal::Arena(arena) => (Some(arena), false),
@@ -5742,7 +5767,7 @@ pub(crate) fn translate_with_metadata(
             let __cq_private_result = __cq_arena.private_result();
         });
         let result_header = if defer_private {
-            quote!(__cq_private_result.unwrap_or_else(|| __cq_resident.ptr()))
+            quote!(__cq_private_result.unwrap_or_else(| | __cq_resident.ptr()))
         } else { quote!(__cq_resident.ptr()) };
         let (
             partials_setup,
@@ -6338,7 +6363,7 @@ pub(crate) fn translate_with_metadata(
     let preparation_count = program_preparations.len();
     let reservations = reservation_seeds.len();
     let cache_names = (0..preparation_count).map(|slot| format_ident!("__cq_launch_cache_{slot}"));
-    syn::parse2(quote!({
+    Ok(quote!({
         #[::cuda_device::cuda_module]
         mod #module_name {
             use super::*;
@@ -6346,7 +6371,7 @@ pub(crate) fn translate_with_metadata(
             #(#kernels)*
         }
         #(#program_helpers)*
-        ::cq_gpu_sequence_runtime::__codegen::#partition::run(#[inline] || -> ::cq_gpu_sequence_runtime::Result<_> {
+        ::cq_gpu_sequence_runtime::__codegen::#partition::run(#[inline] | | -> ::cq_gpu_sequence_runtime::Result<_> {
             let __cq_execution_pool = #execution_pool;
             #query_setup
             #(#support_before)*
@@ -6361,7 +6386,7 @@ pub(crate) fn translate_with_metadata(
                     [usize; #reservations],
                 )>> = const { ::std::cell::RefCell::new(None) };
             }
-            ::cq_gpu_sequence_runtime::register_query_cleanup(|| {
+            ::cq_gpu_sequence_runtime::register_query_cleanup(| | {
                 __CQ_SEQUENCE_MODULE.with(|cache| cache.borrow_mut().take());
             });
             __CQ_SEQUENCE_MODULE.with(|cache| -> ::cq_gpu_runtime::Result<_> {
@@ -6653,7 +6678,7 @@ fn replay_frame(
         let __cq_poison = __cq_resident.ptr().wrapping_add(#poison_word);
         #resumed
         let (mut __cq_retained, #select_pattern, mut __cq_from): (
-            ::std::vec::Vec<::core::option::Option<::cq_gpu_sequence_runtime::CountedStore>>,
+            ::std::vec::Vec<::core::option::Option<::cq_gpu_sequence_runtime::CountedStore> >,
             #select_type,
             usize,
         ) = match __cq_resumed {
@@ -7318,7 +7343,7 @@ mod tests {
     fn program_launch_resolves_only_on_miss_and_uses_stack_scalar_arguments() {
         let (_, abi) = callable_abi(Launch::ProgramOccupancy);
         let helpers = abi.program_helpers(&format_ident!("module")).to_string();
-        assert!(helpers.find("get_or_prepare (||").unwrap()
+        assert!(helpers.find("get_or_prepare (| |").unwrap()
             < helpers.find("prepare_kernel_for").unwrap());
         assert!(!helpers.contains("ptx_name"));
         assert!(helpers.contains("evaluate : Evaluate , x : i64"));

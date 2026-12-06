@@ -624,7 +624,7 @@ impl Rows {
             }
             if first {
                 setup.extend(quote! {
-                    let __cq_pool = __cq_execution_pool.clone().unwrap_or_else(|| #id.pool().clone());
+                    let __cq_pool = __cq_execution_pool.clone().unwrap_or_else(| | #id.pool().clone());
                 });
                 first = false;
             }
@@ -712,7 +712,7 @@ impl Rows {
         setup = {
             let mut ordered = captured_setup;
             ordered.extend(quote! {
-                let mut __cq_run_owners: ::std::vec::Vec<::std::sync::Arc<dyn ::std::any::Any + Send + Sync>> = ::std::vec::Vec::new();
+                let mut __cq_run_owners: ::std::vec::Vec<::std::sync::Arc<dyn ::std::any::Any + Send + Sync> > = ::std::vec::Vec::new();
             });
             ordered.extend(setup);
             ordered

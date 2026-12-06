@@ -1607,7 +1607,14 @@ fn combined_key((left, right): (&[String], &[String])) -> Vec<String> {
 /// expansion; erasure restores the original occurrence's literal restrictions.
 pub fn check_rewrite(source: &Program, target: &Program) -> syn::Result<()> {
     let source_facts = contract::check(source)?;
-    let target_facts = contract::check(target)?;
+    // The contract is a function of the program: one program has one analysis.
+    let target_analysis;
+    let target_facts = if std::ptr::eq(source, target) {
+        &source_facts
+    } else {
+        target_analysis = contract::check(target)?;
+        &target_analysis
+    };
     let target_definitions: BTreeMap<_, _> = target
         .program
         .definitions
@@ -1721,7 +1728,7 @@ pub fn check_rewrite(source: &Program, target: &Program) -> syn::Result<()> {
         {
             continue;
         }
-        let Some(site) = intersection(&target.program.definitions[position..], &target_facts)
+        let Some(site) = intersection(&target.program.definitions[position..], target_facts)
         else {
             continue;
         };

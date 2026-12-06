@@ -322,7 +322,9 @@ pub(crate) fn select(
                 .unwrap_or_else(|| dispatch.outer_store.clone())
         })
         .collect();
-    let context = cq_print::Context::new(physical, structures, structure_analysis);
+    // Only an unscanned range layout reads printer state; build it on demand
+    // and share it with the check below (same executable graph and analysis).
+    let context = std::cell::OnceCell::new();
     result.carriers = crate::domains::carriers(physical, structures, structure_analysis)?;
     for (name, layouts) in &structure_analysis.built {
         let mut recorded = Vec::new();
@@ -363,7 +365,9 @@ pub(crate) fn select(
             let payload = if scanned.contains(name) || abi != ProviderAbi::Range {
                 structure_analysis.layouts[name].clone()
             } else {
-                let mut payload = context.built_payload(name, levels);
+                let mut payload = context
+                    .get_or_init(|| cq_print::Context::new(physical, structures, structure_analysis))
+                    .built_payload(name, levels);
                 payload.retain(|column| keys.first() != Some(column));
                 payload.extend(keys.iter().skip(1).cloned());
                 payload.sort();
@@ -520,11 +524,13 @@ pub(crate) fn select(
         }
     }
     crate::domains::select(physical, structures, structure_analysis, &mut result)?;
-    check(original, structures, program, structure_analysis, analysis, &result)?;
+    check_in(original, structures, program, structure_analysis, analysis, &result, &catalog, &context)?;
     Ok(result)
 }
 
 /// Validate recorded facts without selecting providers or replaying selection.
+/// `structure_analysis` is the checked Structures contract of `physical` and
+/// `structures`.
 pub(crate) fn check(
     physical: &cq_lang_structures::physical::Program,
     structures: &cq_lang_structures::Program,
@@ -533,11 +539,25 @@ pub(crate) fn check(
     analysis: &Analysis,
     records: &Bindings,
 ) -> syn::Result<()> {
+    check_in(physical, structures, program, structure_analysis, analysis, records,
+        &crate::catalog(), &std::cell::OnceCell::new())
+}
+
+/// [`check`] with the catalog and printer context its caller already holds.
+#[allow(clippy::too_many_arguments)]
+fn check_in<'a>(
+    physical: &'a cq_lang_structures::physical::Program,
+    structures: &'a cq_lang_structures::Program,
+    program: &Program,
+    structure_analysis: &'a cq_lang_structures::Analysis,
+    analysis: &Analysis,
+    records: &Bindings,
+    catalog: &cq_lang_sequence::Catalog,
+    context: &std::cell::OnceCell<cq_print::Context<'a>>,
+) -> syn::Result<()> {
     let original = physical;
     let physical = structure_analysis.executable(original);
-    let catalog = crate::catalog();
     crate::domains::check(physical, structures, structure_analysis, records)?;
-    let context = cq_print::Context::new(physical, structures, structure_analysis);
     let mut input_hosts = BTreeSet::new();
     for entry in &structures.structures.entries {
         let Structure::Host { reader: ReaderRef::Scan, keyed, .. } = &entry.structure else { continue };
@@ -607,6 +627,7 @@ pub(crate) fn check(
                 }
             } else {
                 let needed: BTreeSet<_> = context
+                    .get_or_init(|| cq_print::Context::new(physical, structures, structure_analysis))
                     .built_payload(name, levels)
                     .into_iter()
                     .filter(|column| layout.keys.first() != Some(column))
@@ -788,8 +809,9 @@ pub(crate) fn check(
         return Err(error("GPU-HostMaterialization: adapter names no device collection"));
     }
     let host = host_structures(structures, records)?;
-    cq_lang_structures::check_rewrite(original, structures, original, &host)?;
+    // `structure_analysis` already admits the source contract.
     cq_lang_structures::contract::check(original, &host)?;
+    cq_lang_structures::check_rewrite_admitted(original, structures, original, &host)?;
     Ok(())
 }
 

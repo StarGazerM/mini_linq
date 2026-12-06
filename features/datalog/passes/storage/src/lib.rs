@@ -37,6 +37,19 @@ pub fn compile(source: &incremental::Program) -> syn::Result<Program> {
 /// depend on the layouts' column orders, so binding them is a fixed point;
 /// CK-DL-LookupDemand rechecks the final holes.
 pub fn compile_with(source: &incremental::Program, args: TokenStream) -> syn::Result<Program> {
+    let target = build(source, args)?;
+    check(source, &target)?;
+    Ok(target)
+}
+/// The `cq_stage::pass` body of [`compile_with`]. The stage runner checks the
+/// target Storage contract (WF-DL-Storage) exactly once after this body
+/// returns; the remaining CK-DL-Storage obligation runs here.
+pub fn pass(source: &incremental::Program, args: TokenStream) -> syn::Result<Program> {
+    let target = build(source, args)?;
+    check_admitted(source, &target)?;
+    Ok(target)
+}
+fn build(source: &incremental::Program, args: TokenStream) -> syn::Result<Program> {
     let analysis = incremental::contract::check(source)?;
     let written = storage(source, &analysis, &BTreeMap::new())?;
     let mut demands: BTreeMap<_, Vec<Vec<usize>>> = BTreeMap::new();
@@ -46,14 +59,16 @@ pub fn compile_with(source: &incremental::Program, args: TokenStream) -> syn::Re
             .or_default()
             .push(demand.columns);
     }
-    let target = storage(source, &analysis, &demands)?;
-    check(source, &target)?;
-    Ok(target)
+    storage(source, &analysis, &demands)
 }
 /// Formal rule CK-DL-Storage: independent data-refinement correspondence.
 /// Target admission checks its embedded Incremental source; equality admits the input too.
 pub fn check(source: &incremental::Program, target: &Program) -> syn::Result<()> {
     cq_lang_datalog_storage::contract::check(target)?;
+    check_admitted(source, target)
+}
+/// CK-DL-Storage for a target whose Storage contract has already been checked.
+fn check_admitted(source: &incremental::Program, target: &Program) -> syn::Result<()> {
     ensure(
         source == &target.incremental,
         target,

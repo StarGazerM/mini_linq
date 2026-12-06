@@ -324,7 +324,7 @@ pub fn translate_arena(input: TokenStream) -> TokenStream {
             if let Some(passes) = frontier {
                 cq_lang_gpu::request_frontier(&source, &mut analysis, passes)?;
             }
-            cq_gpu_sequence_core::translate_arena_mode(physical, structures, &source, analysis, &arena, mode, rule.as_ref(), factor)
+            cq_gpu_sequence_core::translate_arena_terminal(physical, structures, &source, analysis, &arena, mode, rule.as_ref(), factor)
         };
         translate().map_err(|err| match &rule {
             Some(rule) => rule.diagnostic(err),

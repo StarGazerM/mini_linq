@@ -23,7 +23,7 @@ mod tiles;
 pub mod plan;
 pub mod runs;
 
-pub use arena::{ArenaMode, translate_arena, translate_arena_head, translate_arena_mode, translate_arena_private};
+pub use arena::{ArenaMode, translate_arena, translate_arena_head, translate_arena_mode, translate_arena_private, translate_arena_terminal};
 pub use datalog::DatalogRule;
 pub use emit::{translate, translate_with_origins};
 pub use handles::{CaptureHandle, DeviceCaptureBindings};

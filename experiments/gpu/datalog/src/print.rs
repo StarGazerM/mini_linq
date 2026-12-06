@@ -776,13 +776,26 @@ pub(crate) fn version_label(program: &Program, variant: usize, head: usize) -> S
 }
 
 /// [`compile`] with source-selected frontier plans and manual replacements.
+/// Standalone entry: checks the Round contract of `program` itself.
 pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Expr> {
+    print(program, hooks, true)
+}
+
+/// The `cq_stage::pass` body of [`compile_with`]: the stage runner has checked
+/// the source Round contract (WF-DL-Round) once; target-owned checks still run.
+pub fn pass(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Expr> {
+    print(program, hooks, false)
+}
+
+fn print(program: &Program, hooks: &HoleHooks, standalone: bool) -> syn::Result<syn::Expr> {
     // Expansion instrumentation observes Sequence child and bag-output counts;
     // like an input hook, it is a consumer in addition to the set terminal.
     let observes_witnesses = std::env::var_os("CQ_EXPANSION_COUNTERS").is_some();
     let packed_aliases = PackedAliases::definitions(program)?;
     crate::storage::check_device(&program.storage)?;
-    round::contract::check(program)?;
+    if standalone {
+        round::contract::check(program)?;
+    }
     let mut rule_inputs = crate::rule_inputs::Inputs::check(program, hooks)?;
     let shared = crate::bindings::checked(program)?;
     let full_states = FullStates::build(&program.storage)?;
@@ -1071,7 +1084,8 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
     let unloaded: BTreeSet<usize> = context.view_loads.iter()
         .filter(|entry| context.view(entry.view).is_some_and(|(_, base)| context.relations[base].declaration.value.is_none()))
         .map(|entry| entry.hole).collect();
-    let holes = cq_datalog_print::splice_with(program, |hole| {
+    // Both entries have checked the Round contract of `program` above.
+    let holes = cq_datalog_print::splice_admitted(program, |hole| {
         let index = hole_index;
         hole_index += 1;
         if let Some(sink) = shared_sinks.remove(&index) { return Ok(sink); }

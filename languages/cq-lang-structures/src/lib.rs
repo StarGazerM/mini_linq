@@ -1823,6 +1823,13 @@ pub fn concrete_type(ty: &syn::Type) -> syn::Result<()> {
 pub fn check_rewrite(source_physical: &physical::Program, source: &Program, target_physical: &physical::Program, target: &Program) -> syn::Result<()> {
     contract::check(source_physical, source)?;
     contract::check(target_physical, target)?;
+    check_rewrite_admitted(source_physical, source, target_physical, target)
+}
+
+/// [`check_rewrite`] for a caller that has already checked both Structures
+/// contracts, as `cq_stage` does for a source and its target before their
+/// correspondence.
+pub fn check_rewrite_admitted(source_physical: &physical::Program, source: &Program, target_physical: &physical::Program, target: &Program) -> syn::Result<()> {
     physical::check_rewrite(source_physical, target_physical)?;
     if source.consumer != target.consumer {
         return error(target, "Structures rewrite must preserve original consumer obligations");
@@ -1832,9 +1839,11 @@ pub fn check_rewrite(source_physical: &physical::Program, source: &Program, targ
     {
         return error(target, "Structures rewrite must preserve original encoded source obligations");
     }
-    if source_physical != target_physical
-        || quote::ToTokens::to_token_stream(source_physical).to_string()
-            != quote::ToTokens::to_token_stream(target_physical).to_string()
+    // One Physical program is trivially its own AST and tokens.
+    if !std::ptr::eq(source_physical, target_physical)
+        && (source_physical != target_physical
+            || quote::ToTokens::to_token_stream(source_physical).to_string()
+                != quote::ToTokens::to_token_stream(target_physical).to_string())
     {
         return error(
             target_physical,
@@ -2006,7 +2015,8 @@ impl<'a> cq_stage::Annotation<&'a physical::Program> for Program {
         contract::check(physical, self).map(|_| ())
     }
 
+    /// `cq_stage` checks the source and target contracts before their correspondence.
     fn check_rewrite(source_physical: &'a physical::Program, source: &Self, target_physical: &'a physical::Program, target: &Self) -> syn::Result<()> {
-        check_rewrite(source_physical, source, target_physical, target)
+        check_rewrite_admitted(source_physical, source, target_physical, target)
     }
 }

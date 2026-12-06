@@ -113,6 +113,22 @@ pub fn compile_with(source: &storage::Program, args: TokenStream) -> syn::Result
     } = syn::parse2(args)?;
     construct(source, pipeline, terminals, timing, lower, plan, shared_demand)
 }
+/// The `cq_stage::pass` body of [`compile_with`]. The stage runner checks the
+/// target Round contract (WF-DL-Round) exactly once after this body returns;
+/// the remaining CK-DL-Fork obligations run here.
+pub fn pass(source: &storage::Program, args: TokenStream) -> syn::Result<Program> {
+    let Arguments {
+        pipeline,
+        terminals,
+        timing,
+        lower,
+        plan,
+        shared_demand,
+    } = syn::parse2(args)?;
+    let target = build(source, pipeline, terminals, timing, lower, plan, shared_demand)?;
+    check_admitted(source, &target)?;
+    Ok(target)
+}
 /// The lookup demands (DL-LookupDemand) of the holes Fork builds from
 /// `source` with the argument packet `args`, before Storage binds them.
 pub fn lookups(source: &storage::Program, args: TokenStream) -> syn::Result<Vec<storage::Demand>> {
@@ -130,6 +146,10 @@ pub fn lookups(source: &storage::Program, args: TokenStream) -> syn::Result<Vec<
 /// Formal rule CK-DL-Fork: independently check storage embedding and every hole.
 pub fn check(source: &storage::Program, target: &Program) -> syn::Result<()> {
     round::contract::check(target)?;
+    check_admitted(source, target)
+}
+/// CK-DL-Fork for a target whose Round contract has already been checked.
+fn check_admitted(source: &storage::Program, target: &Program) -> syn::Result<()> {
     ensure(
         source == &target.storage,
         target,

@@ -97,7 +97,7 @@ pub fn incremental(input: TokenStream) -> TokenStream {
 fn storage_tokens(input: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
     cq_stage::pass::<cq_lang_datalog_incremental::Program, cq_lang_datalog_storage::Program>(
         input,
-        cq_datalog_storage::compile_with,
+        cq_datalog_storage::pass,
     )
 }
 /// Incremental → explicit storage and read bindings, serving the lookups of
@@ -110,7 +110,7 @@ pub fn storage(input: TokenStream) -> TokenStream {
 fn fork_tokens(input: proc_macro2::TokenStream) -> proc_macro2::TokenStream {
     cq_stage::pass::<cq_lang_datalog_storage::Program, cq_lang_datalog_round::Program>(
         input,
-        cq_datalog_fork::compile_with,
+        cq_datalog_fork::pass,
     )
 }
 /// Storage → rounds with checked CQ holes and recorded continuations.

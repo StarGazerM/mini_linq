@@ -60,30 +60,65 @@ pub fn translate_arena_mode(
     physical: &cq_lang_structures::physical::Program,
     structures: &cq_lang_structures::Program,
     program: &Program,
-    mut analysis: Analysis,
+    analysis: Analysis,
     arena: &syn::Expr,
     mode: ArenaMode,
     rule: Option<&crate::DatalogRule>,
     factor_roots: bool,
 ) -> syn::Result<syn::Expr> {
-    // Refine the selected publication ABI before checking its realization.
-    let counters = std::env::var_os("CQ_EXPANSION_COUNTERS").is_some();
-    let append = mode == ArenaMode::Head && !counters
-        && cq_lang_gpu::request_caller_owned(program, &mut analysis)?;
-    let terminal = if mode == ArenaMode::Private { Terminal::Private(arena) } else { Terminal::Arena(arena) };
-    let expression = crate::emit::translate_with_metadata(
-        physical, structures, program, &analysis, terminal, counters, &Default::default(), None, rule, factor_roots,
-    )?;
-    if mode != ArenaMode::Head || append {
-        Ok(expression)
-    } else {
+    let (block, wrap) = arena_block(physical, structures, program, analysis, arena, mode, rule, factor_roots)?;
+    let expression = syn::parse2(block)?;
+    if wrap {
         Ok(syn::Expr::Call(syn::ExprCall {
             attrs: Vec::new(),
             func: Box::new(syn::parse_quote!(::core::option::Option::Some)),
             paren_token: Default::default(),
             args: std::iter::once(expression).collect(),
         }))
+    } else {
+        Ok(expression)
     }
+}
+
+/// [`translate_arena_mode`] for the `translate_arena` terminal, which rustc
+/// parses: the printed block is emitted verbatim instead of being parsed into a
+/// `syn::Expr` and printed again. The tokens are those that expression prints.
+#[allow(clippy::too_many_arguments)]
+pub fn translate_arena_terminal(
+    physical: &cq_lang_structures::physical::Program,
+    structures: &cq_lang_structures::Program,
+    program: &Program,
+    analysis: Analysis,
+    arena: &syn::Expr,
+    mode: ArenaMode,
+    rule: Option<&crate::DatalogRule>,
+    factor_roots: bool,
+) -> syn::Result<syn::Expr> {
+    let (block, wrap) = arena_block(physical, structures, program, analysis, arena, mode, rule, factor_roots)?;
+    Ok(syn::Expr::Verbatim(if wrap { quote!(::core::option::Option::Some(#block)) } else { block }))
+}
+
+/// The printed arena block and whether a legacy head publication wraps it in `Some`.
+#[allow(clippy::too_many_arguments)]
+fn arena_block(
+    physical: &cq_lang_structures::physical::Program,
+    structures: &cq_lang_structures::Program,
+    program: &Program,
+    mut analysis: Analysis,
+    arena: &syn::Expr,
+    mode: ArenaMode,
+    rule: Option<&crate::DatalogRule>,
+    factor_roots: bool,
+) -> syn::Result<(TokenStream, bool)> {
+    // Refine the selected publication ABI before checking its realization.
+    let counters = std::env::var_os("CQ_EXPANSION_COUNTERS").is_some();
+    let append = mode == ArenaMode::Head && !counters
+        && cq_lang_gpu::request_caller_owned(program, &mut analysis)?;
+    let terminal = if mode == ArenaMode::Private { Terminal::Private(arena) } else { Terminal::Arena(arena) };
+    let block = crate::emit::translate_tokens(
+        physical, structures, program, &analysis, terminal, counters, &Default::default(), None, rule, factor_roots,
+    )?;
+    Ok((block, mode == ArenaMode::Head && !append))
 }
 
 pub(crate) struct Packing {
