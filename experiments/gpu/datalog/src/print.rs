@@ -1601,11 +1601,13 @@ fn print(program: &Program, hooks: &HoleHooks, standalone: bool) -> syn::Result<
             __cq_gpu_scc.finish();
         }));
     }
-    let outputs = context.outputs.iter().map(|output| {
+    let (outputs, output_types): (Vec<_>, Vec<_>) = context.outputs.iter().map(|output| {
         let relation = &context.relations[output.relation];
         let canonical = &context.layouts[relation.providers.canonical.expect("WF-DL-Storage: a non-view relation has a canonical layout")];
         let host = &canonical.host;
         let at = &device.relations[output.relation].output_permutation;
+        let row_types = relation.declaration.columns.iter().map(|declared| &declared.ty);
+        let ty = quote!(::std::vec::IntoIter<(#(#row_types,)*)>);
         let fields = relation.declaration.columns.iter().zip(at).map(|(declared, position)| {
             let ty = &declared.ty;
             match symbols.codec(declared.logical_type_id) {
@@ -1618,15 +1620,15 @@ fn print(program: &Program, hooks: &HoleHooks, standalone: bool) -> syn::Result<
         // Canonical keys cross to the host only at the output boundary, where
         // each is written once as its logical host row.
         let runner = program_runner();
-        quote!(#runner(#[inline] || -> ::gpu_datalog_runtime::Result<_> {
+        (quote!(#runner(#[inline] || -> ::gpu_datalog_runtime::Result<#ty> {
             // DECODE P: invert canonical radix key fields only at final output.
             Ok(#host.publish_rows(&mut __cq_gpu_output, |__cq_gpu_row| (#(#fields,)*))?.into_iter())
-        })?)
-    }).collect::<Vec<_>>();
-    let result = if outputs.len() == 1 {
-        outputs[0].clone()
+        })?), ty)
+    }).unzip();
+    let (result, result_type) = if outputs.len() == 1 {
+        (outputs[0].clone(), output_types[0].clone())
     } else {
-        quote!((#(#outputs,)*))
+        (quote!((#(#outputs,)*)), quote!((#(#output_types,)*)))
     };
     let relation_count = context.relations.len();
     let indices = (0..relation_count).collect::<Vec<_>>();
@@ -1644,7 +1646,11 @@ fn print(program: &Program, hooks: &HoleHooks, standalone: bool) -> syn::Result<
     syn::parse2(quote!({
         #packed_aliases
         #(#hole_items)*
-        (|| -> ::gpu_datalog_runtime::Result<_> {
+        // The result type is spelled out: with `Result<_>`, every `?` in this
+        // body leaves trait, subtype and WF obligations on the unresolved
+        // result that stay pending until the final `Ok`, and rustc rescans
+        // them at each later inference step (quadratic type checking).
+        (|| -> ::gpu_datalog_runtime::Result<#result_type> {
             let __cq_gpu_pool = ::gpu_datalog_runtime::thread_pool()?;
             ::gpu_datalog_runtime::phases::start();
             let __cq_gpu_edb_phase = |phase: &'static str, relation: &str| {
