@@ -531,6 +531,19 @@ not an estimate: the quadratic bound on a points-to relation is attained by
 some input. `cq-cost bound --plans P --evidence E --out B` writes, per
 derived relation, the form, the bounds and the cited input facts.
 
+Without a profile, `cq-cost advise` uses the structural row ceiling only
+when a derived read lacks a usable row count. A filter view is bounded by
+projection of its base, not treated as an empty relation with no rules.
+The ceiling is an input to an **estimate**, not an observed cardinality or
+a certificate about an order. Such a choice has `basis: bounded`; the
+report lists the ceilings in `inferred_rows`. For an insert-only delta the
+final set ceiling can supply final rows, but not the number of executions:
+other members can keep its component live. With no round fact, leave the
+steady estimate unknown instead of assuming one round. The hole reason
+names each unresolved read, its version and the missing measures;
+`missing_relations` collects them across holes. Measured degree decisions
+and existing complete row facts retain priority.
+
 **Derived relations: estimates** (`cq-cost profile`, `advise --profile`). A
 structural bound is too loose to rank plans over derived relations (DOOP:
 10^3 to 10^8 above the count for the points-to relations). An *estimate*

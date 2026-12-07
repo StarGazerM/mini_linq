@@ -494,3 +494,86 @@ fn derived_relations_are_bounded_from_the_bound_input_facts() {
     let other = profiled(&Fixture::new(), &[("E", 2, "0,1\n".into())]);
     assert!(cost::inferred::analyze(&input, &other).is_err());
 }
+
+#[test]
+fn unavailable_estimates_name_every_read_and_distinguish_delta_inputs() {
+    let files = Fixture::new();
+    let evidence = evidence(&files);
+    let json = evidence.canonical_json().unwrap();
+    let source = quote! {
+        struct Missing;
+        relation Edge(x:i64,y:i64) = (edges);
+        relation More(x:i64,y:i64) = (more);
+        relation Reach(x:i64,y:i64);
+        declared_evidence #json {}
+        output Reach;
+        Start: Reach(*x,*y) :- Edge(x,y);
+        Step: Reach(*x,*y) :- Reach(x,z), Edge(z,a), More(a,y);
+    }.to_string();
+    let input = export::compile_datalog(&source, config()).unwrap();
+    let report = cost::analyze(&input, &evidence, "cpu").unwrap();
+    let step = report.holes.iter().find(|h| h.origin.changing()).unwrap();
+    for missing in ["Reach delta: usable rows, recursive final rows, rounds", "Edge full: usable rows", "More full: usable rows"] {
+        assert!(step.reason.contains(missing), "{}", step.reason);
+        assert!(report.missing_relations.contains(missing));
+    }
+}
+
+#[test]
+fn infer_the_final_set_extent_but_not_the_number_of_rounds() {
+    let files = Fixture::new();
+    let evidence = profiled(&files, &[("E", 2, "0,1\n0,2\n1,2\n2,3\n".into())]);
+    let json = evidence.canonical_json().unwrap();
+    let source = quote! {
+        struct Paths;
+        relation Edge(x:i64,y:i64) = (edges);
+        relation Reach(x:i64,y:i64);
+        relation Seen(x:i64);
+        declared_evidence #json { Edge = "E" full [x="c0",y="c1"]; }
+        output Seen;
+        Start: Reach(*x,*y) :- Edge(x,y);
+        Step: Reach(*x,*y) :- Reach(x,z), Edge(z,y);
+        Read: Seen(*x) :- Reach(x,y);
+    }.to_string();
+    let input = export::compile_datalog(&source, config()).unwrap();
+    let report = cost::analyze(&input, &evidence, "cpu").unwrap();
+    assert_eq!(report.inferred_rows["Reach"], "9");
+    let seen = report.holes.iter().find(|h| h.basis == cost::Basis::Bounded).unwrap();
+    // One input step and two head-copy steps, each charged on the nine-row ceiling.
+    assert_eq!(seen.candidates[seen.selected].estimate, Some(27));
+    assert!(seen.citations.contains(&evidence.relations["E"].columns["c0"].distinct.as_ref().unwrap().id));
+    assert!(report.missing_relations.contains("Reach delta: rounds"));
+}
+
+#[test]
+fn complete_reads_keep_the_measured_input_decision_and_wire_format() {
+    let files = Fixture::new();
+    let evidence = evidence(&files);
+    let report = cost::analyze(&program(&evidence), &evidence, "cpu").unwrap();
+    let h = &report.holes[0];
+    assert_eq!((h.basis, h.decision, &h.candidates[h.selected].plan.order[..]),
+        (cost::Basis::Certified, Decision::Changed, &[1, 0][..]));
+    let wire = serde_json::to_value(report).unwrap();
+    assert!(wire.get("inferred_rows").is_none() && wire.get("missing_relations").is_none());
+    assert!(wire["holes"][0].get("missing_reads").is_none() && wire["holes"][0].get("basis").is_none());
+}
+
+#[test]
+fn a_specialized_view_cannot_certify_its_consumers_empty() {
+    let files = Fixture::new();
+    let evidence = evidence(&files);
+    let json = evidence.canonical_json().unwrap();
+    let source = quote! {
+        struct Views;
+        relation R(c0:i64,c1:i64) = (r);
+        relation Filtered(c0:i64);
+        declared_evidence #json { R = "R" full [c0="c0",c1="c1"]; }
+        output Filtered;
+        Seed: Filtered(*x) :- R(x,0_i64);
+    }.to_string();
+    let input = export::compile_datalog(&source, config()).unwrap();
+    let facts = cost::inferred::analyze(&input, &evidence).unwrap();
+    // All twenty input rows match the constant. Both the relaxed view and
+    // the rule reading it must cover every one of their distinct keys.
+    assert!(facts.relations.iter().any(|r| r.relation == "Filtered" && r.rows.as_deref() == Some("20")));
+}

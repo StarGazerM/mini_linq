@@ -198,18 +198,25 @@ pub(crate) struct Estimator<'a> {
 }
 
 impl<'a> Estimator<'a> {
-    /// `None` where a read has no row fact, or a steady variant's changing
-    /// relation no final rows and rounds: the hole is unestimated.
+    /// Collect every unavailable occurrence, not just the first failure.
     pub(crate) fn new(model: &'a BoundModel<'a>, hole: &'a Hole, reads: impl Iterator<Item = &'a Read>,
-        shared: &'a BTreeSet<IndexDemand>, forbidden: &'a BTreeSet<IndexDemand>) -> export::Result<Option<Self>> {
+        shared: &'a BTreeSet<IndexDemand>, forbidden: &'a BTreeSet<IndexDemand>) -> export::Result<Result<Self, BTreeMap<usize, String>>> {
         let steady = hole.origin.changing();
         let mut facts = BTreeMap::new();
         let mut delta = None;
         let (mut f, mut n) = (1.0, 1.0);
+        let mut missing = BTreeMap::new();
         for read in reads {
-            let Some(occurrence) = model.occurrence_facts(hole, read)? else { return Ok(None); };
+            let occurrence = match model.occurrence_facts(hole, read)? {
+                Ok(facts) => facts,
+                Err(needs) => {
+                    let version = match read.version { Version::Full => "full", Version::Delta => "delta" };
+                    missing.insert(read.normalized_clause, format!("{} {version}: {}", read.logical_relation, needs.join(", ")));
+                    continue;
+                }
+            };
             if steady && read.version == Version::Delta {
-                let Some((rows, rounds)) = occurrence.recursive else { return Ok(None); };
+                let (rows, rounds) = occurrence.recursive.expect("checked changing occurrence");
                 // DL-FilterView: a view hole runs in N + 2 publications of its base.
                 let calls = if matches!(hole.origin, Origin::View { .. }) { rounds + 2.0 } else { rounds };
                 (f, n) = (rows, calls);
@@ -217,16 +224,19 @@ impl<'a> Estimator<'a> {
             }
             facts.insert(read.normalized_clause, (read.clone(), occurrence));
         }
-        if steady && delta.is_none() { return Ok(None); }
+        if !missing.is_empty() { return Ok(Err(missing)); }
+        if steady && delta.is_none() { return Ok(Err(BTreeMap::new())); }
         let normal: cq::Program = syn::parse_str(&hole.normalized_cq)?;
         let closed = |name: &str| model.constant(name);
         let (fixed, filters) = fixed(&normal, &closed);
         let constants = columns(&normal, facts.values().map(|(read, _)| read), &fixed, &closed);
-        Ok(Some(Self {
+        Ok(Ok(Self {
             model, hole, facts, constants, filters, steady, cq: matches!(hole.origin, Origin::Cq {}), datalog: !matches!(hole.origin, Origin::Cq {}),
             delta, f, n, shared, forbidden, interned: Vec::new(), maintenance: BTreeMap::new(), failure: None,
         }))
     }
+
+    pub(crate) fn bounded(&self) -> bool { self.facts.values().any(|(_, facts)| facts.bounded) }
 
     /// The whole-run estimate of a complete valuation.
     pub(crate) fn total(&mut self, steps: &[CostStep]) -> export::Result<Option<f64>> {
@@ -364,7 +374,8 @@ impl<'a> Estimator<'a> {
     fn maintained(&mut self, read: &Read, demand: &IndexDemand) -> Option<f64> {
         if let Some(known) = self.maintenance.get(demand) { return *known; }
         let delta = self.delta.as_ref().map(|(_, read)| read);
-        let value = match self.model.maintenance_estimate(self.hole, read, delta, demand) {
+        let facts = &self.facts[&read.normalized_clause].1;
+        let value = match self.model.maintenance_estimate(self.hole, read, delta, demand, facts.bounded.then_some(facts.rows), self.n) {
             Ok(value) => value,
             Err(error) => { self.failure.get_or_insert(error); None }
         };

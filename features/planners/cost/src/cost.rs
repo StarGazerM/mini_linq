@@ -240,6 +240,8 @@ pub enum Basis {
     /// A read of a derived relation whose facts are estimates: the decision
     /// predicts, it does not prove.
     Predicted,
+    /// The estimate substituted a structural upper bound for a missing row count.
+    Bounded,
     /// PS-Decide: the degree facts of one run chose the hole's variable
     /// order. They observe that run and bound nothing.
     Measured,
@@ -272,6 +274,9 @@ pub struct HoleAdvice {
     pub noise_screen: Option<NoiseScreen>,
     #[serde(default, skip_serializing_if = "Basis::is_certified")]
     pub basis: Basis,
+    /// Unavailable ranking inputs, by normalized clause.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub missing_reads: BTreeMap<usize, String>,
     #[serde(default, skip_serializing_if = "Search::is_exact")]
     pub search: Search,
 }
@@ -304,6 +309,12 @@ pub struct AdviceReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<ProfileUse>,
     pub holes: Vec<HoleAdvice>,
+    /// Deduplicated relation/version and missing measures across the run.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub missing_relations: BTreeSet<String>,
+    /// Structural row ceilings available to ranking, not measured extents.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inferred_rows: BTreeMap<String, String>,
     pub index_union: BTreeMap<usize, BTreeSet<IndexDemand>>,
     pub whole_run: Option<LinearCost>,
     /// Complete authored directive replacement, including retained old advice.
@@ -395,14 +406,17 @@ pub fn listed(
     input.check()?;
     bounds::validate_context(input, evidence, target)?;
     let synthesized = profile.map(|profile| estimate::synthesize(input, evidence, profile)).transpose()?;
-    let model = match &synthesized {
+    let mut model = match &synthesized {
         Some(extended) => bounds::BoundModel::synthesized(input, &extended.evidence, target, extended.relations.clone())?,
         None => bounds::BoundModel::new(input, evidence, target)?,
     }.with_partial_reads(space.partial_reads);
     let none = BTreeSet::new();
-    input.holes.iter().map(|hole| {
-        let prepared = enumerate::prepare(input, hole, space)?;
-        let Some(mut estimator) = rank::Estimator::new(&model, hole, prepared.reads(), &none, &none)? else {
+    let prepared = input.holes.iter().map(|hole| enumerate::prepare(input, hole, space)).collect::<crate::export::Result<Vec<_>>>()?;
+    if matches!(input.checked_ir, crate::export::CheckedIr::Datalog { .. }) {
+        model.fill_rows(&prepared, &advice::recorded(input)?)?;
+    }
+    input.holes.iter().zip(&prepared).map(|(hole, prepared)| {
+        let Ok(mut estimator) = rank::Estimator::new(&model, hole, prepared.reads(), &none, &none)? else {
             return Ok(Listing { valuations: prepared.all().into_iter().map(|plan| Valued { plan, estimate: None, steps: Vec::new() }).collect(), searched: None });
         };
         let mut valuations = Vec::new();
@@ -433,7 +447,7 @@ fn analyze_inner(
         }
         None => None,
     };
-    let model = match &synthesized {
+    let mut model = match &synthesized {
         Some(extended) => bounds::BoundModel::synthesized(input, &extended.evidence, target, extended.relations.clone())?,
         None => bounds::BoundModel::new(input, evidence, target)?,
     }.with_partial_reads(space.partial_reads);
@@ -468,12 +482,15 @@ fn analyze_inner(
         crate::export::CheckedIr::Datalog { .. } => Some(advice::recorded(input)?),
         _ => None,
     };
+    if let Some(program) = &recorded { model.fill_rows(&prepared, program)?; }
     let (mut report, compiled) = loop {
         let (holes, shared) = plan_holes(input, evidence, &model, &prepared, &planned, &estimated, &excluded)?;
         let mut report = AdviceReport {
             schema: REPORT_SCHEMA.into(), input_hash: input.input_hash.clone(), identity: input.identity.clone(),
             evidence_hash: evidence_hash.clone(), dataset_hash: evidence.dataset.hash.clone(), target: target.into(),
             target_constants: evidence.targets[target].clone(), space, profile: profile.clone(),
+            inferred_rows: model.inferred_rows.iter().map(|(name, bound)| (name.clone(), bound.rows.value.to_string())).collect(),
+            missing_relations: holes.iter().flat_map(|hole| hole.missing_reads.values().cloned()).collect(),
             whole_run: sum_selected(&holes)?, holes, index_union: shared, advice: String::new(), validation: String::new(),
         };
         advice::record_admission_constraints(input, recorded.as_ref(), &mut report)?;
@@ -547,12 +564,12 @@ fn plan_holes(
     let mut rank = Vec::with_capacity(input.holes.len());
     for (index, hole) in input.holes.iter().enumerate() {
         let standalone = match rank::Estimator::new(model, hole, prepared[index].reads(), &none, &excluded[index].indexes)? {
-            Some(mut estimator) => {
+            Ok(mut estimator) => {
                 let found = prepared[index].best(&mut estimator, excluded[index].partial.is_some());
                 estimator.take_failure()?;
                 found.map(|found| found.work)
             }
-            None => None,
+            Err(_) => None,
         };
         rank.push((index, stratum(hole), standalone));
     }
@@ -622,10 +639,14 @@ fn plan_hole(
     let mut noise_screen = None;
     let mut search = Search::Exact;
     let mut reason;
+    let (mut estimator, missing_reads) = match rank::Estimator::new(model, hole, prepared.reads(), known, &excluded.indexes)? {
+        Ok(estimator) => (Some(estimator), BTreeMap::new()),
+        Err(missing) => (None, missing),
+    };
+    let bounded = estimator.as_ref().is_some_and(rank::Estimator::bounded);
     if let Some(Measured { decided, recorded }) = planned {
         let order = &decided.order;
         // The estimates are recorded beside the valuations; they decide nothing.
-        let mut estimator = rank::Estimator::new(model, hole, prepared.reads(), known, &excluded.indexes)?;
         if let Some(estimator) = &mut estimator { kept[0].1 = estimator.total(&incumbent.steps)?; }
         reason = format!("variable order [{}] planned from measured degree facts, VP-Cost {:.4}{}", order.order.join(", "), order.estimate,
             recorded.map_or(String::new(), |recorded| format!(" against {recorded:.4} for the recorded order")));
@@ -649,7 +670,7 @@ fn plan_hole(
         if let Some(estimator) = &mut estimator { estimator.take_failure()?; }
     } else if !incumbent.unbounded.is_empty() {
         reason = format!("the incumbent has no finite model ({}); retain recorded structural order", incumbent.unbounded.join("; "));
-    } else if let Some(mut estimator) = rank::Estimator::new(model, hole, prepared.reads(), known, &excluded.indexes)? {
+    } else if let Some(mut estimator) = estimator {
         kept[0].1 = estimator.total(&incumbent.steps)?;
         let winner = prepared.best(&mut estimator, excluded.partial.is_some());
         estimator.take_failure()?;
@@ -678,7 +699,12 @@ fn plan_hole(
             _ => "no estimate for the incumbent or for every valuation; retain recorded structural order".into(),
         };
     } else {
-        reason = "a read has no row fact, or the changing relation no final rows and rounds".into();
+        reason = if missing_reads.is_empty() { "no changing occurrence in the steady hole".into() } else { String::new() };
+    }
+    if !missing_reads.is_empty() {
+        if !reason.is_empty() { reason.push_str("; "); }
+        reason.push_str("missing estimate inputs: ");
+        reason.push_str(&missing_reads.iter().map(|(at, missing)| format!("clause {at} {missing}")).collect::<Vec<_>>().join("; "));
     }
     // VP-Structural: a rule hole no fact decided takes SRDatalog's default clause order.
     let mut structural = false;
@@ -712,11 +738,20 @@ fn plan_hole(
     let candidates = kept.into_iter().map(|(plan, estimate)| Ok(CandidateRecord {
         cost: model.cost(hole, &plan, known)?, plan, estimate: estimate.map(|work| work.ceil() as u64),
     })).collect::<crate::export::Result<Vec<_>>>()?;
+    let mut citations = candidates[selected].cost.citations.clone();
+    if bounded && planned.is_none() && !structural {
+        for read in prepared.reads() {
+            if let Some(bound) = model.inferred_rows.get(&read.logical_relation) {
+                citations.extend(bound.rows.citations.iter().cloned());
+            }
+        }
+    }
     Ok(HoleAdvice {
         hole: hole.id, origin: hole.origin.clone(), planning_rank: 0, standalone_estimate: None, shared_before: BTreeSet::new(),
-        citations: candidates[selected].cost.citations.clone(), candidates, selected, decision, reason,
-        admission: None, noise_screen, search,
-        basis: if planned.is_some() { Basis::Measured } else if structural { Basis::Structural } else if predicted { Basis::Predicted } else { Basis::Certified },
+        citations, candidates, selected, decision, reason,
+        admission: None, noise_screen, search, missing_reads,
+        basis: if planned.is_some() { Basis::Measured } else if structural { Basis::Structural } else if predicted { Basis::Predicted }
+            else if bounded { Basis::Bounded } else { Basis::Certified },
     })
 }
 

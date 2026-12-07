@@ -161,6 +161,9 @@ fn advise(mut args: impl Iterator<Item = String>) -> Result<()> {
     let predicted = report.holes.iter().filter(|hole| hole.basis == cq_cost::cost::Basis::Predicted).count();
     let measured = report.holes.iter().filter(|hole| hole.basis == cq_cost::cost::Basis::Measured).count();
     println!("dataset={} holes={} changed={changed} unknown={unknown} predicted={predicted} measured={measured}", report.dataset_hash, report.holes.len());
+    if !report.missing_relations.is_empty() {
+        println!("missing estimate inputs: {}", report.missing_relations.iter().map(String::as_str).collect::<Vec<_>>().join("; "));
+    }
     Ok(())
 }
 
