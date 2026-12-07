@@ -1,5 +1,5 @@
-//! GPU-Launch balance selection: formal rules GPU-FactorRoot, GPU-RootSelect
-//! and GPU-ExpansionShare.
+//! GPU-Launch balance selection: formal rules GPU-FactorRoot, GPU-RootSelect,
+//! GPU-ExpansionShare, GPU-OutputSplit and GPU-LevelSplit.
 //!
 //! How a dispatch's work is divided among blocks is selected here, once per
 //! dispatch and before any of its kernels is printed. The result is a launch
@@ -10,12 +10,19 @@
 use std::collections::BTreeSet;
 
 use cq_lang_gpu::publication::FlatRows;
-use cq_lang_gpu::{Execution, FactorRoot, Partition, RootUnits, Share};
+use cq_lang_gpu::{ChainBalance, Execution, FactorRoot, Partition, RootUnits, Share, Split, SplitList, Synchronization};
+use cq_lang_sequence::ResourceAllocation;
 
 use super::{Chain, Compiler, Operation, error, output_slots};
 
+/// GPU-OutputSplit: units of more than 32 rows, at most 2^18 listed.
+const OUTPUT_LIST: SplitList = SplitList { tiny: 32, entries: 1 << 18 };
+/// GPU-LevelSplit: ranges of more than 32 children, at most 2^16 listed.
+const LEVEL_LIST: SplitList = SplitList { tiny: 32, entries: 1 << 16 };
+
 /// What the dispatch's publication fixes for the selection.
 pub(super) struct Published<'a> {
+    pub publication: &'a str,
     /// The deferred range provider the dispatch itself publishes, if any.
     pub virtual_range: Option<&'a str>,
     pub packed_columns: Option<&'a Vec<String>>,
@@ -23,22 +30,26 @@ pub(super) struct Published<'a> {
     /// A witness cut assigns an ordinal to each bag parent of this
     /// publication: equal root rows are not interchangeable.
     pub witness_cut: bool,
+    /// SQ-ExpansionCounters: every expansion counts its children in place.
+    pub counters: bool,
 }
 
-/// Select the root units of every chain and whether the recorded expansion
-/// pool is kept.
+/// Select every chain's root units and strip splits, and whether the
+/// recorded expansion pool is kept.
 pub(super) fn select(
     compiler: &Compiler<'_>,
     published: &Published<'_>,
     execution: &Execution,
     chains: &[Chain],
 ) -> syn::Result<Execution> {
-    let mut roots = Vec::with_capacity(chains.len());
+    let mut selected = Vec::with_capacity(chains.len());
     let mut pool = true;
-    for (chain, record) in chains.iter().zip(&execution.chains) {
+    // A launch fills one output list.
+    let mut listed = false;
+    for (index, (chain, record)) in chains.iter().zip(&execution.chains).enumerate() {
         // Root units divide the dispatch's only chain, read from its source.
         let rooted = chains.len() == 1 && chain.stored.is_none();
-        let factor = if rooted && !published.witness_cut {
+        let mut factor = if rooted && !published.witness_cut {
             factor_root(compiler, published, chain)?
         } else {
             None
@@ -57,9 +68,99 @@ pub(super) fn select(
         {
             pool = false;
         }
-        roots.push(RootUnits { factor, select });
+        // GPU-OutputSplit: a product root lists its heavy products.
+        let product = factor.as_mut().is_some_and(|factor| {
+            factor.split = factor.group.is_some().then_some(OUTPUT_LIST);
+            factor.split.is_some()
+        });
+        listed |= product;
+        let mut splits = vec![Split::None; record.strips.len()];
+        if !product {
+            let single_head = chains.len() == 1 && execution.synchronization == [Synchronization::CallerOwned];
+            let (level, output) = split_expansions(compiler, published, index, chain, record, single_head, !listed)?;
+            if let Some(level) = level {
+                splits[level] = Split::Level(LEVEL_LIST);
+            }
+            if let Some(output) = output {
+                splits[output] = Split::Output(OUTPUT_LIST);
+                listed = true;
+            }
+        }
+        selected.push(ChainBalance { roots: RootUnits { factor, select }, splits });
     }
-    cq_lang_gpu::select_balance(execution, roots, pool)
+    cq_lang_gpu::select_balance(execution, selected, pool)
+}
+
+/// GPU-LevelSplit and GPU-OutputSplit eligibility of one chain: the strips
+/// of its level-split and output-split expansions.
+///
+/// The terminal requests splits (`split;`). A split expansion is a keyed
+/// range read of a run or radix provider with nothing that needs a lane's
+/// own state: no witness, smallest probe, whole-relation read, fold, child
+/// slice, deferred range or in-place child count. The output split takes the
+/// chain's last expansion when only flattens, tiles and maps that keep every
+/// row follow it (a dropped row would leave its reserved output row
+/// unwritten). The level split takes the first expansion of a caller-owned
+/// single chain when another expansion follows and its parents carry no
+/// witness ordinal.
+fn split_expansions(
+    compiler: &Compiler<'_>,
+    published: &Published<'_>,
+    index: usize,
+    chain: &Chain,
+    record: &cq_lang_gpu::ChainExecution,
+    single_head: bool,
+    output_free: bool,
+) -> syn::Result<(Option<usize>, Option<usize>)> {
+    let expansions: Vec<usize> = chain.operations.iter().enumerate()
+        .filter(|(_, operation)| matches!(operation, Operation::Lookup { membership: false, .. }))
+        .map(|(at, _)| at)
+        .collect();
+    let (Some(&first), Some(&last)) = (expansions.first(), expansions.last()) else {
+        return Ok((None, None));
+    };
+    if !compiler.output_split
+        || published.virtual_range.is_some()
+        || published.counters
+        || record.split_child.is_some()
+        || chain.operations.iter().any(|operation| matches!(operation, Operation::Fold(_)))
+        // Strip `k` is the chain's `k`-th expansion.
+        || expansions.len() + 1 != record.strips.len()
+    {
+        return Ok((None, None));
+    }
+    let splittable = |at: usize| {
+        matches!(&chain.operations[at], Operation::Lookup { provider, keys, smallest: None, witness: None, .. }
+            if !keys.is_empty()
+                && !compiler.rows.whole_lookups.contains_key(provider)
+                && (compiler.rows.run_provider(provider) || compiler.rows.has_radix_provider(provider)))
+    };
+    let mut output = None;
+    let rest = &chain.operations[last + 1..];
+    if output_free
+        && splittable(last)
+        && rest.iter().all(|operation| matches!(operation, Operation::Flatten | Operation::Tile | Operation::Map(..)))
+    {
+        let mut drops = false;
+        for operation in rest {
+            if let Operation::Map(name, input) = operation {
+                drops |= compiler.rows.map_filters(name, input)?;
+            }
+        }
+        if !drops {
+            output = Some(expansions.len());
+        }
+    }
+    // The first expansion's recorded payload parents (BE-Resource).
+    let ordinal = compiler.analysis.resources.get(published.publication)
+        .and_then(|resource| resource.shape.chains.get(index))
+        .into_iter()
+        .flatten()
+        .find(|allocation| !matches!(allocation, ResourceAllocation::Fold))
+        .is_some_and(|allocation| matches!(allocation,
+            ResourceAllocation::WitnessPayload { .. } | ResourceAllocation::OrdinalPayload { .. }));
+    let level = (single_head && first != last && splittable(first) && !ordinal).then_some(1);
+    Ok((level, output))
 }
 
 /// The chain holds a witness range read, whose schedule is cooperative.
@@ -160,5 +261,6 @@ fn factor_root(
         keys: columns(&keys, &ordered[..split])?,
         payload: columns(&payload, &ordered[split..])?,
         group: group.map(column).transpose()?,
+        split: None,
     }))
 }

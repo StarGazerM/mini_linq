@@ -9,7 +9,7 @@ use cq_lang_gpu::realization::{
     Granularity, GroupCompletion, GroupInput, HostEvaluation, HostOutput, Step, TransferSource,
     UnionArm, Launch,
 };
-use cq_lang_gpu::{FoldScope, Grid, Share, Strip};
+use cq_lang_gpu::{FoldScope, Grid, Share, Split, SplitList, Strip};
 use cq_lang_gpu::Analysis;
 use cq_lang_sequence::{Guard, Len, Monoid, Program, Term};
 use cq_lang_structures::Capability;
@@ -1917,11 +1917,6 @@ struct Kernel<'c, 'p> {
     factor: Option<FactorRoot>,
     /// GPU-OutputSplit: the split list's entry row, once emitted.
     split: Option<OutputSplit>,
-    /// GPU-LevelSplit: this dispatch may split its first range expansion
-    /// (the arena terminal's `split;`, a grouped head, one chain).
-    level_split: bool,
-    /// Range expansions emitted so far in pre-order (GPU-LevelSplit takes the first).
-    expansions: usize,
     /// GPU-LevelSplit: the first expansion's descriptor list and split kernel body.
     level: Option<LevelSplit>,
 }
@@ -1941,13 +1936,15 @@ struct FactorRoot {
     keys: BTreeSet<usize>,
     payload: BTreeSet<usize>,
     group: Option<usize>,
+    /// GPU-OutputSplit: the recorded list of a product's heavy units.
+    split: Option<SplitList>,
 }
 
 /// GPU-OutputSplit: the output-space split of a terminal expansion. Two
 /// shapes are split: a GPU-FactorRoot product (a leaf row times its root
 /// group) and a terminal range expansion (a parent lane's provider range
 /// whose children are written straight to the output). A unit of more than
-/// `SPLIT_TINY` rows is not written by its block: its lane appends one list
+/// the recorded list's `tiny` rows is not written by its block: its lane appends one list
 /// entry (first row in the list's concatenated row space, reserved
 /// destination, packed `(begin << 32) | end` interval, the output values the
 /// unit's rows share, and for a range its provider run), reserving (entry
@@ -1956,7 +1953,7 @@ struct FactorRoot {
 /// The split kernel, launched right after the dispatch, gives every block an
 /// equal contiguous slice of the stored entries' rows (each row exactly once,
 /// found by binary search over first rows): no unit sits on one warp or block.
-/// An append past `SPLIT_ENTRIES` keeps the ordinary write; the reader ends
+/// An append past the list's `entries` keeps the ordinary write; the reader ends
 /// the list at the last stored entry. The list is a per-attempt allocation
 /// behind a zeroed counter: no grid barrier, no reset.
 struct OutputSplit {
@@ -1969,14 +1966,13 @@ struct OutputSplit {
     uses: BTreeSet<String>,
     /// A range entry's `u32` run column follows the leaf columns.
     run: bool,
-    /// A terminal range expansion's provider and remaining strips: the
-    /// dispatch and the GPU-LevelSplit kernel append the same entries.
-    key: Option<(String, usize)>,
+    /// The recorded list geometry.
+    list: SplitList,
 }
 
 /// GPU-LevelSplit: a level-synchronous split of the first range expansion.
 /// A lane whose range (children in the current run) is longer than
-/// `SPLIT_TINY` appends a descriptor (first child in the list's concatenated
+/// the recorded list's `tiny` appends a descriptor (first child in the list's concatenated
 /// child space, run, packed `(begin << 32) | end` interval, the payload
 /// parents later levels and the head read), reserving (entry index, first
 /// child) with one warp-aggregated 64-bit `fetch_add`, and leaves the block's
@@ -1985,7 +1981,7 @@ struct OutputSplit {
 /// stored descriptors' children by an atomic ticket, and every chunk runs the
 /// rest of the plan (the same tokens as the dispatch's batches, its terminal
 /// GPU-OutputSplit appends included) before the terminal split kernel. An
-/// append past `LEVEL_ENTRIES` stays inline; the reader ends the list at the
+/// append past the list's `entries` stays inline; the reader ends the list at the
 /// last stored entry. Its failure word is forwarded to the head's result.
 struct LevelSplit {
     /// Payload parent columns: one `u64` column per descriptor each.
@@ -1998,35 +1994,29 @@ struct LevelSplit {
     shared: usize,
     /// Children per ticket: one batch of the level's strip.
     chunk: u64,
+    /// The recorded list geometry.
+    list: SplitList,
 }
 
-const LEVEL_ENTRIES: usize = 1 << 16;
+/// First word of a split list's `u64` column `column`: a list of `entries`
+/// holds two `u32` columns, then its `u64` intervals, then its `u64` columns.
+fn list_column(entries: usize, column: usize) -> usize {
+    entries * (4 + 2 * column)
+}
 
 impl LevelSplit {
-    /// First word of the `u64` parent column `column`, after the first
-    /// children and runs (`u32`) and the intervals (`u64`).
-    fn parent_word(column: usize) -> usize {
-        LEVEL_ENTRIES * (4 + 2 * column)
-    }
-
+    /// List words: first children and runs (`u32`), then the intervals and
+    /// each payload parent column (`u64`).
     fn words(&self) -> usize {
-        Self::parent_word(self.parents)
+        list_column(self.list.entries, self.parents)
     }
 }
 
-const SPLIT_TINY: u32 = 32;
-const SPLIT_ENTRIES: usize = 1 << 18;
-
 impl OutputSplit {
-    /// First word of the `u64` leaf column `column`.
-    fn leaf_word(column: usize) -> usize {
-        SPLIT_ENTRIES * (4 + 2 * column)
-    }
-
     /// List words: first rows and destinations (`u32`), then the intervals
     /// and each leaf column (`u64`), then a range's runs (`u32`).
     fn words(&self) -> usize {
-        Self::leaf_word(self.leaves.len()) + if self.run { SPLIT_ENTRIES } else { 0 }
+        list_column(self.list.entries, self.leaves.len()) + if self.run { self.list.entries } else { 0 }
     }
 }
 
@@ -2281,14 +2271,16 @@ impl Kernel<'_, '_> {
                 }
                 let leaves: Vec<usize> = self.output_slots()?.into_iter()
                     .filter(|slot| !factor.payload.contains(slot)).collect();
-                // GPU-OutputSplit: entry columns (see `OutputSplit::words`).
-                let entries = SPLIT_ENTRIES;
+                // GPU-OutputSplit: the recorded list's entry columns (see `OutputSplit::words`).
+                let list = factor.split
+                    .ok_or_else(|| error("GPU-OutputSplit: a product root lacks its recorded list"))?;
+                let entries = list.entries;
                 let store_leaves: Vec<TokenStream> = leaves.iter().enumerate().map(|(column, slot)| {
                     let found = format_ident!("__found_code_{slot}");
-                    let at = OutputSplit::leaf_word(column);
+                    let at = list_column(entries, column);
                     quote!(*__cq_fsplit.add(#at).cast::<u64>().add(__fs_index as usize) = #found[__item] as u64;)
                 }).collect();
-                let tiny = SPLIT_TINY;
+                let tiny = list.tiny;
                 let (destinations, groups) = (entries, 2 * entries);
                 let entries = entries as u32;
                 self.split.get_or_insert(OutputSplit {
@@ -2296,7 +2288,7 @@ impl Kernel<'_, '_> {
                     row: quote!(#declare #decode #write),
                     uses: row_uses,
                     run: false,
-                    key: None,
+                    list,
                 });
                 let found_group = format_ident!("__found_code_{group}");
                 emit = Self::reserve(
@@ -2520,6 +2512,7 @@ impl Kernel<'_, '_> {
             keys,
             payload,
             group: record.group.as_deref().map(|column| self.compiler.slot(column)).transpose()?,
+            split: record.split,
         })
     }
 
@@ -2579,17 +2572,16 @@ impl Kernel<'_, '_> {
         })
     }
 
-    /// GPU-OutputSplit, terminal range expansion: the append that follows the
-    /// level's lookup (every lane holds `__begin..__end` of the current run
-    /// for its parent `row`), and the split kernel's row: the provider payload,
-    /// the level's maps (`rest`), the write. A listed range reserves its
-    /// destinations itself and leaves the block's batches (`__end = __begin`).
-    /// `None` when a map can drop a row (its reserved rows would stay
-    /// unwritten) or a column the row reads is neither produced here nor a
-    /// parent value.
-    fn terminal_split(&mut self, provider: &str, keys: &[String], rest: &[Operation], row: &DeviceRow,
-        key: (String, usize))
-        -> syn::Result<Option<TokenStream>> {
+    /// GPU-OutputSplit, terminal range expansion, as recorded: the append
+    /// that follows the level's lookup (every lane holds `__begin..__end` of
+    /// the current run for its parent `row`), and the split kernel's row: the
+    /// provider payload, the level's maps (`rest`), the write. A listed range
+    /// reserves its destinations itself and leaves the block's batches
+    /// (`__end = __begin`). A record contradicts its chain when a map can
+    /// drop a row (its reserved rows would stay unwritten) or a column the
+    /// row reads is neither produced here nor a parent value.
+    fn terminal_split(&mut self, list: SplitList, provider: &str, keys: &[String], rest: &[Operation], row: &DeviceRow)
+        -> syn::Result<TokenStream> {
         let outer_uses = self.compiler.rows.abi_uses();
         self.compiler.rows.begin_abi_uses();
         let generated = (|| -> syn::Result<_> {
@@ -2606,7 +2598,7 @@ impl Kernel<'_, '_> {
         }
         let (payload, maps, write) = generated?;
         if maps.iter().any(|map| map.to_string().contains("__live =")) {
-            return Ok(None);
+            return Err(error("GPU-OutputSplit: a map below the recorded split can drop a row"));
         }
         let mut produced = DeviceRow::writes(payload.clone())?;
         let mut read = DeviceRow::uses(write.clone())?;
@@ -2624,7 +2616,9 @@ impl Kernel<'_, '_> {
         let mut leaves = Vec::new();
         let mut values = Vec::new();
         for slot in read.difference(&produced) {
-            let Some(value) = row.0.get(slot) else { return Ok(None) };
+            let Some(value) = row.0.get(slot) else {
+                return Err(error("GPU-OutputSplit: the recorded split's row reads a column that is not a parent value"));
+            };
             let id = format_ident!("__fk_leaf_{slot}");
             split_row.0.insert(*slot, quote!(#id));
             leaves.push(*slot);
@@ -2634,14 +2628,14 @@ impl Kernel<'_, '_> {
         let maps = maps.into_iter().map(|map| split_row.rewrite(map)).collect::<syn::Result<Vec<_>>>()?;
         let write = split_row.rewrite(write)?;
         let run = format_ident!("__cq_run_{provider}");
-        let run_word = OutputSplit::leaf_word(leaves.len());
+        let run_word = list_column(list.entries, leaves.len());
         let store_leaves = values.iter().enumerate().map(|(column, value)| {
-            let at = OutputSplit::leaf_word(column);
+            let at = list_column(list.entries, column);
             quote!(*__cq_fsplit.add(#at).cast::<u64>().add(__ts_index as usize) = (#value) as u64;)
         });
-        let tiny = SPLIT_TINY;
-        let (destinations, intervals) = (SPLIT_ENTRIES, 2 * SPLIT_ENTRIES);
-        let entries = SPLIT_ENTRIES as u32;
+        let tiny = list.tiny;
+        let (destinations, intervals) = (list.entries, 2 * list.entries);
+        let entries = list.entries as u32;
         self.split = Some(OutputSplit {
             leaves,
             row: quote! {
@@ -2655,12 +2649,12 @@ impl Kernel<'_, '_> {
             },
             uses: row_uses,
             run: true,
-            key: Some(key),
+            list,
         });
         // The listed lanes are a prefix of the heavy lanes (indices grow with
         // the lane), so one inclusive scan gives both first rows and offsets
         // into the listed lanes' destination reservation.
-        Ok(Some(quote! {
+        Ok(quote! {
             {
                 let __ts_lane = ::cuda_device::warp::lane_id();
                 let __ts_rows = if __live { __end - __begin } else { 0u32 };
@@ -2715,7 +2709,7 @@ impl Kernel<'_, '_> {
                     }
                 }
             }
-        }))
+        })
     }
 
     /// GPU-LevelSplit: the descriptor append that follows the first
@@ -2726,16 +2720,16 @@ impl Kernel<'_, '_> {
     /// block's shared parent tile. The body is generated from this level's
     /// strips, parents and shared layout, restored afterwards for the
     /// dispatch's own copy; it never shares (the level kernel has no pool).
-    fn split_level(&mut self, provider: &str, keys: &[String], rest: &[Operation], row: &DeviceRow,
-        parents: &BTreeSet<usize>, strip: &Strip) -> syn::Result<Option<TokenStream>> {
+    fn split_level(&mut self, list: SplitList, provider: &str, keys: &[String], rest: &[Operation], row: &DeviceRow,
+        parents: &BTreeSet<usize>, strip: &Strip) -> syn::Result<TokenStream> {
         let run = format_ident!("__cq_run_{provider}");
-        let (runs, intervals) = (LEVEL_ENTRIES, 2 * LEVEL_ENTRIES);
+        let (runs, intervals) = (list.entries, 2 * list.entries);
         let mut child = DeviceRow::default();
         let mut load_parents = TokenStream::new();
         let mut store_parents = TokenStream::new();
         for (column, slot) in parents.iter().enumerate() {
             let id = format_ident!("__ls_parent_{slot}");
-            let at = LevelSplit::parent_word(column);
+            let at = list_column(list.entries, column);
             let value = row.0.get(slot).ok_or_else(|| error("live parent column lacks checked provenance"))?;
             load_parents.extend(quote! {
                 let #id: i64 = if __live { *__cq_lsplit.add(#at).cast::<u64>().add(__ls_entry as usize) as i64 } else { 0 };
@@ -2745,7 +2739,7 @@ impl Kernel<'_, '_> {
         }
         let outer_uses = self.compiler.rows.abi_uses();
         self.compiler.rows.begin_abi_uses();
-        let saved = (self.strips.clone(), self.parents.clone(), self.shared.clone(), self.expansions);
+        let saved = (self.strips.clone(), self.parents.clone(), self.shared.clone());
         let share = self.share.take();
         let generated = match self.compiler.payload(provider, keys, quote!(__child_position)) {
             Ok(payload) => self.partition_rows(rest, strip, StripeInput {
@@ -2776,7 +2770,7 @@ impl Kernel<'_, '_> {
             Err(error) => Err(error),
         };
         let shared = self.shared.bytes();
-        (self.strips, self.parents, self.shared, self.expansions) = saved;
+        (self.strips, self.parents, self.shared) = saved;
         self.share = share;
         let uses = self.compiler.rows.abi_uses();
         for name in &outer_uses {
@@ -2788,10 +2782,11 @@ impl Kernel<'_, '_> {
             uses,
             shared: shared?,
             chunk: strip.items as u64 * 256,
+            list,
         });
-        let tiny = SPLIT_TINY;
-        let entries = LEVEL_ENTRIES as u32;
-        Ok(Some(quote! {
+        let tiny = list.tiny;
+        let entries = list.entries as u32;
+        Ok(quote! {
             {
                 let __ls_lane = ::cuda_device::warp::lane_id();
                 let __ls_rows = if __live { __end - __begin } else { 0u32 };
@@ -2829,7 +2824,7 @@ impl Kernel<'_, '_> {
                     }
                 }
             }
-        }))
+        })
     }
 
     fn scalar_operations(
@@ -2928,34 +2923,16 @@ impl Kernel<'_, '_> {
                         "range lookup must be flattened or published as offsets",
                     ));
                 }
-                // GPU-OutputSplit / GPU-LevelSplit: a run or radix provider's
-                // expansion with nothing below it that needs a lane's own
-                // state (no witness, fold, ChildSlice, virtual range).
-                let splittable = self.compiler.output_split && cursor.is_none() && smallest.is_none()
-                    && range.is_none() && witness.is_none() && !keys.is_empty()
-                    && self.sink.is_none() && self.virtual_range.is_none()
-                    && self.split_remaining.is_none() && !self.expansion_counters
-                    && self.factor.as_ref().is_none_or(|factor| factor.group.is_none())
-                    && !self.compiler.rows.whole_lookups.contains_key(provider)
-                    && (self.compiler.rows.run_provider(provider) || self.compiler.rows.radix_provider(provider).is_some());
-                let first_level = self.expansions == 0;
-                self.expansions += 1;
+                // GPU-OutputSplit / GPU-LevelSplit: this expansion's recorded
+                // split; its strip is the next unconsumed one.
+                let recorded = self.strips.front().map_or(Split::None, |strip| strip.split);
                 // A terminal expansion lists its heavy ranges instead of
-                // batching them. Its key lets the dispatch and the level
-                // kernel append to the one list.
-                let terminal_key = (provider.clone(), self.strips.len());
-                let split_append = if splittable
-                    && self.split.as_ref().is_none_or(|split| split.key.as_ref() == Some(&terminal_key))
-                    && rest.iter().all(|op| matches!(op, Operation::Flatten | Operation::Tile | Operation::Map(..)))
-                {
-                    self.terminal_split(provider, keys, rest, row, terminal_key)?
-                } else {
-                    None
+                // batching them. The dispatch and the level kernel append to
+                // the one list.
+                let split_append = match recorded {
+                    Split::Output(list) => Some(self.terminal_split(list, provider, keys, rest, row)?),
+                    _ => None,
                 };
-                // The first expansion of a level-split dispatch, when a range
-                // expansion follows it.
-                let level_eligible = splittable && first_level && self.level_split && split_append.is_none()
-                    && rest.iter().any(|op| matches!(op, Operation::Lookup { membership: false, .. }));
                 let (begin_offset, offsets_offset) = self.shared.payload()?;
                 let begins = format_ident!("__begins_{begin_offset}");
                 let offsets = format_ident!("__offsets_{offsets_offset}");
@@ -3084,10 +3061,9 @@ impl Kernel<'_, '_> {
                 // GPU-LevelSplit: the level kernel runs this level's rest of
                 // the plan from the descriptor list, generated before the
                 // dispatch's own copy (same strips, parents and shared layout).
-                let level_append = if level_eligible && !carry_ordinal {
-                    self.split_level(provider, keys, rest, row, &parents, &strip)?
-                } else {
-                    None
+                let level_append = match recorded {
+                    Split::Level(list) => Some(self.split_level(list, provider, keys, rest, row, &parents, &strip)?),
+                    _ => None,
                 };
                 let (_, partition, _, _) = self.partition_rows(rest, &strip, StripeInput {
                         items: strip.items,
@@ -4792,6 +4768,7 @@ pub(crate) fn translate_with_metadata(
         let execution = &balance::select(
             &compiler,
             &balance::Published {
+                publication: &publication,
                 virtual_range: virtual_range.as_deref(),
                 packed_columns: packed_columns.as_ref(),
                 flat_layout: match &record.storage {
@@ -4801,6 +4778,7 @@ pub(crate) fn translate_with_metadata(
                 witness_cut: analysis.witness_schedules.values().any(|schedule|
                     matches!(schedule, cq_lang_sequence::WitnessSchedule::Cooperative {
                         parents: Some(cq_lang_sequence::WitnessParents::Stored(parents)) } if parents == &publication)),
+                counters: expansion_counters,
             },
             execution,
             &chains,
@@ -4950,9 +4928,6 @@ pub(crate) fn translate_with_metadata(
             split_remaining: None,
             factor: None,
             split: None,
-            // The level kernel publishes its count through the head cursor.
-            level_split: compiler.output_split && head && chains.len() == 1,
-            expansions: 0,
             level: None,
         };
         let mut bodies = Vec::new();
@@ -5878,11 +5853,11 @@ pub(crate) fn translate_with_metadata(
                     split_uses.insert(format!("__cq_pack_shift_{i}"));
                 }
             }
-            let entries = SPLIT_ENTRIES;
+            let entries = split.list.entries;
             let (destinations, groups) = (entries, 2 * entries);
             let leaves = split.leaves.iter().enumerate().map(|(column, slot)| {
                 let id = format_ident!("__fk_leaf_{slot}");
-                let at = OutputSplit::leaf_word(column);
+                let at = list_column(entries, column);
                 quote!(let #id = *__cq_fsplit.add(#at).cast::<u64>().add(__entry as usize) as i64;)
             });
             let row = &split.row;
@@ -5977,8 +5952,8 @@ pub(crate) fn translate_with_metadata(
                     level_uses.insert(format!("__cq_pack_shift_{i}"));
                 }
             }
-            let entries = LEVEL_ENTRIES as u32;
-            let intervals = 2 * LEVEL_ENTRIES;
+            let entries = level.list.entries as u32;
+            let intervals = 2 * level.list.entries;
             let chunk = level.chunk;
             let partition = &level.partition;
             let body = quote! {
@@ -7023,8 +6998,6 @@ pub(crate) fn translate_with_metadata(
                 split_remaining: None,
                 factor: None,
                 split: None,
-                level_split: false,
-                expansions: 0,
                 level: None,
             };
             let write = row.rewrite(generator.output_write()?)?;
@@ -7635,8 +7608,6 @@ mod tests {
             split_remaining: None,
             factor: None,
             split: None,
-            level_split: false,
-            expansions: 0,
             level: None,
         };
         let write = kernel.output_write().unwrap();
@@ -9144,8 +9115,6 @@ mod tests {
                         split_remaining: None,
                         factor: None,
                         split: None,
-                        level_split: false,
-                        expansions: 0,
                         level: None,
                     };
                     let strip = Strip {
@@ -9157,6 +9126,7 @@ mod tests {
                         } else {
                             FoldScope::Whole
                         }),
+                        split: Split::None,
                     };
                     let (declare, body, finish, whole) = kernel
                         .partition_rows(

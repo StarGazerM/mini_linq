@@ -1897,6 +1897,18 @@ impl Rows {
         Ok(())
     }
 
+    /// Whether a row map can drop a row: one of its definitions is a
+    /// selection or a guard, which [`Rows::map`] prints as an assignment to
+    /// the row's liveness.
+    pub(crate) fn map_filters(&self, name: &str, input_result: &str) -> syn::Result<bool> {
+        Ok(self.map_definitions(name, input_result)?.iter().any(|definition| {
+            matches!(
+                definition.operator,
+                Operator::Select(_) | Operator::Point(..) | Operator::Bounded(_) | Operator::Guard(_)
+            )
+        }))
+    }
+
     pub fn map(
         &self,
         name: &str,
