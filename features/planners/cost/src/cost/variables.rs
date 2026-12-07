@@ -47,6 +47,10 @@ pub struct Planned {
     /// THEORY-PARTITION: its expansion levels below its root, where the
     /// evidence holds their degree sequences.
     pub cascade: Option<Cascade>,
+    /// THEORY-PARTITION Thm 5: the same order factored at the changing
+    /// occurrence's key, where its rows and the rest of the body share
+    /// nothing else.
+    pub factored: Option<Factored>,
 }
 
 /// THEORY-PARTITION: what the makespan of a lowering is bounded from: its
@@ -54,6 +58,20 @@ pub struct Planned {
 /// of the first level, the root rows each round and the rounds.
 #[derive(Clone, Debug)]
 pub struct Cascade { pub levels: Vec<skew::Level>, pub multiplicity: f64, pub frames: f64, pub rounds: f64 }
+
+/// THEORY-PARTITION Thm 5: an order run once per distinct key of the
+/// changing rows, its output the product of each key's changing rows and
+/// what the rest of the body binds under it, written divisibly.
+#[derive(Clone, Debug)]
+pub struct Factored {
+    /// The key's variables.
+    pub key: Vec<String>,
+    /// VP-Cost per changing row: the levels below the root once per key,
+    /// the output once per row.
+    pub estimate: f64,
+    /// The cascade rooted at the distinct keys.
+    pub cascade: Option<Cascade>,
+}
 
 /// PS-Advise: the directives production accepts for a program's planned
 /// holes, and the holes whose plan it rejects, each with the reason.
@@ -76,10 +94,13 @@ pub struct Decided {
     /// THEORY-PARTITION Thm 4: where its levels are cut, on a target that
     /// divides work over workers and where its cascade is known.
     pub cuts: Option<skew::Cuts>,
+    /// THEORY-PARTITION Thm 5: the key it is factored at, where it is.
+    pub factor: Option<Vec<String>>,
 }
 
-/// VP-Place: an order with its bindings over the run.
-struct Placed { planned: Planned, work: f64 }
+/// VP-Place: an order with its bindings over the run; `factored` runs it
+/// as its factored alternative.
+struct Placed { planned: Planned, work: f64, factored: bool }
 
 /// Which occurrences a model holds, and whether one of them changes.
 enum Scope<'s> {
@@ -302,6 +323,21 @@ impl Model<'_> {
             total += bindings;
         }
         Some(total)
+    }
+    /// THEORY-PARTITION Thm 5: the changing occurrence's variables the
+    /// others also hold, where it holds some they do not: once those are
+    /// bound its rows and the rest of the body share nothing, and the
+    /// version's output is, per key, the product of the two.
+    fn factor(&self) -> Option<u64> {
+        let changing = self.changing?;
+        let others = (0..self.occurrences.len()).filter(|at| *at != changing).fold(0u64, |mask, at| mask | self.variables(at));
+        let held = self.variables(changing);
+        let key = held & others;
+        (key != 0 && held & !others != 0).then_some(key)
+    }
+    /// The names of the variables in `mask`, ascending.
+    fn named(&self, mask: u64) -> Vec<String> {
+        (0..self.names.len()).filter(|variable| mask & (1 << variable) != 0).map(|variable| self.names[variable].clone()).collect()
     }
     /// VP-Delta: the variables of the changing occurrence, bound before any other.
     fn root(&self) -> Vec<usize> {
@@ -579,7 +615,31 @@ impl<'a> Planner<'a> {
             };
             Some(Cascade { levels, multiplicity, frames: rows / rounds.max(1.0), rounds })
         });
-        Some(Planned { order: order.iter().map(|&variable| model.names[variable].clone()).collect(), estimate, candidate, read, before: 0, cascade })
+        // THEORY-PARTITION Thm 5: the levels below the root once per distinct
+        // key; its last prefix, the output, once per changing row.
+        let factored = model.factor().and_then(|key| {
+            let changing = model.changing?;
+            let mut columns = model.pairs(changing, changing, key).0;
+            columns.sort_unstable();
+            let keys = *self.facts.get(&groups(&model.occurrences[changing].rows.relation, columns))?;
+            let rows = model.sizes[changing]?;
+            let ratio = if rows > 0.0 { (keys / rows).min(1.0) } else { 1.0 };
+            let outputs = model.steps(&order)?.iter().fold(1.0, |bindings, step| bindings * step.expected);
+            Some(Factored {
+                key: model.named(key),
+                estimate: ratio * (estimate - outputs).max(0.0) + outputs,
+                cascade: cascade.as_ref().map(|cascade| Cascade { frames: cascade.frames * ratio, multiplicity: 1.0, ..cascade.clone() }),
+            })
+        });
+        Some(Planned { order: order.iter().map(|&variable| model.names[variable].clone()).collect(), estimate, candidate, read, before: 0, cascade, factored })
+    }
+
+    /// THEORY-PARTITION Thm 5: the variables a steady hole's changing rows
+    /// are factored at, from the body alone. `None` where no key leaves
+    /// those rows a variable of their own, and for a seed.
+    pub fn factor_key(&self, hole: usize) -> export::Result<Option<Vec<String>>> {
+        let Some((model, _)) = self.model(hole)? else { return Ok(None) };
+        Ok(model.factor().map(|key| model.named(key)))
     }
 
     /// PS-Derive: every degree statistic planning this program can ask
@@ -669,9 +729,9 @@ impl<'a> Planner<'a> {
             placed.push(Placed {
                 planned: Planned {
                     order: order.iter().map(|&variable| whole.names[variable].clone()).collect(),
-                    estimate: if rows > 0.0 { work / rows } else { work }, candidate, read, before: earlier.len(), cascade,
+                    estimate: if rows > 0.0 { work / rows } else { work }, candidate, read, before: earlier.len(), cascade, factored: None,
                 },
-                work,
+                work, factored: false,
             });
         }
         Ok(placed)
@@ -779,7 +839,15 @@ impl<'a> Planner<'a> {
             // first, then those that read it later; each with its charge.
             let mut placed: Vec<Placed> = Vec::new();
             if let Some(weight) = weight {
-                placed.extend(orders.iter().map(|order| Placed { planned: order.clone(), work: weight * order.estimate }));
+                placed.extend(orders.iter().map(|order| Placed { planned: order.clone(), work: weight * order.estimate, factored: false }));
+                // A factored order's product is written divisibly: weighed on a target that divides work.
+                if machine.is_some() {
+                    placed.extend(orders.iter().filter_map(|order| {
+                        let factored = order.factored.as_ref()?;
+                        let planned = Planned { estimate: factored.estimate, cascade: factored.cascade.clone(), ..order.clone() };
+                        Some(Placed { planned, work: weight * factored.estimate, factored: true })
+                    }));
+                }
                 placed.extend(self.later(hole, scan)?);
             }
             let charged: Option<Vec<f64>> = placed.iter().map(|order| charge(&order.planned.candidate)).collect();
@@ -792,7 +860,7 @@ impl<'a> Planner<'a> {
                 let root = skew::Root { frames: cascade.frames, per_unit: (cascade.frames / machine.workers).max(1.0), multiplicity: cascade.multiplicity };
                 Some(skew::cut(&cascade.levels, root, machine))
             }).collect());
-            let (order, work, added, weighed, cut) = match charged {
+            let (order, work, added, weighed, cut, factor) = match charged {
                 Some(charged) if !placed.is_empty() => {
                     let total = |at: usize| match (&cuts, machine) {
                         (Some(cuts), Some(machine)) => (placed[at].work + charged[at]) / machine.workers
@@ -803,12 +871,13 @@ impl<'a> Planner<'a> {
                     for next in 1..placed.len() { if total(next) < total(at) { at = next; } }
                     let (added, weighed, cut) = (charged[at], placed.len(), cuts.as_ref().map(|cuts| cuts[at].clone()));
                     let chosen = placed.swap_remove(at);
-                    (chosen.planned, Some(chosen.work), added, weighed, cut)
+                    let factor = chosen.factored.then(|| chosen.planned.factored.as_ref().map(|factored| factored.key.clone())).flatten();
+                    (chosen.planned, Some(chosen.work), added, weighed, cut, factor)
                 }
-                _ => (orders.into_iter().next().expect("a decided hole has an order"), None, 0.0, 1, None),
+                _ => (orders.into_iter().next().expect("a decided hole has an order"), None, 0.0, 1, None, None),
             };
             built.extend(order.candidate.demands.iter().cloned());
-            decided[hole] = Some(Decided { order, work, added, weighed, cuts: cut });
+            decided[hole] = Some(Decided { order, work, added, weighed, cuts: cut, factor });
         }
         Ok(decided)
     }

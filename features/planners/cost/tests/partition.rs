@@ -109,8 +109,9 @@ fn program() -> Program {
     ] }
 }
 
-fn steady(inputs: &Database) -> cost::variables::Decided {
-    let program = program();
+fn steady(inputs: &Database) -> cost::variables::Decided { decide(&program(), inputs) }
+
+fn decide(program: &Program, inputs: &Database) -> cost::variables::Decided {
     let history = program.semi_naive(inputs);
     let evidence = profiled(&program, inputs);
     let input = planned(&program, &evidence);
@@ -157,4 +158,77 @@ fn uniform_levels_are_not_cut() {
     assert_eq!(decided.order.before, 0, "{:?}", decided.order.order);
     let cuts = decided.cuts.expect("a target that divides work and known sequences decide cuts");
     assert!(cuts.at.is_empty(), "{cuts:?}");
+}
+
+#[test]
+fn a_delta_whose_rows_share_few_keys_is_factored_at_its_key() {
+    // 2,000 roots over 5 keys `b`: R's own column `a` meets nothing else,
+    // so per key the output is {a} × {c}, and E and F are read once a key.
+    let mut database = inputs(|b| if b < 5 { ((100 + b * 50..150 + b * 50).collect(), 1) } else { (Vec::new(), 0) });
+    database.insert("Base", (0..2_000).map(|a| vec![a, a % 5]).collect());
+    let decided = steady(&database);
+    assert_eq!(decided.order.before, 0, "{:?}", decided.order.order);
+    assert_eq!(decided.factor, Some(vec!["b".to_owned()]));
+}
+
+#[test]
+fn a_delta_whose_every_column_is_read_again_is_not_factored() {
+    // V(h, b) :- V(h, f), S(f, b), T(h): `h` is also T's, so no key leaves
+    // the changing rows a column of their own.
+    let program = Program { inputs: vec![("Base", 2), ("S", 2), ("T", 1)], derived: vec![("V", 2)], rules: vec![
+        rule(atom("V", &[Var("h"), Var("f")]), &[atom("Base", &[Var("h"), Var("f")])]),
+        rule(atom("V", &[Var("h"), Var("b")]), &[atom("V", &[Var("h"), Var("f")]), atom("S", &[Var("f"), Var("b")]), atom("T", &[Var("h")])]),
+    ] };
+    let database: Database = BTreeMap::from([
+        ("Base", (0..2_000).map(|h| vec![h, h % 5]).collect::<Rows>()),
+        ("S", (0..5).flat_map(|f| (0..50).map(move |b| vec![f, 1_000 + f * 50 + b])).collect::<Rows>()),
+        ("T", (0..2_000).map(|h| vec![h]).collect::<Rows>()),
+    ]);
+    let decided = decide(&program, &database);
+    assert!(decided.order.factored.is_none() && decided.factor.is_none(), "{:?}", decided.factor);
+}
+
+/// The recursive DOOP rules of the measured versions, with their variables:
+/// each steady variant's factor key from the body alone (PLAN.md T5.0).
+#[test]
+fn the_doop_versions_factor_at_their_separator_keys() {
+    let v = |names: &[&'static str]| names.iter().map(|name| Var(name)).collect::<Vec<_>>();
+    let a = |relation: &'static str, names: &[&'static str]| atom(relation, &v(names));
+    let program = Program {
+        inputs: vec![("AHA", 3), ("Reach", 1), ("Assign", 2), ("AssignLocal", 3), ("SIF", 4), ("LIF", 4), ("SAI", 3), ("LAI", 3), ("HAT", 2), ("CT", 2), ("Super", 2), ("VarType", 2)],
+        derived: vec![("VPT", 2), ("IFPT", 3), ("AIPT", 2)],
+        rules: vec![
+            rule(a("VPT", &["heap", "var"]), &[a("AHA", &["heap", "var", "m"]), a("Reach", &["m"])]),
+            rule(a("VPT", &["heap", "to"]), &[a("Assign", &["from", "to"]), a("VPT", &["heap", "from"])]),
+            rule(a("VPT", &["heap", "to"]), &[a("Reach", &["m"]), a("AssignLocal", &["from", "to", "m"]), a("VPT", &["heap", "from"])]),
+            rule(a("IFPT", &["heap", "fld", "baseheap"]), &[a("Reach", &["m"]), a("SIF", &["from", "base", "fld", "m"]), a("VPT", &["heap", "from"]), a("VPT", &["baseheap", "base"])]),
+            rule(a("VPT", &["heap", "to"]), &[a("Reach", &["m"]), a("LIF", &["base", "sig", "to", "m"]), a("VPT", &["baseheap", "base"]), a("IFPT", &["heap", "sig", "baseheap"])]),
+            rule(a("AIPT", &["baseheap", "heap"]), &[a("Reach", &["m"]), a("SAI", &["from", "base", "m"]), a("VPT", &["baseheap", "base"]), a("VPT", &["heap", "from"]),
+                a("HAT", &["heap", "ht"]), a("HAT", &["baseheap", "bht"]), a("CT", &["bht", "ct"]), a("Super", &["ct", "ht"])]),
+            rule(a("VPT", &["heap", "to"]), &[a("Reach", &["m"]), a("LAI", &["base", "to", "m"]), a("VPT", &["baseheap", "base"]), a("AIPT", &["baseheap", "heap"]),
+                a("VarType", &["to", "t"]), a("HAT", &["baseheap", "bht"]), a("CT", &["bht", "bct"]), a("Super", &["t", "bct"])]),
+        ],
+    };
+    let database: Database = program.inputs.iter().map(|(name, arity)| (*name, Rows::from([vec![0; *arity]]))).collect();
+    let evidence = profiled(&program, &database);
+    let input = planned(&program, &evidence);
+    let planner = cost::variables::Planner::new(&input, &evidence).unwrap();
+    let mut keys = BTreeMap::new();
+    for (hole, declared) in input.holes.iter().enumerate() {
+        let Origin::Rule { seed: false, source_rule, original_delta: Some(delta), .. } = &declared.origin else { continue };
+        keys.insert((*source_rule, *delta), planner.factor_key(hole).unwrap());
+    }
+    let key = |names: &[&str]| Some(names.iter().map(|name| name.to_string()).collect::<Vec<_>>());
+    assert_eq!(keys, BTreeMap::from([
+        ((1, 1), key(&["from"])),                 // VPT_Assign@1
+        ((2, 2), key(&["from"])),                 // VPT_AssignLocal@2
+        ((3, 2), key(&["from"])),                 // IFPT_Store@2
+        ((3, 3), key(&["base"])),                 // IFPT_Store@3
+        ((4, 2), None),                           // VPT_LoadField@2: base and baseheap are read again
+        ((4, 3), key(&["baseheap", "sig"])),      // VPT_LoadField@3
+        ((5, 2), None),                           // AIPT_Store@2: baseheap's type is checked
+        ((5, 3), None),                           // AIPT_Store@3: heap's type is checked
+        ((6, 2), None),                           // VPT_LoadArray@2
+        ((6, 3), key(&["baseheap"])),             // VPT_LoadArray@3
+    ]));
 }
