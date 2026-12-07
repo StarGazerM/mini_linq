@@ -139,7 +139,7 @@ fn launch_fixture(deferred: bool) -> (Stack, Analysis) {
         },
         capacity: cq_lang_gpu::InitialCapacity::DispatchCount(cq_lang_gpu::ReservationSeed::Zero),
         reservation: cq_lang_gpu::Reservation::StripeBatch,
-        chains: vec![cq_lang_gpu::ChainExecution { strips, split_child: None }],
+        chains: vec![cq_lang_gpu::ChainExecution { strips, split_child: None, roots: Default::default() }],
         share: cq_lang_gpu::Share::None,
         meta: cq_lang_gpu::Meta::Fresh,
     }];
@@ -744,6 +744,57 @@ fn launch_checker_rejects_illegal_spread_share_and_meta() {
         execution.partition = cq_lang_gpu::Partition::Spread { max_rows: 5 };
         execution.share = cq_lang_gpu::Share::Expansions { slots: 0, min_chunks: 2 };
     }));
+}
+
+#[test]
+fn balance_is_selected_into_a_checked_launch_record() {
+    let (p, mut analysis) = launch_fixture(false);
+    analysis.refinement.roots = Roots::Spread;
+    analysis.launches[0].partition = cq_lang_gpu::Partition::Spread { max_rows: 5 };
+    analysis.launches[0].share = cq_lang_gpu::Share::Expansions { slots: 7, min_chunks: 2 };
+    let execution = analysis.launches[0].clone();
+    let factor = |keys: &[&str], payload: &[&str], group: Option<&str>| cq_lang_gpu::FactorRoot {
+        keys: keys.iter().map(|column| column.to_string()).collect(),
+        payload: payload.iter().map(|column| column.to_string()).collect(),
+        group: group.map(str::to_owned),
+    };
+    let units = |factor, select| vec![cq_lang_gpu::RootUnits { factor, select }];
+    // A dropped pool is recorded as no share; a kept one is the record's own.
+    let direct = cq_lang_gpu::select_balance(&execution, units(None, false), false).unwrap();
+    assert_eq!(direct.share, cq_lang_gpu::Share::None);
+    let roots = units(Some(factor(&["a"], &["b", "c"], Some("c"))), true);
+    let selected = cq_lang_gpu::select_balance(&execution, roots.clone(), true).unwrap();
+    assert_eq!(selected.share, execution.share);
+    assert_eq!(selected.chains[0].roots, roots[0]);
+    // The selected record prints, parses back equal, and meets the checker.
+    analysis.launches[0] = selected;
+    cq_lang_gpu::check(&p, &analysis).unwrap();
+    let records = analysis.records();
+    let parsed: cq_lang_gpu::Records = syn::parse2(records.to_token_stream()).unwrap();
+    assert_eq!(parsed.launches, records.launches);
+    // Every chain records its root units.
+    assert!(cq_lang_gpu::select_balance(&execution, vec![], true).is_err());
+    // A factored root has disjoint, nonempty keys and payload, and its group
+    // interval travels in a payload column.
+    for forged in [
+        factor(&[], &["b"], None),
+        factor(&["a"], &[], None),
+        factor(&["a"], &["a"], None),
+        factor(&["a"], &["b"], Some("a")),
+    ] {
+        assert!(cq_lang_gpu::select_balance(&execution, units(Some(forged.clone()), false), true).is_err());
+        let mut forged_record = analysis.clone();
+        forged_record.launches[0].chains[0].roots.factor = Some(forged);
+        reject_launch(&p, &forged_record);
+    }
+    // A frontier's relaunches keep their descriptor pools.
+    let mut frontier = execution.clone();
+    frontier.share = cq_lang_gpu::Share::Frontier { slots: 1024, min_chunks: 2, passes: 3 };
+    assert!(cq_lang_gpu::select_balance(&frontier, units(None, false), false).is_err());
+    // A select resizes a spread root only.
+    let (p, mut tiled) = launch_fixture(false);
+    tiled.launches[0].chains[0].roots.select = true;
+    reject_launch(&p, &tiled);
 }
 
 #[test]

@@ -1610,6 +1610,10 @@ impl Rows {
     pub fn run_provider(&self, name: &str) -> bool {
         self.run_providers.contains(name)
     }
+    /// Whether `name` is a recorded radix provider. Records no parameter use.
+    pub(crate) fn has_radix_provider(&self, name: &str) -> bool {
+        self.providers.get(name).is_some_and(|provider| provider.radix.is_some())
+    }
     /// The kernel ABI of a recorded radix provider.
     pub fn radix_provider(&self, name: &str) -> Option<&RadixKernel> {
         self.providers

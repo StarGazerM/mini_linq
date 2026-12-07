@@ -119,12 +119,37 @@ pub struct Strip {
     pub nested: Vec<usize>,
     pub fold: Option<FoldScope>,
 }
+/// GPU-FactorRoot: a chain's root rows grouped by `keys`, the root columns
+/// its operations read, which are the root source's leading physical fields.
+/// The chain runs once per group, on the group's first row. `payload` are
+/// the root's other columns, which only the output reads. With an
+/// output-read payload column the group's row interval travels in `group`
+/// and the terminal writes each leaf row times the group's rows (product);
+/// with none (`group == None`) the root is the distinct key projection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FactorRoot {
+    pub keys: Vec<String>,
+    pub payload: Vec<String>,
+    pub group: Option<String>,
+}
+/// The units a chain's root is divided into before its first strip runs.
+/// Selected once, before printing ([`select_balance`]); a printer reads them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RootUnits {
+    /// GPU-FactorRoot: one unit per key group instead of one per row.
+    pub factor: Option<FactorRoot>,
+    /// GPU-RootSelect: a select launch first keeps the root positions whose
+    /// first lookup has a match (of a factored root, each group's first row
+    /// only); the dispatch reads those positions.
+    pub select: bool,
+}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChainExecution {
     pub strips: Vec<Strip>,
     /// Last child strip at which a one-tile root must split; an earlier scan
     /// with enough children for the grid claims the split first.
     pub split_child: Option<usize>,
+    pub roots: RootUnits,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Execution {
@@ -372,7 +397,7 @@ pub(crate) fn derive(
                     for (operations, source) in levels(steps, deferred) {
                         strips.push(strip(operations, source, machine.block_threads as usize));
                     }
-                    ChainExecution { strips, split_child: None }
+                    ChainExecution { strips, split_child: None, roots: RootUnits::default() }
                 })
                 .collect();
             let width = dispatch.parts.unwrap_or(machine.block_threads as usize);
@@ -811,6 +836,56 @@ pub fn request_frontier(program: &Program, analysis: &mut crate::Analysis, passe
     check(program, analysis)
 }
 
+/// GPU-Launch: what a launch's recorded balance must satisfy whatever
+/// selected it. Root units divide one chain; a select needs the spread
+/// root it resizes; a factored root has disjoint, nonempty keys and payload
+/// and carries its group interval in a payload column.
+fn balance(execution: &Execution) -> Result<(), &'static str> {
+    for chain in &execution.chains {
+        let RootUnits { factor, select } = &chain.roots;
+        if (factor.is_some() || *select) && execution.chains.len() != 1 {
+            return Err("root units divide a single chain");
+        }
+        if *select && !matches!(execution.partition, Partition::Spread { .. }) {
+            return Err("GPU-RootSelect requires a spread root");
+        }
+        if let Some(FactorRoot { keys, payload, group }) = factor {
+            let distinct: std::collections::BTreeSet<&String> = keys.iter().chain(payload).collect();
+            if keys.is_empty() || payload.is_empty() || distinct.len() != keys.len() + payload.len() {
+                return Err("GPU-FactorRoot requires disjoint, nonempty key and payload columns");
+            }
+            if group.as_ref().is_some_and(|group| !payload.contains(group)) {
+                return Err("GPU-FactorRoot carries its group interval in a payload column");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Checked GPU-IR refinement of one launch's balance, selected once before
+/// printing: each chain's root units, and whether the recorded expansion
+/// pool is kept. Dropping the pool records `Share::None` (the block that
+/// claimed a root tile expands all of its descendants), which is always a
+/// valid schedule; a frontier's relaunches need their descriptors.
+pub fn select_balance(execution: &Execution, roots: Vec<RootUnits>, pool: bool) -> syn::Result<Execution> {
+    let error = |message: &str| syn::Error::new(proc_macro2::Span::call_site(), format!("GPU-Launch: {message}"));
+    if roots.len() != execution.chains.len() {
+        return Err(error("every chain records its root units"));
+    }
+    let mut selected = execution.clone();
+    for (chain, roots) in selected.chains.iter_mut().zip(roots) {
+        chain.roots = roots;
+    }
+    if !pool {
+        if matches!(selected.share, Share::Frontier { .. }) {
+            return Err(error("GPU-FrontierResume keeps its descriptor pools"));
+        }
+        selected.share = Share::None;
+    }
+    balance(&selected).map_err(error)?;
+    Ok(selected)
+}
+
 /// GPU-Launch checker: validate supplied launch records against the
 /// checked dispatches without selecting defaults. Any positive implicit strip
 /// is sound; explicit tiles, fold scopes and the output protocol are facts.
@@ -878,6 +953,7 @@ pub fn check(program: &Program, analysis: &crate::Analysis) -> syn::Result<()> {
                 "root partition contradicts the recorded roots policy",
             ));
         }
+        balance(execution).map_err(|message| error(message))?;
         // GPU-ExpansionShare: sharing is optional; when recorded, the dispatch
         // is a spread single chain that expands at least once, with between
         // one and 65,536 pool slots and a u32 batch threshold.

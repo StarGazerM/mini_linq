@@ -20,6 +20,8 @@ use quote::{format_ident, quote};
 use crate::realize::grouped_boundary;
 use crate::rows::{DeviceRow, Rows};
 
+mod balance;
+
 fn error(message: impl std::fmt::Display) -> syn::Error {
     syn::Error::new(Span::call_site(), message)
 }
@@ -1866,15 +1868,15 @@ struct Kernel<'c, 'p> {
     factor: Option<FactorRoot>,
 }
 
-/// GPU-FactorRoot (D1, distinct-key level-wise execution): a root source whose
-/// physical field order begins with every root column the chain reads (J) and
-/// ends with columns nothing but the output reads (P). Root lanes live only on
-/// the first row of each J group. With an output-read P (product mode) the
-/// group's row interval travels packed `(begin << 32) | end` in the first P
+/// The device slots of a chain's recorded GPU-FactorRoot
+/// ([`cq_lang_gpu::FactorRoot`]): the root source's physical field order
+/// begins with the key columns (J) and ends with the payload columns (P). Root
+/// lanes live only on the first row of each J group. In product mode the
+/// group's row interval travels packed `(begin << 32) | end` in the `group`
 /// slot, so the suffix runs once per group and the terminal writes the product
-/// of each leaf row with the group's rows. With no P column read at all
-/// (distinct mode, `group == None`, DL-FanBack roots) the root is the distinct
-/// J projection under the set terminal and the ordinary terminal writes.
+/// of each leaf row with the group's rows. In distinct mode (`group == None`,
+/// DL-FanBack roots) the root is the distinct J projection under the set
+/// terminal and the ordinary terminal writes.
 #[derive(Clone)]
 struct FactorRoot {
     source: String,
@@ -1940,19 +1942,28 @@ struct StripeInput {
     load: TokenStream,
 }
 
+/// Device slots of a publication's output columns.
+fn output_slots(
+    compiler: &Compiler<'_>,
+    packed_columns: Option<&Vec<String>>,
+    flat_layout: Option<&FlatRows>,
+) -> syn::Result<BTreeSet<usize>> {
+    if let Some(columns) = packed_columns {
+        columns
+            .iter()
+            .filter(|column| !compiler.rows.is_capture_output(column))
+            .map(|column| compiler.slot(column))
+            .collect()
+    } else {
+        flat_layout.into_iter().flat_map(|layout| &layout.columns)
+            .map(|column| compiler.slot(column))
+            .collect()
+    }
+}
+
 impl Kernel<'_, '_> {
     fn output_slots(&self) -> syn::Result<BTreeSet<usize>> {
-        if let Some(columns) = &self.packed_columns {
-            columns
-                .iter()
-                .filter(|column| !self.compiler.rows.is_capture_output(column))
-                .map(|column| self.compiler.slot(column))
-                .collect()
-        } else {
-            self.flat_layout.into_iter().flat_map(|layout| &layout.columns)
-                .map(|column| self.compiler.slot(column))
-                .collect()
-        }
+        output_slots(self.compiler, self.packed_columns.as_ref(), self.flat_layout)
     }
 
     /// Backwards column liveness follows the checked row functions and provider
@@ -2209,21 +2220,22 @@ impl Kernel<'_, '_> {
     }
 
     /// Formal rule GPU-RootSelect: the select kernel's per-row test, `__member_found`
-    /// for the chain's first lookup, when that lookup is a range expansion of
-    /// a radix or run provider keyed by root columns. Only the key columns are
-    /// decoded from `source`. `None` when the chain does not start that way.
+    /// for the chain's first lookup, a range expansion of a radix or run
+    /// provider keyed by root columns. Only the key columns are decoded from
+    /// `source`. The launch record selects it; a chain that does not start
+    /// that way contradicts its record.
     /// The row planner records the test's parameter uses (the caller scopes them).
-    fn root_select(&mut self, operations: &[Operation], source: &str) -> syn::Result<Option<TokenStream>> {
+    fn root_select(&mut self, operations: &[Operation], source: &str) -> syn::Result<TokenStream> {
         // The root strip's own tile and flatten come first.
         let Some(Operation::Lookup { provider, keys, membership: false, negated: false, smallest: None, witness: None }) =
             operations.iter().find(|operation| !matches!(operation, Operation::Tile | Operation::Flatten))
         else {
-            return Ok(None);
+            return Err(error("GPU-RootSelect: the recorded select's chain does not start with a range expansion"));
         };
         if self.virtual_range.as_deref() == Some(provider.as_str())
             || (self.compiler.rows.radix_provider(provider).is_none() && !self.compiler.rows.run_provider(provider))
         {
-            return Ok(None);
+            return Err(error("GPU-RootSelect: the recorded select's expansion is not a radix or run provider"));
         }
         let mut row = DeviceRow::default();
         let mut declarations = TokenStream::new();
@@ -2251,67 +2263,37 @@ impl Kernel<'_, '_> {
             }
             None => TokenStream::new(),
         };
-        Ok(Some(quote! {
+        Ok(quote! {
             #declarations
             if __live { #load }
             #lookup
             #first
-        }))
+        })
     }
 
-    /// GPU-FactorRoot eligibility, structural and per chain: a sorted run
-    /// source whose physical fields `0..|J|` are exactly the root columns any
-    /// operation reads and at least one other root column nothing but the
-    /// output reads, with no store, fold or canonicalization (the terminal is
-    /// a set). Product mode also needs a plain gathered terminal (no sink or
-    /// virtual range); distinct mode keeps the ordinary terminal.
-    fn factor_root(&self, operations: &[Operation], source: &str) -> syn::Result<Option<FactorRoot>> {
-        if !self.compiler.factor_roots || self.sink.is_some() || self.virtual_range.is_some() {
-            return Ok(None);
-        }
-        if operations.iter().any(|op| matches!(op, Operation::Store | Operation::Fold(_) | Operation::Canon
-            | Operation::Lookup { witness: Some(_), membership: false, .. })) {
-            return Ok(None);
-        }
-        let Some(fields) = self.compiler.rows.run_source_fields(source) else {
-            return Ok(None);
+    /// The device slots of the chain's recorded GPU-FactorRoot. The record's
+    /// keys must be the leading physical fields of the run source it factors.
+    fn factor_slots(&self, record: &cq_lang_gpu::FactorRoot, source: &str) -> syn::Result<FactorRoot> {
+        let slots = |columns: &[String]| {
+            columns.iter().map(|column| self.compiler.slot(column)).collect::<syn::Result<BTreeSet<usize>>>()
         };
-        let mut reads = BTreeSet::new();
-        for operation in operations {
-            match operation {
-                Operation::Lookup { keys, smallest, witness, .. } => {
-                    if let Some(w) = witness { self.compiler.witness_parent_slots(w, &mut reads)?; }
-                    for key in keys {
-                        reads.insert(self.compiler.slot(key)?);
-                    }
-                    if let Some(probe) = smallest {
-                        reads.extend(self.compiler.smallest_carried(probe)?);
-                    }
-                }
-                Operation::Map(name, input) => {
-                    self.compiler.rows.map_live_columns(name, input, &mut reads)?;
-                }
-                _ => {}
-            }
+        let (keys, payload) = (slots(&record.keys)?, slots(&record.payload)?);
+        let mut fields = self.compiler.rows.run_source_fields(source)
+            .ok_or_else(|| error("GPU-FactorRoot: the recorded root is not a sorted run source"))?
+            .to_vec();
+        fields.sort_by_key(|&(_, field)| field);
+        let leading = fields.iter().take_while(|(slot, _)| keys.contains(slot)).count();
+        if fields[..leading].iter().map(|&(slot, _)| slot).collect::<BTreeSet<usize>>() != keys
+            || fields[leading..].iter().any(|(slot, _)| !payload.contains(slot))
+        {
+            return Err(error("GPU-FactorRoot: the recorded keys are not the root source's leading fields"));
         }
-        let mut ordered = fields.to_vec();
-        ordered.sort_by_key(|&(_, field)| field);
-        let split = ordered.iter().take_while(|(slot, _)| reads.contains(slot)).count();
-        let keys: BTreeSet<usize> = ordered[..split].iter().map(|&(slot, _)| slot).collect();
-        let payload: BTreeSet<usize> = ordered[split..].iter().map(|&(slot, _)| slot).collect();
-        let output = self.output_slots()?;
-        if keys.is_empty() || payload.is_empty() || payload.iter().any(|slot| reads.contains(slot)) {
-            return Ok(None);
-        }
-        // Product mode carries the group interval in an output-read P slot,
-        // which the gathered terminal keeps per leaf row.
-        let group = payload.iter().copied().find(|slot| output.contains(slot));
-        Ok(Some(FactorRoot {
+        Ok(FactorRoot {
             source: source.to_owned(),
-            group,
             keys,
             payload,
-        }))
+            group: record.group.as_deref().map(|column| self.compiler.slot(column)).transpose()?,
+        })
     }
 
     /// Whether the root row at `position` has the current row's J values.
@@ -3384,7 +3366,7 @@ pub(crate) fn translate_with_metadata(
             ));
         }
     }
-    if let Some(directory) = std::env::var_os("CQ_GPU_SEQUENCE_DUMP") {
+    let dump = if let Some(directory) = std::env::var_os("CQ_GPU_SEQUENCE_DUMP") {
         // Dump before row translation so an unrealizable program is still visible.
         let mut fingerprint = std::collections::hash_map::DefaultHasher::new();
         let stack = refined_stack(original, structures, program, &analysis.refinement).to_string();
@@ -3399,7 +3381,10 @@ pub(crate) fn translate_with_metadata(
                 path.display()
             ))
         })?;
-    }
+        Some(path)
+    } else {
+        None
+    };
     if let Some(rule) = rule {
         rule.check_rows(physical, analysis)?;
     }
@@ -3424,6 +3409,8 @@ pub(crate) fn translate_with_metadata(
         factor_roots,
     };
     let mut kernels = Vec::new();
+    // The launch record of each dispatch with its selected balance.
+    let mut selected_launches = Vec::new();
     let mut launches = Vec::new();
     let mut program_preparations = Vec::new();
     let mut reservation_seeds = Vec::new();
@@ -4274,6 +4261,26 @@ pub(crate) fn translate_with_metadata(
             && virtual_range.is_none() && matches!(record.storage, PublicationStorage::PackedKeys(_))
             && !chains.iter().flat_map(|c| &c.operations).any(|op| matches!(op, Operation::Fold(_)));
         let packed_columns = packed_columns(&record.storage);
+        // GPU-Launch balance: root units and the expansion pool are selected
+        // once, here, before any kernel of this dispatch is printed. From
+        // here on the printer reads the selected record only.
+        let execution = &balance::select(
+            &compiler,
+            &balance::Published {
+                virtual_range: virtual_range.as_deref(),
+                packed_columns: packed_columns.as_ref(),
+                flat_layout: match &record.storage {
+                    PublicationStorage::FlatRows(layout) => Some(layout),
+                    PublicationStorage::PackedKeys(_) => None,
+                },
+                witness_cut: analysis.witness_schedules.values().any(|schedule|
+                    matches!(schedule, cq_lang_sequence::WitnessSchedule::Cooperative {
+                        parents: Some(cq_lang_sequence::WitnessParents::Stored(parents)) } if parents == &publication)),
+            },
+            execution,
+            &chains,
+        )?;
+        selected_launches.push(execution.clone());
         let local_packing = record
             .storage
             .codec()
@@ -4583,18 +4590,11 @@ pub(crate) fn translate_with_metadata(
                     quote!(#(#copy)*)
                 }
             } else {
-                // GPU-FactorRoot: decided per chain before the select test,
-                // which then keeps only each group's first row.
-                // A witness cut assigns an ordinal to *each* bag parent;
-                // terminal set-only root factoring cannot erase equal ones.
-                let witness_cut = analysis.witness_schedules.values().any(|schedule|
-                    matches!(schedule, cq_lang_sequence::WitnessSchedule::Cooperative {
-                        parents: Some(cq_lang_sequence::WitnessParents::Stored(parents)) } if parents == &publication));
-                generator.factor = if chains.len() == 1 && !witness_cut {
-                    generator.factor_root(&chain.operations, &chain.source)?
-                } else {
-                    None
-                };
+                // GPU-FactorRoot: the recorded root, resolved before the
+                // select test, which then keeps only each group's first row.
+                generator.factor = execution.chains[chain_index].roots.factor.as_ref()
+                    .map(|factor| generator.factor_slots(factor, &chain.source))
+                    .transpose()?;
                 match generator.factor.clone() {
                     Some(factor) => {
                         // Diagnostic record of each factored dispatch (build time).
@@ -4620,14 +4620,10 @@ pub(crate) fn translate_with_metadata(
             // Capture the absolute source position *after* selected-root and
             // chunk remapping. A compact never merges equal-valued root rows.
             let source = if cooperative { quote! { __cq_root_ordinal = __position; #source } } else { source };
-            // GPU-RootSelect: a spread single chain whose first step expands
-            // a radix/run lookup keyed by root columns first runs a select
-            // kernel that keeps the root positions with at least one match;
-            // the dispatch's root reads those positions only.
-            let select_test = if chains.len() == 1
-                && chain.stored.is_none()
-                && matches!(execution.partition, cq_lang_gpu::Partition::Spread { .. })
-            {
+            // GPU-RootSelect, as recorded: a select kernel first keeps the
+            // root positions with at least one match in the chain's first
+            // lookup; the dispatch's root reads those positions only.
+            let select_test = if execution.chains[chain_index].roots.select {
                 // The select kernel's uses are the row planner's facts for its
                 // own test; the dispatch keeps its own (and also reads them).
                 let dispatch_uses = compiler.rows.abi_uses();
@@ -4637,7 +4633,7 @@ pub(crate) fn translate_with_metadata(
                 for name in &dispatch_uses {
                     compiler.rows.use_parameter(&format_ident!("{name}"));
                 }
-                test
+                Some(test)
             } else {
                 None
             };
@@ -4722,15 +4718,8 @@ pub(crate) fn translate_with_metadata(
             };
             // GPU-ExpansionShare: the busy and hungry words follow the
             // dispatch's cursor words; the pool starts at the next even word.
-            // With one uncompacted expansion, distribute the original roots
-            // without a pool of polling helpers. Compaction can concentrate
-            // expensive ranges in a few tiles. Authored frontier relaunches
-            // always need their descriptors, regardless of either condition.
-            let direct = !cooperative && !frontier && execution.chains[chain_index].strips.len() == 2
-                && root_select.is_none();
-            if let Share::Expansions { slots, min_chunks } | Share::Frontier { slots, min_chunks, .. } = execution.share
-                && !direct
-            {
+            // The record holds a pool only where the selection kept one.
+            if let Share::Expansions { slots, min_chunks } | Share::Frontier { slots, min_chunks, .. } = execution.share {
                 let busy = 4 + chains.len();
                 parameters.push(abi_parameter(format_ident!("__cq_share"), syn::parse_quote!(*mut u32)));
                 arguments.push(abi_argument(format_ident!("__cq_share"), quote!(__cq_share)));
@@ -6128,6 +6117,14 @@ pub(crate) fn translate_with_metadata(
             range: virtual_range,
             packed: packed_columns,
         });
+    }
+    if let Some(path) = &dump {
+        // The printed records with each dispatch's selected balance.
+        let records = cq_lang_gpu::Records { launches: selected_launches, ..analysis.records() };
+        let path = path.with_extension("launches");
+        std::fs::write(&path, quote!(#records).to_string()).map_err(|err| {
+            error(format!("cannot dump launch records to {}: {err}", path.display()))
+        })?;
     }
     if output.is_none() {
         let provider = terminal_record.storage.canonical_provider();

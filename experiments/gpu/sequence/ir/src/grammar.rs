@@ -377,7 +377,9 @@ record_enum! {
 
 record_struct! {
     Strip { rows, items, nested, fold }
-    ChainExecution { strips, split_child }
+    FactorRoot { keys, payload, group }
+    RootUnits { factor, select }
+    ChainExecution { strips, split_child, roots }
     Execution { partition, block_threads, publication, offsets, fold, synchronization, capacity, reservation, chains, share, meta }
     ProviderLayout { provider, abi, keys, payload, directory, radix }
     RadixParams { ratio, radix_bits, merge_tile_rows, block_threads }
