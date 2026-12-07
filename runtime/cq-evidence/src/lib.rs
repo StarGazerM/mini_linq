@@ -54,6 +54,9 @@ pub struct DatasetEvidence {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub constants: BTreeMap<String, ScalarFact>,
     /// Degree statistics a planner requested (PLANNING-REDESIGN, PS-Fact).
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub degrees: Vec<DegreeEvidence>,
+    /// Degree sequences a planner requested (PS-Sequence): the largest unit
+    /// of work below a key is bounded from them (planner-redo THEORY-PARTITION Thm 3).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub sequences: Vec<SequenceEvidence>,
 }
 /// The rows of one relation whose `fixed` columns hold the given values.
 /// Relations are named as the program declares them, columns by declared
@@ -154,6 +157,62 @@ impl DegreeRequest {
 pub struct DegreeEvidence {
     pub request: DegreeRequest,
     pub value: RationalFact,
+}
+/// PS-Sequence: the degree sequence of `rows` on `columns`, the rows each
+/// distinct key of those columns holds. No columns: one key, all rows.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SequenceRequest { pub rows: Selection, pub columns: Vec<usize> }
+impl SequenceRequest {
+    /// The fact id of this request: unique per request, stable across runs.
+    pub fn id(&self) -> String {
+        format!("sequence:{}[{}]", self.rows.id(), self.columns.iter().map(usize::to_string).collect::<Vec<_>>().join(","))
+    }
+    fn check(&self) -> Result<()> {
+        nonblank(&self.rows.relation)?;
+        ensure(self.rows.fixed.windows(2).all(|pair| pair[0].0 < pair[1].0), "selection columns must ascend without repeats")?;
+        ensure(self.columns.windows(2).all(|pair| pair[0] < pair[1]), "sequence columns must ascend without repeats")
+    }
+}
+/// A degree sequence, largest first: `heavy` exactly, then `light` more
+/// keys, each holding at most `light_max` rows, `light_rows` rows together.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DegreeSequence { pub heavy: Vec<u64>, pub light: u64, pub light_max: u64, pub light_rows: u64 }
+impl DegreeSequence {
+    /// Keys kept exactly at most.
+    pub const HEAVY: usize = 1 << 16;
+    /// PS-Sequence: the sequence of the given per-key row counts, keeping
+    /// exactly the largest and every key holding more than four times the
+    /// mean (at most `HEAVY`); the rest is the light tail.
+    pub fn of(mut degrees: Vec<u64>) -> Self {
+        degrees.retain(|degree| *degree > 0);
+        degrees.sort_unstable_by(|left, right| right.cmp(left));
+        let rows: u64 = degrees.iter().sum();
+        let keys = degrees.len() as u64;
+        let kept = degrees.iter().take(Self::HEAVY).enumerate()
+            .take_while(|(at, degree)| *at == 0 || u128::from(**degree) * u128::from(keys) > 4 * u128::from(rows))
+            .count();
+        let tail = &degrees[kept..];
+        Self {
+            heavy: degrees[..kept].to_vec(), light: tail.len() as u64,
+            light_max: tail.first().copied().unwrap_or(0), light_rows: tail.iter().sum(),
+        }
+    }
+    fn check(&self) -> Result<()> {
+        ensure(self.heavy.windows(2).all(|pair| pair[0] >= pair[1]) && !self.heavy.contains(&0), "heavy degrees must be positive and nonincreasing")?;
+        ensure(self.heavy.last().is_none_or(|last| self.light_max <= *last), "a light degree exceeds a heavy one")?;
+        let light = u128::from(self.light);
+        ensure(if light == 0 { self.light_max == 0 && self.light_rows == 0 }
+            else { light <= u128::from(self.light_rows) && u128::from(self.light_rows) <= light * u128::from(self.light_max) }, "light tail inconsistent with its keys")
+    }
+}
+/// A requested degree sequence and its value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SequenceEvidence {
+    pub request: SequenceRequest,
+    pub value: Fact<DegreeSequence>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -304,7 +363,7 @@ pub enum Claim { Equal, Upper, Lower, Interval, Observation }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Unit {
-    Rows, Distinct, Degree, Rounds, Scalar, Ratio,
+    Rows, Distinct, Degree, Rounds, Scalar, Ratio, Sequence,
     #[serde(rename = "declared-row-work")]
     DeclaredRowWork,
 }
@@ -419,7 +478,21 @@ pub struct TargetEvidence {
     /// What a row read once a round before the changing occurrence costs,
     /// in bindings (VP-Place); absent where it costs a binding.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub scan_per_row_s: Option<RationalFact>,
+    /// THEORY-PARTITION: what dividing a launch's work costs on the target;
+    /// absent where the planner charges no makespan (one worker).
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub partition: Option<PartitionCosts>,
     pub configuration_hash: String,
+}
+/// THEORY-PARTITION Thm 2: the workers a launch divides its work over, what
+/// one more phase and one frontier row cost, in bindings, and the most
+/// frontier rows one cut may hold.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PartitionCosts {
+    pub workers: RationalFact,
+    pub phase: RationalFact,
+    pub frontier_row: RationalFact,
+    pub capacity: RationalFact,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -926,11 +999,21 @@ impl DatasetEvidence {
             ensure(matches!(degree.value.claim, Claim::Equal | Claim::Observation), "a degree fact is one measured value")?;
             checker.rational(&degree.value, degree.request.unit())?;
         }
+        let mut sequenced = BTreeSet::new();
+        for sequence in &self.sequences {
+            sequence.request.check()?;
+            ensure(sequenced.insert(&sequence.request), "repeated sequence request")?;
+            ensure(sequence.value.id == sequence.request.id(), "a sequence fact is named by its request")?;
+            ensure(matches!(sequence.value.claim, Claim::Equal | Claim::Observation), "a sequence fact is one measured value")?;
+            checker.fact(&sequence.value, Unit::Sequence)?;
+            sequence.value.value.as_ref().map_or(Ok(()), DegreeSequence::check)?;
+        }
         for (target, costs) in &self.targets {
             ensure(matches!(target.as_str(), "cpu" | "cpu-par" | "gpu"), "unknown target")?;
             ensure(costs.unit == Unit::DeclaredRowWork, "target unit must be declared_row_work")?;
             digest(&costs.configuration_hash)?;
-            for f in [&costs.build_per_row_h, &costs.merge_per_row_m].into_iter().chain(&costs.index_per_group_g).chain(&costs.scan_per_row_s) {
+            let partition = costs.partition.iter().flat_map(|costs| [&costs.workers, &costs.phase, &costs.frontier_row, &costs.capacity]);
+            for f in [&costs.build_per_row_h, &costs.merge_per_row_m].into_iter().chain(&costs.index_per_group_g).chain(&costs.scan_per_row_s).chain(partition) {
                 checker.rational(f, Unit::DeclaredRowWork)?;
                 ensure(f.claim == Claim::Equal && matches!(f.source, Source::Declared | Source::Calibrated | Source::Exact), "target h/m must be supplied exact rational constants")?;
                 if let Some(run) = &f.provenance.run { ensure(run.configuration_hash == costs.configuration_hash, "target calibration configuration mismatch")?; }
@@ -1167,7 +1250,7 @@ impl DatasetEvidence {
             relations: self.relations.clone(), premises: self.premises.clone(),
             relative: self.relative.clone(), targets: self.targets.clone(),
             observations: Observations { rounds: self.observations.rounds.clone(), steps: Vec::new() },
-            constants: self.constants.clone(), degrees: Vec::new(),
+            constants: self.constants.clone(), degrees: Vec::new(), sequences: Vec::new(),
         }
     }
 }

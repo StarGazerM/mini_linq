@@ -443,7 +443,7 @@ impl Doop {
             ..unit(id) };
         let group = measured("cpu.g", "24", "1", "one grouped index of the CPU engine on bloat, 2026-11-19: 380 ns a group against 16 ns a binding");
         let scan = measured("cpu.s", "1", "16", "the written VPT_Cast loop of the CPU engine on bloat, 2026-11-19: 1.09 ns a row against 16 ns a binding");
-        evidence.targets.insert("cpu".into(), ev::TargetEvidence { unit: ev::Unit::DeclaredRowWork, index_per_group_g: Some(group), scan_per_row_s: Some(scan),
+        evidence.targets.insert("cpu".into(), ev::TargetEvidence { unit: ev::Unit::DeclaredRowWork, index_per_group_g: Some(group), scan_per_row_s: Some(scan), partition: None,
             configuration_hash: export::sha256(serde_json::to_vec(&configuration).unwrap()), build_per_row_h: unit("cpu.h"), merge_per_row_m: unit("cpu.m") });
         for (field, value) in self.constants(dataset) {
             evidence.constants.insert(field.clone(), ev::Fact { id: format!("constant:{field}"), source: ev::Source::Declared, claim: ev::Claim::Equal,

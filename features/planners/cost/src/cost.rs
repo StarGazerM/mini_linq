@@ -10,6 +10,7 @@ pub mod enumerate;
 pub mod estimate;
 pub mod inferred;
 pub(crate) mod rank;
+pub mod skew;
 pub mod variables;
 
 /// How a target executes a partial read that introduces a variable: a

@@ -42,6 +42,8 @@ struct Captured {
     failure: Option<String>,
     requests: Vec<ev::DegreeRequest>,
     degrees: cq_storage::statistics::Degrees,
+    /// PS-Sequence: the rows of each requested key, per request.
+    sequences: Vec<Counting>,
     /// Per relation, the rows the program holds, where it reported or passed them.
     rows: Vec<Option<u64>>,
     /// Per relation, whether a request compares the rounds of its rows.
@@ -50,12 +52,30 @@ struct Captured {
     /// A code per text value: degrees compare values for equality only.
     text: HashMap<String, i64>,
 }
+/// PS-Sequence: the rows each key of one request holds, by the key's 64-bit
+/// hash. A collision merges two keys into one of their summed rows: the
+/// sequence then dominates the true one, which keeps every bound read from
+/// it an upper bound.
+struct Counting { request: ev::SequenceRequest, relation: usize, keys: HashMap<u64, u64> }
+impl Counting {
+    fn count(&mut self, cells: &[i64]) {
+        if !self.request.rows.fixed.iter().all(|(column, value)| cells[*column] == *value) { return; }
+        let key = self.request.columns.iter().fold(0x9e37_79b9_7f4a_7c15u64, |state, &column| (state.rotate_left(23) ^ cells[column] as u64).wrapping_mul(0xd6e8_feb8_6659_fd93));
+        *self.keys.entry(key).or_default() += 1;
+    }
+}
 impl Captured {
-    fn new(program: &round::Program, requests: Vec<ev::DegreeRequest>) -> Result<Self> {
+    fn new(program: &round::Program, requests: Vec<ev::DegreeRequest>, sequences: Vec<ev::SequenceRequest>) -> Result<Self> {
         let declarations = &program.storage.incremental.strata.source.declarations;
         let names: Vec<String> = declarations.iter().map(|declaration| declaration.name.to_string()).collect();
         let relations: Vec<(&str, usize)> = names.iter().map(String::as_str).zip(declarations.iter().map(|declaration| declaration.columns.len())).collect();
         let degrees = cq_load::stats::admitted_degrees(&requests, &relations).map_err(|e| invalid(e.to_string()))?;
+        let sequences = sequences.into_iter().map(|request| {
+            let (relation, arity) = relations.iter().enumerate().find(|(_, (name, _))| *name == request.rows.relation)
+                .map(|(at, (_, arity))| (at, *arity)).ok_or_else(|| invalid(format!("no relation {} for a sequence request", request.rows.relation)))?;
+            require(request.columns.iter().chain(request.rows.fixed.iter().map(|(column, _)| column)).all(|column| *column < arity), "a sequence request names a column its relation lacks")?;
+            Ok(Counting { request, relation, keys: HashMap::new() })
+        }).collect::<Result<Vec<_>>>()?;
         let mut rounds = vec![false; relations.len()];
         let mut compared = |name: &str| if let Some(relation) = names.iter().position(|known| known == name) { rounds[relation] = true; };
         for request in &requests {
@@ -72,9 +92,11 @@ impl Captured {
         }
         Ok(Self {
             expected_round: erased_round(program.clone()), begun: false, completed: false, failure: None,
-            requests, degrees, rows: vec![None; relations.len()], rounds, cells: Vec::new(), text: HashMap::new(),
+            requests, degrees, sequences, rows: vec![None; relations.len()], rounds, cells: Vec::new(), text: HashMap::new(),
         })
     }
+    /// Whether a sequence request counts this relation's rows.
+    fn counts(&self, relation: usize) -> bool { self.sequences.iter().any(|counting| counting.relation == relation) }
     /// The cells of a row as the degrees take them.
     fn cells(&mut self, row: &dyn CalibrationRow) -> Result<()> {
         self.cells.clear();
@@ -98,11 +120,12 @@ impl Captured {
         self.degrees.observe(relation, &self.cells);
         Ok(())
     }
-    fn admit(&mut self, relation: usize, age: Age, row: &dyn CalibrationRow) -> Result<()> {
+    fn admit(&mut self, relation: usize, age: Age, row: &dyn CalibrationRow, degrees: bool) -> Result<()> {
         let stamp = |at: usize| u32::try_from(at).map_err(|_| invalid("a program published more than 2^32 times"));
         let (published, horizon) = (stamp(age.published)?, stamp(age.horizon)?);
         self.cells(row)?;
-        self.degrees.admit(relation, published, horizon, &self.cells);
+        if degrees { self.degrees.admit(relation, published, horizon, &self.cells); }
+        for counting in self.sequences.iter_mut().filter(|counting| counting.relation == relation) { counting.count(&self.cells); }
         Ok(())
     }
     /// The supplied evidence with this run's degree facts. The run is bound
@@ -126,7 +149,16 @@ impl Captured {
         };
         let values = self.requests.into_iter().zip(self.degrees.finish()).map(|(request, (numerator, denominator))| (request, numerator, denominator)).collect();
         let mut evidence = baseline.clone();
-        evidence.degrees = cq_load::stats::bind_degrees(values, &baseline.dataset.hash, ev::Source::Calibrated, ev::Claim::Observation, provenance);
+        evidence.degrees = cq_load::stats::bind_degrees(values, &baseline.dataset.hash, ev::Source::Calibrated, ev::Claim::Observation, provenance.clone());
+        let provenance = ev::Provenance { method: "per-key row counts of the relations a completed run holds, keys by 64-bit hash".into(), ..provenance };
+        evidence.sequences = self.sequences.into_iter().map(|counting| ev::SequenceEvidence {
+            value: ev::Fact {
+                id: counting.request.id(), source: ev::Source::Calibrated, claim: ev::Claim::Observation,
+                value: Some(ev::DegreeSequence::of(counting.keys.into_values().collect())), lower: None, upper: None,
+                dataset_hash: baseline.dataset.hash.clone(), provenance: provenance.clone(), unit: ev::Unit::Sequence,
+            },
+            request: counting.request,
+        }).collect();
         evidence.check().map_err(evidence_error)?;
         Ok(evidence)
     }
@@ -170,9 +202,10 @@ impl Observer for Recorder {
             require(state.begun && !state.completed, "a relation outside its program invocation")?;
             require(relation < state.rows.len() && state.rows[relation].is_none(), "a relation the program does not declare, or offered twice")?;
             let mut held = rows.map(|rows| rows as u64);
-            if state.degrees.wants(relation) {
+            let (degrees, counts) = (state.degrees.wants(relation), state.counts(relation));
+            if degrees || counts {
                 let (mut passed, mut failure) = (0u64, None);
-                pass(&mut |age, row| if failure.is_none() { passed += 1; failure = state.admit(relation, age, row).err(); });
+                pass(&mut |age, row| if failure.is_none() { passed += 1; failure = state.admit(relation, age, row, degrees).err(); });
                 if let Some(failure) = failure { return Err(failure); }
                 require(held.is_none_or(|held| held == passed), "a relation passed other rows than it holds")?;
                 held = Some(passed);
@@ -209,8 +242,8 @@ pub fn try_measure<T>(
     let target = target_name(input.configuration.target);
     crate::cost::bounds::validate_context(input, baseline, target)?;
     // PS-Derive: what the variable planner can ask for, at the baseline's constants.
-    let requests = crate::cost::variables::Planner::new(input, baseline)?.requests()?;
-    let recorder = Arc::new(Recorder(Mutex::new(Captured::new(&program, requests)?)));
+    let planner = crate::cost::variables::Planner::new(input, baseline)?;
+    let recorder = Arc::new(Recorder(Mutex::new(Captured::new(&program, planner.requests()?, planner.sequences()?)?)));
     let value = cq_storage::statistics::collection::with_observer(recorder.clone(), run)?;
     let recorder = Arc::try_unwrap(recorder).map_err(|_| invalid("the calibration observer is still held after the query"))?;
     let captured = recorder.0.into_inner().map_err(|_| invalid("calibration observer was poisoned"))?;

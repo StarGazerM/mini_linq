@@ -6,10 +6,10 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cq_datalog_incremental::RulePlan;
-use cq_evidence::{DatasetEvidence, DegreeRequest, Reach, Scalar, Selection};
+use cq_evidence::{DatasetEvidence, DegreeRequest, Reach, Scalar, Selection, SequenceRequest};
 use cq_lang_cq as cq;
 
-use super::{advice, enumerate, rank};
+use super::{advice, enumerate, rank, skew};
 use super::{Candidate, IndexDemand, IndexVersion, Space};
 use crate::export::{self, Origin, PlannerInput, Version};
 
@@ -44,7 +44,16 @@ pub struct Planned {
     pub read: Vec<DegreeRequest>,
     /// VP-Place: the occurrences read before the changing one.
     pub before: usize,
+    /// THEORY-PARTITION: its expansion levels below its root, where the
+    /// evidence holds their degree sequences.
+    pub cascade: Option<Cascade>,
 }
+
+/// THEORY-PARTITION: what the makespan of a lowering is bounded from: its
+/// expansion levels below the root clause, how many root rows share a key
+/// of the first level, the root rows each round and the rounds.
+#[derive(Clone, Debug)]
+pub struct Cascade { pub levels: Vec<skew::Level>, pub multiplicity: f64, pub frames: f64, pub rounds: f64 }
 
 /// PS-Advise: the directives production accepts for a program's planned
 /// holes, and the holes whose plan it rejects, each with the reason.
@@ -64,6 +73,9 @@ pub struct Decided {
     pub added: f64,
     /// The orders weighed.
     pub weighed: usize,
+    /// THEORY-PARTITION Thm 4: where its levels are cut, on a target that
+    /// divides work over workers and where its cascade is known.
+    pub cuts: Option<skew::Cuts>,
 }
 
 /// VP-Place: an order with its bindings over the run.
@@ -105,6 +117,7 @@ struct Model<'a> {
     /// The rows of each occurrence's relation, where the evidence holds them.
     sizes: Vec<Option<f64>>,
     facts: &'a HashMap<DegreeRequest, f64>,
+    sequences: &'a HashMap<SequenceRequest, skew::Sequence>,
     expected: RefCell<HashMap<Probe, Option<f64>>>,
     read: RefCell<BTreeSet<DegreeRequest>>,
 }
@@ -316,6 +329,59 @@ impl Model<'_> {
         }
         Some(clauses)
     }
+    /// PS-Sequence: the degree sequence of an occurrence's rows on its variables in `mask`.
+    fn sequence(&self, at: usize, mask: u64) -> SequenceRequest {
+        let mut columns = self.pairs(at, at, mask).0;
+        columns.sort_unstable();
+        SequenceRequest { rows: self.occurrences[at].rows.clone(), columns }
+    }
+    /// PS-Sequence: every sequence `levels` can ask for: each occurrence on
+    /// every set of its variables.
+    fn sequences(&self, into: &mut BTreeSet<SequenceRequest>) {
+        for at in 0..self.occurrences.len() {
+            let of = self.variables(at);
+            let mut mask = of;
+            loop {
+                into.insert(self.sequence(at, mask));
+                if mask == 0 { break; }
+                mask = (mask - 1) & of;
+            }
+        }
+    }
+    /// THEORY-PARTITION §1: the expansion levels of a lowering below its
+    /// first clause, each with the degree sequence of its rows on the
+    /// variables already bound and the multiplicity of the next level's
+    /// key under one node; and the multiplicity of the root's rows on the
+    /// first level's key. A clause that binds nothing new is a check and
+    /// produces no rows. `None` where a sequence is missing.
+    fn levels(&self, clauses: &[usize]) -> Option<(Vec<skew::Level>, f64, usize)> {
+        let at = |clause: usize| self.occurrences.iter().position(|occurrence| occurrence.clause == clause);
+        let (&first, rest) = clauses.split_first()?;
+        let root = at(first)?;
+        let mut bound = self.variables(root);
+        // Occurrence, the variables it is read by, the variables it introduces.
+        let mut steps: Vec<(usize, u64, u64)> = Vec::new();
+        for &clause in rest {
+            let occurrence = at(clause)?;
+            let variables = self.variables(occurrence);
+            if variables & !bound == 0 { continue; }
+            steps.push((occurrence, variables & bound, variables & !bound));
+            bound |= variables;
+        }
+        let known = |request: SequenceRequest| self.sequences.get(&request);
+        let mut levels = Vec::with_capacity(steps.len());
+        for (place, &(occurrence, key, introduced)) in steps.iter().enumerate() {
+            let degrees = known(self.sequence(occurrence, key))?.clone();
+            let multiplicity = match steps.get(place + 1) {
+                Some(&(_, next, _)) if next & introduced != 0 => known(self.sequence(occurrence, key | (next & introduced)))?.top(),
+                _ => f64::INFINITY,
+            };
+            levels.push(skew::Level { degrees, multiplicity });
+        }
+        let shared = steps.first().map_or(0, |step| step.1 & self.variables(root));
+        let multiplicity = if shared == 0 { f64::INFINITY } else { known(self.sequence(root, shared))?.top() };
+        Some((levels, multiplicity, root))
+    }
 }
 
 /// Orders tried before the search keeps the best found so far.
@@ -396,6 +462,10 @@ pub struct Planner<'a> {
     /// The columns of every relation a rule hole reads.
     arity: BTreeMap<String, usize>,
     facts: HashMap<DegreeRequest, f64>,
+    /// PS-Sequence: the degree sequences the evidence holds.
+    sequences: HashMap<SequenceRequest, skew::Sequence>,
+    /// THEORY-PARTITION: how each target divides a launch's work, where declared.
+    partition: BTreeMap<String, skew::Machine>,
     /// VP-Index: what a group of a grouped full index costs, by target;
     /// VP-Place: what a row read once a round costs, by target.
     group: BTreeMap<String, f64>,
@@ -432,7 +502,23 @@ impl<'a> Planner<'a> {
             }).collect()
         };
         let (group, scan) = (price(|costs| costs.index_per_group_g.as_ref()), price(|costs| costs.scan_per_row_s.as_ref()));
-        Ok(Self { input, prepared, members, arity, facts, group, scan, constants })
+        let sequences = evidence.sequences.iter().filter_map(|sequence| {
+            let value = sequence.value.value.as_ref()?;
+            let light = skew::Light { count: value.light as f64, max: value.light_max as f64, mass: value.light_rows as f64 };
+            Some((sequence.request.clone(), skew::Sequence { heavy: value.heavy.iter().map(|degree| *degree as f64).collect(), light }))
+        }).collect();
+        let rational = |fact: &cq_evidence::RationalFact| -> Option<f64> {
+            let value = fact.value.as_ref()?;
+            Some(value.numerator.parse::<f64>().ok()? / value.denominator.parse::<f64>().ok()?)
+        };
+        let partition = evidence.targets.iter().filter_map(|(target, costs)| {
+            let costs = costs.partition.as_ref()?;
+            Some((target.clone(), skew::Machine {
+                workers: rational(&costs.workers)?, phase: rational(&costs.phase)?,
+                per_frame: rational(&costs.frontier_row)?, capacity: rational(&costs.capacity)?,
+            }))
+        }).collect();
+        Ok(Self { input, prepared, members, arity, facts, sequences, partition, group, scan, constants })
     }
 
     /// The model of a rule hole. `None` for another hole, or one with an
@@ -476,14 +562,24 @@ impl<'a> Planner<'a> {
             .filter(|&at| occurrences[at].columns.iter().any(|(held, _)| *held == variable)).collect()).collect();
         let changing = occurrences.iter().position(|occurrence| occurrence.changing);
         let sizes = occurrences.iter().map(|occurrence| self.rows(&occurrence.rows.relation)).collect();
-        Ok(Some((Model { occurrences, changing, names, holders, sizes, facts: &self.facts, expected: RefCell::new(HashMap::new()), read: RefCell::new(BTreeSet::new()) }, prepared)))
+        Ok(Some((Model { occurrences, changing, names, holders, sizes, facts: &self.facts, sequences: &self.sequences, expected: RefCell::new(HashMap::new()), read: RefCell::new(BTreeSet::new()) }, prepared)))
     }
 
-    fn planned(model: &Model<'_>, prepared: &enumerate::Prepared, order: Vec<usize>) -> Option<Planned> {
+    fn planned(&self, model: &Model<'_>, prepared: &enumerate::Prepared, order: Vec<usize>) -> Option<Planned> {
         let estimate = model.cost(&order)?;
-        let candidate = prepared.ordered(&model.lowering(&order)?)?;
+        let lowering = model.lowering(&order)?;
+        let candidate = prepared.ordered(&lowering)?;
         let read = model.read.borrow().iter().cloned().collect();
-        Some(Planned { order: order.iter().map(|&variable| model.names[variable].clone()).collect(), estimate, candidate, read, before: 0 })
+        // A steady variant's root is its changing occurrence: a round reads its delta.
+        let cascade = model.levels(&lowering).and_then(|(levels, multiplicity, root)| {
+            let rows = model.sizes[root]?;
+            let rounds = match model.changing {
+                Some(changing) => *self.facts.get(&DegreeRequest::Rounds { relation: model.occurrences[changing].rows.relation.clone() })?,
+                None => 1.0,
+            };
+            Some(Cascade { levels, multiplicity, frames: rows / rounds.max(1.0), rounds })
+        });
+        Some(Planned { order: order.iter().map(|&variable| model.names[variable].clone()).collect(), estimate, candidate, read, before: 0, cascade })
     }
 
     /// PS-Derive: every degree statistic planning this program can ask
@@ -499,6 +595,18 @@ impl<'a> Planner<'a> {
             let Some(changing) = model.changing else { continue };
             requests.insert(DegreeRequest::Rounds { relation: model.occurrences[changing].rows.relation.clone() });
             if let Some((full, _)) = self.scoped(hole, Scope::Full)? { full.requests(&mut requests); }
+        }
+        Ok(requests.into_iter().collect())
+    }
+
+    /// PS-Sequence: every degree sequence planning this program can ask
+    /// for: each occurrence of a rule hole, as it runs and in full, on every
+    /// set of its variables.
+    pub fn sequences(&self) -> export::Result<Vec<SequenceRequest>> {
+        let mut requests = BTreeSet::new();
+        for hole in 0..self.input.holes.len() {
+            if let Some((model, _)) = self.model(hole)? { model.sequences(&mut requests); }
+            if let Some((full, _)) = self.scoped(hole, Scope::Full)? { full.sequences(&mut requests); }
         }
         Ok(requests.into_iter().collect())
     }
@@ -556,10 +664,12 @@ impl<'a> Planner<'a> {
             if placed.iter().any(|held| enumerate::same(&held.planned.candidate, &candidate) && held.work <= work) { continue; }
             placed.retain(|held| !enumerate::same(&held.planned.candidate, &candidate));
             let read = before.read.borrow().iter().chain(whole.read.borrow().iter()).cloned().collect::<BTreeSet<_>>().into_iter().collect();
+            // Its root is scanned whole every round.
+            let cascade = whole.levels(&lowered).and_then(|(levels, multiplicity, root)| Some(Cascade { levels, multiplicity, frames: whole.sizes[root]?, rounds }));
             placed.push(Placed {
                 planned: Planned {
                     order: order.iter().map(|&variable| whole.names[variable].clone()).collect(),
-                    estimate: if rows > 0.0 { work / rows } else { work }, candidate, read, before: earlier.len(),
+                    estimate: if rows > 0.0 { work / rows } else { work }, candidate, read, before: earlier.len(), cascade,
                 },
                 work,
             });
@@ -590,7 +700,7 @@ impl<'a> Planner<'a> {
         for &variable in &root { owners[variable] = model.changing.expect("root variables have a changing occurrence"); }
         let bound = root.iter().fold(0u64, |bound, variable| bound | 1 << variable);
         if search.extend(&mut Vec::new(), &mut owners, bound, 1.0, root.len() as f64).is_none() { return Ok(Vec::new()); }
-        Ok(search.best.into_iter().filter_map(|(_, order, _)| Self::planned(&model, prepared, order)).collect())
+        Ok(search.best.into_iter().filter_map(|(_, order, _)| self.planned(&model, prepared, order)).collect())
     }
 
     /// The rows of a relation a rule hole reads, where the evidence holds them.
@@ -625,7 +735,7 @@ impl<'a> Planner<'a> {
             if let Ok(variable) = model.names.binary_search(name) { if !complete.contains(&variable) { complete.push(variable); } }
         }
         complete.extend((0..model.names.len()).filter(|variable| !complete.contains(variable)).collect::<Vec<_>>());
-        Ok(Self::planned(&model, prepared, complete))
+        Ok(self.planned(&model, prepared, complete))
     }
 
     /// VP-Cost of the hole's recorded order: its variables in the order
@@ -644,6 +754,7 @@ impl<'a> Planner<'a> {
     pub fn decide(&self, target: &str) -> export::Result<Vec<Option<Decided>>> {
         let group = self.group.get(target).copied();
         let scan = self.scan.get(target).copied().unwrap_or(1.0);
+        let machine = self.partition.get(target).copied();
         let mut holes = Vec::new();
         for (hole, declared) in self.input.holes.iter().enumerate() {
             let Origin::Rule { stratum, .. } = &declared.origin else { continue };
@@ -672,19 +783,32 @@ impl<'a> Planner<'a> {
                 placed.extend(self.later(hole, scan)?);
             }
             let charged: Option<Vec<f64>> = placed.iter().map(|order| charge(&order.planned.candidate)).collect();
-            let (order, work, added, weighed) = match charged {
+            // THEORY-PARTITION Thm 2: on a target that divides work, an order
+            // costs its work over the workers plus, each round, the largest
+            // unit of every phase and the cuts' price; weighed so only when
+            // every order's cascade is known.
+            let cuts: Option<Vec<skew::Cuts>> = machine.and_then(|machine| placed.iter().map(|order| {
+                let cascade = order.planned.cascade.as_ref()?;
+                let root = skew::Root { frames: cascade.frames, per_unit: (cascade.frames / machine.workers).max(1.0), multiplicity: cascade.multiplicity };
+                Some(skew::cut(&cascade.levels, root, machine))
+            }).collect());
+            let (order, work, added, weighed, cut) = match charged {
                 Some(charged) if !placed.is_empty() => {
-                    let total = |at: usize| placed[at].work + charged[at];
+                    let total = |at: usize| match (&cuts, machine) {
+                        (Some(cuts), Some(machine)) => (placed[at].work + charged[at]) / machine.workers
+                            + placed[at].planned.cascade.as_ref().map_or(1.0, |cascade| cascade.rounds) * cuts[at].cost(),
+                        _ => placed[at].work + charged[at],
+                    };
                     let mut at = 0;
                     for next in 1..placed.len() { if total(next) < total(at) { at = next; } }
-                    let (added, weighed) = (charged[at], placed.len());
+                    let (added, weighed, cut) = (charged[at], placed.len(), cuts.as_ref().map(|cuts| cuts[at].clone()));
                     let chosen = placed.swap_remove(at);
-                    (chosen.planned, Some(chosen.work), added, weighed)
+                    (chosen.planned, Some(chosen.work), added, weighed, cut)
                 }
-                _ => (orders.into_iter().next().expect("a decided hole has an order"), None, 0.0, 1),
+                _ => (orders.into_iter().next().expect("a decided hole has an order"), None, 0.0, 1, None),
             };
             built.extend(order.candidate.demands.iter().cloned());
-            decided[hole] = Some(Decided { order, work, added, weighed });
+            decided[hole] = Some(Decided { order, work, added, weighed, cuts: cut });
         }
         Ok(decided)
     }

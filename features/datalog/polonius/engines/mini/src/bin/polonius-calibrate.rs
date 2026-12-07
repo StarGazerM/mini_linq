@@ -176,7 +176,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         merge_per_row_m: policy("policy.m", &evidence.dataset.hash),
         configuration_hash: unbound.identity.configuration_hash,
         index_per_group_g: None,
-        scan_per_row_s: None,
+        scan_per_row_s: None, partition: None,
     });
     let mut program: cq_datalog::source::Program = syn::parse_str(source)?;
     program.declared_evidence = Some(DeclaredEvidence::from_json(
