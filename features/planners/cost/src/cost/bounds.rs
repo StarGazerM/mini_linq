@@ -490,8 +490,16 @@ impl<'a> BoundModel<'a> {
         match self.evidence.constants.get(name)?.value.as_ref()? { ev::Scalar::SignedInteger { value } => Some(*value), _ => None }
     }
     /// The maintenance of `demand` at the facts' values, for the estimate;
-    /// `None` where it has no recorded policy or bound.
-    pub(crate) fn maintenance_estimate(&self, hole: &Hole, read: &Read, delta: Option<&Read>, demand: &IndexDemand, bounded: Option<f64>, calls: f64) -> Result<Option<f64>> {
+    /// `None` where it has no recorded policy or bound. `rows` is the
+    /// estimated extent of the read's relation, `bounded` whether it is a
+    /// derived bound rather than a measure.
+    pub(crate) fn maintenance_estimate(&self, hole: &Hole, read: &Read, delta: Option<&Read>, demand: &IndexDemand, rows: f64, bounded: bool, calls: f64) -> Result<Option<f64>> {
+        // DL-FilterView: an index of a view is rebuilt from the view at each
+        // publication of its base. Deriving the view is its own hole's work.
+        if recorded_policy(self.input, demand) == Some("view_of_base") {
+            return Ok(self.h.to_f64().map(|h| rows * h * if demand.version == IndexVersion::Full { calls } else { 1.0 }));
+        }
+        let bounded = bounded.then_some(rows);
         if let Some(rows) = bounded {
             // Price the estimated extent with the *recorded* maintenance
             // policy. Never insert this prediction into a certificate.

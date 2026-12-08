@@ -401,7 +401,7 @@ impl<'a> Estimator<'a> {
         if let Some(known) = self.maintenance.get(demand) { return *known; }
         let delta = self.delta.as_ref().map(|(_, read)| read);
         let facts = &self.facts[&read.normalized_clause].1;
-        let value = match self.model.maintenance_estimate(self.hole, read, delta, demand, facts.bounded.then_some(facts.rows), self.n) {
+        let value = match self.model.maintenance_estimate(self.hole, read, delta, demand, facts.rows, facts.bounded, self.n) {
             Ok(value) => value,
             Err(error) => { self.failure.get_or_insert(error); None }
         };
