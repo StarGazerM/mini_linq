@@ -189,6 +189,12 @@ pub(crate) struct Estimator<'a> {
     /// Final rows and rounds of the changing relation.
     f: f64,
     n: f64,
+    /// RK-PerRow: the changing relation's extent or rounds are unknown. A
+    /// step after its read is priced per changing row (times its final rows
+    /// where known); a step before it, and index maintenance, are not priced.
+    relative: bool,
+    /// RK-PerRow: the measures the changing occurrence lacks, by clause.
+    unknown: BTreeMap<usize, String>,
     shared: &'a BTreeSet<IndexDemand>,
     forbidden: &'a BTreeSet<IndexDemand>,
     /// Demands by bit, for the search's state.
@@ -199,32 +205,46 @@ pub(crate) struct Estimator<'a> {
 
 impl<'a> Estimator<'a> {
     /// Collect every unavailable occurrence, not just the first failure.
+    /// Where only the changing occurrence lacks its extent or rounds, the
+    /// estimate is per changing row (RK-PerRow) instead of unavailable.
     pub(crate) fn new(model: &'a BoundModel<'a>, hole: &'a Hole, reads: impl Iterator<Item = &'a Read>,
         shared: &'a BTreeSet<IndexDemand>, forbidden: &'a BTreeSet<IndexDemand>) -> export::Result<Result<Self, BTreeMap<usize, String>>> {
         let steady = hole.origin.changing();
-        let mut facts = BTreeMap::new();
-        let mut delta = None;
-        let (mut f, mut n) = (1.0, 1.0);
-        let mut missing = BTreeMap::new();
-        for read in reads {
-            let occurrence = match model.occurrence_facts(hole, read)? {
-                Ok(facts) => facts,
-                Err(needs) => {
-                    let version = match read.version { Version::Full => "full", Version::Delta => "delta" };
-                    missing.insert(read.normalized_clause, format!("{} {version}: {}", read.logical_relation, needs.join(", ")));
-                    continue;
+        let reads: Vec<&Read> = reads.collect();
+        let mut relative = false;
+        let mut unknown = BTreeMap::new();
+        let (facts, delta, f, n) = loop {
+            let mut facts = BTreeMap::new();
+            let mut delta = None;
+            let (mut f, mut n) = (1.0, 1.0);
+            let mut missing = BTreeMap::new();
+            // Whether every missing measure is the changing occurrence's extent or rounds.
+            let mut extent_only = steady && !relative;
+            for &read in &reads {
+                let occurrence = match model.occurrence_facts(hole, read, relative)? {
+                    Ok(facts) => facts,
+                    Err(needs) => {
+                        extent_only &= read.version == Version::Delta
+                            && needs.iter().all(|need| matches!(*need, "usable rows" | "recursive final rows" | "rounds"));
+                        let version = match read.version { Version::Full => "full", Version::Delta => "delta" };
+                        missing.insert(read.normalized_clause, format!("{} {version}: {}", read.logical_relation, needs.join(", ")));
+                        continue;
+                    }
+                };
+                if steady && read.version == Version::Delta {
+                    let (rows, rounds) = occurrence.recursive.expect("checked changing occurrence");
+                    // DL-FilterView: a view hole runs in N + 2 publications of its base.
+                    let calls = if matches!(hole.origin, Origin::View { .. }) { rounds + 2.0 } else { rounds };
+                    (f, n) = (rows, calls);
+                    delta = Some((read.normalized_clause, read.clone()));
                 }
-            };
-            if steady && read.version == Version::Delta {
-                let (rows, rounds) = occurrence.recursive.expect("checked changing occurrence");
-                // DL-FilterView: a view hole runs in N + 2 publications of its base.
-                let calls = if matches!(hole.origin, Origin::View { .. }) { rounds + 2.0 } else { rounds };
-                (f, n) = (rows, calls);
-                delta = Some((read.normalized_clause, read.clone()));
+                facts.insert(read.normalized_clause, (read.clone(), occurrence));
             }
-            facts.insert(read.normalized_clause, (read.clone(), occurrence));
-        }
-        if !missing.is_empty() { return Ok(Err(missing)); }
+            if missing.is_empty() { break (facts, delta, f, n); }
+            if !extent_only { return Ok(Err(missing)); }
+            relative = true;
+            unknown = missing;
+        };
         if steady && delta.is_none() { return Ok(Err(BTreeMap::new())); }
         let normal: cq::Program = syn::parse_str(&hole.normalized_cq)?;
         let closed = |name: &str| model.constant(name);
@@ -232,11 +252,17 @@ impl<'a> Estimator<'a> {
         let constants = columns(&normal, facts.values().map(|(read, _)| read), &fixed, &closed);
         Ok(Ok(Self {
             model, hole, facts, constants, filters, steady, cq: matches!(hole.origin, Origin::Cq {}), datalog: !matches!(hole.origin, Origin::Cq {}),
-            delta, f, n, shared, forbidden, interned: Vec::new(), maintenance: BTreeMap::new(), failure: None,
+            delta, f, n, relative, unknown, shared, forbidden, interned: Vec::new(), maintenance: BTreeMap::new(), failure: None,
         }))
     }
 
     pub(crate) fn bounded(&self) -> bool { self.facts.values().any(|(_, facts)| facts.bounded) }
+
+    /// Whether the estimates are per changing row (RK-PerRow).
+    pub(crate) fn relative(&self) -> bool { self.relative }
+
+    /// The measures a per-row estimate did without (RK-PerRow), by clause.
+    pub(crate) fn unknown(&self) -> &BTreeMap<usize, String> { &self.unknown }
 
     /// The whole-run estimate of a complete valuation.
     pub(crate) fn total(&mut self, steps: &[CostStep]) -> export::Result<Option<f64>> {
@@ -400,14 +426,20 @@ impl Work for Estimator<'_> {
             let (k, delta) = self.frames(if introducing { &steps[..=at] } else { &steps[..at] }, skip);
             let leaf = self.cq && introducing && !steps[..at].iter().any(|before| before.read.is_some() && before.introduces);
             let k = if leaf { 0.0 } else { k };
-            total += if self.steady { k * if delta { self.f } else { self.n } } else { k };
+            total += match (self.steady, delta) {
+                (false, _) => k,
+                (true, true) => k * self.f,
+                // RK-PerRow: a step before the changing read runs once a round.
+                (true, false) if self.relative => return None,
+                (true, false) => k * self.n,
+            };
             let read_before = steps[..at].iter().any(|before| before.read.is_some());
             if let Some(demand) = enumerate::demand(self.datalog, read_before, step) {
                 if self.forbidden.contains(&demand) { return None; }
                 let bit = self.bit(&demand)?;
                 if *demanded & bit == 0 {
                     *demanded |= bit;
-                    if !self.shared.contains(&demand) {
+                    if !self.shared.contains(&demand) && !self.relative {
                         total += self.maintained(step.read.as_ref().expect("a demand comes from a read"), &demand)?;
                     }
                 }

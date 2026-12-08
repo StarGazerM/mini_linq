@@ -545,6 +545,45 @@ fn infer_the_final_set_extent_but_not_the_number_of_rounds() {
     assert!(report.missing_relations.contains("Reach delta: rounds"));
 }
 
+/// RK-PerRow: the rounds of `Reach` are unknown, so no whole-run estimate
+/// exists. From one new `Reach` row, `Narrow` continues with one row a key
+/// and `Wide` with fifty: reading `Narrow` first does about half the work,
+/// however the body is written.
+#[test]
+fn a_changing_relation_of_unknown_rounds_is_ranked_per_changing_row_whatever_the_body_order() {
+    let files = Fixture::new();
+    let wide: String = (0..3).flat_map(|z| (0..50).map(move |a| format!("{z},{a}\n"))).collect();
+    let evidence = profiled(&files, &[("E", 2, "0,1\n1,2\n2,0\n".into()), ("W", 2, wide), ("N", 2, "0,7\n1,8\n2,9\n".into())]);
+    let json = evidence.canonical_json().unwrap();
+    let planned = |wide_first: bool| {
+        let body = if wide_first { quote!(Reach(x,z), Wide(z,a), Narrow(z,y)) } else { quote!(Reach(x,z), Narrow(z,y), Wide(z,a)) };
+        let source = quote! {
+            struct Paths;
+            relation Edge(x:i64,y:i64) = (edges);
+            relation Wide(x:i64,y:i64) = (wide);
+            relation Narrow(x:i64,y:i64) = (narrow);
+            relation Reach(x:i64,y:i64);
+            declared_evidence #json { Edge = "E" full [x="c0",y="c1"]; Wide = "W" full [x="c0",y="c1"]; Narrow = "N" full [x="c0",y="c1"]; }
+            output Reach;
+            Start: Reach(*x,*y) :- Edge(x,y);
+            Step: Reach(*x,*y) :- #body;
+        }.to_string();
+        let input = export::compile_datalog(&source, config()).unwrap();
+        let report = cost::analyze(&input, &evidence, "cpu").unwrap();
+        let step = report.holes.iter().find(|h| h.origin.changing()).unwrap().clone();
+        let reads: Vec<String> = step.candidates[step.selected].plan.steps.iter().filter_map(|s| s.read.as_ref()).map(|r| r.logical_relation.clone()).collect();
+        (step, reads)
+    };
+    let (written_wide, wide_reads) = planned(true);
+    let (written_narrow, narrow_reads) = planned(false);
+    assert_eq!(wide_reads, ["Reach", "Narrow", "Wide"], "{}", written_wide.reason);
+    assert_eq!(narrow_reads, wide_reads, "{}", written_narrow.reason);
+    assert_eq!((written_wide.basis, written_wide.decision), (cost::Basis::PerRow, Decision::Changed), "{}", written_wide.reason);
+    assert_eq!((written_narrow.basis, written_narrow.decision), (cost::Basis::PerRow, Decision::Retained), "{}", written_narrow.reason);
+    // What the estimate did without stays in the report.
+    assert!(written_wide.reason.contains("per changing row") && written_wide.reason.contains("Reach delta: rounds"), "{}", written_wide.reason);
+}
+
 #[test]
 fn complete_reads_keep_the_measured_input_decision_and_wire_format() {
     let files = Fixture::new();

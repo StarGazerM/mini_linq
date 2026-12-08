@@ -418,7 +418,11 @@ impl<'a> BoundModel<'a> {
     }
     /// The row and distinct-count values of one occurrence's relation, for
     /// the estimate that ranks valuations, or the measures missing for it.
-    pub(crate) fn occurrence_facts(&self, hole: &Hole, read: &Read) -> Result<std::result::Result<OccurrenceFacts, Vec<&'static str>>> {
+    /// RK-PerRow: with `per_row`, the changing occurrence stands for one of
+    /// its rows where its extent is unknown (one row, one value per column),
+    /// and its final rows and rounds are not required: `recursive` holds the
+    /// final rows where known, else one, and NaN for unknown rounds.
+    pub(crate) fn occurrence_facts(&self, hole: &Hole, read: &Read, per_row: bool) -> Result<std::result::Result<OccurrenceFacts, Vec<&'static str>>> {
         let rel = relation(hole, read, self.evidence, &self.derived)?;
         let declared = binding(hole, read).map(|b| &self.evidence.relations[&b.dataset_relation]);
         let usable = rel.is_some() || declared.is_none();
@@ -430,20 +434,23 @@ impl<'a> BoundModel<'a> {
         });
         let bound = self.inferred_rows.get(&read.logical_relation).filter(|_| usable && measured.is_none());
         let rows = measured.or_else(|| bound.and_then(|b| b.rows.value.to_f64()).filter(|v| v.is_finite()));
+        let changing = hole.origin.changing() && read.version == Version::Delta;
+        let unit = per_row && changing;
         let mut missing = Vec::new();
-        if rows.is_none() { missing.push("usable rows"); }
-        let recursive = if hole.origin.changing() && read.version == Version::Delta {
+        if rows.is_none() && !unit { missing.push("usable rows"); }
+        let recursive = if changing {
             let final_rows = rec.and_then(|r| value(&r.final_rows)).or_else(|| bound.and(rows));
             let rounds = rec.and_then(|r| value(&r.rounds));
-            if final_rows.is_none() { missing.push("recursive final rows"); }
-            if rounds.is_none() { missing.push("rounds"); }
+            if final_rows.is_none() && !unit { missing.push("recursive final rows"); }
+            if rounds.is_none() && !unit { missing.push("rounds"); }
             if !usable { missing.push("delta subset/admission premise"); }
-            final_rows.zip(rounds)
+            if unit { Some((final_rows.unwrap_or(1.0), rounds.unwrap_or(f64::NAN))) } else { final_rows.zip(rounds) }
         } else { None };
         if !missing.is_empty() { return Ok(Err(missing)); }
-        let rows = rows.expect("checked above");
+        let known = rows.is_some();
+        let rows = rows.unwrap_or(1.0);
         let Some(rel) = rel else {
-            return Ok(Ok(OccurrenceFacts { rows, bounded: true, recursive, sets: Vec::new(),
+            return Ok(Ok(OccurrenceFacts { rows, bounded: known, recursive, sets: Vec::new(),
                 distinct: read.columns.iter().map(|c| (c.source_column, rows)).collect(), values: BTreeMap::new() }));
         };
         let distinct = rel.columns.iter()

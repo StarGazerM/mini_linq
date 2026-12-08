@@ -248,6 +248,10 @@ pub enum Basis {
     /// VP-Structural: no fact decided the hole; its clause order is
     /// SRDatalog's default.
     Structural,
+    /// RK-PerRow: the changing relation's extent or round count is unknown;
+    /// the valuations that read it first are ranked by estimated work per
+    /// changing row, without index maintenance.
+    PerRow,
 }
 impl Basis {
     fn is_certified(&self) -> bool { *self == Self::Certified }
@@ -640,10 +644,11 @@ fn plan_hole(
     let mut search = Search::Exact;
     let mut reason;
     let (mut estimator, missing_reads) = match rank::Estimator::new(model, hole, prepared.reads(), known, &excluded.indexes)? {
-        Ok(estimator) => (Some(estimator), BTreeMap::new()),
+        Ok(estimator) => { let unknown = estimator.unknown().clone(); (Some(estimator), unknown) }
         Err(missing) => (None, missing),
     };
     let bounded = estimator.as_ref().is_some_and(rank::Estimator::bounded);
+    let per_row = estimator.as_ref().is_some_and(rank::Estimator::relative);
     if let Some(Measured { decided, recorded }) = planned {
         let order = &decided.order;
         // The estimates are recorded beside the valuations; they decide nothing.
@@ -684,7 +689,8 @@ fn plan_hole(
         reason = match (kept[0].1, winner.and_then(|at| kept[at].1.map(|work| (at, work)))) {
             (Some(current), Some((best, least))) if best != 0 && least * 1.05 <= current => {
                 (selected, decision) = (best, Decision::Changed);
-                "least estimated whole-run work".into()
+                if per_row { "least estimated work per changing row; its extent or round count is unknown".into() }
+                else { "least estimated whole-run work".into() }
             }
             (Some(current), Some((best, least))) if best != 0 && least < current => {
                 decision = Decision::Retained;
@@ -750,8 +756,8 @@ fn plan_hole(
         hole: hole.id, origin: hole.origin.clone(), planning_rank: 0, standalone_estimate: None, shared_before: BTreeSet::new(),
         citations, candidates, selected, decision, reason,
         admission: None, noise_screen, search, missing_reads,
-        basis: if planned.is_some() { Basis::Measured } else if structural { Basis::Structural } else if predicted { Basis::Predicted }
-            else if bounded { Basis::Bounded } else { Basis::Certified },
+        basis: if planned.is_some() { Basis::Measured } else if structural { Basis::Structural } else if per_row { Basis::PerRow }
+            else if predicted { Basis::Predicted } else if bounded { Basis::Bounded } else { Basis::Certified },
     })
 }
 
