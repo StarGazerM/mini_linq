@@ -218,6 +218,9 @@ pub(crate) trait Work {
     /// they demand to `demanded`; `None` where a step has no estimate or
     /// demands an excluded index.
     fn work(&mut self, steps: &[CostStep], from: usize, demanded: &mut u64) -> Option<f64>;
+    /// The estimated frames after `steps`, where the work has an estimate of
+    /// them: what orders the ready checks of a state (RK-Checks).
+    fn frames_after(&mut self, _steps: &[CostStep]) -> Option<f64> { None }
 }
 
 /// The least-work valuation a search found.
@@ -293,13 +296,13 @@ impl Prepared {
     pub(crate) fn ordered(&self, clauses: &[usize]) -> Option<Candidate> {
         let problem = &self.problem;
         let mut state = State::new(problem.specs.len());
-        problem.drain(&mut state);
+        problem.drain(&mut state, None);
         for &clause in clauses {
             // Drained already: every variable of it was bound before its turn.
             if !state.pending[clause] { continue; }
             if !problem.specs[clause].ready(&state.bound) { return None; }
             problem.place(&mut state, clause);
-            problem.drain(&mut state);
+            problem.drain(&mut state, None);
         }
         if !problem.complete(&state) { return None; }
         let mut candidate = problem.candidate(state.steps, false);
@@ -504,17 +507,38 @@ impl Problem {
     }
     /// Place ready checks before every introduction (I2), and structural
     /// non-atoms in order. Whether anything was placed.
-    fn drain(&self, state: &mut State) -> bool {
+    /// RK-Checks: among the ready checks of one class, the next is the one
+    /// that leaves the fewest estimated frames, so that the checks after it
+    /// see fewer; the written position decides only among equals and where
+    /// `work` estimates no frames.
+    fn drain(&self, state: &mut State, mut work: Option<&mut dyn Work>) -> bool {
         let mut placed = false;
         loop {
             // I2 is global, including nonintroducing atoms beyond a barrier.
             // This deterministic drainage removes factorial filter equivalents.
-            let filter = self.specs.iter().enumerate().filter(|(clause, spec)| {
+            let ready: Vec<usize> = self.specs.iter().enumerate().filter(|(clause, spec)| {
                 state.pending[*clause] && spec.ready(&state.bound) && !spec.introduces(&state.bound)
-            }).min_by_key(|(clause, spec)| spec.rank(*clause)).map(|(clause, _)| clause);
+            }).map(|(clause, _)| clause).collect();
+            let mut filter: Option<((bool, bool), f64, usize, usize)> = None;
+            for &clause in &ready {
+                let (structural, kind, position) = self.specs[clause].rank(clause);
+                let frames = match work.as_deref_mut() {
+                    Some(work) if ready.len() > 1 => {
+                        let (length, bindings) = (state.sequence.len(), state.binding_order.len());
+                        self.place(state, clause);
+                        let frames = work.frames_after(&state.steps);
+                        self.restore(state, length, bindings);
+                        frames.unwrap_or(f64::INFINITY)
+                    }
+                    _ => f64::INFINITY,
+                };
+                let better = filter.is_none_or(|(class, least, at, _)|
+                    (structural, kind).cmp(&class).then(frames.total_cmp(&least)).then(position.cmp(&at)).is_lt());
+                if better { filter = Some(((structural, kind), frames, position, clause)); }
+            }
             // A check between a bind and its expansion prunes bound values
             // first, so the expansion no longer follows the bind at once.
-            if let Some(clause) = filter { self.place(state, clause); placed = true; continue; }
+            if let Some((_, _, _, clause)) = filter { self.place(state, clause); placed = true; continue; }
             // Preserve structural priority of introducing Rust bindings/blocks.
             let opaque = self.specs.iter().enumerate().filter(|(clause, spec)| {
                 state.pending[*clause] && !spec.structural_atom && spec.ready(&state.bound)
@@ -588,7 +612,7 @@ impl Problem {
     fn search(&self, state: &mut State, mut context: Context, keep: &dyn Fn(&[CostStep]) -> bool, result: &mut Vec<Candidate>) {
         let start = state.sequence.len();
         let bindings = state.binding_order.len();
-        if self.drain(state) { context.last = None; }
+        if self.drain(state, None) { context.last = None; }
         if keep(&state.steps) {
             if self.complete(state) {
                 result.push(self.candidate(state.steps.clone(), false));
@@ -624,7 +648,7 @@ impl Problem {
         let start = state.sequence.len();
         let bindings = state.binding_order.len();
         let before = state.steps.len();
-        if self.drain(state) { context.last = None; }
+        if self.drain(state, Some(&mut *work)) { context.last = None; }
         let mut demanded = demanded;
         let result = match work.work(&state.steps, before, &mut demanded) {
             None => Ok(None),
@@ -665,7 +689,7 @@ impl Problem {
         loop {
             let key = self.key(&state, context, demanded);
             let before = state.steps.len();
-            if self.drain(&mut state) { context.last = None; }
+            if self.drain(&mut state, Some(&mut *work)) { context.last = None; }
             total += work.work(&state.steps, before, &mut demanded)?;
             let (_, choice) = (*memo.get(&key)?)?;
             let Some(at) = choice else { return Some((state.steps, total)); };
@@ -684,7 +708,7 @@ impl Problem {
         let mut total = 0.0;
         loop {
             let before = state.steps.len();
-            if self.drain(&mut state) { context.last = None; }
+            if self.drain(&mut state, Some(&mut *work)) { context.last = None; }
             total += work.work(&state.steps, before, &mut demanded)?;
             if self.complete(&state) { return Some((state.steps, total)); }
             let mut best: Option<(f64, Move, Context)> = None;

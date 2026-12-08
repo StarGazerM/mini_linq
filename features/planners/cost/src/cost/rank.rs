@@ -447,4 +447,6 @@ impl Work for Estimator<'_> {
         }
         Some(total)
     }
+
+    fn frames_after(&mut self, steps: &[CostStep]) -> Option<f64> { Some(self.frames(steps, None).0) }
 }
