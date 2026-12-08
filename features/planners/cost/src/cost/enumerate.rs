@@ -223,6 +223,20 @@ pub(crate) trait Work {
     fn frames_after(&mut self, _steps: &[CostStep]) -> Option<f64> { None }
 }
 
+/// RK-Least: the order of two estimates. Two that differ by less than
+/// rounding are equal: the sum of one valuation's steps is not exact, and
+/// its last bits depend on the order the clauses are numbered in.
+pub(crate) fn compare(left: f64, right: f64) -> std::cmp::Ordering {
+    let close = left.is_finite() && right.is_finite() && (left - right).abs() <= 1e-9 * left.abs().max(right.abs());
+    if close { std::cmp::Ordering::Equal } else { left.total_cmp(&right) }
+}
+
+/// What a move is, whatever the written order of the body and the names of
+/// its variables: its kind, the relation and version it reads, which columns
+/// of the read are bound, and the variable a bind takes. The clause comes
+/// last: it decides only between moves alike in all of these.
+type Shape<'a> = (u8, &'a str, bool, Vec<bool>, usize, usize);
+
 /// The least-work valuation a search found.
 pub(crate) struct Searched {
     pub(crate) candidate: Candidate,
@@ -505,6 +519,18 @@ impl Problem {
         for name in state.binding_order.drain(bindings..) { state.bound.remove(&name); }
         state.steps.truncate(length);
     }
+    fn shape(&self, state: &State, step: Move) -> Shape<'_> {
+        let (kind, clause, taken) = match step { Move::Place(clause) => (0, clause, 0), Move::Lookup(clause) => (1, clause, 0), Move::Bind(clause, at) => (2, clause, at) };
+        let (relation, delta, bound) = self.specs[clause].read.as_ref().map_or(("", false, Vec::new()), |read| (
+            read.logical_relation.as_str(), read.version == Version::Delta,
+            read.columns.iter().map(|column| column.variable.as_ref().is_none_or(|name| state.bound.contains(name))).collect()));
+        (kind, relation, delta, bound, taken, clause)
+    }
+    /// RK-Least: whether the move `left` of estimate `left.0` is chosen over
+    /// `right` in `state`: the lesser estimate, then the lesser shape.
+    fn precedes(&self, state: &State, left: (f64, Move), right: (f64, Move)) -> bool {
+        compare(left.0, right.0).then_with(|| self.shape(state, left.1).cmp(&self.shape(state, right.1))).is_lt()
+    }
     /// Place ready checks before every introduction (I2), and structural
     /// non-atoms in order. Whether anything was placed.
     /// RK-Checks: among the ready checks of one class, the next is the one
@@ -519,9 +545,10 @@ impl Problem {
             let ready: Vec<usize> = self.specs.iter().enumerate().filter(|(clause, spec)| {
                 state.pending[*clause] && spec.ready(&state.bound) && !spec.introduces(&state.bound)
             }).map(|(clause, _)| clause).collect();
-            let mut filter: Option<((bool, bool), f64, usize, usize)> = None;
+            let mut filter: Option<((bool, bool), f64, Shape<'_>)> = None;
             for &clause in &ready {
-                let (structural, kind, position) = self.specs[clause].rank(clause);
+                let (structural, kind, _) = self.specs[clause].rank(clause);
+                let shape = self.shape(state, Move::Place(clause));
                 let frames = match work.as_deref_mut() {
                     Some(work) if ready.len() > 1 => {
                         let (length, bindings) = (state.sequence.len(), state.binding_order.len());
@@ -532,13 +559,14 @@ impl Problem {
                     }
                     _ => f64::INFINITY,
                 };
-                let better = filter.is_none_or(|(class, least, at, _)|
-                    (structural, kind).cmp(&class).then(frames.total_cmp(&least)).then(position.cmp(&at)).is_lt());
-                if better { filter = Some(((structural, kind), frames, position, clause)); }
+                let better = filter.as_ref().is_none_or(|(class, least, held)|
+                    (structural, kind).cmp(class).then(compare(frames, *least)).then_with(|| shape.cmp(held)).is_lt());
+                if better { filter = Some(((structural, kind), frames, shape)); }
             }
+            let filter = filter.map(|(_, _, shape)| shape.5);
             // A check between a bind and its expansion prunes bound values
             // first, so the expansion no longer follows the bind at once.
-            if let Some((_, _, _, clause)) = filter { self.place(state, clause); placed = true; continue; }
+            if let Some(clause) = filter { self.place(state, clause); placed = true; continue; }
             // Preserve structural priority of introducing Rust bindings/blocks.
             let opaque = self.specs.iter().enumerate().filter(|(clause, spec)| {
                 state.pending[*clause] && !spec.structural_atom && spec.ready(&state.bound)
@@ -654,7 +682,7 @@ impl Problem {
             None => Ok(None),
             Some(drained) if self.complete(state) => Ok(Some((drained, None))),
             Some(drained) => {
-                let mut best: Option<(f64, usize)> = None;
+                let mut best: Option<(f64, usize, Move)> = None;
                 let mut outcome = Ok(());
                 for (at, (step, next)) in self.moves(state, context).into_iter().enumerate() {
                     let length = state.sequence.len();
@@ -662,17 +690,19 @@ impl Problem {
                     let from = state.steps.len();
                     self.apply(state, step);
                     let mut after = demanded;
+                    let mut found = None;
                     if let Some(cost) = work.work(&state.steps, from, &mut after) {
                         match self.memoized(state, next, after, work, memo) {
-                            Ok(Some(rest)) if best.is_none_or(|(least, _)| cost + rest < least) => best = Some((cost + rest, at)),
-                            Ok(_) => {}
+                            Ok(rest) => found = rest.map(|rest| cost + rest),
                             Err(exceeded) => outcome = Err(exceeded),
                         }
                     }
                     self.restore(state, length, bound);
                     if outcome.is_err() { break; }
+                    let Some(total) = found else { continue; };
+                    if best.is_none_or(|(least, _, held)| self.precedes(state, (total, step), (least, held))) { best = Some((total, at, step)); }
                 }
-                outcome.map(|()| best.map(|(total, at)| (drained + total, Some(at))))
+                outcome.map(|()| best.map(|(total, at, _)| (drained + total, Some(at))))
             }
         };
         self.restore(state, start, bindings);
@@ -718,10 +748,10 @@ impl Problem {
                 let from = state.steps.len();
                 self.apply(&mut state, step);
                 let mut after = demanded;
-                if let Some(cost) = work.work(&state.steps, from, &mut after) {
-                    if best.as_ref().is_none_or(|(least, _, _)| cost < *least) { best = Some((cost, step, next)); }
-                }
+                let cost = work.work(&state.steps, from, &mut after);
                 self.restore(&mut state, length, bound);
+                let Some(cost) = cost else { continue; };
+                if best.as_ref().is_none_or(|(least, held, _)| self.precedes(&state, (cost, step), (*least, *held))) { best = Some((cost, step, next)); }
             }
             let (_, step, next) = best?;
             let from = state.steps.len();

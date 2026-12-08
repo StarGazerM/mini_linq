@@ -221,15 +221,6 @@ impl Search {
     fn is_exact(&self) -> bool { *self == Self::Exact }
 }
 
-/// A declared review policy, not a cardinality fact or a measured speedup.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NoiseScreen {
-    pub candidate: usize,
-    pub minimum_ratio: Rational,
-    pub provenance: String,
-}
-
 /// What a hole's decision rests on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -274,8 +265,6 @@ pub struct HoleAdvice {
     pub reason: String,
     pub citations: BTreeSet<String>,
     pub admission: Option<FixedAdmission>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub noise_screen: Option<NoiseScreen>,
     #[serde(default, skip_serializing_if = "Basis::is_certified")]
     pub basis: Basis,
     /// Unavailable ranking inputs, by normalized clause.
@@ -640,7 +629,6 @@ fn plan_hole(
     let mut kept: Vec<(Candidate, Option<f64>)> = vec![(incumbent.clone(), None)];
     let mut selected = 0;
     let mut decision = Decision::Unknown;
-    let mut noise_screen = None;
     let mut search = Search::Exact;
     let mut reason;
     let (mut estimator, missing_reads) = match rank::Estimator::new(model, hole, prepared.reads(), known, &excluded.indexes)? {
@@ -686,20 +674,14 @@ fn plan_hole(
             kept.push((found.candidate, Some(found.work)));
             kept.len() - 1
         });
+        // RK-Least: the least estimate decides. The incumbent is one more
+        // valuation: it is kept where it is the winner, or where it lies
+        // outside the searched space and its estimate is strictly less.
         reason = match (kept[0].1, winner.and_then(|at| kept[at].1.map(|work| (at, work)))) {
-            (Some(current), Some((best, least))) if best != 0 && least * 1.05 <= current => {
+            (current, Some((best, least))) if best != 0 && current.is_none_or(|current| enumerate::compare(least, current).is_le()) => {
                 (selected, decision) = (best, Decision::Changed);
                 if per_row { "least estimated work per changing row; its extent or round count is unknown".into() }
                 else { "least estimated whole-run work".into() }
-            }
-            (Some(current), Some((best, least))) if best != 0 && least < current => {
-                decision = Decision::Retained;
-                noise_screen = Some(NoiseScreen {
-                    candidate: best,
-                    minimum_ratio: Rational { numerator: "21".into(), denominator: "20".into() },
-                    provenance: "declared planner-step2 acceptance-review policy: sub-1.05 estimate ratios are not advice; not measured performance".into(),
-                });
-                "suppressed sub-1.05 estimate ratio under declared review policy; retain incumbent".into()
             }
             (Some(_), Some(_)) => { decision = Decision::Retained; "the incumbent has the least estimate".into() }
             _ => "no estimate for the incumbent or for every valuation; retain recorded structural order".into(),
@@ -755,7 +737,7 @@ fn plan_hole(
     Ok(HoleAdvice {
         hole: hole.id, origin: hole.origin.clone(), planning_rank: 0, standalone_estimate: None, shared_before: BTreeSet::new(),
         citations, candidates, selected, decision, reason,
-        admission: None, noise_screen, search, missing_reads,
+        admission: None, search, missing_reads,
         basis: if planned.is_some() { Basis::Measured } else if structural { Basis::Structural } else if per_row { Basis::PerRow }
             else if predicted { Basis::Predicted } else if bounded { Basis::Bounded } else { Basis::Certified },
     })

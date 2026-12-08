@@ -339,9 +339,8 @@ fn the_order_ranked_first_is_near_the_optimal_order() {
 
 #[test]
 fn the_advised_orders_are_below_the_written_orders() {
-    // What is advised is the order ranked first, unless it undercuts the
-    // written order by less than 5%: below the written orders overall and in
-    // every hole, and near the optimum.
+    // What is advised is the order ranked first: below the written orders
+    // overall and in every hole, and near the optimum.
     let (program, example, planned) = workload();
     let judged = judge(&program, &planned, &[&example], Space::default());
     let (incumbent, selected, optimal) = (total(&judged, |hole| hole.incumbent), total(&judged, |hole| hole.selected), total(&judged, |hole| hole.optimal));
@@ -351,7 +350,7 @@ fn the_advised_orders_are_below_the_written_orders() {
 }
 
 #[test]
-fn recursive_holes_are_structural_without_a_profile_and_predicted_with_one() {
+fn recursive_holes_are_ranked_per_changing_row_without_a_profile_and_predicted_with_one() {
     let (program, _, planned_inputs) = workload();
     let evidence = profiled(&program, &planned_inputs);
     let input = planned(&program, &evidence);
@@ -360,8 +359,10 @@ fn recursive_holes_are_structural_without_a_profile_and_predicted_with_one() {
     };
     let bare = cost::analyze(&input, &evidence, "cpu").unwrap();
     assert!(bare.profile.is_none());
-    // VP-Structural: no fact of a derived relation, so the changing occurrence is read first.
-    assert!(steady(&bare).iter().all(|(decision, basis)| *decision != cost::Decision::Unknown && *basis == cost::Basis::Structural), "{:?}", steady(&bare));
+    // RK-PerRow: no fact of the changing relation, and every other read is of
+    // an input: the changing occurrence is read first and the rest is ranked
+    // by work per changing row.
+    assert!(steady(&bare).iter().all(|(decision, basis)| *decision != cost::Decision::Unknown && *basis == cost::Basis::PerRow), "{:?}", steady(&bare));
     for hole in bare.holes.iter().filter(|hole| matches!(hole.origin, Origin::Rule { seed: false, .. })) {
         let first = hole.candidates[hole.selected].plan.steps.iter().find_map(|step| step.read.as_ref()).unwrap();
         assert_eq!(first.version, Version::Delta, "{}", hole.reason);

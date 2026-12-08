@@ -86,8 +86,10 @@ fn static_choice_is_checked_before_storage_and_records_its_degree_citations() {
     assert_eq!(original, expected); assert_eq!(reordered, expected);
 }
 
+/// RK-Least: the least estimate decides, however small its margin; the
+/// written order is not preferred.
 #[test]
-fn sub_five_percent_bound_changes_are_recorded_but_never_advised_or_shared() {
+fn a_valuation_of_less_estimated_work_is_advised_whatever_its_margin() {
     let files = Fixture::new();
     std::fs::write(files.0.join("R.csv"), (0..101).map(|x| format!("{x},0\n")).collect::<String>()).unwrap();
     std::fs::write(files.0.join("S.csv"), (0..100).map(|z| format!("0,{z}\n")).collect::<String>()).unwrap();
@@ -95,15 +97,10 @@ fn sub_five_percent_bound_changes_are_recorded_but_never_advised_or_shared() {
     let input = program(&evidence);
     let report = cost::analyze(&input, &evidence, "cpu").unwrap();
     let hole = &report.holes[0];
-    assert_eq!(hole.decision, Decision::Retained);
-    assert!(hole.candidates[hole.selected].plan.current);
-    let screen = hole.noise_screen.as_ref().expect("a strictly cheaper loose bound is screened");
-    assert_eq!(screen.minimum_ratio, Rational { numerator: "21".into(), denominator: "20".into() });
-    assert_eq!(hole.candidates[screen.candidate].plan.order, [1, 0]);
-    assert!(!screen.provenance.is_empty());
-    assert!(hole.admission.is_none());
-    assert!(syn::parse_str::<AdviceList>(&report.advice).unwrap().0.is_empty());
-    assert_eq!(report.index_union[&0], hole.candidates[hole.selected].plan.demands);
+    let (written, chosen) = (hole.candidates[0].estimate.unwrap(), hole.candidates[hole.selected].estimate.unwrap());
+    assert!(chosen < written && 20 * written < 21 * chosen, "{chosen} against {written}");
+    assert_eq!((hole.decision, &hole.candidates[hole.selected].plan.order[..]), (Decision::Changed, &[1, 0][..]));
+    assert_eq!(syn::parse_str::<AdviceList>(&report.advice).unwrap().0.len(), 1);
 }
 
 #[test]
