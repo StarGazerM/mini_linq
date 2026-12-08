@@ -329,6 +329,8 @@ fn variables(read: &Read, key: &BTreeSet<usize>) -> BTreeSet<String> {
 }
 pub(super) struct RankedBound {
     pub(super) rows: super::inferred::Certified,
+    /// The bound on each column's distinct values, where one is derived.
+    distinct: BTreeMap<usize, f64>,
     /// Published by a component with steady steps (or a view of a member).
     changing: bool,
 }
@@ -407,11 +409,16 @@ impl<'a> BoundModel<'a> {
         let facts = InputFacts::bound(source, self.evidence)?;
         for name in needed {
             let Some(at) = inferred.index(name).filter(|&at| inferred.derived(at)) else { continue; };
-            let columns = (0..inferred.column_names(at).len()).collect();
+            let width = inferred.column_names(at).len();
+            let columns = (0..width).collect();
             if let Ok(bound) = inferred.support(&facts, at, &columns) {
                 let owner = program.context.owner(at);
                 let changing = program.context.strata.iter().any(|s| !s.steps.is_empty() && s.members.contains(&owner));
-                self.inferred_rows.insert(name.clone(), RankedBound { rows: bound, changing });
+                let distinct = (0..width).filter_map(|column| {
+                    let bound = inferred.support(&facts, at, &BTreeSet::from([column])).ok()?;
+                    bound.value.to_f64().filter(|value| value.is_finite()).map(|value| (column, value))
+                }).collect();
+                self.inferred_rows.insert(name.clone(), RankedBound { rows: bound, distinct, changing });
             }
         }
         Ok(())
@@ -449,12 +456,15 @@ impl<'a> BoundModel<'a> {
         if !missing.is_empty() { return Ok(Err(missing)); }
         let known = rows.is_some();
         let rows = rows.unwrap_or(1.0);
+        // A column of unmeasured distinct count holds at most its derived
+        // bound, else at most the rows.
+        let ceiling = |column: usize| bound.and_then(|b| b.distinct.get(&column)).map_or(rows, |distinct| distinct.min(rows));
         let Some(rel) = rel else {
             return Ok(Ok(OccurrenceFacts { rows, bounded: known, recursive, sets: Vec::new(),
-                distinct: read.columns.iter().map(|c| (c.source_column, rows)).collect(), values: BTreeMap::new() }));
+                distinct: read.columns.iter().map(|c| (c.source_column, ceiling(c.source_column))).collect(), values: BTreeMap::new() }));
         };
         let distinct = rel.columns.iter()
-            .map(|(&column, name)| (column, rel.facts.columns[*name].distinct.as_ref().and_then(value).map_or(rows, |d| d.min(rows))))
+            .map(|(&column, name)| (column, rel.facts.columns[*name].distinct.as_ref().and_then(value).map_or_else(|| ceiling(column), |d| d.min(rows))))
             .collect();
         let sets = rel.facts.key_sets.iter().filter_map(|set| {
             let columns: BTreeSet<usize> = rel.columns.iter().filter(|(_, name)| set.columns.iter().any(|c| c == **name)).map(|(&c, _)| c).collect();

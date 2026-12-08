@@ -193,9 +193,14 @@ impl Inferred {
             let holds = |atom: &Atom, name: &str| atom.columns.iter().flatten().any(|held| held == name);
             let held = |atom: &Atom| remaining.iter().filter(|name| holds(atom, name)).count();
             // Most variables first, then an input before a derived relation,
-            // then body order.
+            // then the least relation name and head columns held: a choice
+            // the body's written order does not change. Body order decides
+            // only between atoms alike in all of these.
+            let head = |name: &str| rule.arguments.iter().position(|argument| matches!(argument, Argument::Variable(held) if held == name));
+            let shape = |atom: &Atom| (self.names[atom.relation].as_str(), atom.columns.iter().enumerate()
+                .filter_map(|(column, held)| held.as_deref().and_then(head).map(|head| (column, head))).collect::<Vec<_>>());
             let (at, atom) = rule.atoms.iter().enumerate()
-                .max_by_key(|(at, atom)| (held(atom), !self.derived(atom.relation), std::cmp::Reverse(*at)))
+                .max_by_key(|(at, atom)| (held(atom), !self.derived(atom.relation), std::cmp::Reverse((shape(atom), *at))))
                 .filter(|(_, atom)| held(atom) > 0)
                 .ok_or_else(|| format!("{}: no positive atom holds head variable {}", rule.name, remaining[0]))?;
             let (taken, rest): (Vec<&str>, Vec<&str>) = remaining.iter().copied().partition(|name| holds(atom, name));
