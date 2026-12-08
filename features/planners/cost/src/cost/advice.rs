@@ -129,8 +129,9 @@ fn expected_admission(program: &round::Program, origin: &Origin) -> Result<Fixed
             // before a later positive read. Naming the complete positive level
             // is a checked ready boundary for every prefix permutation; I2
             // still drains the committed filter at its earliest actual binding.
+            // DL-ViewGuard: a zero-column view occurrence is a guard, not a read.
             let level = source.rules[variant_record.rule].body.iter()
-                .filter(|item| matches!(item, round::cq::BodyItem::Positive { .. })).count();
+                .filter(|item| matches!(item, round::cq::BodyItem::Positive { atom } if !source.guard(&atom.relation))).count();
             if level == 0 { return Err(error("InPlan owner has no positive ready level")); }
             AdmissionHint::At { level }
         }
@@ -315,7 +316,8 @@ pub(crate) fn provisioned(program: &round::Program, hole: &export::Hole, plan: &
     let erased = erased(program)?;
     let mut plans = Vec::new();
     for index in 0..program.storage.incremental.variants.len() {
-        let replacement = (index == *target).then(|| (plan, program.storage.incremental.variants[index].known));
+        // The directive the report would emit: the valuation with its variant's fixed admission constraint.
+        let replacement = if index == *target { Some((plan, Some(known(expected_admission(program, &hole.origin)?.hint)))) } else { None };
         match variant_plan(program, erased.as_ref(), index, replacement) {
             Ok(directive) => plans.extend(directive),
             Err(gap) if index == *target => return Ok(Err(gap.0)),
