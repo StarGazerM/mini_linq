@@ -13,24 +13,6 @@ use super::{advice, enumerate, rank, skew};
 use super::{Candidate, IndexDemand, IndexVersion, Space};
 use crate::export::{self, Origin, PlannerInput, Version};
 
-/// VP-Structural: SRDatalog's default clause order for a hole no fact
-/// decides: the changing occurrence first, then the occurrence sharing
-/// most variables with those read, the earlier written on a tie.
-pub(crate) fn structural(prepared: &enumerate::Prepared, seed: bool) -> Option<Candidate> {
-    let mut left: Vec<(usize, BTreeSet<&String>, bool)> = prepared.occurrences()?.into_iter().map(|(clause, read)| {
-        (clause, read.columns.iter().filter_map(|column| column.variable.as_ref()).collect(), !seed && read.version == Version::Delta)
-    }).collect();
-    let (mut bound, mut order) = (BTreeSet::new(), Vec::new());
-    while !left.is_empty() {
-        let at = left.iter().position(|held| held.2).unwrap_or_else(|| (0..left.len())
-            .max_by_key(|&at| (left[at].1.intersection(&bound).count(), std::cmp::Reverse(left[at].0))).expect("an occurrence is left"));
-        let (clause, variables, _) = left.remove(at);
-        order.push(clause);
-        bound.extend(variables);
-    }
-    prepared.ordered(&order)
-}
-
 /// A planned variable order with its valuation.
 #[derive(Clone, Debug)]
 pub struct Planned {

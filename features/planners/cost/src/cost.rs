@@ -701,21 +701,18 @@ fn plan_hole(
         reason.push_str("missing estimate inputs: ");
         reason.push_str(&missing_reads.iter().map(|(at, missing)| format!("clause {at} {missing}")).collect::<Vec<_>>().join("; "));
     }
-    // VP-Structural: a rule hole no fact decided takes SRDatalog's default clause order.
+    // VP-Structural: no fact decides the hole, so the planner advises
+    // nothing and the compiler's own schedule stands. A clause order
+    // chosen without an estimate replaced it before: on a shuffled DDisasm
+    // body that turned one rule version from 23 ms into 9.5 s.
     let mut structural = false;
-    if let (Decision::Unknown, crate::export::Origin::Rule { seed, .. }) = (decision, &hole.origin) {
+    if let (Decision::Unknown, crate::export::Origin::Rule { .. }) = (decision, &hole.origin) {
         if !excluded.indexes.is_empty() || excluded.partial.is_some() {
             reason = format!("{reason}; retain the recorded order");
-        } else if let Some(order) = variables::structural(prepared, *seed) {
+        } else {
             structural = true;
-            reason = format!("{reason}; the structural order: the changing occurrence, then most bound variables");
-            if enumerate::same(&order, incumbent) {
-                decision = Decision::Retained;
-                reason = format!("{reason}; the recorded order reads the same");
-            } else {
-                kept.push((order, None));
-                (selected, decision) = (kept.len() - 1, Decision::Changed);
-            }
+            decision = Decision::Retained;
+            reason = format!("{reason}; no estimate: the compiler's schedule stands");
         }
     }
     if let (Some(rejection), Decision::Changed) = (&excluded.rejected, decision) {
