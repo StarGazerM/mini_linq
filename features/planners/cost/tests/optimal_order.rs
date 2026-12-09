@@ -398,7 +398,7 @@ fn an_estimate_is_the_bound_times_the_median_observed_ratio() {
     // Two examples: the median is the mean of their two ratios.
     let ratios: Vec<f64> = examples.examples.iter().map(|example| {
         let pair = &example.relations["V"].rows;
-        pair.observed as f64 / pair.bound.parse::<f64>().unwrap()
+        pair.observed as f64 / pair.bound.as_ref().unwrap().parse::<f64>().unwrap()
     }).collect();
     let expected = (bound as f64 * (ratios[0] + ratios[1]) / 2.0).ceil();
     let estimate = report.profile.as_ref().unwrap().facts["estimate:V:rows"];

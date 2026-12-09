@@ -728,3 +728,49 @@ fn a_stored_record_holds_the_evidence_once_and_restores_the_record() {
     restored.check().unwrap();
     assert_eq!(export::from_stored(&plain).unwrap(), input);
 }
+
+/// A relation whose head computes a value has no structural bound, so a
+/// profile has no ratio for it. Its observation is carried by the loaded
+/// rows of the two datasets: three rows over three edges predict six rows
+/// over six edges.
+#[test]
+fn an_observation_without_a_bound_is_carried_by_the_loaded_rows() {
+    use cq_cost::cost::estimate;
+    let compiled = |edges: usize| {
+        let files = Fixture::new();
+        let rows: String = (0..edges).map(|x| format!("{x},{}\n", x + 1)).collect();
+        let evidence = profiled(&files, &[("E", 2, rows)]);
+        let json = evidence.canonical_json().unwrap();
+        let source = quote! {
+            struct Steps;
+            relation Edge(c0:i64,c1:i64) = (edges);
+            relation Shifted(c0:i64,c1:i64);
+            relation Out(c0:i64,c1:i64);
+            declared_evidence #json { Edge = "E" full [c0="c0",c1="c1"]; }
+            output Out;
+            Shift: Shifted(*x + 1, *y) :- Edge(x,y);
+            Read: Out(*x,*z) :- Shifted(x,y), Edge(y,z);
+        }.to_string();
+        (export::compile_datalog(&source, config()).unwrap(), evidence)
+    };
+    let (example, example_evidence) = compiled(3);
+    let (input, evidence) = compiled(6);
+    assert_eq!(example.identity.program_hash, input.identity.program_hash);
+    let column = || estimate::ObservedColumn { distinct: Some(3), max_degree: Some(1) };
+    let observed = estimate::Observed {
+        schema: estimate::OBSERVED_SCHEMA.into(), program_hash: example.identity.program_hash.clone(), dataset_hash: example_evidence.dataset.hash.clone(),
+        relations: [("Shifted".to_string(), estimate::ObservedRelation { rows: 3, rounds: None, columns: [("c0".to_string(), column()), ("c1".to_string(), column())].into() })].into(),
+    };
+    let mut profile = estimate::Profile::new(input.identity.program_hash.clone());
+    profile.add(estimate::example(&example, &example_evidence, &observed).unwrap());
+    assert_eq!((profile.examples[0].input_rows, &profile.examples[0].relations["Shifted"].rows.bound), (Some(3), &None));
+    // Without the profile the rule that reads Shifted has no estimate.
+    let reads = |report: &cost::AdviceReport| report.holes.iter().find(|hole| hole.candidates[0].plan.steps.iter()
+        .any(|step| step.read.as_ref().is_some_and(|read| read.logical_relation == "Shifted"))).unwrap().clone();
+    assert_eq!(reads(&cost::analyze(&input, &evidence, "cpu").unwrap()).candidates[0].estimate, None);
+    let report = cost::analyze_predicted(&input, &evidence, "cpu", cost::Space::default(), &profile).unwrap();
+    let facts = &report.profile.as_ref().unwrap().facts;
+    assert_eq!((facts["estimate:Shifted:rows"], facts["estimate:Shifted:c0:distinct"], facts["estimate:Shifted:c0:max_degree"]), (6, 6, 2));
+    let hole = reads(&report);
+    assert!(hole.candidates[hole.selected].estimate.is_some() && hole.basis == cost::Basis::Predicted, "{}", hole.reason);
+}

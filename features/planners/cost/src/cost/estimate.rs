@@ -52,10 +52,15 @@ pub struct Observed {
     pub relations: BTreeMap<String, ObservedRelation>,
 }
 
-/// An observed value and the structural bound of the same dataset, in decimal.
+/// An observed value and, where one exists, the structural bound of the
+/// same dataset, in decimal.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Pair { pub observed: u64, pub bound: String }
+pub struct Pair {
+    pub observed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound: Option<String>,
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProfiledColumn {
@@ -73,6 +78,10 @@ pub struct ProfiledRelation {
 #[serde(deny_unknown_fields)]
 pub struct Example {
     pub dataset_hash: String,
+    /// The rows of the dataset's loaded relations, which an observation
+    /// without a bound is carried to another dataset by.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_rows: Option<u64>,
     pub relations: BTreeMap<String, ProfiledRelation>,
 }
 /// Per example dataset, observed values beside their structural bounds, for
@@ -118,6 +127,8 @@ impl Analysis {
         }).collect();
         Ok(Self { inferred, facts: InputFacts::bound(source, evidence)?, bound, views })
     }
+    /// The rows of the dataset's loaded relations.
+    fn loaded(&self) -> u64 { self.facts.rows.values().map(|(rows, _)| *rows).sum() }
     fn structural(&mut self, relation: usize) -> Option<Structural> {
         let arity = self.inferred.column_names(relation).len();
         let rows = self.inferred.support(&self.facts, relation, &(0..arity).collect()).ok()?.value;
@@ -144,27 +155,27 @@ pub fn example(input: &PlannerInput, evidence: &DatasetEvidence, observed: &Obse
     for (name, seen) in &observed.relations {
         let relation = analysis.inferred.index(name).filter(|&relation| analysis.inferred.derived(relation))
             .ok_or_else(|| error(format!("observed relation {name} is not a derived relation of the program")))?;
-        // A relation without a structural bound has nothing to scale.
-        let Some(structural) = analysis.structural(relation) else { continue; };
-        let pair = |observed: u64, bound: &BigInt, what: &str| -> export::Result<Pair> {
-            if BigInt::from(observed) > *bound {
+        // A count without a structural bound is recorded alone.
+        let structural = analysis.structural(relation);
+        let pair = |observed: u64, bound: Option<&BigInt>, what: &str| -> export::Result<Pair> {
+            if let Some(bound) = bound.filter(|bound| BigInt::from(observed) > **bound) {
                 return Err(error(format!("observed {name} {what} {observed} exceeds its certified bound {bound}: another dataset or program")));
             }
-            Ok(Pair { observed, bound: bound.to_string() })
+            Ok(Pair { observed, bound: bound.map(BigInt::to_string) })
         };
         let mut columns = BTreeMap::new();
         for (column, seen) in &seen.columns {
             let at = analysis.inferred.column_names(relation).iter().position(|held| held == column)
                 .ok_or_else(|| error(format!("observed column {name}.{column} is not declared")))?;
-            let (distinct, degree) = &structural.columns[at];
+            let (distinct, degree) = structural.as_ref().map_or((None, None), |held| (held.columns[at].0.as_ref(), held.columns[at].1.as_ref()));
             columns.insert(column.clone(), ProfiledColumn {
-                distinct: seen.distinct.zip(distinct.as_ref()).map(|(seen, bound)| pair(seen, bound, &format!("{column} distinct"))).transpose()?,
-                max_degree: seen.max_degree.zip(degree.as_ref()).map(|(seen, bound)| pair(seen, bound, &format!("{column} max degree"))).transpose()?,
+                distinct: seen.distinct.map(|seen| pair(seen, distinct, &format!("{column} distinct"))).transpose()?,
+                max_degree: seen.max_degree.map(|seen| pair(seen, degree, &format!("{column} max degree"))).transpose()?,
             });
         }
-        relations.insert(name.clone(), ProfiledRelation { rows: pair(seen.rows, &structural.rows, "rows")?, rounds: seen.rounds, columns });
+        relations.insert(name.clone(), ProfiledRelation { rows: pair(seen.rows, structural.as_ref().map(|held| &held.rows), "rows")?, rounds: seen.rounds, columns });
     }
-    Ok(Example { dataset_hash: observed.dataset_hash.clone(), relations })
+    Ok(Example { dataset_hash: observed.dataset_hash.clone(), input_rows: Some(analysis.loaded()), relations })
 }
 
 fn median(mut values: Vec<BigRational>) -> Option<BigRational> {
@@ -181,13 +192,24 @@ fn median(mut values: Vec<BigRational>) -> Option<BigRational> {
 fn scaled(bound: &BigInt, pairs: Vec<&Pair>) -> export::Result<Option<u64>> {
     let mut ratios = Vec::new();
     for pair in pairs {
-        let seen: BigInt = pair.bound.parse().map_err(|_| error("profile bound is not a decimal integer"))?;
+        let Some(seen) = &pair.bound else { continue; };
+        let seen: BigInt = seen.parse().map_err(|_| error("profile bound is not a decimal integer"))?;
         if seen < BigInt::from(pair.observed) { return Err(error("profile records an observation above its bound")); }
         if !seen.is_zero() { ratios.push(BigRational::new(pair.observed.into(), seen)); }
     }
     let Some(ratio) = median(ratios) else { return Ok(None); };
     let estimate = (BigRational::from_integer(bound.clone()) * ratio).ceil().to_integer();
     Ok(estimate.max(BigInt::one().min(bound.clone())).min(bound.clone()).to_u64())
+}
+/// An observation carried to this dataset where no bound relates the two:
+/// the median over examples of the observed count times the ratio of this
+/// dataset's loaded rows to the example's.
+fn carried(pairs: &[(&Pair, Option<u64>)], loaded: u64) -> Option<u64> {
+    let scaled = pairs.iter().filter_map(|(pair, rows)| {
+        let rows = rows.filter(|rows| *rows > 0)?;
+        Some(BigRational::new(BigInt::from(pair.observed) * BigInt::from(loaded), rows.into()))
+    }).collect();
+    median(scaled)?.ceil().to_integer().to_u64()
 }
 
 /// A synthesized count and whether it is a prediction.
@@ -214,7 +236,8 @@ pub struct Synthesized {
 }
 
 /// Synthesize facts of unbound derived relations: the estimate where the
-/// profile has a ratio, else the structural bound, else nothing.
+/// profile has a ratio to the structural bound, else the profile's
+/// observation carried by loaded rows, else the structural bound, else nothing.
 pub fn synthesize(input: &PlannerInput, evidence: &DatasetEvidence, profile: &Profile) -> export::Result<Synthesized> {
     if profile.schema != PROFILE_SCHEMA { return Err(error("unsupported profile schema")); }
     if profile.program_hash != input.identity.program_hash { return Err(error("profile is of another program")); }
@@ -227,7 +250,7 @@ pub fn synthesize(input: &PlannerInput, evidence: &DatasetEvidence, profile: &Pr
     let mut count = |name: &str, what: &str, unit: ev::Unit, estimate: Option<u64>, bound: Option<u64>| -> Option<ev::CountFact> {
         let (prefix, value, source, claim, method) = match (estimate, bound) {
             (Some(value), _) => (ESTIMATE, value, ev::Source::Declared, ev::Claim::Equal,
-                "prediction: structural bound of this dataset times the median observed/bound ratio of the profile's examples; not a certificate"),
+                "prediction from the profile's examples: this dataset's structural bound times the median observed/bound ratio, else the observation carried by loaded rows; not a certificate"),
             (None, Some(value)) => (STRUCTURAL, value, ev::Source::Bound, ev::Claim::Upper,
                 "certified from the rules and exact input facts: factored size-bound adornments"),
             (None, None) => return None,
@@ -237,7 +260,10 @@ pub fn synthesize(input: &PlannerInput, evidence: &DatasetEvidence, profile: &Pr
         Some(ev::Fact { id: id.clone(), source, claim, value: Some(value), lower: None, upper: None, dataset_hash: dataset.clone(), unit,
             provenance: ev::Provenance { producer: "cq-cost".into(), method: method.into(), locator: id, run: None, artifact_hash: None } })
     };
-    let observed = |name: &str| -> Vec<&ProfiledRelation> { profile.examples.iter().filter_map(|example| example.relations.get(name)).collect() };
+    let loaded = analysis.loaded();
+    let observed = |name: &str| -> Vec<(&ProfiledRelation, Option<u64>)> {
+        profile.examples.iter().filter_map(|example| Some((example.relations.get(name)?, example.input_rows))).collect()
+    };
     // Rounds are shared by a component: the largest carried-over median, else
     // one more than the rows its members can hold.
     let mut rounds = BTreeMap::<usize, (String, Option<u64>, Option<u64>)>::new();
@@ -246,7 +272,7 @@ pub fn synthesize(input: &PlannerInput, evidence: &DatasetEvidence, profile: &Pr
         let first = *component.first().expect("a component holds its relation");
         if rounds.contains_key(&first) { continue; }
         let carried = component.iter().filter_map(|&member| {
-            let seen: Vec<BigRational> = observed(analysis.inferred.name(member)).into_iter().filter_map(|held| held.rounds)
+            let seen: Vec<BigRational> = observed(analysis.inferred.name(member)).into_iter().filter_map(|(held, _)| held.rounds)
                 .map(|rounds| BigRational::from_integer(rounds.into())).collect();
             median(seen).and_then(|rounds| rounds.ceil().to_integer().to_u64())
         }).max();
@@ -256,13 +282,13 @@ pub fn synthesize(input: &PlannerInput, evidence: &DatasetEvidence, profile: &Pr
     }
     let mut extended = evidence.clone();
     let mut relations = BTreeMap::new();
-    // A view after its base.
-    let order: Vec<usize> = structural.keys().copied().filter(|relation| !analysis.views.contains_key(relation))
-        .chain(structural.keys().copied().filter(|relation| analysis.views.contains_key(relation))).collect();
+    // Every derived relation, a view after its base.
+    let order: Vec<usize> = derived.iter().copied().filter(|relation| !analysis.views.contains_key(relation))
+        .chain(derived.iter().copied().filter(|relation| analysis.views.contains_key(relation))).collect();
     let held_of = |fact: &ev::CountFact| Held { value: fact.value.expect("synthesized value"), predicted: matches!(fact.source, ev::Source::Declared) };
     let mut synthesized: BTreeMap<usize, (Held, Vec<(Option<Held>, Option<Held>)>)> = BTreeMap::new();
     for relation in order {
-        let bound = &structural[&relation];
+        let bound = structural.get(&relation);
         let name = analysis.inferred.name(relation).to_string();
         // The base's counts: synthesized here, or the facts of a loaded base.
         let base = analysis.views.get(&relation).and_then(|(base, positions)| {
@@ -274,25 +300,33 @@ pub fn synthesize(input: &PlannerInput, evidence: &DatasetEvidence, profile: &Pr
             })?;
             Some((counts, positions))
         });
-        let seen: Vec<&ProfiledRelation> = observed(&name);
-        let (rows, ceiling) = within((scaled(&bound.rows, seen.iter().map(|held| &held.rows).collect())?, bound.rows.to_u64()),
-            base.as_ref().map(|((rows, _), _)| *rows));
+        let seen = observed(&name);
+        let pairs: Vec<(&Pair, Option<u64>)> = seen.iter().map(|(held, rows)| (&held.rows, *rows)).collect();
+        let own = match bound {
+            Some(bound) => (scaled(&bound.rows, pairs.iter().map(|(pair, _)| *pair).collect())?, bound.rows.to_u64()),
+            None => (None, None),
+        };
+        let own = (own.0.or_else(|| carried(&pairs, loaded)).map(|value| own.1.map_or(value, |bound| value.min(bound))), own.1);
+        let (rows, ceiling) = within(own, base.as_ref().map(|((rows, _), _)| *rows));
         let Some(rows_fact) = count(&name, "rows", ev::Unit::Rows, rows, ceiling) else { continue; };
         let held = rows_fact.value.expect("synthesized value");
         let mut columns = BTreeMap::new();
         let mut kept = Vec::new();
-        for (at, (distinct, degree)) in bound.columns.iter().enumerate() {
+        for at in 0..analysis.inferred.column_names(relation).len() {
+            let (distinct, degree) = bound.map_or((None, None), |bound| (bound.columns[at].0.as_ref(), bound.columns[at].1.as_ref()));
             let declared = &analysis.inferred.column_names(relation)[at];
-            let profiled = |pick: fn(&ProfiledColumn) -> Option<&Pair>| -> Vec<&Pair> {
-                seen.iter().filter_map(|held| held.columns.get(declared)).filter_map(pick).collect()
+            let profiled = |pick: fn(&ProfiledColumn) -> Option<&Pair>| -> Vec<(&Pair, Option<u64>)> {
+                seen.iter().filter_map(|(held, rows)| Some((pick(held.columns.get(declared)?)?, *rows))).collect()
             };
             let limits = base.as_ref().and_then(|((_, columns), positions)| columns.get(*positions.get(at)?).copied()).unwrap_or((None, None));
             // No column holds more distinct values or a larger group than the relation has rows.
-            let fact = |what: &str, unit, structural: &Option<BigInt>, pairs: Vec<&Pair>, limit: Option<Held>, count: &mut dyn FnMut(&str, &str, ev::Unit, Option<u64>, Option<u64>) -> Option<ev::CountFact>| -> export::Result<Option<ev::CountFact>> {
+            let fact = |what: &str, unit, structural: Option<&BigInt>, pairs: Vec<(&Pair, Option<u64>)>, limit: Option<Held>, count: &mut dyn FnMut(&str, &str, ev::Unit, Option<u64>, Option<u64>) -> Option<ev::CountFact>| -> export::Result<Option<ev::CountFact>> {
                 let own = match structural {
-                    Some(structural) => (scaled(structural, pairs)?.map(|value| value.min(held)), structural.to_u64().map(|value| value.min(held))),
+                    Some(structural) => (scaled(structural, pairs.iter().map(|(pair, _)| *pair).collect())?, structural.to_u64()),
                     None => (None, None),
                 };
+                let ceiling = own.1.map_or(held, |bound| bound.min(held));
+                let own = (own.0.or_else(|| carried(&pairs, loaded)).map(|value| value.min(ceiling)), own.1.map(|value| value.min(held)));
                 let (estimate, bound) = within(own, limit.map(|limit| Held { value: limit.value.min(held), ..limit }));
                 Ok(count(&name, &format!("c{at}:{what}"), unit, estimate, bound))
             };
