@@ -385,17 +385,30 @@ fn recursive_holes_are_ranked_per_changing_row_without_a_profile_and_predicted_w
 }
 
 #[test]
-fn an_estimate_is_the_bound_times_the_median_observed_ratio() {
+fn an_estimate_is_the_carried_observation_else_the_bound_times_the_median_observed_ratio() {
     let (program, example, planned_inputs) = workload();
     let third = generate(&Shape { seed: 3, variables: 300, heaps: 15, news: 30, assigns: 600, stores: 120, loads: 120 });
     let evidence = profiled(&program, &planned_inputs);
     let input = planned(&program, &evidence);
     let examples = profile(&program, &[&example, &third]);
     assert_eq!(examples.examples.len(), 2);
-    let report = cost::analyze_predicted(&input, &evidence, "cpu", Space::default(), &examples).unwrap();
     let bound: u64 = cost::inferred::analyze(&input, &evidence).unwrap().relations.iter()
         .find(|relation| relation.relation == "V").unwrap().rows.as_ref().unwrap().parse().unwrap();
-    // Two examples: the median is the mean of their two ratios.
+    // RK-History: two examples that record their loaded rows. Each carries
+    // its observed count by the loaded rows; the central value of two is
+    // their geometric mean.
+    let report = cost::analyze_predicted(&input, &evidence, "cpu", Space::default(), &examples).unwrap();
+    let loaded = evidence.relations.values().filter_map(|relation| relation.rows.as_ref()?.value).sum::<u64>() as f64;
+    let carried: Vec<f64> = examples.examples.iter()
+        .map(|example| example.relations["V"].rows.observed as f64 * loaded / example.input_rows.unwrap() as f64).collect();
+    let expected = (carried[0] * carried[1]).sqrt().ceil().min(bound as f64);
+    let estimate = report.profile.as_ref().unwrap().facts["estimate:V:rows"];
+    assert!((estimate as f64 - expected).abs() <= 1.0, "{estimate} against {expected}");
+    // Examples without their loaded rows: the bound times the median
+    // observed/bound ratio, of two the mean of their ratios.
+    let mut ratio = examples.clone();
+    for example in &mut ratio.examples { example.input_rows = None; }
+    let report = cost::analyze_predicted(&input, &evidence, "cpu", Space::default(), &ratio).unwrap();
     let ratios: Vec<f64> = examples.examples.iter().map(|example| {
         let pair = &example.relations["V"].rows;
         pair.observed as f64 / pair.bound.as_ref().unwrap().parse::<f64>().unwrap()

@@ -201,15 +201,35 @@ fn scaled(bound: &BigInt, pairs: Vec<&Pair>) -> export::Result<Option<u64>> {
     let estimate = (BigRational::from_integer(bound.clone()) * ratio).ceil().to_integer();
     Ok(estimate.max(BigInt::one().min(bound.clone())).min(bound.clone()).to_u64())
 }
-/// An observation carried to this dataset where no bound relates the two:
-/// the median over examples of the observed count times the ratio of this
-/// dataset's loaded rows to the example's.
+/// The median of nonnegative values in log space: of an even count, the
+/// geometric mean of the middle two. A count carried between datasets is
+/// off by a factor, not by a difference.
+fn central(mut values: Vec<f64>) -> Option<f64> {
+    values.sort_by(f64::total_cmp);
+    let middle = values.len() / 2;
+    match values.len() {
+        0 => None,
+        odd if odd % 2 == 1 => Some(values[middle]),
+        _ => Some((values[middle - 1] * values[middle]).sqrt()),
+    }
+}
+/// An observed row count carried to this dataset: the central value over
+/// examples of the count times the ratio of this dataset's loaded rows to
+/// the example's.
 fn carried(pairs: &[(&Pair, Option<u64>)], loaded: u64) -> Option<u64> {
     let scaled = pairs.iter().filter_map(|(pair, rows)| {
         let rows = rows.filter(|rows| *rows > 0)?;
-        Some(BigRational::new(BigInt::from(pair.observed) * BigInt::from(loaded), rows.into()))
+        Some(pair.observed as f64 * loaded as f64 / rows as f64)
     }).collect();
-    median(scaled)?.ceil().to_integer().to_u64()
+    Some(central(scaled)?.ceil() as u64)
+}
+/// An observed column count (distinct values, largest group) carried to a
+/// relation of `rows` rows: `rows` times the central value over examples of
+/// the count's share of the example relation's rows. What ranks a read is
+/// rows per key; the share keeps it whatever the rows are predicted to be.
+fn shared(pairs: &[(&Pair, u64)], rows: u64) -> Option<u64> {
+    let shares = pairs.iter().filter(|(_, held)| *held > 0).map(|(pair, held)| pair.observed as f64 / *held as f64).collect();
+    Some(((central(shares)? * rows as f64).ceil() as u64).clamp(rows.min(1), rows))
 }
 
 /// A synthesized count and whether it is a prediction.
@@ -313,11 +333,15 @@ pub fn synthesize(input: &PlannerInput, evidence: &DatasetEvidence, profile: &Pr
         });
         let seen = observed(&name);
         let pairs: Vec<(&Pair, Option<u64>)> = seen.iter().map(|(held, rows)| (&held.rows, *rows)).collect();
+        // RK-History: the carried observation first; the ratio to the
+        // structural bound where no example records its loaded rows. A
+        // bound's ratio does not carry: on DDisasm it predicts the rows of
+        // a third input 38x off at the median, the carried count 3.5x.
         let own = match bound {
             Some(bound) => (scaled(&bound.rows, pairs.iter().map(|(pair, _)| *pair).collect())?, bound.rows.to_u64()),
             None => (None, None),
         };
-        let own = (own.0.or_else(|| carried(&pairs, loaded)).map(|value| own.1.map_or(value, |bound| value.min(bound))), own.1);
+        let own = (carried(&pairs, loaded).or(own.0).map(|value| own.1.map_or(value, |bound| value.min(bound))), own.1);
         let (rows, ceiling) = within(own, base.as_ref().map(|((rows, _), _)| *rows));
         let Some(rows_fact) = count(&name, "rows", ev::Unit::Rows, rows, ceiling) else { continue; };
         let held = rows_fact.value.expect("synthesized value");
@@ -326,18 +350,18 @@ pub fn synthesize(input: &PlannerInput, evidence: &DatasetEvidence, profile: &Pr
         for at in 0..analysis.inferred.column_names(relation).len() {
             let (distinct, degree) = bound.map_or((None, None), |bound| (bound.columns[at].0.as_ref(), bound.columns[at].1.as_ref()));
             let declared = &analysis.inferred.column_names(relation)[at];
-            let profiled = |pick: fn(&ProfiledColumn) -> Option<&Pair>| -> Vec<(&Pair, Option<u64>)> {
-                seen.iter().filter_map(|(held, rows)| Some((pick(held.columns.get(declared)?)?, *rows))).collect()
+            let profiled = |pick: fn(&ProfiledColumn) -> Option<&Pair>| -> Vec<(&Pair, u64)> {
+                seen.iter().filter_map(|(held, _)| Some((pick(held.columns.get(declared)?)?, held.rows.observed))).collect()
             };
             let limits = base.as_ref().and_then(|((_, columns), positions)| columns.get(*positions.get(at)?).copied()).unwrap_or((None, None));
             // No column holds more distinct values or a larger group than the relation has rows.
-            let fact = |what: &str, unit, structural: Option<&BigInt>, pairs: Vec<(&Pair, Option<u64>)>, limit: Option<Held>, count: &mut dyn FnMut(&str, &str, ev::Unit, Option<u64>, Option<u64>) -> Option<ev::CountFact>| -> export::Result<Option<ev::CountFact>> {
+            let fact = |what: &str, unit, structural: Option<&BigInt>, pairs: Vec<(&Pair, u64)>, limit: Option<Held>, count: &mut dyn FnMut(&str, &str, ev::Unit, Option<u64>, Option<u64>) -> Option<ev::CountFact>| -> export::Result<Option<ev::CountFact>> {
                 let own = match structural {
                     Some(structural) => (scaled(structural, pairs.iter().map(|(pair, _)| *pair).collect())?, structural.to_u64()),
                     None => (None, None),
                 };
                 let ceiling = own.1.map_or(held, |bound| bound.min(held));
-                let own = (own.0.or_else(|| carried(&pairs, loaded)).map(|value| value.min(ceiling)), own.1.map(|value| value.min(held)));
+                let own = (shared(&pairs, held).or(own.0).map(|value| value.min(ceiling)), own.1.map(|value| value.min(held)));
                 let (estimate, bound) = within(own, limit.map(|limit| Held { value: limit.value.min(held), ..limit }));
                 Ok(count(&name, &format!("c{at}:{what}"), unit, estimate, bound))
             };
