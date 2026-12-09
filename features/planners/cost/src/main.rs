@@ -25,7 +25,8 @@ fn run() -> Result<()> {
         if args.next().is_some() {
             return Err("unexpected check option".into());
         }
-        let record = export::parse_json(&std::fs::read_to_string(path)?)?;
+        let record = export::from_stored(&std::fs::read_to_string(path)?)?;
+        record.check()?;
         println!("{}", record.input_hash);
         return Ok(());
     }
@@ -103,7 +104,8 @@ fn run() -> Result<()> {
     };
     // Validate completely in memory before opening the output. Rename publishes
     // either the complete document or nothing, even after an interrupted write.
-    let json = record.canonical_json()?;
+    record.check()?;
+    let json = record.to_stored()?;
     publish(Path::new(out), json.as_bytes())?;
     println!("{}", record.input_hash);
     Ok(())
@@ -122,7 +124,7 @@ fn advise(mut args: impl Iterator<Item = String>) -> Result<()> {
         flags.get(flag).map(String::as_str).ok_or_else(|| format!("missing {flag}").into())
     };
     // analyze establishes the complete compiler-record contract once.
-    let input: export::PlannerInput = serde_json::from_str(&std::fs::read_to_string(required("--plans")?)?)?;
+    let input = export::from_stored(&std::fs::read_to_string(required("--plans")?)?)?;
     if flags.get("--expected-input-hash").is_some_and(|hash| hash != &input.input_hash) {
         return Err("planner input differs from --expected-input-hash".into());
     }
@@ -181,7 +183,7 @@ fn orders(mut args: impl Iterator<Item = String>) -> Result<()> {
     let required = |flag: &str| -> Result<&str> {
         flags.get(flag).map(String::as_str).ok_or_else(|| format!("missing {flag}").into())
     };
-    let input: export::PlannerInput = serde_json::from_str(&std::fs::read_to_string(required("--plans")?)?)?;
+    let input = export::from_stored(&std::fs::read_to_string(required("--plans")?)?)?;
     let evidence = cq_evidence::parse_bytes(&std::fs::read(required("--evidence")?)?)?;
     let planner = cq_cost::cost::variables::Planner::new(&input, &evidence)?;
     if let Some(path) = flags.get("--requests") {
@@ -213,7 +215,7 @@ fn bound(mut args: impl Iterator<Item = String>) -> Result<()> {
     let required = |flag: &str| -> Result<&str> {
         flags.get(flag).map(String::as_str).ok_or_else(|| format!("missing {flag}").into())
     };
-    let input: export::PlannerInput = serde_json::from_str(&std::fs::read_to_string(required("--plans")?)?)?;
+    let input = export::from_stored(&std::fs::read_to_string(required("--plans")?)?)?;
     let evidence = cq_evidence::parse_bytes(&std::fs::read(required("--evidence")?)?)?;
     let output = Path::new(required("--out")?);
     for flag in ["--plans", "--evidence"] {
@@ -241,7 +243,7 @@ fn profile(mut args: impl Iterator<Item = String>) -> Result<()> {
     let required = |flag: &str| -> Result<&str> {
         flags.get(flag).map(String::as_str).ok_or_else(|| format!("missing {flag}").into())
     };
-    let input: export::PlannerInput = serde_json::from_str(&std::fs::read_to_string(required("--plans")?)?)?;
+    let input = export::from_stored(&std::fs::read_to_string(required("--plans")?)?)?;
     let evidence = cq_evidence::parse_bytes(&std::fs::read(required("--evidence")?)?)?;
     let observed: estimate::Observed = serde_json::from_slice(&std::fs::read(required("--observed")?)?)?;
     let mut profile = match flags.get("--into") {

@@ -771,6 +771,111 @@ impl PlannerInput {
         })
     }
 }
+pub const STORED_SCHEMA: &str = "mini-linq.planner-input.stored.v1";
+/// Delimits a reference `MARK index MARK` into the shared texts of a stored
+/// record. Token text never holds it: a literal prints it escaped.
+const MARK: char = '\u{1}';
+/// A shared text shorter than this is stored in place.
+const SHARED: usize = 256;
+
+/// A record as stored. The source, every hole's CQ texts and evidence, and
+/// the Round embed the dataset evidence in full (one rule hole is a complete
+/// CQ program): `shared` holds each such text once and `record` a reference
+/// at every use. Decoding restores the record exactly; its hashes are over the
+/// restored record.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Stored { schema: String, shared: Vec<String>, record: PlannerInput }
+
+/// The string literal that follows the `declared_evidence` keyword of an attachment.
+fn literal(attachment: &str) -> Option<&str> {
+    let start = attachment.find('"')?;
+    let mut escaped = false;
+    for (at, byte) in attachment.bytes().enumerate().skip(start + 1) {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' => escaped = true,
+            b'"' => return Some(&attachment[start..=at]),
+            _ => {}
+        }
+    }
+    None
+}
+
+impl PlannerInput {
+    /// The record's stored text: [`from_stored`] restores this record.
+    pub fn to_stored(&self) -> Result<String> {
+        let mut shared: Vec<String> = Vec::new();
+        for evidence in self.holes.iter().filter_map(|hole| hole.evidence.as_ref()) {
+            for text in [Some(evidence.canonical_json.as_str()), literal(&evidence.attachment_ir)].into_iter().flatten() {
+                if text.len() >= SHARED && !shared.iter().any(|held| held == text) { shared.push(text.to_owned()); }
+            }
+        }
+        // The longest first: a text that holds another is replaced whole.
+        shared.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+        let marked = self.source.contains(MARK) || match &self.checked_ir { CheckedIr::Datalog { round, .. } => round.contains(MARK), CheckedIr::Cq {} => false }
+            || self.holes.iter().any(|hole| hole.source_cq.contains(MARK) || hole.normalized_cq.contains(MARK)
+                || hole.evidence.as_ref().is_some_and(|evidence| evidence.canonical_json.contains(MARK) || evidence.attachment_ir.contains(MARK)));
+        if marked { shared.clear(); }
+        let refer = |text: &str| -> String {
+            let mut text = text.to_owned();
+            for (at, held) in shared.iter().enumerate() {
+                if text.contains(held.as_str()) { text = text.replace(held.as_str(), &format!("{MARK}{at}{MARK}")); }
+            }
+            text
+        };
+        let mut record = PlannerInput {
+            schema: self.schema.clone(), identity: self.identity.clone(), configuration: self.configuration.clone(), source: refer(&self.source),
+            checked_ir: match &self.checked_ir {
+                CheckedIr::Datalog { round, source_form } => CheckedIr::Datalog { round: refer(round), source_form: source_form.clone() },
+                CheckedIr::Cq {} => CheckedIr::Cq {},
+            },
+            holes: Vec::with_capacity(self.holes.len()), layouts: self.layouts.clone(), input_hash: self.input_hash.clone(),
+        };
+        for hole in &self.holes {
+            record.holes.push(Hole {
+                id: hole.id, origin: hole.origin.clone(), source_cq: refer(&hole.source_cq), normalized_cq: refer(&hole.normalized_cq),
+                checked_vo: hole.checked_vo.clone(), vo_hash: hole.vo_hash.clone(), captures_ir: hole.captures_ir.clone(), ordering_ir: hole.ordering_ir.clone(),
+                evidence: hole.evidence.as_ref().map(|evidence| Evidence {
+                    canonical_json: refer(&evidence.canonical_json), attachment_ir: refer(&evidence.attachment_ir), bindings: evidence.bindings.clone(),
+                }),
+                candidate: hole.candidate.clone(), candidate_reference: hole.candidate_reference.clone(), occurrences: hole.occurrences.clone(),
+            });
+        }
+        Ok(serde_json::to_string(&Stored { schema: STORED_SCHEMA.into(), shared, record })?)
+    }
+}
+
+/// A record from its stored text, or from its plain JSON.
+pub fn from_stored(text: &str) -> Result<PlannerInput> {
+    let Ok(Stored { schema, shared, mut record }) = serde_json::from_str::<Stored>(text) else { return Ok(serde_json::from_str(text)?); };
+    require(schema == STORED_SCHEMA, "unsupported stored planner-input version")?;
+    let restore = |text: &mut String| -> Result<()> {
+        if !text.contains(MARK) { return Ok(()); }
+        let mut restored = String::new();
+        for (at, part) in text.split(MARK).enumerate() {
+            if at % 2 == 0 { restored.push_str(part); continue; }
+            let held = part.parse::<usize>().ok().and_then(|index| shared.get(index))
+                .ok_or_else(|| ExportError("stored planner input refers to no shared text".into()))?;
+            restored.push_str(held);
+        }
+        require(text.matches(MARK).count() % 2 == 0, "stored planner input has an unclosed reference")?;
+        *text = restored;
+        Ok(())
+    };
+    restore(&mut record.source)?;
+    if let CheckedIr::Datalog { round, .. } = &mut record.checked_ir { restore(round)?; }
+    for hole in &mut record.holes {
+        restore(&mut hole.source_cq)?;
+        restore(&mut hole.normalized_cq)?;
+        if let Some(evidence) = &mut hole.evidence {
+            restore(&mut evidence.canonical_json)?;
+            restore(&mut evidence.attachment_ir)?;
+        }
+    }
+    Ok(record)
+}
+
 pub fn parse_json(input: &str) -> Result<PlannerInput> {
     let record: PlannerInput = serde_json::from_str(input)?;
     record.check()?;

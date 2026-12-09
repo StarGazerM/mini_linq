@@ -685,3 +685,46 @@ fn the_unit_of_a_valuation_is_the_largest_group_it_expands_one_root_by() {
     // Fewer frames in all, fifty times the frames of one root.
     assert!(hole.candidates[1].estimate < hole.candidates[0].estimate);
 }
+
+/// Every rule hole is a complete CQ program that embeds the dataset
+/// evidence. The stored record holds that text once, restores the record
+/// exactly, and the plain record is still read.
+#[test]
+fn a_stored_record_holds_the_evidence_once_and_restores_the_record() {
+    let files = Fixture::new();
+    let evidence = profiled(&files, &[("E", 2, "0,1\n1,2\n2,0\n".into())]);
+    let json = evidence.canonical_json().unwrap();
+    let source = quote! {
+        struct Paths;
+        relation Edge(x:i64,y:i64) = (edges);
+        relation Reach(x:i64,y:i64);
+        relation Seen(x:i64);
+        declared_evidence #json { Edge = "E" full [x="c0",y="c1"]; }
+        output Seen;
+        Start: Reach(*x,*y) :- Edge(x,y);
+        Step: Reach(*x,*y) :- Reach(x,z), Edge(z,y);
+        Read: Seen(*x) :- Reach(x,y);
+    }.to_string();
+    let input = export::compile_datalog(&source, config()).unwrap();
+    let (plain, stored) = (serde_json::to_string(&input).unwrap(), input.to_stored().unwrap());
+    // Each copy of the evidence names its schema once.
+    let copies = |text: &str| text.matches("mini-linq.planner-evidence.v1").count();
+    assert!(input.holes.len() >= 3 && copies(&plain) > 4 * input.holes.len(), "{} copies in {} holes", copies(&plain), input.holes.len());
+    fn paths(value: &serde_json::Value, at: String, found: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(text) if text.contains("mini-linq.planner-evidence.v1") => found.push(at),
+            serde_json::Value::Array(items) => for (index, item) in items.iter().enumerate() { paths(item, format!("{at}[{index}]"), found); },
+            serde_json::Value::Object(fields) => for (name, item) in fields { paths(item, format!("{at}.{name}"), found); },
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    paths(&serde_json::from_str(&stored).unwrap(), String::new(), &mut found);
+    // The evidence and its literal once each, and the authored source as written.
+    assert_eq!(found, [".record.source", ".shared[0]", ".shared[1]"]);
+    assert!(2 * stored.len() < plain.len(), "{} against {}", stored.len(), plain.len());
+    let restored = export::from_stored(&stored).unwrap();
+    assert_eq!(restored, input);
+    restored.check().unwrap();
+    assert_eq!(export::from_stored(&plain).unwrap(), input);
+}

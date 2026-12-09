@@ -258,7 +258,8 @@ fn export_command_publishes_one_checked_input() {
         .output().unwrap();
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     let written = std::fs::read_to_string(&output).unwrap();
-    let record = export::parse_json(&written).unwrap();
+    let record = export::from_stored(&written).unwrap();
+    record.check().unwrap();
     assert_eq!(String::from_utf8(result.stdout).unwrap().trim(), record.input_hash);
     assert_eq!(record.identity.source_hash, export::sha256(CQ));
     let checked = std::process::Command::new(env!("CARGO_BIN_EXE_cq-cost"))
@@ -276,7 +277,8 @@ fn export_command_publishes_one_checked_input() {
         .arg("--cq").arg(&normal).arg("--vo").arg(&valuation)
         .output().unwrap();
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
-    let consumed = export::parse_json(&std::fs::read_to_string(&consumed).unwrap()).unwrap();
+    let consumed = export::from_stored(&std::fs::read_to_string(&consumed).unwrap()).unwrap();
+    consumed.check().unwrap();
     assert_eq!(consumed.holes, record.holes);
     let result = std::process::Command::new(env!("CARGO_BIN_EXE_cq-cost"))
         .args(["export", "--language", "cq", "--source"]).arg(&source)
