@@ -430,10 +430,14 @@ fn an_observation_of_another_run_is_rejected() {
     let mut other = seen.clone();
     other.program_hash = export::sha256("another program");
     assert!(estimate::example(&input, &evidence, &other).unwrap_err().0.contains("another program"));
-    // A profile of one program does not plan another.
+    // RK-History: a profile recorded under another writing of the program
+    // plans this one where its relations are relations here, and no other.
     let mut foreign = estimate::Profile::new(export::sha256("another program"));
     foreign.add(estimate::example(&input, &evidence, &seen).unwrap());
-    assert!(cost::analyze_predicted(&input, &evidence, "cpu", Space::default(), &foreign).is_err());
+    assert!(cost::analyze_predicted(&input, &evidence, "cpu", Space::default(), &foreign).is_ok());
+    let held = foreign.examples[0].relations.values().next().unwrap().clone();
+    foreign.examples[0].relations.insert("Elsewhere".into(), held);
+    assert!(cost::analyze_predicted(&input, &evidence, "cpu", Space::default(), &foreign).unwrap_err().0.contains("Elsewhere is not a derived relation"));
 }
 
 /// The evidence with the degree facts the variable planner requests,

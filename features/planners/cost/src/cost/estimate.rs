@@ -238,10 +238,21 @@ pub struct Synthesized {
 /// Synthesize facts of unbound derived relations: the estimate where the
 /// profile has a ratio to the structural bound, else the profile's
 /// observation carried by loaded rows, else the structural bound, else nothing.
+/// RK-History: an observation is of relations, not of one writing of the
+/// program. A profile of another program is read where each relation it
+/// holds is a derived relation here with the columns it names.
 pub fn synthesize(input: &PlannerInput, evidence: &DatasetEvidence, profile: &Profile) -> export::Result<Synthesized> {
     if profile.schema != PROFILE_SCHEMA { return Err(error("unsupported profile schema")); }
-    if profile.program_hash != input.identity.program_hash { return Err(error("profile is of another program")); }
     let mut analysis = Analysis::new(input, evidence)?;
+    if profile.program_hash != input.identity.program_hash {
+        for (name, held) in profile.examples.iter().flat_map(|example| &example.relations) {
+            let relation = analysis.inferred.index(name).filter(|&relation| analysis.inferred.derived(relation))
+                .ok_or_else(|| error(format!("profile is of another program: {name} is not a derived relation of this one")))?;
+            if let Some(column) = held.columns.keys().find(|column| !analysis.inferred.column_names(relation).contains(column)) {
+                return Err(error(format!("profile is of another program: {name} has no column {column} here")));
+            }
+        }
+    }
     let derived: Vec<usize> = (0..analysis.inferred.relations())
         .filter(|&relation| analysis.inferred.derived(relation) && !analysis.bound.contains(analysis.inferred.name(relation))).collect();
     let structural: BTreeMap<usize, Structural> = derived.iter().filter_map(|&relation| Some((relation, analysis.structural(relation)?))).collect();
