@@ -271,6 +271,33 @@ impl<'a> Estimator<'a> {
         Ok(total)
     }
 
+    /// RK-Unit: the frames one frame of the first read expands to at most:
+    /// the work one worker owns undivided. Every later introducing read
+    /// multiplies by the largest group of its bound columns (the least of
+    /// their largest groups; its rows where none is bound; a partial read
+    /// at most the values it retains); each step is charged as `work`
+    /// charges it. Recorded beside the estimate; it decides nothing.
+    pub(crate) fn unit(&self, steps: &[CostStep]) -> Option<f64> {
+        let (mut frames, mut total, mut rooted) = (1.0, 0.0, false);
+        for step in steps {
+            if matches!(step.kind, ClauseKind::OpaqueFor | ClauseKind::Block) { return None; }
+            if let Some(read) = step.read.as_ref().filter(|_| step.introduces) {
+                if rooted {
+                    let facts = &self.facts.get(&read.normalized_clause)?.1;
+                    let held = |column: &&super::ReadColumn| column.variable.as_ref().is_none_or(|name| step.bound_before.contains(name));
+                    let mut fan = read.columns.iter().filter(held).map(|column| facts.largest[&column.source_column]).fold(facts.rows, f64::min);
+                    if read.partial {
+                        fan = fan.min(read.columns.iter().filter(|column| !held(column)).map(|column| facts.distinct[&column.source_column]).product());
+                    }
+                    frames *= fan;
+                }
+                rooted = true;
+            }
+            total += frames;
+        }
+        Some(total)
+    }
+
     /// The estimate of each step of a complete valuation.
     pub(crate) fn steps(&mut self, steps: &[CostStep]) -> export::Result<Vec<Option<f64>>> {
         let mut demanded = 0;

@@ -264,7 +264,16 @@ pub fn synthesize(input: &PlannerInput, evidence: &DatasetEvidence, profile: &Pr
     for relation in order {
         let bound = &structural[&relation];
         let name = analysis.inferred.name(relation).to_string();
-        let base = analysis.views.get(&relation).and_then(|(base, positions)| Some((synthesized.get(base)?.clone(), positions)));
+        // The base's counts: synthesized here, or the facts of a loaded base.
+        let base = analysis.views.get(&relation).and_then(|(base, positions)| {
+            let certified = |fact: Option<&(u64, String)>| fact.map(|(value, _)| Held { value: *value, predicted: false });
+            let counts = synthesized.get(base).cloned().or_else(|| {
+                let rows = certified(analysis.facts.rows.get(base))?;
+                let arity = analysis.inferred.column_names(*base).len();
+                Some((rows, (0..arity).map(|column| (certified(analysis.facts.distinct.get(&(*base, column))), certified(analysis.facts.degree.get(&(*base, column))))).collect()))
+            })?;
+            Some((counts, positions))
+        });
         let seen: Vec<&ProfiledRelation> = observed(&name);
         let (rows, ceiling) = within((scaled(&bound.rows, seen.iter().map(|held| &held.rows).collect())?, bound.rows.to_u64()),
             base.as_ref().map(|((rows, _), _)| *rows));

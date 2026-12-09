@@ -655,3 +655,33 @@ fn a_view_of_a_profiled_relation_is_no_larger_than_the_relation() {
     // A count already within the base's keeps its own basis.
     assert_eq!(facts[&format!("structural:{name}:c1:distinct")], 40);
 }
+
+/// RK-Unit: the estimate counts frames over all roots; the unit is what one
+/// root frame can expand to. Entering `Big` by its two-valued column makes
+/// one `Key` row own fifty frames; probing `Key` from `Big` makes each root
+/// own one. The unit is recorded beside the estimate and decides nothing.
+#[test]
+fn the_unit_of_a_valuation_is_the_largest_group_it_expands_one_root_by() {
+    let files = Fixture::new();
+    let big: String = (0..100).map(|v| format!("{},{v}\n", v % 2)).collect();
+    let evidence = profiled(&files, &[("B", 2, big), ("K", 1, "0\n1\n".into())]);
+    let json = evidence.canonical_json().unwrap();
+    let source = quote! {
+        struct Hub;
+        relation Big(k:i64,v:i64) = (big);
+        relation Key(k:i64) = (key);
+        relation Out(v:i64);
+        declared_evidence #json { Big = "B" full [k="c0",v="c1"]; Key = "K" full [k="c0"]; }
+        output Out;
+        Join: Out(*v) :- Big(k,v), Key(k);
+    }.to_string();
+    let input = export::compile_datalog(&source, config()).unwrap();
+    let report = cost::analyze(&input, &evidence, "cpu").unwrap();
+    let hole = &report.holes[0];
+    let first = |at: usize| hole.candidates[at].plan.steps.iter().find_map(|step| step.read.as_ref()).unwrap().logical_relation.clone();
+    assert_eq!((first(0).as_str(), first(1).as_str()), ("Big", "Key"), "{}", hole.reason);
+    let (from_big, from_key) = (hole.candidates[0].unit.unwrap(), hole.candidates[1].unit.unwrap());
+    assert!(from_big < 10 && from_key >= 50, "{from_big} against {from_key}");
+    // Fewer frames in all, fifty times the frames of one root.
+    assert!(hole.candidates[1].estimate < hole.candidates[0].estimate);
+}

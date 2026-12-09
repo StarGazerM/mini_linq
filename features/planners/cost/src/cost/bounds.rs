@@ -461,10 +461,14 @@ impl<'a> BoundModel<'a> {
         let ceiling = |column: usize| bound.and_then(|b| b.distinct.get(&column)).map_or(rows, |distinct| distinct.min(rows));
         let Some(rel) = rel else {
             return Ok(Ok(OccurrenceFacts { rows, bounded: known, recursive, sets: Vec::new(),
-                distinct: read.columns.iter().map(|c| (c.source_column, ceiling(c.source_column))).collect(), values: BTreeMap::new() }));
+                distinct: read.columns.iter().map(|c| (c.source_column, ceiling(c.source_column))).collect(),
+                largest: read.columns.iter().map(|c| (c.source_column, rows)).collect(), values: BTreeMap::new() }));
         };
         let distinct = rel.columns.iter()
             .map(|(&column, name)| (column, rel.facts.columns[*name].distinct.as_ref().and_then(value).map_or_else(|| ceiling(column), |d| d.min(rows))))
+            .collect();
+        let largest = rel.columns.iter()
+            .map(|(&column, name)| (column, rel.facts.columns[*name].max_degree.as_ref().and_then(value).map_or(rows, |group| group.min(rows))))
             .collect();
         let sets = rel.facts.key_sets.iter().filter_map(|set| {
             let columns: BTreeSet<usize> = rel.columns.iter().filter(|(_, name)| set.columns.iter().any(|c| c == **name)).map(|(&c, _)| c).collect();
@@ -483,7 +487,7 @@ impl<'a> BoundModel<'a> {
                 })).collect(),
             })
         }).collect();
-        Ok(Ok(OccurrenceFacts { rows, bounded: bound.is_some(), distinct, sets, recursive, values }))
+        Ok(Ok(OccurrenceFacts { rows, bounded: bound.is_some(), distinct, largest, sets, recursive, values }))
     }
     /// The value of a closed constant the evidence binds.
     pub(crate) fn constant(&self, name: &str) -> Option<i64> {
@@ -538,6 +542,9 @@ pub(crate) struct OccurrenceFacts {
     pub(crate) bounded: bool,
     /// Distinct values per source column, at most the rows.
     pub(crate) distinct: BTreeMap<usize, f64>,
+    /// The largest group of each source column, at most the rows; the rows
+    /// where no group fact exists.
+    pub(crate) largest: BTreeMap<usize, f64>,
     /// Distinct values of a set of source columns with a key-set fact.
     pub(crate) sets: Vec<(BTreeSet<usize>, f64)>,
     /// Final rows and rounds of a recursive relation.

@@ -205,6 +205,11 @@ pub struct CandidateRecord {
     /// certificate in `cost` bounds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimate: Option<u64>,
+    /// RK-Unit: the frames one frame of the first read expands to at most,
+    /// from the largest group of each read's bound columns. Recorded; it
+    /// decides nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<u64>,
 }
 
 /// How a hole's space was searched.
@@ -627,6 +632,7 @@ fn plan_hole(
     let predicted = incumbent.steps.iter().filter_map(|step| step.read.as_ref())
         .any(|read| estimated.contains(read.logical_relation.as_str()));
     let mut kept: Vec<(Candidate, Option<f64>)> = vec![(incumbent.clone(), None)];
+    let mut units: Vec<Option<f64>> = Vec::new();
     let mut selected = 0;
     let mut decision = Decision::Unknown;
     let mut search = Search::Exact;
@@ -686,6 +692,7 @@ fn plan_hole(
             (Some(_), Some(_)) => { decision = Decision::Retained; "the incumbent has the least estimate".into() }
             _ => "no estimate for the incumbent or for every valuation; retain recorded structural order".into(),
         };
+        units = kept.iter().map(|(plan, _)| estimator.unit(&plan.steps)).collect();
     } else {
         reason = if missing_reads.is_empty() { "no changing occurrence in the steady hole".into() } else { String::new() };
     }
@@ -723,8 +730,9 @@ fn plan_hole(
         reason = format!("{reason}; {} index(es) production does not provision are excluded, e.g. {} {:?} {:?}",
             excluded.indexes.len(), gap.logical_relation, gap.version, gap.key);
     }
-    let candidates = kept.into_iter().map(|(plan, estimate)| Ok(CandidateRecord {
+    let candidates = kept.into_iter().enumerate().map(|(at, (plan, estimate))| Ok(CandidateRecord {
         cost: model.cost(hole, &plan, known)?, plan, estimate: estimate.map(|work| work.ceil() as u64),
+        unit: units.get(at).copied().flatten().map(|frames| frames.ceil() as u64),
     })).collect::<crate::export::Result<Vec<_>>>()?;
     let mut citations = candidates[selected].cost.citations.clone();
     if bounded && planned.is_none() && !structural {
