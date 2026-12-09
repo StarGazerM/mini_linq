@@ -100,7 +100,11 @@ impl Profile {
 /// distinct values and the largest group, each when one exists.
 struct Structural { rows: BigInt, columns: Vec<(Option<BigInt>, Option<BigInt>)> }
 
-struct Analysis { inferred: Inferred, facts: InputFacts, bound: BTreeSet<String> }
+struct Analysis {
+    inferred: Inferred, facts: InputFacts, bound: BTreeSet<String>,
+    /// DL-Specialize: by view, its base and the base position of each of its columns.
+    views: BTreeMap<usize, (usize, Vec<usize>)>,
+}
 impl Analysis {
     fn new(input: &PlannerInput, evidence: &DatasetEvidence) -> export::Result<Self> {
         let CheckedIr::Datalog { round: recorded, .. } = &input.checked_ir else { return Err(error("derived-relation estimates need a recorded Datalog Round")); };
@@ -108,7 +112,11 @@ impl Analysis {
         let source = &program.storage.incremental.strata.source;
         let bound = source.declared_evidence.iter().flat_map(|attachment| &attachment.bindings)
             .map(|binding| symbol_name(&binding.relation)).collect();
-        Ok(Self { inferred: Inferred::new(source)?, facts: InputFacts::bound(source, evidence)?, bound })
+        let inferred = Inferred::new(source)?;
+        let views = source.views.iter().filter_map(|view| {
+            Some((inferred.index(&symbol_name(&view.name))?, (inferred.index(&symbol_name(&view.base))?, view.columns())))
+        }).collect();
+        Ok(Self { inferred, facts: InputFacts::bound(source, evidence)?, bound, views })
     }
     fn structural(&mut self, relation: usize) -> Option<Structural> {
         let arity = self.inferred.column_names(relation).len();
@@ -182,6 +190,19 @@ fn scaled(bound: &BigInt, pairs: Vec<&Pair>) -> export::Result<Option<u64>> {
     Ok(estimate.max(BigInt::one().min(bound.clone())).min(bound.clone()).to_u64())
 }
 
+/// A synthesized count and whether it is a prediction.
+#[derive(Clone, Copy)]
+struct Held { value: u64, predicted: bool }
+/// `(estimate, bound)` of a count no greater than `limit`: a view holds a
+/// subset of its base's rows, so no row count, distinct count or group of
+/// it exceeds the base's (DL-Specialize). A predicted limit makes the count
+/// a prediction.
+fn within((estimate, bound): (Option<u64>, Option<u64>), limit: Option<Held>) -> (Option<u64>, Option<u64>) {
+    let Some(limit) = limit else { return (estimate, bound); };
+    if estimate.or(bound).is_some_and(|own| own <= limit.value) { return (estimate, bound); }
+    if limit.predicted { (Some(limit.value), bound) } else { (estimate.map(|own| own.min(limit.value)), Some(limit.value)) }
+}
+
 /// Evidence extended with a synthesized relation for every derived relation
 /// the evidence does not bind.
 pub struct Synthesized {
@@ -235,32 +256,46 @@ pub fn synthesize(input: &PlannerInput, evidence: &DatasetEvidence, profile: &Pr
     }
     let mut extended = evidence.clone();
     let mut relations = BTreeMap::new();
-    for (&relation, bound) in &structural {
+    // A view after its base.
+    let order: Vec<usize> = structural.keys().copied().filter(|relation| !analysis.views.contains_key(relation))
+        .chain(structural.keys().copied().filter(|relation| analysis.views.contains_key(relation))).collect();
+    let held_of = |fact: &ev::CountFact| Held { value: fact.value.expect("synthesized value"), predicted: matches!(fact.source, ev::Source::Declared) };
+    let mut synthesized: BTreeMap<usize, (Held, Vec<(Option<Held>, Option<Held>)>)> = BTreeMap::new();
+    for relation in order {
+        let bound = &structural[&relation];
         let name = analysis.inferred.name(relation).to_string();
+        let base = analysis.views.get(&relation).and_then(|(base, positions)| Some((synthesized.get(base)?.clone(), positions)));
         let seen: Vec<&ProfiledRelation> = observed(&name);
-        let rows = scaled(&bound.rows, seen.iter().map(|held| &held.rows).collect())?;
-        let Some(rows_fact) = count(&name, "rows", ev::Unit::Rows, rows, bound.rows.to_u64()) else { continue; };
+        let (rows, ceiling) = within((scaled(&bound.rows, seen.iter().map(|held| &held.rows).collect())?, bound.rows.to_u64()),
+            base.as_ref().map(|((rows, _), _)| *rows));
+        let Some(rows_fact) = count(&name, "rows", ev::Unit::Rows, rows, ceiling) else { continue; };
         let held = rows_fact.value.expect("synthesized value");
         let mut columns = BTreeMap::new();
+        let mut kept = Vec::new();
         for (at, (distinct, degree)) in bound.columns.iter().enumerate() {
             let declared = &analysis.inferred.column_names(relation)[at];
             let profiled = |pick: fn(&ProfiledColumn) -> Option<&Pair>| -> Vec<&Pair> {
                 seen.iter().filter_map(|held| held.columns.get(declared)).filter_map(pick).collect()
             };
+            let limits = base.as_ref().and_then(|((_, columns), positions)| columns.get(*positions.get(at)?).copied()).unwrap_or((None, None));
             // No column holds more distinct values or a larger group than the relation has rows.
-            let fact = |what: &str, unit, structural: &Option<BigInt>, pairs: Vec<&Pair>, count: &mut dyn FnMut(&str, &str, ev::Unit, Option<u64>, Option<u64>) -> Option<ev::CountFact>| -> export::Result<Option<ev::CountFact>> {
-                let Some(structural) = structural else { return Ok(None); };
-                let estimate = scaled(structural, pairs)?.map(|value| value.min(held));
-                Ok(count(&name, &format!("c{at}:{what}"), unit, estimate, structural.to_u64().map(|value| value.min(held))))
+            let fact = |what: &str, unit, structural: &Option<BigInt>, pairs: Vec<&Pair>, limit: Option<Held>, count: &mut dyn FnMut(&str, &str, ev::Unit, Option<u64>, Option<u64>) -> Option<ev::CountFact>| -> export::Result<Option<ev::CountFact>> {
+                let own = match structural {
+                    Some(structural) => (scaled(structural, pairs)?.map(|value| value.min(held)), structural.to_u64().map(|value| value.min(held))),
+                    None => (None, None),
+                };
+                let (estimate, bound) = within(own, limit.map(|limit| Held { value: limit.value.min(held), ..limit }));
+                Ok(count(&name, &format!("c{at}:{what}"), unit, estimate, bound))
             };
+            let distinct = fact("distinct", ev::Unit::Distinct, distinct, profiled(|column| column.distinct.as_ref()), limits.0, &mut count)?;
+            let max_degree = fact("max_degree", ev::Unit::Degree, degree, profiled(|column| column.max_degree.as_ref()), limits.1, &mut count)?;
+            kept.push((distinct.as_ref().map(held_of), max_degree.as_ref().map(held_of)));
             columns.insert(format!("c{at}"), ev::ColumnEvidence {
                 domain: ev::ScalarDomain::Unordered { limitation: "synthesized derived column: no scalar order is known".into() },
-                distinct: fact("distinct", ev::Unit::Distinct, distinct, profiled(|column| column.distinct.as_ref()), &mut count)?,
-                min: None, max: None,
-                max_degree: fact("max_degree", ev::Unit::Degree, degree, profiled(|column| column.max_degree.as_ref()), &mut count)?,
-                heavy: None, ranges: None,
+                distinct, min: None, max: None, max_degree, heavy: None, ranges: None,
             });
         }
+        synthesized.insert(relation, (held_of(&rows_fact), kept));
         let recursive = if analysis.inferred.recursive(relation) {
             let first = *analysis.inferred.component(relation).first().expect("a component holds its relation");
             let (stratum, carried, capacity) = &rounds[&first];

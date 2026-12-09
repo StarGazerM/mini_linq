@@ -613,3 +613,45 @@ fn a_specialized_view_cannot_certify_its_consumers_empty() {
     // the rule reading it must cover every one of their distinct keys.
     assert!(facts.relations.iter().any(|r| r.relation == "Filtered" && r.rows.as_deref() == Some("20")));
 }
+
+/// DL-Specialize: a filter view holds a subset of its base's rows. With a
+/// profile of the base, no synthesized count of the view exceeds the base's
+/// prediction, whatever the view's own structural bound.
+#[test]
+fn a_view_of_a_profiled_relation_is_no_larger_than_the_relation() {
+    use cq_cost::cost::estimate;
+    let files = Fixture::new();
+    // Forty edges into two targets: 800 triples share a target; 1,600 is the bound.
+    let edges: String = (0..40).map(|x| format!("{x},{}\n", x % 2)).collect();
+    let evidence = profiled(&files, &[("E", 2, edges)]);
+    let json = evidence.canonical_json().unwrap();
+    let source = quote! {
+        struct Views;
+        relation Edge(c0:i64,c1:i64) = (edges);
+        relation Trip(c0:i64,c1:i64,c2:i64);
+        relation Zero(c0:i64,c1:i64);
+        declared_evidence #json { Edge = "E" full [c0="c0",c1="c1"]; }
+        output Zero;
+        Join: Trip(*x,*y,*z) :- Edge(x,z), Edge(y,z);
+        Pick: Zero(*x,*y) :- Trip(x,y,0_i64);
+    }.to_string();
+    let input = export::compile_datalog(&source, config()).unwrap();
+    let column = |distinct, max_degree| estimate::ObservedColumn { distinct: Some(distinct), max_degree: Some(max_degree) };
+    let observed = estimate::Observed {
+        schema: estimate::OBSERVED_SCHEMA.into(), program_hash: input.identity.program_hash.clone(), dataset_hash: evidence.dataset.hash.clone(),
+        relations: [("Trip".to_string(), estimate::ObservedRelation { rows: 800, rounds: None,
+            columns: [("c0".to_string(), column(40, 20)), ("c1".to_string(), column(40, 20)), ("c2".to_string(), column(2, 400))].into() })].into(),
+    };
+    let mut profile = estimate::Profile::new(input.identity.program_hash.clone());
+    profile.add(estimate::example(&input, &evidence, &observed).unwrap());
+    let report = cost::analyze_predicted(&input, &evidence, "cpu", cost::Space::default(), &profile).unwrap();
+    let facts = &report.profile.as_ref().unwrap().facts;
+    assert_eq!(facts["estimate:Trip:rows"], 800);
+    // The view keeps c0 and c1: 1,600 by its own bound, 800 as a subset of Trip.
+    let view = facts.keys().find(|id| id.contains("__cq_view_Trip") && id.ends_with(":rows")).unwrap_or_else(|| panic!("{:?}", facts.keys().collect::<Vec<_>>())).clone();
+    let name = view.trim_end_matches(":rows").split_once(':').unwrap().1.to_string();
+    assert_eq!((view.starts_with("estimate:"), facts[&view]), (true, 800), "{view}");
+    assert_eq!(facts[&format!("estimate:{name}:c0:max_degree")], 20);
+    // A count already within the base's keeps its own basis.
+    assert_eq!(facts[&format!("structural:{name}:c1:distinct")], 40);
+}
