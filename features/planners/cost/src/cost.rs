@@ -179,6 +179,13 @@ pub const REPORT_SCHEMA: &str = "mini-linq.static-advice.v1";
 /// adopting every lesser estimate was slower than 1.5x in all three cases,
 /// and 1.5x within noise of 2x.
 pub const MARGIN: f64 = 1.5;
+/// RK-Robust: a declared policy, not a fact. Where no estimate clears the
+/// margin, a valuation replaces the compiler's schedule if one root of it
+/// can expand to this many times fewer frames. Measured on DDisasm, on the
+/// changes of estimated gain under 1.5x whose rule time moved (38, two
+/// inputs): the four at 54x or more ran faster (53 to 0.7 ms at 383x), the
+/// one at 9.9x ran 23x slower, and below that the sign does not follow.
+pub const ROBUST: f64 = 30.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -705,6 +712,25 @@ fn plan_hole(
             (Some(_), Some(_)) => { decision = Decision::Retained; "the incumbent has the least estimate".into() }
             _ => "no estimate for the incumbent or for every valuation; retain recorded structural order".into(),
         };
+        // RK-Robust: where no estimate clears the margin the estimates do
+        // not tell the valuations apart; what one root can expand to still
+        // does. The valuation of least worst case replaces the schedule
+        // where its root owns [`ROBUST`] times fewer frames at most and its
+        // estimate is within the margin of the schedule's.
+        if let (Decision::Retained, Some(current), Some(owned)) = (decision, kept[0].1, estimator.unit(&incumbent.steps)) {
+            // Atom orders alone: the worst case of a phased read is not what RK-Unit prices.
+            let found = prepared.rooted(&mut rank::Worst(&estimator))
+                .filter(|found| !enumerate::same(&found.candidate, incumbent));
+            if let Some((found, least)) = found.and_then(|found| estimator.unit(&found.candidate.steps).map(|least| (found, least))) {
+                let estimate = estimator.total(&found.candidate.steps)?;
+                if least * ROBUST <= owned && estimate.is_some_and(|estimate| estimate <= current * MARGIN) {
+                    reason = format!("one root expands to {:.0}x fewer frames at most, on an estimate within the margin", owned / least.max(1.0));
+                    let at = kept.iter().position(|(plan, _)| enumerate::same(plan, &found.candidate))
+                        .unwrap_or_else(|| { kept.push((found.candidate, estimate)); kept.len() - 1 });
+                    (selected, decision) = (at, Decision::Changed);
+                }
+            }
+        }
         units = kept.iter().map(|(plan, _)| estimator.unit(&plan.steps)).collect();
     } else {
         reason = if missing_reads.is_empty() { "no changing occurrence in the steady hole".into() } else { String::new() };

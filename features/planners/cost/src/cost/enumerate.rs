@@ -281,12 +281,33 @@ impl Prepared {
         let found = match problem.memoized(&mut State::new(problem.specs.len()), Context::ROOT, 0, work, &mut memo) {
             Ok(Some(_)) => problem.replay(work, &memo).map(|(steps, total)| (steps, total, true)),
             Ok(None) => None,
-            Err(Exceeded) => problem.greedy(work).map(|(steps, total)| (steps, total, false)),
+            Err(Exceeded) => problem.greedy(work, None).map(|(steps, total)| (steps, total, false)),
         };
         found.map(|(steps, total, exact)| {
             let mut candidate = problem.candidate(steps, false);
             if let Some(recorded) = &self.recorded { candidate.demands = recorded.clone(); }
             Searched { candidate, work: total, exact }
+        })
+    }
+    /// The least-work valuation among the greedy completions of each first
+    /// move: one per root, for a work that is not a function of the reads
+    /// placed alone, which the memoized search cannot minimize.
+    pub(crate) fn rooted(&self, work: &mut dyn Work) -> Option<Searched> {
+        let problem = Problem { space: self.problem.space.map(|space| Space { phased: 0, ..space }), ..self.problem.clone() };
+        let roots = {
+            let mut state = State::new(problem.specs.len());
+            problem.drain(&mut state, None);
+            problem.moves(&state, Context::ROOT).len()
+        };
+        let mut least: Option<(Vec<CostStep>, f64)> = None;
+        for root in 0..roots {
+            let Some(found) = problem.greedy(work, Some(root)) else { continue; };
+            if least.as_ref().is_none_or(|held| compare(found.1, held.1).is_lt()) { least = Some(found); }
+        }
+        least.map(|(steps, total)| {
+            let mut candidate = problem.candidate(steps, false);
+            if let Some(recorded) = &self.recorded { candidate.demands = recorded.clone(); }
+            Searched { candidate, work: total, exact: false }
         })
     }
     /// The reorderable occurrences, each with its clause and full read: what
@@ -727,8 +748,9 @@ impl Problem {
             context = next;
         }
     }
-    /// Past the budget: the move of least work from each state (GOO).
-    fn greedy(&self, work: &mut dyn Work) -> Option<(Vec<CostStep>, f64)> {
+    /// Past the budget: the move of least work from each state (GOO). With
+    /// `first`, the first move is that one of the root state's moves.
+    fn greedy(&self, work: &mut dyn Work, mut first: Option<usize>) -> Option<(Vec<CostStep>, f64)> {
         let mut state = State::new(self.specs.len());
         let mut context = Context::ROOT;
         let mut demanded = 0;
@@ -739,7 +761,11 @@ impl Problem {
             total += work.work(&state.steps, before, &mut demanded)?;
             if self.complete(&state) { return Some((state.steps, total)); }
             let mut best: Option<(f64, Move, Context)> = None;
-            for (step, next) in self.moves(&state, context) {
+            if let Some(first) = first.take() {
+                let (step, next) = self.moves(&state, context).into_iter().nth(first)?;
+                best = Some((0.0, step, next));
+            }
+            for (step, next) in if best.is_some() { Vec::new() } else { self.moves(&state, context) } {
                 let length = state.sequence.len();
                 let bound = state.binding_order.len();
                 let from = state.steps.len();

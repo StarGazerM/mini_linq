@@ -477,3 +477,12 @@ impl Work for Estimator<'_> {
 
     fn frames_after(&mut self, steps: &[CostStep]) -> Option<f64> { Some(self.frames(steps, None).0) }
 }
+
+/// RK-Unit as the work a search minimizes: the valuation in which one frame
+/// of the first read expands to the fewest frames at most.
+pub(crate) struct Worst<'a, 'b>(pub(crate) &'a Estimator<'b>);
+impl Work for Worst<'_, '_> {
+    fn work(&mut self, steps: &[CostStep], from: usize, _demanded: &mut u64) -> Option<f64> {
+        Some(self.0.unit(steps)? - self.0.unit(&steps[..from])?)
+    }
+}

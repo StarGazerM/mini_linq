@@ -820,3 +820,44 @@ fn a_schedule_the_search_does_not_generate_is_priced_and_replaced() {
     let parsed: AdviceList = syn::parse_str(&report.advice).unwrap();
     cost::advice::check_datalog_advice(&input, &report, &parsed.0).unwrap();
 }
+
+/// RK-Robust: two orders of estimates within the margin are told apart by
+/// what one root can expand to. Half of R's rows share one key: read from
+/// S, that key's row owns five hundred frames; read from R, every row owns
+/// one lookup. The second replaces the first, and is not replaced by it.
+#[test]
+fn within_the_margin_the_order_whose_root_owns_far_fewer_frames_is_advised() {
+    let files = Fixture::new();
+    let skewed = (0..1000).map(|at| format!("{at},{}\n", if at < 500 { 0 } else { at })).collect::<String>();
+    let keys = std::iter::once(0).chain(500..1000).map(|key| format!("{key},{key}\n")).collect::<String>();
+    let evidence = profiled(&files, &[("R", 2, skewed), ("S", 2, keys)]);
+    let json = evidence.canonical_json().unwrap();
+    let analyze = |body: proc_macro2::TokenStream| {
+        let source = quote! {
+            struct Owned;
+            relation R(c0:i64,c1:i64) = (r);
+            relation S(c0:i64,c1:i64) = (s);
+            relation Out(c0:i64,c1:i64,c2:i64);
+            declared_evidence #json {
+                R = "R" full [c0="c0",c1="c1"];
+                S = "S" full [c0="c0",c1="c1"];
+            }
+            output Out;
+            Seed: Out(*a,*k,*v) :- #body;
+        }.to_string();
+        let input = export::compile_datalog(&source, config()).unwrap();
+        (cost::analyze(&input, &evidence, "cpu").unwrap(), input)
+    };
+    let (report, input) = analyze(quote!(S(k,v), R(a,k)));
+    let hole = &report.holes[0];
+    let (written, chosen) = (&hole.candidates[0], &hole.candidates[hole.selected]);
+    assert_eq!(hole.decision, Decision::Changed, "{}", hole.reason);
+    assert!(hole.reason.contains("one root expands to"), "{}", hole.reason);
+    assert!((chosen.estimate.unwrap() as f64) < cost::MARGIN * written.estimate.unwrap() as f64 && (written.estimate.unwrap() as f64) < cost::MARGIN * chosen.estimate.unwrap() as f64);
+    assert!(cost::ROBUST * chosen.unit.unwrap() as f64 <= written.unit.unwrap() as f64, "{:?} against {:?}", chosen.unit, written.unit);
+    assert_eq!(advised_reads(&report), ["R", "S"]);
+    let parsed: AdviceList = syn::parse_str(&report.advice).unwrap();
+    cost::advice::check_datalog_advice(&input, &report, &parsed.0).unwrap();
+    let (report, _) = analyze(quote!(R(a,k), S(k,v)));
+    assert_eq!(report.holes[0].decision, Decision::Retained, "{}", report.holes[0].reason);
+}
