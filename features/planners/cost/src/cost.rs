@@ -468,10 +468,14 @@ fn analyze_inner(
     let prepared = input.holes.iter().map(|hole| enumerate::prepare(input, hole, space)).collect::<crate::export::Result<Vec<_>>>()?;
     // PS-Decide: the variable order VP-Index decides for every hole whose
     // degree facts the evidence holds, with the VP-Cost of its recorded order.
-    let planned: Vec<Option<Measured>> = if evidence.degrees.is_empty() { vec![None; input.holes.len()] } else {
-        let planner = variables::Planner::new(input, evidence)?;
+    // RK-History: where the evidence holds none, the degree facts the
+    // profile's examples measured, carried to this dataset.
+    let measured = synthesized.as_ref().map_or(evidence, |extended| &extended.evidence);
+    let carried = evidence.degrees.is_empty() && !measured.degrees.is_empty();
+    let planned: Vec<Option<Measured>> = if measured.degrees.is_empty() { vec![None; input.holes.len()] } else {
+        let planner = variables::Planner::new(input, measured)?;
         planner.decide(target)?.into_iter().enumerate().map(|(hole, decided)| Ok(match decided {
-            Some(decided) => Some(Measured { recorded: planner.recorded(hole)?, decided }),
+            Some(decided) => Some(Measured { recorded: planner.recorded(hole)?, decided, carried }),
             None => None,
         })).collect::<crate::export::Result<_>>()?
     };
@@ -556,7 +560,11 @@ type IndexUnion = BTreeMap<usize, BTreeSet<IndexDemand>>;
 
 /// A hole's decided variable order and the VP-Cost of its recorded order.
 #[derive(Clone)]
-struct Measured { decided: variables::Decided, recorded: Option<f64> }
+struct Measured {
+    decided: variables::Decided, recorded: Option<f64>,
+    /// The degree facts are the profile's, carried from other datasets.
+    carried: bool,
+}
 
 /// Plan every hole in the greedy stratum order, each with the indexes the
 /// holes before it already demand; returns the advice and the index union.
@@ -656,11 +664,12 @@ fn plan_hole(
     };
     let bounded = estimator.as_ref().is_some_and(rank::Estimator::bounded);
     let per_row = estimator.as_ref().is_some_and(rank::Estimator::relative);
-    if let Some(Measured { decided, recorded }) = planned {
+    if let Some(Measured { decided, recorded, carried }) = planned {
         let order = &decided.order;
         // The estimates are recorded beside the valuations; they decide nothing.
         if let Some(estimator) = &mut estimator { kept[0].1 = estimator.total(&incumbent.steps)?; }
-        reason = format!("variable order [{}] planned from measured degree facts, VP-Cost {:.4}{}", order.order.join(", "), order.estimate,
+        let facts = if *carried { "degree facts carried from the profile's examples" } else { "measured degree facts" };
+        reason = format!("variable order [{}] planned from {facts}, VP-Cost {:.4}{}", order.order.join(", "), order.estimate,
             recorded.map_or(String::new(), |recorded| format!(" against {recorded:.4} for the recorded order")));
         if let Some(work) = decided.work {
             reason = format!("{reason}; {work:.0} bindings and {:.0} for new indexes, the least of {} orders", decided.added, decided.weighed);
@@ -782,7 +791,7 @@ fn plan_hole(
         hole: hole.id, origin: hole.origin.clone(), planning_rank: 0, standalone_estimate: None, shared_before: BTreeSet::new(),
         citations, candidates, selected, decision, reason,
         admission: None, search, missing_reads,
-        basis: if planned.is_some() { Basis::Measured } else if structural { Basis::Structural } else if per_row { Basis::PerRow }
+        basis: if planned.is_some_and(|planned| planned.carried) { Basis::Predicted } else if planned.is_some() { Basis::Measured } else if structural { Basis::Structural } else if per_row { Basis::PerRow }
             else if predicted { Basis::Predicted } else if bounded { Basis::Bounded } else { Basis::Certified },
     })
 }

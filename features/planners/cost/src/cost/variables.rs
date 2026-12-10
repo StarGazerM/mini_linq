@@ -795,7 +795,12 @@ impl<'a> Planner<'a> {
     /// charge.
     pub fn decide(&self, target: &str) -> export::Result<Vec<Option<Decided>>> {
         let group = self.group.get(target).copied();
-        let scan = self.scan.get(target).copied().unwrap_or(1.0);
+        // VP-Place needs the target's price of a row read once a round. It
+        // is a fact of the target: undeclared, there is none, and no order
+        // that reads the changing occurrence late is weighed. Priced as one
+        // binding it chose such orders for six DOOP rule versions, which
+        // cost 1.1 s outside every rule on batik (0.51 s fixpoint tuned).
+        let scan = self.scan.get(target).copied();
         let machine = self.partition.get(target).copied();
         let mut holes = Vec::new();
         for (hole, declared) in self.input.holes.iter().enumerate() {
@@ -830,7 +835,7 @@ impl<'a> Planner<'a> {
                         Some(Placed { planned, work: weight * factored.estimate, factored: true })
                     }));
                 }
-                placed.extend(self.later(hole, scan)?);
+                if let Some(scan) = scan { placed.extend(self.later(hole, scan)?); }
             }
             let charged: Option<Vec<f64>> = placed.iter().map(|order| charge(&order.planned.candidate)).collect();
             // THEORY-PARTITION Thm 2: on a target that divides work, an order

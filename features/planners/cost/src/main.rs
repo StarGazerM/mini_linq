@@ -13,7 +13,7 @@ fn run() -> Result<()> {
     let Some(command) = args.next() else { return Err(USAGE.into()); };
     if command == "--help" || command == "-h" {
         println!("{USAGE}\n\ncq-cost check --plans plans.json\ncq-cost advise --plans plans.json --evidence evidence.json --target cpu|cpu-par|gpu --out costs.json --advice orders.dl\n  [--partial-reads rows|distinct]                      (default rows: a sub-atom read visits one frame per row;\n                                                         distinct declares that the adopting target enumerates each key once)\n  [--phased N]                                         (default 1: the most occurrences a candidate reads in phases;\n                                                         0 searches atom orders only)\ncq-cost bound --plans plans.json --evidence evidence.json --out bounds.json\n  Structural upper bounds of every derived Datalog relation from exact input facts; a worst case, not an estimate.");
-        println!("cq-cost profile --plans plans.json --evidence evidence.json --observed observed.json --out profile.json [--into profile0.json]\n  Add one example to a profile: what a completed run produced, beside the structural bounds of the same dataset.\ncq-cost advise ... --profile profile.json\n  Read derived relations the evidence does not bind through estimates: this dataset's structural bound times the\n  profile's median observed/bound ratio. Decisions that rest on an estimate are marked predicted.");
+        println!("cq-cost profile --plans plans.json --evidence evidence.json [--observed observed.json] [--calibrated facts.json] --out profile.json [--into profile0.json]\n  Add one example to a profile: what a completed run produced, beside the structural bounds of the same dataset.\n  --calibrated: the degree facts that run measured (the facts a calibrated run writes); advise --profile carries\n  them to a dataset it holds none of and plans its variable orders from them.\ncq-cost advise ... --profile profile.json\n  Read derived relations the evidence does not bind through estimates: this dataset's structural bound times the\n  profile's median observed/bound ratio. Decisions that rest on an estimate are marked predicted.");
         println!("cq-cost orders --plans plans.json --evidence facts.json [--advice orders.dl] [--requests requests.json]\n  Plan every rule as a variable order from the evidence's degree facts and print the directives production accepts;\n  --requests lists the degree facts planning this program asks for (a calibrated run collects them).");
         return Ok(());
     }
@@ -234,7 +234,7 @@ fn profile(mut args: impl Iterator<Item = String>) -> Result<()> {
     use cq_cost::cost::estimate;
     let mut flags = BTreeMap::new();
     while let Some(flag) = args.next() {
-        if !matches!(flag.as_str(), "--plans" | "--evidence" | "--observed" | "--out" | "--into") {
+        if !matches!(flag.as_str(), "--plans" | "--evidence" | "--observed" | "--calibrated" | "--out" | "--into") {
             return Err(format!("unknown profile option {flag}").into());
         }
         let value = args.next().ok_or_else(|| format!("missing value for {flag}"))?;
@@ -245,17 +245,26 @@ fn profile(mut args: impl Iterator<Item = String>) -> Result<()> {
     };
     let input = export::from_stored(&std::fs::read_to_string(required("--plans")?)?)?;
     let evidence = cq_evidence::parse_bytes(&std::fs::read(required("--evidence")?)?)?;
-    let observed: estimate::Observed = serde_json::from_slice(&std::fs::read(required("--observed")?)?)?;
+    if !flags.contains_key("--observed") && !flags.contains_key("--calibrated") { return Err("profile needs --observed or --calibrated".into()); }
+    // An example of degree facts alone observes no relation.
+    let observed: estimate::Observed = match flags.get("--observed") {
+        Some(path) => serde_json::from_slice(&std::fs::read(path)?)?,
+        None => estimate::Observed { schema: estimate::OBSERVED_SCHEMA.into(), program_hash: input.identity.program_hash.clone(),
+            dataset_hash: evidence.dataset.hash.clone(), relations: BTreeMap::new() },
+    };
     let mut profile = match flags.get("--into") {
         Some(path) => serde_json::from_slice(&std::fs::read(path)?)?,
         None => estimate::Profile::new(input.identity.program_hash.clone()),
     };
     if profile.program_hash != input.identity.program_hash { return Err("the profile is of another program".into()); }
-    let example = estimate::example(&input, &evidence, &observed)?;
-    let relations = example.relations.len();
+    let mut example = estimate::example(&input, &evidence, &observed)?;
+    if let Some(path) = flags.get("--calibrated") {
+        example = estimate::with_degrees(example, &cq_evidence::parse_bytes(&std::fs::read(path)?)?)?;
+    }
+    let (relations, degrees) = (example.relations.len(), example.degrees.len());
     profile.add(example);
     publish(Path::new(required("--out")?), &serde_json::to_vec_pretty(&profile)?)?;
-    println!("dataset={} relations={relations} examples={}", evidence.dataset.hash, profile.examples.len());
+    println!("dataset={} relations={relations} degrees={degrees} examples={}", evidence.dataset.hash, profile.examples.len());
     Ok(())
 }
 

@@ -82,7 +82,23 @@ pub struct Example {
     /// without a bound is carried to another dataset by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_rows: Option<u64>,
+    /// The rows of each loaded relation, by declared name: a distinct count
+    /// of one is carried by its own rows.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub loaded: BTreeMap<String, u64>,
     pub relations: BTreeMap<String, ProfiledRelation>,
+    /// PS-After: the degree facts a completed run of the dataset measured.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degrees: Vec<ProfiledDegree>,
+}
+/// A degree fact of an example dataset: the request and the value its
+/// completed run measured.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfiledDegree {
+    pub request: ev::DegreeRequest,
+    pub numerator: String,
+    pub denominator: String,
 }
 /// Per example dataset, observed values beside their structural bounds, for
 /// one program.
@@ -175,7 +191,86 @@ pub fn example(input: &PlannerInput, evidence: &DatasetEvidence, observed: &Obse
         }
         relations.insert(name.clone(), ProfiledRelation { rows: pair(seen.rows, structural.as_ref().map(|held| &held.rows), "rows")?, rounds: seen.rounds, columns });
     }
-    Ok(Example { dataset_hash: observed.dataset_hash.clone(), input_rows: Some(analysis.loaded()), relations })
+    let loaded = analysis.facts.rows.iter().map(|(relation, (rows, _))| (analysis.inferred.name(*relation).to_string(), *rows)).collect();
+    Ok(Example { dataset_hash: observed.dataset_hash.clone(), input_rows: Some(analysis.loaded()), loaded, relations, degrees: Vec::new() })
+}
+
+/// PS-After in a profile: the example with the degree facts `calibrated`
+/// holds, the evidence of the same dataset after a completed run measured
+/// them (`calibration::measure`).
+pub fn with_degrees(mut example: Example, calibrated: &DatasetEvidence) -> export::Result<Example> {
+    if calibrated.dataset.hash != example.dataset_hash { return Err(error("the degree facts are of another dataset")); }
+    example.degrees = calibrated.degrees.iter().filter_map(|degree| {
+        let value = degree.value.value.as_ref()?;
+        Some(ProfiledDegree { request: degree.request.clone(), numerator: value.numerator.clone(), denominator: value.denominator.clone() })
+    }).collect();
+    Ok(example)
+}
+
+/// RK-History for degree facts: the facts of the profile's examples carried
+/// to this dataset, for every request each example with degree facts holds
+/// and the evidence does not.
+/// - A distinct count is a count of the relation's rows: of a loaded
+///   relation it is scaled by the relation's rows here over its rows in the
+///   example, of a derived one by the loaded rows of the two datasets. Where
+///   the evidence holds it exactly (one column, or every column, of a loaded
+///   relation without a fixed column) that value is taken.
+/// - A joined degree, a visible share and a round count are properties of
+///   how relations meet, not of their size: carried as they are.
+/// - Over the examples: the central value in log space; the mean where one
+///   is zero, so that one empty example does not predict an empty relation.
+fn carried_degrees(profile: &Profile, analysis: &Analysis, evidence: &DatasetEvidence) -> Vec<ev::DegreeEvidence> {
+    let examples: Vec<&Example> = profile.examples.iter().filter(|example| !example.degrees.is_empty()).collect();
+    if examples.is_empty() { return Vec::new(); }
+    let held: BTreeSet<&ev::DegreeRequest> = evidence.degrees.iter().map(|degree| &degree.request).collect();
+    let here: BTreeMap<&str, (usize, u64)> = analysis.facts.rows.iter()
+        .map(|(relation, (rows, _))| (analysis.inferred.name(*relation), (*relation, *rows))).collect();
+    let loaded = analysis.loaded() as f64;
+    let mut values: BTreeMap<&ev::DegreeRequest, Vec<f64>> = BTreeMap::new();
+    for example in &examples {
+        for degree in &example.degrees {
+            if held.contains(&degree.request) { continue; }
+            let (Ok(numerator), Ok(denominator)) = (degree.numerator.parse::<f64>(), degree.denominator.parse::<f64>()) else { continue; };
+            if denominator == 0.0 { continue; }
+            let scale = match &degree.request {
+                ev::DegreeRequest::Distinct { rows, .. } => match (here.get(rows.relation.as_str()), example.loaded.get(&rows.relation)) {
+                    (Some((_, here)), Some(there)) if *there > 0 => *here as f64 / *there as f64,
+                    _ => match example.input_rows { Some(there) if there > 0 => loaded / there as f64, _ => continue },
+                },
+                _ => 1.0,
+            };
+            values.entry(&degree.request).or_default().push(numerator / denominator * scale);
+        }
+    }
+    let exact = |request: &ev::DegreeRequest| -> Option<u64> {
+        let ev::DegreeRequest::Distinct { rows, columns } = request else { return None; };
+        if !rows.fixed.is_empty() { return None; }
+        let (relation, held) = here.get(rows.relation.as_str())?;
+        match columns.as_slice() {
+            [column] => analysis.facts.distinct.get(&(*relation, *column)).map(|(distinct, _)| *distinct),
+            all if all.len() == analysis.inferred.column_names(*relation).len() => Some(*held),
+            _ => None,
+        }
+    };
+    values.into_iter().filter(|(_, seen)| seen.len() == examples.len()).map(|(request, seen)| {
+        let whole = matches!(request, ev::DegreeRequest::Distinct { .. } | ev::DegreeRequest::Rounds { .. });
+        let value = if seen.iter().all(|value| *value > 0.0) { central(seen.clone()).expect("an example holds it") }
+            else { seen.iter().sum::<f64>() / seen.len() as f64 };
+        let (numerator, denominator, method) = match exact(request) {
+            Some(value) => (value.to_string(), "1", "exact input fact of this dataset"),
+            None if whole => ((if value > 0.0 { value.round().max(1.0) } else { 0.0 } as u128).to_string(), "1",
+                "prediction: the degree fact of the profile's examples carried to this dataset; not a measurement of it"),
+            None => (((value * 1e9).round() as u128).to_string(), "1000000000",
+                "prediction: the degree fact of the profile's examples carried to this dataset; not a measurement of it"),
+        };
+        let id = request.id();
+        ev::DegreeEvidence { request: request.clone(), value: ev::Fact {
+            id: id.clone(), source: ev::Source::Declared, claim: ev::Claim::Equal,
+            value: Some(ev::Rational { numerator, denominator: denominator.into() }), lower: None, upper: None,
+            dataset_hash: evidence.dataset.hash.clone(), unit: request.unit(),
+            provenance: ev::Provenance { producer: "cq-cost".into(), method: method.into(), locator: id, run: None, artifact_hash: None },
+        } }
+    }).collect()
 }
 
 fn median(mut values: Vec<BigRational>) -> Option<BigRational> {
@@ -253,6 +348,8 @@ pub struct Synthesized {
     pub relations: BTreeMap<String, String>,
     /// Every synthesized fact, by citation id.
     pub facts: BTreeMap<String, u64>,
+    /// The degree facts carried from the profile's examples.
+    pub degrees: usize,
 }
 
 /// Synthesize facts of unbound derived relations: the estimate where the
@@ -400,5 +497,8 @@ pub fn synthesize(input: &PlannerInput, evidence: &DatasetEvidence, profile: &Pr
         });
         relations.insert(name, held);
     }
-    Ok(Synthesized { evidence: extended, relations, facts })
+    let carried = carried_degrees(profile, &analysis, evidence);
+    let degrees = carried.len();
+    extended.degrees.extend(carried);
+    Ok(Synthesized { evidence: extended, relations, facts, degrees })
 }

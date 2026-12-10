@@ -641,11 +641,17 @@ fn same_variables_do_not_suppress_a_new_root_occurrence() {
 }
 
 /// The decision of the one steady variant of a program over its inputs.
-fn steady_decision(program: &Program, inputs: &Database) -> cost::variables::Decided {
+/// `scan`: the target declares a row read once a round at one binding
+/// (VP-Place weighs a late changing read only at a declared price).
+fn steady_decision(program: &Program, inputs: &Database, scan: bool) -> cost::variables::Decided {
     let history = program.semi_naive(inputs);
     let evidence = profiled(program, inputs);
     let input = planned(program, &evidence);
-    let evidence = with_degrees(&input, evidence, &history);
+    let mut evidence = with_degrees(&input, evidence, &history);
+    if scan {
+        let cpu = evidence.targets.get_mut("cpu").unwrap();
+        cpu.scan_per_row_s = Some(Fact { id: "cpu.s".into(), ..cpu.build_per_row_h.clone() });
+    }
     let decided = cost::variables::Planner::new(&input, &evidence).unwrap().decide("cpu").unwrap();
     let mut steady = input.holes.iter().zip(decided).filter(|(hole, _)| matches!(&hole.origin, Origin::Rule { seed: false, .. }))
         .map(|(_, decided)| decided.expect("every hole of the fixture plans"));
@@ -675,9 +681,71 @@ fn the_changing_occurrence_is_read_first_where_its_rows_continue_once() {
             .chain((0..20).map(move |junk| vec![from, 1000 + from * 20 + junk, h])))).collect::<Rows>()),
     ]);
     for body in [body.to_vec(), vec![body[1].clone(), body[0].clone()]] {
-        let decided = steady_decision(&program(&body), &chain);
+        let decided = steady_decision(&program(&body), &chain, true);
         assert_eq!(decided.order.before, 0, "{:?}", reads_of(&decided));
         assert_eq!(reads_of(&decided), [("V".to_owned(), Version::Delta), ("Cast".to_owned(), Version::Full)]);
+    }
+}
+
+/// RK-History for degree facts: a dataset the planner has no degree fact of
+/// is planned from those a completed run of another dataset measured, each
+/// distinct count carried by rows; a count the input statistics hold is
+/// taken from them.
+#[test]
+fn another_dataset_is_planned_from_the_degree_facts_of_an_example() {
+    let body = [atom("Cast", &[Var("from"), Var("to"), Var("h")]), atom("V", &[Var("from"), Var("h")])];
+    let program = |body: &[support::Atom]| Program { inputs: vec![("New", 2), ("Cast", 3)], derived: vec![("V", 2)], rules: vec![
+        rule(atom("V", &[Var("v"), Var("h")]), &[atom("New", &[Var("v"), Var("h")])]),
+        rule(atom("V", &[Var("to"), Var("h")]), body),
+    ] };
+    // A chain of casts, each variable also cast to 20 that go nowhere.
+    let chain = |length: i64, heaps: i64| -> Database { BTreeMap::from([
+        ("New", (0..heaps).map(|h| vec![0, h]).collect::<Rows>()),
+        ("Cast", (0..length).flat_map(|from| (0..heaps).flat_map(move |h| std::iter::once(vec![from, from + 1, h])
+            .chain((0..20).map(move |junk| vec![from, 1000 + from * 20 + junk, h])))).collect::<Rows>()),
+    ]) };
+    let (example, target) = (chain(40, 5), chain(80, 5));
+    for body in [body.to_vec(), vec![body[1].clone(), body[0].clone()]] {
+        let program = program(&body);
+        let seen = profiled(&program, &example);
+        let seen_input = planned(&program, &seen);
+        let measured = with_degrees(&seen_input, seen.clone(), &program.semi_naive(&example));
+        let mut profile = estimate::Profile::new(seen_input.identity.program_hash.clone());
+        let none = estimate::Observed { schema: estimate::OBSERVED_SCHEMA.into(), program_hash: seen_input.identity.program_hash.clone(),
+            dataset_hash: seen.dataset.hash.clone(), relations: BTreeMap::new() };
+        profile.add(estimate::with_degrees(estimate::example(&seen_input, &seen, &none).unwrap(), &measured).unwrap());
+
+        let evidence = profiled(&program, &target);
+        let input = planned(&program, &evidence);
+        let carried = estimate::synthesize(&input, &evidence, &profile).unwrap();
+        assert_eq!(carried.degrees, measured.degrees.len());
+        // The carried facts are well-formed evidence of this dataset.
+        let mut held = evidence.clone();
+        held.degrees = carried.evidence.degrees.clone();
+        held.check().unwrap();
+        let value = |degrees: &[ev::DegreeEvidence], request: &ev::DegreeRequest| -> f64 {
+            let held = degrees.iter().find(|degree| degree.request == *request).unwrap().value.value.as_ref().unwrap();
+            held.numerator.parse::<f64>().unwrap() / held.denominator.parse::<f64>().unwrap()
+        };
+        for degree in &measured.degrees {
+            let (there, here) = (value(&measured.degrees, &degree.request), value(&carried.evidence.degrees, &degree.request));
+            match &degree.request {
+                // `Cast` holds twice the rows: 80 `from` here, exactly; a set of its columns is carried by its rows.
+                ev::DegreeRequest::Distinct { rows, columns } if rows.relation == "Cast" && *columns == [0] => assert_eq!(here, 80.0),
+                ev::DegreeRequest::Distinct { rows, columns } if rows.relation == "Cast" && columns.len() == 2 => assert_eq!(here, 2.0 * there),
+                // A derived relation is carried by the loaded rows: 8,405 here, 4,205 there.
+                ev::DegreeRequest::Distinct { rows, .. } if rows.relation == "V" => assert_eq!(here, (there * 8405.0 / 4205.0).round()),
+                ev::DegreeRequest::Distinct { .. } => {}
+                // How rows meet is carried as it is.
+                _ => assert!((here - there).abs() < 1e-6, "{:?}", degree.request),
+            }
+        }
+        let report = cost::analyze_predicted(&input, &evidence, "cpu", Space::default(), &profile).unwrap();
+        let steady = report.holes.iter().find(|hole| matches!(&hole.origin, Origin::Rule { seed: false, .. })).unwrap();
+        assert_eq!(steady.basis, cost::Basis::Predicted, "{}", steady.reason);
+        let reads: Vec<_> = steady.candidates[steady.selected].plan.steps.iter().filter_map(|step| step.read.as_ref())
+            .map(|read| (read.logical_relation.as_str(), read.version)).collect();
+        assert_eq!(reads, [("V", Version::Delta), ("Cast", Version::Full)]);
     }
 }
 
@@ -700,7 +768,9 @@ fn the_changing_occurrence_is_read_later_where_its_rows_meet_a_hub() {
     ]);
     let mut orders = Vec::new();
     for body in [body.to_vec(), vec![body[2].clone(), body[1].clone(), body[0].clone()]] {
-        let decided = steady_decision(&program(&body), &inputs);
+        // No declared price of a row read once a round: no late read is weighed.
+        assert_eq!(steady_decision(&program(&body), &inputs, false).order.before, 0);
+        let decided = steady_decision(&program(&body), &inputs, true);
         let reads = reads_of(&decided);
         assert!(decided.order.before > 0 && reads[0].1 == Version::Full, "{reads:?}");
         // Read first, 400 changing rows would meet about 400 bindings each.
