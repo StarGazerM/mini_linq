@@ -233,6 +233,38 @@ fn labelled() -> source::Program {
     }
 }
 
+/// DL-OrderCrossing: an order may name an atom written after a check or a
+/// binding; each check and binding follows what it read as written.
+#[test]
+fn plan_order_crosses_checks_and_bindings_by_their_dependencies() {
+    let source: source::Program = syn::parse_quote! {
+        struct Crossing;
+        relation Access(ea:i32,reg:i32) = (access);
+        relation Segment(beg:i32,end:i32) = (segments);
+        relation Used(ea:i32,reg:i32,base:i32) = (used);
+        relation Dead(ea:i32) = (dead);
+        relation Table(ea:i32,base:i32); relation Live(ea:i32,base:i32);
+        output Table, Live;
+        Jump: Table(*ea,*base) :- Segment(beg,end), Access(ea,reg), let alias: i32 = (*reg),
+            Used(ea,alias,base), if *base >= *beg, if *base <= *end;
+        Kept: Live(*ea,*base) :- Access(ea,reg), !Dead(ea), Used(ea,reg,base);
+    };
+    let strata = stratify::compile(&source).unwrap();
+    let compile = |advice: proc_macro2::TokenStream| {
+        seminaive::compile_with_advice(&strata, seminaive::DriverPolicy::DeltaFirst, &plans(advice))
+    };
+    let planned = compile(quote!((Jump, Access, Used, Segment)(Kept, Used, Access))).unwrap();
+    roundtrip(&planned);
+    seminaive::check(&strata, &planned).unwrap();
+    // The binding follows `Access`, which it reads; the range checks follow `Segment`.
+    assert_eq!(planned.variants.iter().find(|v| v.rule == 0).unwrap().order, [1, 2, 3, 0, 4, 5]);
+    // The negation reads `ea`, bound by the first atom of the order.
+    assert_eq!(planned.variants.iter().find(|v| v.rule == 1).unwrap().order, [2, 1, 0]);
+    // An atom cannot precede the binding it reads.
+    let refused = compile(quote!((Jump, Used, Access))).unwrap_err().to_string();
+    assert!(refused.contains("reads `Used` before `alias` is bound"), "{refused}");
+}
+
 #[test]
 fn labels_round_trip_and_must_be_unique() {
     let program = labelled();

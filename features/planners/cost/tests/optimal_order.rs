@@ -46,7 +46,7 @@ fn profiled(program: &Program, inputs: &Database) -> DatasetEvidence {
     let group = Fact { value: Some(Rational { numerator: "16".into(), denominator: "1".into() }), ..unit("cpu.g") };
     evidence.targets.insert("cpu".into(), TargetEvidence {
         unit: Unit::DeclaredRowWork, configuration_hash: export::sha256(serde_json::to_vec(&config()).unwrap()),
-        build_per_row_h: unit("cpu.h"), merge_per_row_m: unit("cpu.m"), index_per_group_g: Some(group), scan_per_row_s: None,
+        build_per_row_h: unit("cpu.h"), merge_per_row_m: unit("cpu.m"), index_per_group_g: Some(group), scan_per_row_s: None, partition: None,
     });
     evidence.check().unwrap();
     evidence
@@ -339,19 +339,19 @@ fn the_order_ranked_first_is_near_the_optimal_order() {
 
 #[test]
 fn the_advised_orders_are_below_the_written_orders() {
-    // What is advised is the order ranked first, unless it undercuts the
-    // written order by less than 5%: below the written orders overall and in
-    // every hole, and near the optimum.
+    // What is advised is the order ranked first where it clears the declared
+    // margin, else the written order: below the written orders overall and
+    // in every hole, and near the optimum.
     let (program, example, planned) = workload();
     let judged = judge(&program, &planned, &[&example], Space::default());
     let (incumbent, selected, optimal) = (total(&judged, |hole| hole.incumbent), total(&judged, |hole| hole.selected), total(&judged, |hole| hole.optimal));
     assert!(selected < incumbent, "{selected} against written {incumbent}");
     assert!(judged.iter().all(|hole| hole.selected <= hole.incumbent), "an advised order is above its written order");
-    assert!(selected as f64 <= 1.01 * optimal as f64, "{selected} against optimal {optimal}");
+    assert!(selected as f64 <= 1.05 * optimal as f64, "{selected} against optimal {optimal}");
 }
 
 #[test]
-fn recursive_holes_are_structural_without_a_profile_and_predicted_with_one() {
+fn recursive_holes_are_ranked_per_changing_row_without_a_profile_and_predicted_with_one() {
     let (program, _, planned_inputs) = workload();
     let evidence = profiled(&program, &planned_inputs);
     let input = planned(&program, &evidence);
@@ -360,8 +360,10 @@ fn recursive_holes_are_structural_without_a_profile_and_predicted_with_one() {
     };
     let bare = cost::analyze(&input, &evidence, "cpu").unwrap();
     assert!(bare.profile.is_none());
-    // VP-Structural: no fact of a derived relation, so the changing occurrence is read first.
-    assert!(steady(&bare).iter().all(|(decision, basis)| *decision != cost::Decision::Unknown && *basis == cost::Basis::Structural), "{:?}", steady(&bare));
+    // RK-PerRow: no fact of the changing relation, and every other read is of
+    // an input: the changing occurrence is read first and the rest is ranked
+    // by work per changing row.
+    assert!(steady(&bare).iter().all(|(decision, basis)| *decision != cost::Decision::Unknown && *basis == cost::Basis::PerRow), "{:?}", steady(&bare));
     for hole in bare.holes.iter().filter(|hole| matches!(hole.origin, Origin::Rule { seed: false, .. })) {
         let first = hole.candidates[hole.selected].plan.steps.iter().find_map(|step| step.read.as_ref()).unwrap();
         assert_eq!(first.version, Version::Delta, "{}", hole.reason);
@@ -384,20 +386,33 @@ fn recursive_holes_are_structural_without_a_profile_and_predicted_with_one() {
 }
 
 #[test]
-fn an_estimate_is_the_bound_times_the_median_observed_ratio() {
+fn an_estimate_is_the_carried_observation_else_the_bound_times_the_median_observed_ratio() {
     let (program, example, planned_inputs) = workload();
     let third = generate(&Shape { seed: 3, variables: 300, heaps: 15, news: 30, assigns: 600, stores: 120, loads: 120 });
     let evidence = profiled(&program, &planned_inputs);
     let input = planned(&program, &evidence);
     let examples = profile(&program, &[&example, &third]);
     assert_eq!(examples.examples.len(), 2);
-    let report = cost::analyze_predicted(&input, &evidence, "cpu", Space::default(), &examples).unwrap();
     let bound: u64 = cost::inferred::analyze(&input, &evidence).unwrap().relations.iter()
         .find(|relation| relation.relation == "V").unwrap().rows.as_ref().unwrap().parse().unwrap();
-    // Two examples: the median is the mean of their two ratios.
+    // RK-History: two examples that record their loaded rows. Each carries
+    // its observed count by the loaded rows; the central value of two is
+    // their geometric mean.
+    let report = cost::analyze_predicted(&input, &evidence, "cpu", Space::default(), &examples).unwrap();
+    let loaded = evidence.relations.values().filter_map(|relation| relation.rows.as_ref()?.value).sum::<u64>() as f64;
+    let carried: Vec<f64> = examples.examples.iter()
+        .map(|example| example.relations["V"].rows.observed as f64 * loaded / example.input_rows.unwrap() as f64).collect();
+    let expected = (carried[0] * carried[1]).sqrt().ceil().min(bound as f64);
+    let estimate = report.profile.as_ref().unwrap().facts["estimate:V:rows"];
+    assert!((estimate as f64 - expected).abs() <= 1.0, "{estimate} against {expected}");
+    // Examples without their loaded rows: the bound times the median
+    // observed/bound ratio, of two the mean of their ratios.
+    let mut ratio = examples.clone();
+    for example in &mut ratio.examples { example.input_rows = None; }
+    let report = cost::analyze_predicted(&input, &evidence, "cpu", Space::default(), &ratio).unwrap();
     let ratios: Vec<f64> = examples.examples.iter().map(|example| {
         let pair = &example.relations["V"].rows;
-        pair.observed as f64 / pair.bound.parse::<f64>().unwrap()
+        pair.observed as f64 / pair.bound.as_ref().unwrap().parse::<f64>().unwrap()
     }).collect();
     let expected = (bound as f64 * (ratios[0] + ratios[1]) / 2.0).ceil();
     let estimate = report.profile.as_ref().unwrap().facts["estimate:V:rows"];
@@ -429,10 +444,14 @@ fn an_observation_of_another_run_is_rejected() {
     let mut other = seen.clone();
     other.program_hash = export::sha256("another program");
     assert!(estimate::example(&input, &evidence, &other).unwrap_err().0.contains("another program"));
-    // A profile of one program does not plan another.
+    // RK-History: a profile recorded under another writing of the program
+    // plans this one where its relations are relations here, and no other.
     let mut foreign = estimate::Profile::new(export::sha256("another program"));
     foreign.add(estimate::example(&input, &evidence, &seen).unwrap());
-    assert!(cost::analyze_predicted(&input, &evidence, "cpu", Space::default(), &foreign).is_err());
+    assert!(cost::analyze_predicted(&input, &evidence, "cpu", Space::default(), &foreign).is_ok());
+    let held = foreign.examples[0].relations.values().next().unwrap().clone();
+    foreign.examples[0].relations.insert("Elsewhere".into(), held);
+    assert!(cost::analyze_predicted(&input, &evidence, "cpu", Space::default(), &foreign).unwrap_err().0.contains("Elsewhere is not a derived relation"));
 }
 
 /// The evidence with the degree facts the variable planner requests,
@@ -622,11 +641,17 @@ fn same_variables_do_not_suppress_a_new_root_occurrence() {
 }
 
 /// The decision of the one steady variant of a program over its inputs.
-fn steady_decision(program: &Program, inputs: &Database) -> cost::variables::Decided {
+/// `scan`: the target declares a row read once a round at one binding
+/// (VP-Place weighs a late changing read only at a declared price).
+fn steady_decision(program: &Program, inputs: &Database, scan: bool) -> cost::variables::Decided {
     let history = program.semi_naive(inputs);
     let evidence = profiled(program, inputs);
     let input = planned(program, &evidence);
-    let evidence = with_degrees(&input, evidence, &history);
+    let mut evidence = with_degrees(&input, evidence, &history);
+    if scan {
+        let cpu = evidence.targets.get_mut("cpu").unwrap();
+        cpu.scan_per_row_s = Some(Fact { id: "cpu.s".into(), ..cpu.build_per_row_h.clone() });
+    }
     let decided = cost::variables::Planner::new(&input, &evidence).unwrap().decide("cpu").unwrap();
     let mut steady = input.holes.iter().zip(decided).filter(|(hole, _)| matches!(&hole.origin, Origin::Rule { seed: false, .. }))
         .map(|(_, decided)| decided.expect("every hole of the fixture plans"));
@@ -656,9 +681,71 @@ fn the_changing_occurrence_is_read_first_where_its_rows_continue_once() {
             .chain((0..20).map(move |junk| vec![from, 1000 + from * 20 + junk, h])))).collect::<Rows>()),
     ]);
     for body in [body.to_vec(), vec![body[1].clone(), body[0].clone()]] {
-        let decided = steady_decision(&program(&body), &chain);
+        let decided = steady_decision(&program(&body), &chain, true);
         assert_eq!(decided.order.before, 0, "{:?}", reads_of(&decided));
         assert_eq!(reads_of(&decided), [("V".to_owned(), Version::Delta), ("Cast".to_owned(), Version::Full)]);
+    }
+}
+
+/// RK-History for degree facts: a dataset the planner has no degree fact of
+/// is planned from those a completed run of another dataset measured, each
+/// distinct count carried by rows; a count the input statistics hold is
+/// taken from them.
+#[test]
+fn another_dataset_is_planned_from_the_degree_facts_of_an_example() {
+    let body = [atom("Cast", &[Var("from"), Var("to"), Var("h")]), atom("V", &[Var("from"), Var("h")])];
+    let program = |body: &[support::Atom]| Program { inputs: vec![("New", 2), ("Cast", 3)], derived: vec![("V", 2)], rules: vec![
+        rule(atom("V", &[Var("v"), Var("h")]), &[atom("New", &[Var("v"), Var("h")])]),
+        rule(atom("V", &[Var("to"), Var("h")]), body),
+    ] };
+    // A chain of casts, each variable also cast to 20 that go nowhere.
+    let chain = |length: i64, heaps: i64| -> Database { BTreeMap::from([
+        ("New", (0..heaps).map(|h| vec![0, h]).collect::<Rows>()),
+        ("Cast", (0..length).flat_map(|from| (0..heaps).flat_map(move |h| std::iter::once(vec![from, from + 1, h])
+            .chain((0..20).map(move |junk| vec![from, 1000 + from * 20 + junk, h])))).collect::<Rows>()),
+    ]) };
+    let (example, target) = (chain(40, 5), chain(80, 5));
+    for body in [body.to_vec(), vec![body[1].clone(), body[0].clone()]] {
+        let program = program(&body);
+        let seen = profiled(&program, &example);
+        let seen_input = planned(&program, &seen);
+        let measured = with_degrees(&seen_input, seen.clone(), &program.semi_naive(&example));
+        let mut profile = estimate::Profile::new(seen_input.identity.program_hash.clone());
+        let none = estimate::Observed { schema: estimate::OBSERVED_SCHEMA.into(), program_hash: seen_input.identity.program_hash.clone(),
+            dataset_hash: seen.dataset.hash.clone(), relations: BTreeMap::new() };
+        profile.add(estimate::with_degrees(estimate::example(&seen_input, &seen, &none).unwrap(), &measured).unwrap());
+
+        let evidence = profiled(&program, &target);
+        let input = planned(&program, &evidence);
+        let carried = estimate::synthesize(&input, &evidence, &profile).unwrap();
+        assert_eq!(carried.degrees, measured.degrees.len());
+        // The carried facts are well-formed evidence of this dataset.
+        let mut held = evidence.clone();
+        held.degrees = carried.evidence.degrees.clone();
+        held.check().unwrap();
+        let value = |degrees: &[ev::DegreeEvidence], request: &ev::DegreeRequest| -> f64 {
+            let held = degrees.iter().find(|degree| degree.request == *request).unwrap().value.value.as_ref().unwrap();
+            held.numerator.parse::<f64>().unwrap() / held.denominator.parse::<f64>().unwrap()
+        };
+        for degree in &measured.degrees {
+            let (there, here) = (value(&measured.degrees, &degree.request), value(&carried.evidence.degrees, &degree.request));
+            match &degree.request {
+                // `Cast` holds twice the rows: 80 `from` here, exactly; a set of its columns is carried by its rows.
+                ev::DegreeRequest::Distinct { rows, columns } if rows.relation == "Cast" && *columns == [0] => assert_eq!(here, 80.0),
+                ev::DegreeRequest::Distinct { rows, columns } if rows.relation == "Cast" && columns.len() == 2 => assert_eq!(here, 2.0 * there),
+                // A derived relation is carried by the loaded rows: 8,405 here, 4,205 there.
+                ev::DegreeRequest::Distinct { rows, .. } if rows.relation == "V" => assert_eq!(here, (there * 8405.0 / 4205.0).round()),
+                ev::DegreeRequest::Distinct { .. } => {}
+                // How rows meet is carried as it is.
+                _ => assert!((here - there).abs() < 1e-6, "{:?}", degree.request),
+            }
+        }
+        let report = cost::analyze_predicted(&input, &evidence, "cpu", Space::default(), &profile).unwrap();
+        let steady = report.holes.iter().find(|hole| matches!(&hole.origin, Origin::Rule { seed: false, .. })).unwrap();
+        assert_eq!(steady.basis, cost::Basis::Predicted, "{}", steady.reason);
+        let reads: Vec<_> = steady.candidates[steady.selected].plan.steps.iter().filter_map(|step| step.read.as_ref())
+            .map(|read| (read.logical_relation.as_str(), read.version)).collect();
+        assert_eq!(reads, [("V", Version::Delta), ("Cast", Version::Full)]);
     }
 }
 
@@ -681,7 +768,9 @@ fn the_changing_occurrence_is_read_later_where_its_rows_meet_a_hub() {
     ]);
     let mut orders = Vec::new();
     for body in [body.to_vec(), vec![body[2].clone(), body[1].clone(), body[0].clone()]] {
-        let decided = steady_decision(&program(&body), &inputs);
+        // No declared price of a row read once a round: no late read is weighed.
+        assert_eq!(steady_decision(&program(&body), &inputs, false).order.before, 0);
+        let decided = steady_decision(&program(&body), &inputs, true);
         let reads = reads_of(&decided);
         assert!(decided.order.before > 0 && reads[0].1 == Version::Full, "{reads:?}");
         // Read first, 400 changing rows would meet about 400 bindings each.

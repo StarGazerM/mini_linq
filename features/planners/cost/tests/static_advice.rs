@@ -38,7 +38,7 @@ fn evidence(files: &Fixture) -> DatasetEvidence {
     };
     evidence.targets.insert("cpu".into(), TargetEvidence {
         unit: Unit::DeclaredRowWork, configuration_hash: export::sha256(serde_json::to_vec(&config()).unwrap()),
-        build_per_row_h: unit("cpu.h"), merge_per_row_m: unit("cpu.m"), index_per_group_g: None, scan_per_row_s: None,
+        build_per_row_h: unit("cpu.h"), merge_per_row_m: unit("cpu.m"), index_per_group_g: None, scan_per_row_s: None, partition: None,
     });
     evidence.check().unwrap();
     evidence
@@ -86,8 +86,11 @@ fn static_choice_is_checked_before_storage_and_records_its_degree_citations() {
     assert_eq!(original, expected); assert_eq!(reordered, expected);
 }
 
+/// RK-Margin: a valuation of less estimated work replaces the compiler's
+/// schedule only at the declared margin. A smaller gain is recorded beside
+/// the incumbent and not advised.
 #[test]
-fn sub_five_percent_bound_changes_are_recorded_but_never_advised_or_shared() {
+fn a_gain_below_the_declared_margin_is_recorded_and_not_advised() {
     let files = Fixture::new();
     std::fs::write(files.0.join("R.csv"), (0..101).map(|x| format!("{x},0\n")).collect::<String>()).unwrap();
     std::fs::write(files.0.join("S.csv"), (0..100).map(|z| format!("0,{z}\n")).collect::<String>()).unwrap();
@@ -95,15 +98,11 @@ fn sub_five_percent_bound_changes_are_recorded_but_never_advised_or_shared() {
     let input = program(&evidence);
     let report = cost::analyze(&input, &evidence, "cpu").unwrap();
     let hole = &report.holes[0];
-    assert_eq!(hole.decision, Decision::Retained);
-    assert!(hole.candidates[hole.selected].plan.current);
-    let screen = hole.noise_screen.as_ref().expect("a strictly cheaper loose bound is screened");
-    assert_eq!(screen.minimum_ratio, Rational { numerator: "21".into(), denominator: "20".into() });
-    assert_eq!(hole.candidates[screen.candidate].plan.order, [1, 0]);
-    assert!(!screen.provenance.is_empty());
-    assert!(hole.admission.is_none());
+    let (written, found) = (hole.candidates[0].estimate.unwrap() as f64, hole.candidates[1].estimate.unwrap() as f64);
+    assert!(found < written && written < cost::MARGIN * found, "{found} against {written}");
+    assert_eq!((hole.decision, hole.selected, &hole.candidates[1].plan.order[..]), (Decision::Retained, 0, &[1, 0][..]));
+    assert!(hole.reason.contains("below the declared margin"), "{}", hole.reason);
     assert!(syn::parse_str::<AdviceList>(&report.advice).unwrap().0.is_empty());
-    assert_eq!(report.index_union[&0], hole.candidates[hole.selected].plan.demands);
 }
 
 #[test]
@@ -262,7 +261,10 @@ fn changed_variants_pin_and_check_the_recorded_admit_owner() {
 
 #[test]
 fn automatic_inplan_owner_is_held_fixed_when_the_new_order_would_choose_admit() {
-    let files = Fixture::new(); let evidence = evidence(&files); let input = program(&evidence);
+    // Twenty of R's two hundred rows meet S: reading S first is well past the margin.
+    let files = Fixture::new();
+    std::fs::write(files.0.join("R.csv"), (0..200).map(|x| format!("{x},{}\n", x % 10)).collect::<String>()).unwrap();
+    let evidence = evidence(&files); let input = program(&evidence);
     let mut source: cq_lang_datalog_round::incremental::source::Program = syn::parse_str(&input.source).unwrap();
     source.declarations[2].columns.pop();
     source.rules[0] = syn::parse_quote!(Out(*x) :- R(x,y), S(y,z););
@@ -325,7 +327,7 @@ fn profiled(files: &Fixture, relations: &[(&str, usize, String)]) -> DatasetEvid
     };
     evidence.targets.insert("cpu".into(), TargetEvidence {
         unit: Unit::DeclaredRowWork, configuration_hash: export::sha256(serde_json::to_vec(&config()).unwrap()),
-        build_per_row_h: unit("cpu.h"), merge_per_row_m: unit("cpu.m"), index_per_group_g: None, scan_per_row_s: None,
+        build_per_row_h: unit("cpu.h"), merge_per_row_m: unit("cpu.m"), index_per_group_g: None, scan_per_row_s: None, partition: None,
     });
     evidence.check().unwrap();
     evidence
@@ -345,10 +347,10 @@ fn advised_reads(report: &cost::AdviceReport) -> Vec<String> {
 
 #[test]
 fn a_selective_lookup_is_advised_before_the_expansion_it_guards() {
-    // One of R's ten keys is in S, and S fans out by a hundred: the lookup
-    // prunes R before T multiplies it, and S expands last.
+    // One of R's ten keys is in S, and S fans out by four hundred: the
+    // lookup prunes R before T is joined, and S expands last.
     let files = Fixture::new();
-    let evidence = profiled(&files, &[("R", 2, pairs(0..10, 0..5)), ("S", 2, pairs(0..1, 0..100)), ("T", 2, pairs(0..50, 0..2))]);
+    let evidence = profiled(&files, &[("R", 2, pairs(0..10, 0..5)), ("S", 2, pairs(0..1, 0..400)), ("T", 2, pairs(0..50, 0..1))]);
     let json = evidence.canonical_json().unwrap();
     let source = quote! {
         struct Late;
@@ -384,10 +386,11 @@ fn a_selective_lookup_is_advised_before_the_expansion_it_guards() {
 }
 
 /// R(k, v) has two keys with five hundred values each; only k joins S, and
-/// S has two thousand keys. Reading k first drives the join from two keys
-/// through the one index on S both of its occurrences need anyway.
+/// S has twenty keys of a hundred rows, every second value its own. Reading
+/// k first drives the join from two keys through the one index on S both of
+/// its occurrences need anyway, and expands R's values once, last.
 fn skewed(files: &Fixture) -> DatasetEvidence {
-    profiled(files, &[("R", 2, pairs(0..2, 0..500)), ("S", 2, pairs(0..2000, 0..10))])
+    profiled(files, &[("R", 2, pairs(0..2, 0..500)), ("S", 2, (0..2000).map(|at| format!("{},{at}\n", at % 20)).collect())])
 }
 
 #[test]
@@ -408,18 +411,19 @@ fn a_key_first_valuation_is_advised_only_under_the_distinct_policy() {
     let input = export::compile_cq(&source, &syn::parse_str("order(R, S@1, S@2)").unwrap(), config()).unwrap();
     let flat = |report: &cost::AdviceReport| report.advice.split_whitespace().collect::<String>();
     // A target that visits rows gains nothing from reading k first: no bind
-    // is generated and the written atom order stays.
+    // is generated, and what is selected is an atom order.
     let rows = cost::analyze(&input, &evidence, "cpu").unwrap();
     assert!(rows.holes[0].candidates.iter().flat_map(|candidate| &candidate.plan.steps)
         .all(|step| !step.introduces || step.read.as_ref().is_none_or(|read| !read.partial)));
-    assert_eq!(rows.holes[0].decision, Decision::Retained, "{}", rows.holes[0].reason);
+    assert!(rows.holes[0].candidates[rows.holes[0].selected].plan.is_atom_order(), "{}", rows.holes[0].reason);
     // A target that enumerates distinct keys expands R's values last.
     let keyed = cost::Space { partial_reads: cost::PartialReads::Distinct, ..Default::default() };
     let distinct = cost::analyze_with(&input, &evidence, "cpu", keyed).unwrap();
     assert_eq!(distinct.holes[0].decision, Decision::Changed, "{}", distinct.holes[0].reason);
     assert!(flat(&distinct).contains("order(R@0(k),S@1,S@2,R@0)"), "{}", distinct.advice);
-    let upper = |report: &cost::AdviceReport| cost::bounds::upper(report.whole_run.as_ref().unwrap(), &evidence).unwrap().unwrap().exact().unwrap();
-    assert!(upper(&distinct) < upper(&rows));
+    // It is estimated below the best atom order.
+    let estimate = |report: &cost::AdviceReport| report.holes[0].candidates[report.holes[0].selected].estimate.unwrap();
+    assert!(estimate(&distinct) < estimate(&rows), "{} against {}", estimate(&distinct), estimate(&rows));
     // The declared space is part of the report and survives serialization.
     assert_eq!(distinct.space, keyed);
     let reread: cost::AdviceReport = serde_json::from_str(&serde_json::to_string(&distinct).unwrap()).unwrap();
@@ -493,4 +497,367 @@ fn derived_relations_are_bounded_from_the_bound_input_facts() {
     // Facts of another dataset are not this input's facts.
     let other = profiled(&Fixture::new(), &[("E", 2, "0,1\n".into())]);
     assert!(cost::inferred::analyze(&input, &other).is_err());
+}
+
+#[test]
+fn unavailable_estimates_name_every_read_and_distinguish_delta_inputs() {
+    let files = Fixture::new();
+    let evidence = evidence(&files);
+    let json = evidence.canonical_json().unwrap();
+    let source = quote! {
+        struct Missing;
+        relation Edge(x:i64,y:i64) = (edges);
+        relation More(x:i64,y:i64) = (more);
+        relation Reach(x:i64,y:i64);
+        declared_evidence #json {}
+        output Reach;
+        Start: Reach(*x,*y) :- Edge(x,y);
+        Step: Reach(*x,*y) :- Reach(x,z), Edge(z,a), More(a,y);
+    }.to_string();
+    let input = export::compile_datalog(&source, config()).unwrap();
+    let report = cost::analyze(&input, &evidence, "cpu").unwrap();
+    let step = report.holes.iter().find(|h| h.origin.changing()).unwrap();
+    for missing in ["Reach delta: usable rows, recursive final rows, rounds", "Edge full: usable rows", "More full: usable rows"] {
+        assert!(step.reason.contains(missing), "{}", step.reason);
+        assert!(report.missing_relations.contains(missing));
+    }
+}
+
+#[test]
+fn infer_the_final_set_extent_but_not_the_number_of_rounds() {
+    let files = Fixture::new();
+    let evidence = profiled(&files, &[("E", 2, "0,1\n0,2\n1,2\n2,3\n".into())]);
+    let json = evidence.canonical_json().unwrap();
+    let source = quote! {
+        struct Paths;
+        relation Edge(x:i64,y:i64) = (edges);
+        relation Reach(x:i64,y:i64);
+        relation Seen(x:i64);
+        declared_evidence #json { Edge = "E" full [x="c0",y="c1"]; }
+        output Seen;
+        Start: Reach(*x,*y) :- Edge(x,y);
+        Step: Reach(*x,*y) :- Reach(x,z), Edge(z,y);
+        Read: Seen(*x) :- Reach(x,y);
+    }.to_string();
+    let input = export::compile_datalog(&source, config()).unwrap();
+    let report = cost::analyze(&input, &evidence, "cpu").unwrap();
+    assert_eq!(report.inferred_rows["Reach"], "9");
+    let seen = report.holes.iter().find(|h| h.basis == cost::Basis::Bounded).unwrap();
+    // One input step and two head-copy steps, each charged on the nine-row ceiling.
+    assert_eq!(seen.candidates[seen.selected].estimate, Some(27));
+    assert!(seen.citations.contains(&evidence.relations["E"].columns["c0"].distinct.as_ref().unwrap().id));
+    assert!(report.missing_relations.contains("Reach delta: rounds"));
+}
+
+/// RK-PerRow: the rounds of `Reach` are unknown, so no whole-run estimate
+/// exists. From one new `Reach` row, `Narrow` continues with one row a key
+/// and `Wide` with fifty: reading `Narrow` first does about half the work,
+/// however the body is written.
+#[test]
+fn a_changing_relation_of_unknown_rounds_is_ranked_per_changing_row_whatever_the_body_order() {
+    let files = Fixture::new();
+    let wide: String = (0..3).flat_map(|z| (0..50).map(move |a| format!("{z},{a}\n"))).collect();
+    let evidence = profiled(&files, &[("E", 2, "0,1\n1,2\n2,0\n".into()), ("W", 2, wide), ("N", 2, "0,7\n1,8\n2,9\n".into())]);
+    let json = evidence.canonical_json().unwrap();
+    let planned = |wide_first: bool| {
+        let body = if wide_first { quote!(Reach(x,z), Wide(z,a), Narrow(z,y)) } else { quote!(Reach(x,z), Narrow(z,y), Wide(z,a)) };
+        let source = quote! {
+            struct Paths;
+            relation Edge(x:i64,y:i64) = (edges);
+            relation Wide(x:i64,y:i64) = (wide);
+            relation Narrow(x:i64,y:i64) = (narrow);
+            relation Reach(x:i64,y:i64);
+            declared_evidence #json { Edge = "E" full [x="c0",y="c1"]; Wide = "W" full [x="c0",y="c1"]; Narrow = "N" full [x="c0",y="c1"]; }
+            output Reach;
+            Start: Reach(*x,*y) :- Edge(x,y);
+            Step: Reach(*x,*y) :- #body;
+        }.to_string();
+        let input = export::compile_datalog(&source, config()).unwrap();
+        let report = cost::analyze(&input, &evidence, "cpu").unwrap();
+        let step = report.holes.iter().find(|h| h.origin.changing()).unwrap().clone();
+        let reads: Vec<String> = step.candidates[step.selected].plan.steps.iter().filter_map(|s| s.read.as_ref()).map(|r| r.logical_relation.clone()).collect();
+        (step, reads)
+    };
+    let (written_wide, wide_reads) = planned(true);
+    let (written_narrow, narrow_reads) = planned(false);
+    assert_eq!(wide_reads, ["Reach", "Narrow", "Wide"], "{}", written_wide.reason);
+    assert_eq!(narrow_reads, wide_reads, "{}", written_narrow.reason);
+    assert_eq!((written_wide.basis, written_wide.decision), (cost::Basis::PerRow, Decision::Changed), "{}", written_wide.reason);
+    assert_eq!((written_narrow.basis, written_narrow.decision), (cost::Basis::PerRow, Decision::Retained), "{}", written_narrow.reason);
+    // What the estimate did without stays in the report.
+    assert!(written_wide.reason.contains("per changing row") && written_wide.reason.contains("Reach delta: rounds"), "{}", written_wide.reason);
+}
+
+#[test]
+fn complete_reads_keep_the_measured_input_decision_and_wire_format() {
+    let files = Fixture::new();
+    let evidence = evidence(&files);
+    let report = cost::analyze(&program(&evidence), &evidence, "cpu").unwrap();
+    let h = &report.holes[0];
+    assert_eq!((h.basis, h.decision, &h.candidates[h.selected].plan.order[..]),
+        (cost::Basis::Certified, Decision::Changed, &[1, 0][..]));
+    let wire = serde_json::to_value(report).unwrap();
+    assert!(wire.get("inferred_rows").is_none() && wire.get("missing_relations").is_none());
+    assert!(wire["holes"][0].get("missing_reads").is_none() && wire["holes"][0].get("basis").is_none());
+}
+
+#[test]
+fn a_specialized_view_cannot_certify_its_consumers_empty() {
+    let files = Fixture::new();
+    let evidence = evidence(&files);
+    let json = evidence.canonical_json().unwrap();
+    let source = quote! {
+        struct Views;
+        relation R(c0:i64,c1:i64) = (r);
+        relation Filtered(c0:i64);
+        declared_evidence #json { R = "R" full [c0="c0",c1="c1"]; }
+        output Filtered;
+        Seed: Filtered(*x) :- R(x,0_i64);
+    }.to_string();
+    let input = export::compile_datalog(&source, config()).unwrap();
+    let facts = cost::inferred::analyze(&input, &evidence).unwrap();
+    // All twenty input rows match the constant. Both the relaxed view and
+    // the rule reading it must cover every one of their distinct keys.
+    assert!(facts.relations.iter().any(|r| r.relation == "Filtered" && r.rows.as_deref() == Some("20")));
+}
+
+/// DL-Specialize: a filter view holds a subset of its base's rows. With a
+/// profile of the base, no synthesized count of the view exceeds the base's
+/// prediction, whatever the view's own structural bound.
+#[test]
+fn a_view_of_a_profiled_relation_is_no_larger_than_the_relation() {
+    use cq_cost::cost::estimate;
+    let files = Fixture::new();
+    // Forty edges into two targets: 800 triples share a target; 1,600 is the bound.
+    let edges: String = (0..40).map(|x| format!("{x},{}\n", x % 2)).collect();
+    let evidence = profiled(&files, &[("E", 2, edges)]);
+    let json = evidence.canonical_json().unwrap();
+    let source = quote! {
+        struct Views;
+        relation Edge(c0:i64,c1:i64) = (edges);
+        relation Trip(c0:i64,c1:i64,c2:i64);
+        relation Zero(c0:i64,c1:i64);
+        declared_evidence #json { Edge = "E" full [c0="c0",c1="c1"]; }
+        output Zero;
+        Join: Trip(*x,*y,*z) :- Edge(x,z), Edge(y,z);
+        Pick: Zero(*x,*y) :- Trip(x,y,0_i64);
+    }.to_string();
+    let input = export::compile_datalog(&source, config()).unwrap();
+    let column = |distinct, max_degree| estimate::ObservedColumn { distinct: Some(distinct), max_degree: Some(max_degree) };
+    let observed = estimate::Observed {
+        schema: estimate::OBSERVED_SCHEMA.into(), program_hash: input.identity.program_hash.clone(), dataset_hash: evidence.dataset.hash.clone(),
+        relations: [("Trip".to_string(), estimate::ObservedRelation { rows: 800, rounds: None,
+            columns: [("c0".to_string(), column(40, 20)), ("c1".to_string(), column(40, 20)), ("c2".to_string(), column(2, 400))].into() })].into(),
+    };
+    let mut profile = estimate::Profile::new(input.identity.program_hash.clone());
+    profile.add(estimate::example(&input, &evidence, &observed).unwrap());
+    let report = cost::analyze_predicted(&input, &evidence, "cpu", cost::Space::default(), &profile).unwrap();
+    let facts = &report.profile.as_ref().unwrap().facts;
+    assert_eq!(facts["estimate:Trip:rows"], 800);
+    // The view keeps c0 and c1: 1,600 by its own bound, 800 as a subset of Trip.
+    let view = facts.keys().find(|id| id.contains("__cq_view_Trip") && id.ends_with(":rows")).unwrap_or_else(|| panic!("{:?}", facts.keys().collect::<Vec<_>>())).clone();
+    let name = view.trim_end_matches(":rows").split_once(':').unwrap().1.to_string();
+    assert_eq!((view.starts_with("estimate:"), facts[&view]), (true, 800), "{view}");
+    assert_eq!(facts[&format!("estimate:{name}:c0:max_degree")], 20);
+    // A count already within the base's keeps its own basis.
+    assert_eq!(facts[&format!("structural:{name}:c1:distinct")], 40);
+}
+
+/// RK-Unit: the estimate counts frames over all roots; the unit is what one
+/// root frame can expand to. Entering `Big` by its two-valued column makes
+/// one `Key` row own fifty frames; probing `Key` from `Big` makes each root
+/// own one. The unit is recorded beside the estimate and decides nothing.
+#[test]
+fn the_unit_of_a_valuation_is_the_largest_group_it_expands_one_root_by() {
+    let files = Fixture::new();
+    let big: String = (0..100).map(|v| format!("{},{v}\n", v % 2)).collect();
+    let evidence = profiled(&files, &[("B", 2, big), ("K", 1, "0\n1\n".into())]);
+    let json = evidence.canonical_json().unwrap();
+    let source = quote! {
+        struct Hub;
+        relation Big(k:i64,v:i64) = (big);
+        relation Key(k:i64) = (key);
+        relation Out(v:i64);
+        declared_evidence #json { Big = "B" full [k="c0",v="c1"]; Key = "K" full [k="c0"]; }
+        output Out;
+        Join: Out(*v) :- Big(k,v), Key(k);
+    }.to_string();
+    let input = export::compile_datalog(&source, config()).unwrap();
+    let report = cost::analyze(&input, &evidence, "cpu").unwrap();
+    let hole = &report.holes[0];
+    let first = |at: usize| hole.candidates[at].plan.steps.iter().find_map(|step| step.read.as_ref()).unwrap().logical_relation.clone();
+    assert_eq!((first(0).as_str(), first(1).as_str()), ("Big", "Key"), "{}", hole.reason);
+    let (from_big, from_key) = (hole.candidates[0].unit.unwrap(), hole.candidates[1].unit.unwrap());
+    assert!(from_big < 10 && from_key >= 50, "{from_big} against {from_key}");
+    // Fewer frames in all, fifty times the frames of one root.
+    assert!(hole.candidates[1].estimate < hole.candidates[0].estimate);
+}
+
+/// Every rule hole is a complete CQ program that embeds the dataset
+/// evidence. The stored record holds that text once, restores the record
+/// exactly, and the plain record is still read.
+#[test]
+fn a_stored_record_holds_the_evidence_once_and_restores_the_record() {
+    let files = Fixture::new();
+    let evidence = profiled(&files, &[("E", 2, "0,1\n1,2\n2,0\n".into())]);
+    let json = evidence.canonical_json().unwrap();
+    let source = quote! {
+        struct Paths;
+        relation Edge(x:i64,y:i64) = (edges);
+        relation Reach(x:i64,y:i64);
+        relation Seen(x:i64);
+        declared_evidence #json { Edge = "E" full [x="c0",y="c1"]; }
+        output Seen;
+        Start: Reach(*x,*y) :- Edge(x,y);
+        Step: Reach(*x,*y) :- Reach(x,z), Edge(z,y);
+        Read: Seen(*x) :- Reach(x,y);
+    }.to_string();
+    let input = export::compile_datalog(&source, config()).unwrap();
+    let (plain, stored) = (serde_json::to_string(&input).unwrap(), input.to_stored().unwrap());
+    // Each copy of the evidence names its schema once.
+    let copies = |text: &str| text.matches("mini-linq.planner-evidence.v1").count();
+    assert!(input.holes.len() >= 3 && copies(&plain) > 4 * input.holes.len(), "{} copies in {} holes", copies(&plain), input.holes.len());
+    fn paths(value: &serde_json::Value, at: String, found: &mut Vec<String>) {
+        match value {
+            serde_json::Value::String(text) if text.contains("mini-linq.planner-evidence.v1") => found.push(at),
+            serde_json::Value::Array(items) => for (index, item) in items.iter().enumerate() { paths(item, format!("{at}[{index}]"), found); },
+            serde_json::Value::Object(fields) => for (name, item) in fields { paths(item, format!("{at}.{name}"), found); },
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    paths(&serde_json::from_str(&stored).unwrap(), String::new(), &mut found);
+    // The evidence and its literal once each, and the authored source as written.
+    assert_eq!(found, [".record.source", ".shared[0]", ".shared[1]"]);
+    assert!(2 * stored.len() < plain.len(), "{} against {}", stored.len(), plain.len());
+    let restored = export::from_stored(&stored).unwrap();
+    assert_eq!(restored, input);
+    restored.check().unwrap();
+    assert_eq!(export::from_stored(&plain).unwrap(), input);
+}
+
+/// A relation whose head computes a value has no structural bound, so a
+/// profile has no ratio for it. Its observation is carried by the loaded
+/// rows of the two datasets: three rows over three edges predict six rows
+/// over six edges.
+#[test]
+fn an_observation_without_a_bound_is_carried_by_the_loaded_rows() {
+    use cq_cost::cost::estimate;
+    let compiled = |edges: usize| {
+        let files = Fixture::new();
+        let rows: String = (0..edges).map(|x| format!("{x},{}\n", x + 1)).collect();
+        let evidence = profiled(&files, &[("E", 2, rows)]);
+        let json = evidence.canonical_json().unwrap();
+        let source = quote! {
+            struct Steps;
+            relation Edge(c0:i64,c1:i64) = (edges);
+            relation Shifted(c0:i64,c1:i64);
+            relation Out(c0:i64,c1:i64);
+            declared_evidence #json { Edge = "E" full [c0="c0",c1="c1"]; }
+            output Out;
+            Shift: Shifted(*x + 1, *y) :- Edge(x,y);
+            Read: Out(*x,*z) :- Shifted(x,y), Edge(y,z);
+        }.to_string();
+        (export::compile_datalog(&source, config()).unwrap(), evidence)
+    };
+    let (example, example_evidence) = compiled(3);
+    let (input, evidence) = compiled(6);
+    assert_eq!(example.identity.program_hash, input.identity.program_hash);
+    let column = || estimate::ObservedColumn { distinct: Some(3), max_degree: Some(1) };
+    let observed = estimate::Observed {
+        schema: estimate::OBSERVED_SCHEMA.into(), program_hash: example.identity.program_hash.clone(), dataset_hash: example_evidence.dataset.hash.clone(),
+        relations: [("Shifted".to_string(), estimate::ObservedRelation { rows: 3, rounds: None, columns: [("c0".to_string(), column()), ("c1".to_string(), column())].into() })].into(),
+    };
+    let mut profile = estimate::Profile::new(input.identity.program_hash.clone());
+    profile.add(estimate::example(&example, &example_evidence, &observed).unwrap());
+    assert_eq!((profile.examples[0].input_rows, &profile.examples[0].relations["Shifted"].rows.bound), (Some(3), &None));
+    // Without the profile the rule that reads Shifted has no estimate.
+    let reads = |report: &cost::AdviceReport| report.holes.iter().find(|hole| hole.candidates[0].plan.steps.iter()
+        .any(|step| step.read.as_ref().is_some_and(|read| read.logical_relation == "Shifted"))).unwrap().clone();
+    assert_eq!(reads(&cost::analyze(&input, &evidence, "cpu").unwrap()).candidates[0].estimate, None);
+    let report = cost::analyze_predicted(&input, &evidence, "cpu", cost::Space::default(), &profile).unwrap();
+    let facts = &report.profile.as_ref().unwrap().facts;
+    assert_eq!((facts["estimate:Shifted:rows"], facts["estimate:Shifted:c0:distinct"], facts["estimate:Shifted:c0:max_degree"]), (6, 6, 2));
+    let hole = reads(&report);
+    assert!(hole.candidates[hole.selected].estimate.is_some() && hole.basis == cost::Basis::Predicted, "{}", hole.reason);
+}
+
+/// A written order that expands through a wide occurrence and then checks
+/// two ready occurrences in the written order is not a valuation the search
+/// generates: the search orders ready checks itself. It is still priced,
+/// step by step as recorded, and yields to the order that expands through
+/// the narrow occurrence.
+#[test]
+fn a_schedule_the_search_does_not_generate_is_priced_and_replaced() {
+    let files = Fixture::new();
+    let triples = (0..50).map(|at| format!("{at},{at},{at}\n")).collect::<String>();
+    let narrow = (0..50).map(|at| format!("{at},{}\n", at % 40)).collect::<String>();
+    let evidence = profiled(&files, &[("D", 3, triples), ("Z", 2, pairs(0..50, 0..40)), ("E", 2, narrow)]);
+    let json = evidence.canonical_json().unwrap();
+    let source = quote! {
+        struct Checks;
+        relation D(c0:i64,c1:i64,c2:i64) = (d);
+        relation Z(c0:i64,c1:i64) = (z);
+        relation E(c0:i64,c1:i64) = (e);
+        relation Out(c0:i64,c1:i64,c2:i64);
+        declared_evidence #json {
+            D = "D" full [c0="c0",c1="c1",c2="c2"];
+            Z = "Z" full [c0="c0",c1="c1"];
+            E = "E" full [c0="c0",c1="c1"];
+        }
+        output Out;
+        Seed: Out(*a,*b,*q) :- D(a,b,p), Z(b,q), Z(a,q), E(p,q);
+    }.to_string();
+    let input = export::compile_datalog(&source, config()).unwrap();
+    let report = cost::analyze(&input, &evidence, "cpu").unwrap();
+    let hole = &report.holes[0];
+    // The recorded schedule is the written one: forty rows of Z for every row of D.
+    assert_eq!(hole.candidates[0].plan.order, [0, 1, 2, 3]);
+    let (written, chosen) = (hole.candidates[0].estimate.expect("the recorded schedule has an estimate"), hole.candidates[hole.selected].estimate.unwrap());
+    assert_eq!(hole.decision, Decision::Changed, "{}", hole.reason);
+    assert!(cost::MARGIN * chosen as f64 <= written as f64, "{chosen} against {written}");
+    assert_eq!(advised_reads(&report)[..2], ["D", "E"]);
+    let parsed: AdviceList = syn::parse_str(&report.advice).unwrap();
+    cost::advice::check_datalog_advice(&input, &report, &parsed.0).unwrap();
+}
+
+/// RK-Robust: two orders of estimates within the margin are told apart by
+/// what one root can expand to. Half of R's rows share one key: read from
+/// S, that key's row owns five hundred frames; read from R, every row owns
+/// one lookup. The second replaces the first, and is not replaced by it.
+#[test]
+fn within_the_margin_the_order_whose_root_owns_far_fewer_frames_is_advised() {
+    let files = Fixture::new();
+    let skewed = (0..1000).map(|at| format!("{at},{}\n", if at < 500 { 0 } else { at })).collect::<String>();
+    let keys = std::iter::once(0).chain(500..1000).map(|key| format!("{key},{key}\n")).collect::<String>();
+    let evidence = profiled(&files, &[("R", 2, skewed), ("S", 2, keys)]);
+    let json = evidence.canonical_json().unwrap();
+    let analyze = |body: proc_macro2::TokenStream| {
+        let source = quote! {
+            struct Owned;
+            relation R(c0:i64,c1:i64) = (r);
+            relation S(c0:i64,c1:i64) = (s);
+            relation Out(c0:i64,c1:i64,c2:i64);
+            declared_evidence #json {
+                R = "R" full [c0="c0",c1="c1"];
+                S = "S" full [c0="c0",c1="c1"];
+            }
+            output Out;
+            Seed: Out(*a,*k,*v) :- #body;
+        }.to_string();
+        let input = export::compile_datalog(&source, config()).unwrap();
+        (cost::analyze(&input, &evidence, "cpu").unwrap(), input)
+    };
+    let (report, input) = analyze(quote!(S(k,v), R(a,k)));
+    let hole = &report.holes[0];
+    let (written, chosen) = (&hole.candidates[0], &hole.candidates[hole.selected]);
+    assert_eq!(hole.decision, Decision::Changed, "{}", hole.reason);
+    assert!(hole.reason.contains("one root expands to"), "{}", hole.reason);
+    assert!((chosen.estimate.unwrap() as f64) < cost::MARGIN * written.estimate.unwrap() as f64 && (written.estimate.unwrap() as f64) < cost::MARGIN * chosen.estimate.unwrap() as f64);
+    assert!(cost::ROBUST * chosen.unit.unwrap() as f64 <= written.unit.unwrap() as f64, "{:?} against {:?}", chosen.unit, written.unit);
+    assert_eq!(advised_reads(&report), ["R", "S"]);
+    let parsed: AdviceList = syn::parse_str(&report.advice).unwrap();
+    cost::advice::check_datalog_advice(&input, &report, &parsed.0).unwrap();
+    let (report, _) = analyze(quote!(R(a,k), S(k,v)));
+    assert_eq!(report.holes[0].decision, Decision::Retained, "{}", report.holes[0].reason);
 }

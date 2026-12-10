@@ -165,6 +165,104 @@ fn positive_prefix(query: &Query) -> std::ops::Range<usize> {
     first..end
 }
 
+/// Formal rule DL-OrderCrossing: the body permutation of an order naming a
+/// positive atom written after the rule's first check or binding.
+///
+/// The named atoms come first in the given order and the others keep
+/// written priority after them. A check or binding depends on what the
+/// written body binds before it (D-Guard, D-Bind, D-For), and an atom on
+/// every `let`/`for` name it reads; each check or binding moves to the first
+/// point where those are bound, so it reads the same variables as written
+/// and the permuted body has the same answers. `Err` says what the order
+/// cannot satisfy.
+fn crossing(query: &Query, named: &[usize]) -> Result<Vec<usize>, String> {
+    use cq_syntax::rust;
+    let mut written = BTreeSet::new();
+    let mut introduced = BTreeSet::new();
+    let mut facts = Vec::with_capacity(query.body.len());
+    for item in &query.body {
+        let (binds, needs): (BTreeSet<String>, BTreeSet<String>) = match item {
+            BodyItem::Positive { atom } => (atom.variables().map(symbol_name).collect(), BTreeSet::new()),
+            BodyItem::Let(binding) => (
+                rust::bindings(&binding.pattern).iter().map(symbol_name).collect(),
+                rust::free_variables(&binding.expression).dependencies(&written),
+            ),
+            BodyItem::For(binding) => (
+                rust::bindings(&binding.pattern).iter().map(symbol_name).collect(),
+                rust::free_variables(&binding.expression).dependencies(&written),
+            ),
+            BodyItem::Filter(filter) => (
+                BTreeSet::new(),
+                rust::free_variables(&filter.condition).dependencies(&written),
+            ),
+            BodyItem::Constraint(constraint) => {
+                (BTreeSet::new(), constraint.variables().map(symbol_name).collect())
+            }
+            BodyItem::Equality(equality) => {
+                (BTreeSet::new(), equality.variables().map(symbol_name).collect())
+            }
+            BodyItem::Negation(negation) => (
+                BTreeSet::new(),
+                negation.atom.variables().map(symbol_name).filter(|name| written.contains(name)).collect(),
+            ),
+            _ => return Err("cannot cross a block or an aggregate".into()),
+        };
+        if matches!(item, BodyItem::Let(_) | BodyItem::For(_)) {
+            introduced.extend(binds.iter().cloned());
+        }
+        written.extend(binds.iter().cloned());
+        facts.push((binds, needs));
+    }
+    for (item, (binds, needs)) in query.body.iter().zip(&mut facts) {
+        match item {
+            BodyItem::Positive { .. } => *needs = binds.intersection(&introduced).cloned().collect(),
+            // A variable a negation leaves free as written stays free only
+            // while no atom binds it before the negation.
+            BodyItem::Negation(negation) => {
+                if let Some(late) = negation
+                    .atom
+                    .variables()
+                    .map(symbol_name)
+                    .find(|name| !needs.contains(name) && written.contains(name))
+                {
+                    return Err(format!("cannot cross a negation reading `{late}`, bound after it"));
+                }
+            }
+            _ => (),
+        }
+    }
+    let positive = |position: usize| matches!(query.body[position], BodyItem::Positive { .. });
+    let length = query.body.len();
+    let mut placed = vec![false; length];
+    let mut bound = BTreeSet::new();
+    let mut order = Vec::with_capacity(length);
+    let atoms = named
+        .iter()
+        .copied()
+        .chain((0..length).filter(|&position| positive(position) && !named.contains(&position)));
+    for atom in atoms.map(Some).chain([None]) {
+        while let Some(ready) = (0..length)
+            .find(|&position| !placed[position] && !positive(position) && facts[position].1.is_subset(&bound))
+        {
+            placed[ready] = true;
+            order.push(ready);
+            bound.extend(facts[ready].0.iter().cloned());
+        }
+        let Some(atom) = atom else { break };
+        if let Some(missing) = facts[atom].1.difference(&bound).next() {
+            let BodyItem::Positive { atom } = &query.body[atom] else { unreachable!("positive") };
+            return Err(format!("reads `{}` before `{missing}` is bound", atom.relation));
+        }
+        placed[atom] = true;
+        order.push(atom);
+        bound.extend(facts[atom].0.iter().cloned());
+    }
+    if order.len() != length {
+        return Err("leaves a check or binding without its inputs".into());
+    }
+    Ok(order)
+}
+
 struct ResolvedPlan {
     /// `None` for known-only advice: the version keeps its driver order.
     order: Option<Vec<usize>>,
@@ -254,10 +352,14 @@ fn resolve_plans(
             // Step advice stays attached to original positions until CQ lowering.
             let position = resolve(selector)?;
             ensure(
-                matches!(query.body[position], BodyItem::Positive { .. })
-                    && prefix.contains(&position),
+                matches!(query.body[position], BodyItem::Positive { .. }),
                 &selector.relation,
-                "plan order can only name atoms of the rule's first contiguous positive prefix",
+                "plan order can only name positive atoms of the rule",
+            )?;
+            ensure(
+                !explicit_steps || prefix.contains(&position),
+                &selector.relation,
+                "step advice can only name atoms of the rule's first contiguous positive prefix",
             )?;
             if !explicit_steps {
                 ensure(
@@ -272,10 +374,17 @@ fn resolve_plans(
                 columns: selector.columns.clone(),
             });
         }
-        let mut complete: Vec<_> = (0..prefix.start).collect();
-        complete.extend(&order);
-        complete.extend(prefix.clone().filter(|position| !order.contains(position)));
-        complete.extend(prefix.end..query.body.len());
+        let complete = if order.iter().all(|position| prefix.contains(position)) {
+            let mut complete: Vec<_> = (0..prefix.start).collect();
+            complete.extend(&order);
+            complete.extend(prefix.clone().filter(|position| !order.contains(position)));
+            complete.extend(prefix.end..query.body.len());
+            complete
+        } else {
+            crossing(query, &order).map_err(|reason| {
+                syn::Error::new_spanned(&plan.rule, format!("plan order {reason}"))
+            })?
+        };
         if !explicit_steps {
             steps.clear();
         }

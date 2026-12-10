@@ -1,5 +1,6 @@
-//! Exact valuation choices over the source's first positive prefix: each
-//! occurrence is expanded at once, looked up and expanded later, or bound one
+//! Exact valuation choices over the occurrences an order may name (every
+//! positive atom of a rule, DL-OrderCrossing; the first positive prefix of a
+//! plain query): each occurrence is expanded at once, looked up and expanded later, or bound one
 //! variable at a time and expanded later. An atom order is the valuation
 //! whose occurrences are all expanded at once.
 //! Binding semantics come from the checked proof reference, never Rust syntax.
@@ -131,16 +132,13 @@ pub(crate) fn prepare(input: &PlannerInput, hole: &Hole, space: Space) -> export
             && reads(&candidate.steps) == reads(&incumbent.steps))
     };
     let generated = twin.is_some();
-    match twin {
-        Some(twin) => incumbent = Candidate { current: true, ..twin },
-        None => {
-            // A checked valuation with lookup or bind phases outside the generated
-            // moves is still costed by the same read certificates.
-            if incumbent.unbounded.is_empty() && incumbent.is_atom_order() {
-                incumbent.unbounded.push("checked incumbent has an introduction/atom skeleton outside the reorderable source prefix; retain its physical schedule".into());
-            }
-        }
-    }
+    // A checked valuation the moves do not generate is still costed by the
+    // same read certificates, step by step as recorded: one that orders its
+    // ready checks otherwise, crosses two occurrences while a connected one
+    // is pending, or reads in phases outside the declared space. Such a
+    // schedule is what a body written in another order compiles to, and the
+    // one a planned order most needs to be compared with.
+    if let Some(twin) = twin { incumbent = Candidate { current: true, ..twin }; }
     let recorded = match &hole.origin {
         Origin::NegativeKey { .. } => {
             // Auxiliary projections scan their recorded canonical provider and
@@ -218,7 +216,24 @@ pub(crate) trait Work {
     /// they demand to `demanded`; `None` where a step has no estimate or
     /// demands an excluded index.
     fn work(&mut self, steps: &[CostStep], from: usize, demanded: &mut u64) -> Option<f64>;
+    /// The estimated frames after `steps`, where the work has an estimate of
+    /// them: what orders the ready checks of a state (RK-Checks).
+    fn frames_after(&mut self, _steps: &[CostStep]) -> Option<f64> { None }
 }
+
+/// RK-Least: the order of two estimates. Two that differ by less than
+/// rounding are equal: the sum of one valuation's steps is not exact, and
+/// its last bits depend on the order the clauses are numbered in.
+pub(crate) fn compare(left: f64, right: f64) -> std::cmp::Ordering {
+    let close = left.is_finite() && right.is_finite() && (left - right).abs() <= 1e-9 * left.abs().max(right.abs());
+    if close { std::cmp::Ordering::Equal } else { left.total_cmp(&right) }
+}
+
+/// What a move is, whatever the written order of the body and the names of
+/// its variables: its kind, the relation and version it reads, which columns
+/// of the read are bound, and the variable a bind takes. The clause comes
+/// last: it decides only between moves alike in all of these.
+type Shape<'a> = (u8, &'a str, bool, Vec<bool>, usize, usize);
 
 /// The least-work valuation a search found.
 pub(crate) struct Searched {
@@ -267,7 +282,7 @@ impl Prepared {
         let found = match problem.memoized(&mut State::new(problem.specs.len()), Context::ROOT, 0, work, &mut memo) {
             Ok(Some(_)) => problem.replay(work, &memo).map(|(steps, total)| (steps, total, true)),
             Ok(None) => None,
-            Err(Exceeded) => problem.greedy(work).map(|(steps, total)| (steps, total, false)),
+            Err(Exceeded) => problem.greedy(work, None).map(|(steps, total)| (steps, total, false)),
         };
         found.map(|(steps, total, exact)| {
             let mut candidate = problem.candidate(steps, false);
@@ -275,9 +290,30 @@ impl Prepared {
             Searched { candidate, work: total, exact }
         })
     }
+    /// The least-work valuation among the greedy completions of each first
+    /// move: one per root, for a work that is not a function of the reads
+    /// placed alone, which the memoized search cannot minimize.
+    pub(crate) fn rooted(&self, work: &mut dyn Work) -> Option<Searched> {
+        let problem = Problem { space: self.problem.space.map(|space| Space { phased: 0, ..space }), ..self.problem.clone() };
+        let roots = {
+            let mut state = State::new(problem.specs.len());
+            problem.drain(&mut state, None);
+            problem.moves(&state, Context::ROOT).len()
+        };
+        let mut least: Option<(Vec<CostStep>, f64)> = None;
+        for root in 0..roots {
+            let Some(found) = problem.greedy(work, Some(root)) else { continue; };
+            if least.as_ref().is_none_or(|held| compare(found.1, held.1).is_lt()) { least = Some(found); }
+        }
+        least.map(|(steps, total)| {
+            let mut candidate = problem.candidate(steps, false);
+            if let Some(recorded) = &self.recorded { candidate.demands = recorded.clone(); }
+            Searched { candidate, work: total, exact: false }
+        })
+    }
     /// The reorderable occurrences, each with its clause and full read: what
-    /// a variable order plans. `None` where an occurrence outside the prefix
-    /// still introduces, which no variable order of the prefix reaches.
+    /// a variable order plans. `None` where an occurrence no order names
+    /// still introduces, which no variable order of the others reaches.
     pub(crate) fn occurrences(&self) -> Option<Vec<(usize, &Read)>> {
         let planned: BTreeSet<&String> = self.problem.specs.iter().filter(|spec| spec.prefix)
             .flat_map(|spec| spec.binding_order.iter()).collect();
@@ -293,13 +329,13 @@ impl Prepared {
     pub(crate) fn ordered(&self, clauses: &[usize]) -> Option<Candidate> {
         let problem = &self.problem;
         let mut state = State::new(problem.specs.len());
-        problem.drain(&mut state);
+        problem.drain(&mut state, None);
         for &clause in clauses {
             // Drained already: every variable of it was bound before its turn.
             if !state.pending[clause] { continue; }
             if !problem.specs[clause].ready(&state.bound) { return None; }
             problem.place(&mut state, clause);
-            problem.drain(&mut state);
+            problem.drain(&mut state, None);
         }
         if !problem.complete(&state) { return None; }
         let mut candidate = problem.candidate(state.steps, false);
@@ -323,7 +359,10 @@ fn source_prefix(input: &PlannerInput, hole: &Hole, source: &cq::Program) -> exp
         let original = input.recorded_source()?;
         let rule = original.rules.get(*source_rule)
             .ok_or_else(|| ExportError("hole has no original source rule".into()))?;
-        let result = prefix(&rule.body);
+        // DL-OrderCrossing: a rule's order names any positive atom; a check
+        // or binding follows what it reads, an atom the bindings it reads.
+        let result: BTreeSet<usize> = rule.body.iter().enumerate()
+            .filter_map(|(index, item)| matches!(item, cq::BodyItem::Positive { .. }).then_some(index)).collect();
         // The exported source_path already undoes this permutation. Check that
         // correspondence explicitly instead of assuming generated alias names.
         // DL-ViewGuard: fork discharges zero-column view atoms as guards
@@ -502,16 +541,51 @@ impl Problem {
         for name in state.binding_order.drain(bindings..) { state.bound.remove(&name); }
         state.steps.truncate(length);
     }
+    fn shape(&self, state: &State, step: Move) -> Shape<'_> {
+        let (kind, clause, taken) = match step { Move::Place(clause) => (0, clause, 0), Move::Lookup(clause) => (1, clause, 0), Move::Bind(clause, at) => (2, clause, at) };
+        let (relation, delta, bound) = self.specs[clause].read.as_ref().map_or(("", false, Vec::new()), |read| (
+            read.logical_relation.as_str(), read.version == Version::Delta,
+            read.columns.iter().map(|column| column.variable.as_ref().is_none_or(|name| state.bound.contains(name))).collect()));
+        (kind, relation, delta, bound, taken, clause)
+    }
+    /// RK-Least: whether the move `left` of estimate `left.0` is chosen over
+    /// `right` in `state`: the lesser estimate, then the lesser shape.
+    fn precedes(&self, state: &State, left: (f64, Move), right: (f64, Move)) -> bool {
+        compare(left.0, right.0).then_with(|| self.shape(state, left.1).cmp(&self.shape(state, right.1))).is_lt()
+    }
     /// Place ready checks before every introduction (I2), and structural
     /// non-atoms in order. Whether anything was placed.
-    fn drain(&self, state: &mut State) -> bool {
+    /// RK-Checks: among the ready checks of one class, the next is the one
+    /// that leaves the fewest estimated frames, so that the checks after it
+    /// see fewer; the written position decides only among equals and where
+    /// `work` estimates no frames.
+    fn drain(&self, state: &mut State, mut work: Option<&mut dyn Work>) -> bool {
         let mut placed = false;
         loop {
             // I2 is global, including nonintroducing atoms beyond a barrier.
             // This deterministic drainage removes factorial filter equivalents.
-            let filter = self.specs.iter().enumerate().filter(|(clause, spec)| {
+            let ready: Vec<usize> = self.specs.iter().enumerate().filter(|(clause, spec)| {
                 state.pending[*clause] && spec.ready(&state.bound) && !spec.introduces(&state.bound)
-            }).min_by_key(|(clause, spec)| spec.rank(*clause)).map(|(clause, _)| clause);
+            }).map(|(clause, _)| clause).collect();
+            let mut filter: Option<((bool, bool), f64, Shape<'_>)> = None;
+            for &clause in &ready {
+                let (structural, kind, _) = self.specs[clause].rank(clause);
+                let shape = self.shape(state, Move::Place(clause));
+                let frames = match work.as_deref_mut() {
+                    Some(work) if ready.len() > 1 => {
+                        let (length, bindings) = (state.sequence.len(), state.binding_order.len());
+                        self.place(state, clause);
+                        let frames = work.frames_after(&state.steps);
+                        self.restore(state, length, bindings);
+                        frames.unwrap_or(f64::INFINITY)
+                    }
+                    _ => f64::INFINITY,
+                };
+                let better = filter.as_ref().is_none_or(|(class, least, held)|
+                    (structural, kind).cmp(class).then(compare(frames, *least)).then_with(|| shape.cmp(held)).is_lt());
+                if better { filter = Some(((structural, kind), frames, shape)); }
+            }
+            let filter = filter.map(|(_, _, shape)| shape.5);
             // A check between a bind and its expansion prunes bound values
             // first, so the expansion no longer follows the bind at once.
             if let Some(clause) = filter { self.place(state, clause); placed = true; continue; }
@@ -540,8 +614,8 @@ impl Problem {
         let choices: Vec<_> = self.specs.iter().enumerate()
             .filter(|(clause, spec)| eligible(*clause, spec)).map(|(clause, _)| clause).collect();
         let bound = state.binding_order.len();
-        // Only source-prefix atoms are choices. Outside the prefix retain
-        // the structural choice, rather than enumerating opaque crossings.
+        // Only the occurrences an order names are choices. The others keep
+        // the structural choice.
         for clause in choices.into_iter().take(if prefix_pending { usize::MAX } else { 1 }) {
             if context.last == Some(clause) { continue; }
             moves.push((Move::Place(clause), Context { last: None, fresh: bound, floor: None }));
@@ -588,7 +662,7 @@ impl Problem {
     fn search(&self, state: &mut State, mut context: Context, keep: &dyn Fn(&[CostStep]) -> bool, result: &mut Vec<Candidate>) {
         let start = state.sequence.len();
         let bindings = state.binding_order.len();
-        if self.drain(state) { context.last = None; }
+        if self.drain(state, None) { context.last = None; }
         if keep(&state.steps) {
             if self.complete(state) {
                 result.push(self.candidate(state.steps.clone(), false));
@@ -624,13 +698,13 @@ impl Problem {
         let start = state.sequence.len();
         let bindings = state.binding_order.len();
         let before = state.steps.len();
-        if self.drain(state) { context.last = None; }
+        if self.drain(state, Some(&mut *work)) { context.last = None; }
         let mut demanded = demanded;
         let result = match work.work(&state.steps, before, &mut demanded) {
             None => Ok(None),
             Some(drained) if self.complete(state) => Ok(Some((drained, None))),
             Some(drained) => {
-                let mut best: Option<(f64, usize)> = None;
+                let mut best: Option<(f64, usize, Move)> = None;
                 let mut outcome = Ok(());
                 for (at, (step, next)) in self.moves(state, context).into_iter().enumerate() {
                     let length = state.sequence.len();
@@ -638,17 +712,19 @@ impl Problem {
                     let from = state.steps.len();
                     self.apply(state, step);
                     let mut after = demanded;
+                    let mut found = None;
                     if let Some(cost) = work.work(&state.steps, from, &mut after) {
                         match self.memoized(state, next, after, work, memo) {
-                            Ok(Some(rest)) if best.is_none_or(|(least, _)| cost + rest < least) => best = Some((cost + rest, at)),
-                            Ok(_) => {}
+                            Ok(rest) => found = rest.map(|rest| cost + rest),
                             Err(exceeded) => outcome = Err(exceeded),
                         }
                     }
                     self.restore(state, length, bound);
                     if outcome.is_err() { break; }
+                    let Some(total) = found else { continue; };
+                    if best.is_none_or(|(least, _, held)| self.precedes(state, (total, step), (least, held))) { best = Some((total, at, step)); }
                 }
-                outcome.map(|()| best.map(|(total, at)| (drained + total, Some(at))))
+                outcome.map(|()| best.map(|(total, at, _)| (drained + total, Some(at))))
             }
         };
         self.restore(state, start, bindings);
@@ -665,7 +741,7 @@ impl Problem {
         loop {
             let key = self.key(&state, context, demanded);
             let before = state.steps.len();
-            if self.drain(&mut state) { context.last = None; }
+            if self.drain(&mut state, Some(&mut *work)) { context.last = None; }
             total += work.work(&state.steps, before, &mut demanded)?;
             let (_, choice) = (*memo.get(&key)?)?;
             let Some(at) = choice else { return Some((state.steps, total)); };
@@ -676,28 +752,33 @@ impl Problem {
             context = next;
         }
     }
-    /// Past the budget: the move of least work from each state (GOO).
-    fn greedy(&self, work: &mut dyn Work) -> Option<(Vec<CostStep>, f64)> {
+    /// Past the budget: the move of least work from each state (GOO). With
+    /// `first`, the first move is that one of the root state's moves.
+    fn greedy(&self, work: &mut dyn Work, mut first: Option<usize>) -> Option<(Vec<CostStep>, f64)> {
         let mut state = State::new(self.specs.len());
         let mut context = Context::ROOT;
         let mut demanded = 0;
         let mut total = 0.0;
         loop {
             let before = state.steps.len();
-            if self.drain(&mut state) { context.last = None; }
+            if self.drain(&mut state, Some(&mut *work)) { context.last = None; }
             total += work.work(&state.steps, before, &mut demanded)?;
             if self.complete(&state) { return Some((state.steps, total)); }
             let mut best: Option<(f64, Move, Context)> = None;
-            for (step, next) in self.moves(&state, context) {
+            if let Some(first) = first.take() {
+                let (step, next) = self.moves(&state, context).into_iter().nth(first)?;
+                best = Some((0.0, step, next));
+            }
+            for (step, next) in if best.is_some() { Vec::new() } else { self.moves(&state, context) } {
                 let length = state.sequence.len();
                 let bound = state.binding_order.len();
                 let from = state.steps.len();
                 self.apply(&mut state, step);
                 let mut after = demanded;
-                if let Some(cost) = work.work(&state.steps, from, &mut after) {
-                    if best.as_ref().is_none_or(|(least, _, _)| cost < *least) { best = Some((cost, step, next)); }
-                }
+                let cost = work.work(&state.steps, from, &mut after);
                 self.restore(&mut state, length, bound);
+                let Some(cost) = cost else { continue; };
+                if best.as_ref().is_none_or(|(least, held, _)| self.precedes(&state, (cost, step), (*least, *held))) { best = Some((cost, step, next)); }
             }
             let (_, step, next) = best?;
             let from = state.steps.len();

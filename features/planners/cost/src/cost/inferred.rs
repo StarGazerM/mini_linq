@@ -10,7 +10,6 @@ use cq_lang_datalog_round as round;
 use cq_syntax::{declared_evidence::EvidenceView, equality::EqualityValue, rust, symbol_name};
 use num_bigint::BigInt;
 use num_traits::{One, Zero};
-use quote::ToTokens;
 use round::incremental::source as dl;
 use serde::{Deserialize, Serialize};
 
@@ -28,8 +27,9 @@ pub enum Source {
     /// increasing order. `key` are its columns aligned with the block's key:
     /// the block's value occurs among the rows that carry the key's value.
     Input { relation: usize, columns: Vec<usize>, key: Vec<usize> },
-    /// One closed value.
-    Constant,
+    /// One closed value at one rule-head site. Two closed expressions need
+    /// not be the same value when alternative derivations are unioned.
+    Constant { rule: usize, column: usize },
 }
 
 /// A block of a term: its columns and the columns of earlier blocks that key
@@ -66,15 +66,6 @@ pub struct Inferred {
     forms: BTreeMap<(usize, Vec<usize>), Form>,
 }
 
-fn identifiers(tokens: proc_macro2::TokenStream, found: &mut BTreeSet<String>) {
-    for token in tokens {
-        match token {
-            proc_macro2::TokenTree::Ident(name) => { found.insert(symbol_name(&name)); }
-            proc_macro2::TokenTree::Group(group) => identifiers(group.stream(), found),
-            _ => {}
-        }
-    }
-}
 
 /// A head argument that copies one query variable: `x` or `*x`.
 fn copied(expression: &syn::Expr) -> Option<&syn::Ident> {
@@ -119,22 +110,30 @@ impl Inferred {
                     EqualityValue::Literal(_) => { if !bound.contains(&left) { closed.insert(left); } }
                 }
             }
+            let variables = dl::views::rule_variables(query);
             let arguments = query.head.args.iter().map(|argument| {
                 if let Some(name) = copied(argument).map(symbol_name).filter(|name| !captures.contains(name)) {
                     let name = alias.get(&name).cloned().unwrap_or(name);
                     if closed.contains(&name) { return Argument::Constant; }
                     return Argument::Variable(name);
                 }
-                let mut mentioned = BTreeSet::new();
-                identifiers(argument.to_token_stream(), &mut mentioned);
-                // Any query variable in an expression makes its value open.
-                if mentioned.iter().any(|name| bound.contains(name) || alias.contains_key(name)) { Argument::Computed }
-                else { Argument::Constant }
+                if dl::views::closed(argument, &variables) { Argument::Constant } else { Argument::Computed }
             }).collect();
             let head = index(&query.head.relation)?;
             heads[head].push(rules.len());
             let name = program.labels.get(at).and_then(Option::as_ref).map_or_else(|| format!("rule {at}"), symbol_name);
             rules.push(Rule { head, arguments, atoms, name });
+        }
+        // A specialized view has no authored rule, but is not the empty set.
+        // Dropping its selection and projecting its kept base columns is a
+        // sound relaxation, also when a later rule reads the view recursively.
+        for view in &program.views {
+            let base = index(&view.base)?;
+            let head = index(&view.name)?;
+            let columns: Vec<_> = (0..program.declarations[base].columns.len()).map(|i| Some(i.to_string())).collect();
+            let arguments = view.columns().into_iter().map(|i| Argument::Variable(i.to_string())).collect();
+            heads[head].push(rules.len());
+            rules.push(Rule { head, arguments, atoms: vec![Atom { relation: base, columns }], name: names[head].clone() });
         }
         Ok(Self {
             columns: program.declarations.iter().map(|declaration| declaration.columns.iter()
@@ -194,9 +193,14 @@ impl Inferred {
             let holds = |atom: &Atom, name: &str| atom.columns.iter().flatten().any(|held| held == name);
             let held = |atom: &Atom| remaining.iter().filter(|name| holds(atom, name)).count();
             // Most variables first, then an input before a derived relation,
-            // then body order.
+            // then the least relation name and head columns held: a choice
+            // the body's written order does not change. Body order decides
+            // only between atoms alike in all of these.
+            let head = |name: &str| rule.arguments.iter().position(|argument| matches!(argument, Argument::Variable(held) if held == name));
+            let shape = |atom: &Atom| (self.names[atom.relation].as_str(), atom.columns.iter().enumerate()
+                .filter_map(|(column, held)| held.as_deref().and_then(head).map(|head| (column, head))).collect::<Vec<_>>());
             let (at, atom) = rule.atoms.iter().enumerate()
-                .max_by_key(|(at, atom)| (held(atom), !self.derived(atom.relation), std::cmp::Reverse(*at)))
+                .max_by_key(|(at, atom)| (held(atom), !self.derived(atom.relation), std::cmp::Reverse((shape(atom), *at))))
                 .filter(|(_, atom)| held(atom) > 0)
                 .ok_or_else(|| format!("{}: no positive atom holds head variable {}", rule.name, remaining[0]))?;
             let (taken, rest): (Vec<&str>, Vec<&str>) = remaining.iter().copied().partition(|name| holds(atom, name));
@@ -227,13 +231,14 @@ impl Inferred {
 
     /// The terms one rule contributes to `F(head, columns)` from the forms
     /// computed so far. `Err` makes the form unknown.
-    fn transfer(&self, rule: &Rule, columns: &[usize]) -> Result<Vec<Term>, String> {
+    fn transfer(&self, rule_index: usize, columns: &[usize]) -> Result<Vec<Term>, String> {
+        let rule = &self.rules[rule_index];
         let cover = self.cover(rule, columns)?;
         let heads = |name: &str| -> Vec<usize> { columns.iter().copied()
             .filter(|&column| matches!(&rule.arguments[column], Argument::Variable(held) if held == name)).collect() };
         let mut terms: Vec<Term> = vec![columns.iter()
             .filter(|&&column| matches!(rule.arguments[column], Argument::Constant))
-            .map(|&column| ((vec![column], Vec::new()), BTreeSet::from([Source::Constant]))).collect()];
+            .map(|&column| ((vec![column], Vec::new()), BTreeSet::from([Source::Constant { rule: rule_index, column }]))).collect()];
         for step in cover {
             let atom = &rule.atoms[step.atom];
             if self.loaded(atom.relation) {
@@ -265,7 +270,7 @@ impl Inferred {
                         .map(|(within, &column)| (heads(variable(column))[0], within)).collect();
                     keys.sort_unstable();
                     let sources = sources.iter().map(|source| match source {
-                        Source::Constant => Source::Constant,
+                        Source::Constant { .. } => source.clone(),
                         Source::Input { relation, columns, key } => Source::Input { relation: *relation,
                             columns: pairs.iter().map(|&(_, within)| columns[within]).collect(),
                             key: keys.iter().map(|&(_, within)| key[within]).collect() },
@@ -304,7 +309,7 @@ impl Inferred {
                     terms.push(vec![((columns.clone(), Vec::new()), BTreeSet::from([Source::Input { relation, columns: columns.clone(), key: Vec::new() }]))]);
                 }
                 for &rule in &self.heads[relation] {
-                    match self.transfer(&self.rules[rule], columns) {
+                    match self.transfer(rule, columns) {
                         Ok(found) => terms.extend(found),
                         Err(reason) => { unknown = Some(reason); break; }
                     }
@@ -338,7 +343,7 @@ impl Inferred {
         let named = |column: usize| self.columns[relation][column].as_str();
         form.terms.iter().map(|(blocks, sources)| blocks.iter().zip(sources).map(|((block, keyed), sources)| {
             let alternatives: Vec<String> = sources.iter().map(|source| match source {
-                Source::Constant => format!("const({})", block.iter().map(|&column| named(column)).collect::<Vec<_>>().join(",")),
+                Source::Constant { rule, column } => format!("const({}:{column})", self.rules[*rule].name),
                 Source::Input { relation: input, columns, key } => {
                     let arguments: Vec<String> = (0..self.columns[*input].len()).map(|at| {
                         let fed: Vec<&str> = block.iter().zip(columns).filter(|(_, source)| **source == at).map(|(&column, _)| named(column)).collect();

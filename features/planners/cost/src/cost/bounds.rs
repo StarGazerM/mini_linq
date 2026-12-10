@@ -7,7 +7,7 @@ use cq_evidence::{self as ev, Claim, CountFact, DatasetEvidence, Fact,
     Premise, Rational, RelationEvidence, RelationScope, Source};
 use num_bigint::BigInt;
 use num_rational::BigRational as Q;
-use num_traits::{One, Zero};
+use num_traits::{One, ToPrimitive, Zero};
 
 use super::{Candidate, CandidateCost, Comparison, DeltaCost, IndexDemand,
     IndexVersion, LinearCost, PartialReads, Read, StepBound};
@@ -327,6 +327,14 @@ fn scalar_cmp(left: &ev::Scalar, right: &ev::Scalar) -> Option<std::cmp::Orderin
 fn variables(read: &Read, key: &BTreeSet<usize>) -> BTreeSet<String> {
     read.columns.iter().filter(|c| key.contains(&c.source_column)).filter_map(|c| c.variable.clone()).collect()
 }
+pub(super) struct RankedBound {
+    pub(super) rows: super::inferred::Certified,
+    /// The bound on each column's distinct values, where one is derived.
+    distinct: BTreeMap<usize, f64>,
+    /// Published by a component with steady steps (or a view of a member).
+    changing: bool,
+}
+
 
 /// A validated catalog shared by all candidates/holes of one planner input.
 /// Construction checks facts and identities once; costing never recompiles IR
@@ -340,6 +348,9 @@ pub struct BoundModel<'a> {
     partial_reads: PartialReads,
     /// Declared relation name to its synthesized evidence relation.
     derived: BTreeMap<String, String>,
+    /// Size ladder rung 3, for ranking only. Never extend the declared
+    /// evidence domain used for a cost certificate.
+    pub(super) inferred_rows: BTreeMap<String, RankedBound>,
 }
 impl<'a> BoundModel<'a> {
     pub fn new(input: &'a PlannerInput, evidence: &'a DatasetEvidence, target: &'a str) -> Result<Self> {
@@ -347,7 +358,7 @@ impl<'a> BoundModel<'a> {
         let profile = &evidence.targets[target];
         let h = exact(profile.build_per_row_h.value.as_ref().ok_or_else(|| error("missing h"))?)?;
         let m = exact(profile.merge_per_row_m.value.as_ref().ok_or_else(|| error("missing m"))?)?;
-        Ok(Self { input, evidence, target, h, m, partial_reads: PartialReads::Rows, derived: BTreeMap::new() })
+        Ok(Self { input, evidence, target, h, m, partial_reads: PartialReads::Rows, derived: BTreeMap::new(), inferred_rows: BTreeMap::new() })
     }
     /// A model over evidence extended with synthesized derived relations.
     /// The caller has validated the unextended evidence against the input.
@@ -355,7 +366,7 @@ impl<'a> BoundModel<'a> {
         let profile = evidence.targets.get(target).ok_or_else(|| error(format!("missing required target h/m constants: {target}")))?;
         let h = exact(profile.build_per_row_h.value.as_ref().ok_or_else(|| error("missing h"))?)?;
         let m = exact(profile.merge_per_row_m.value.as_ref().ok_or_else(|| error("missing m"))?)?;
-        Ok(Self { input, evidence, target, h, m, partial_reads: PartialReads::Rows, derived })
+        Ok(Self { input, evidence, target, h, m, partial_reads: PartialReads::Rows, derived, inferred_rows: BTreeMap::new() })
     }
     /// Charge variable-introducing partial reads under a declared realization
     /// policy; the default `rows` is sound for every realization.
@@ -379,22 +390,91 @@ impl<'a> BoundModel<'a> {
     pub fn compare(&self, left: &LinearCost, right: &LinearCost) -> Result<Comparison> {
         compare_checked(left, right, self.evidence)
     }
+    pub(crate) fn fill_rows(&mut self, prepared: &[super::enumerate::Prepared], program: &cq_lang_datalog_round::Program) -> Result<()> {
+        use super::inferred::{Inferred, InputFacts};
+        let source = &program.storage.incremental.strata.source;
+        if source.declared_evidence.is_none() { return Ok(()); }
+        let mut needed = BTreeSet::new();
+        for (hole, prepared) in self.input.holes.iter().zip(prepared) {
+            for read in prepared.reads() {
+                let rel = relation(hole, read, self.evidence, &self.derived)?;
+                // Never bypass an explicit binding's subset/admission checks.
+                if (rel.is_some() || binding(hole, read).is_none()) && rel.as_ref().and_then(Relation::rows).is_none() {
+                    needed.insert(&read.logical_relation);
+                }
+            }
+        }
+        if needed.is_empty() { return Ok(()); }
+        let mut inferred = Inferred::new(source)?;
+        let facts = InputFacts::bound(source, self.evidence)?;
+        for name in needed {
+            let Some(at) = inferred.index(name).filter(|&at| inferred.derived(at)) else { continue; };
+            let width = inferred.column_names(at).len();
+            let columns = (0..width).collect();
+            if let Ok(bound) = inferred.support(&facts, at, &columns) {
+                let owner = program.context.owner(at);
+                let changing = program.context.strata.iter().any(|s| !s.steps.is_empty() && s.members.contains(&owner));
+                let distinct = (0..width).filter_map(|column| {
+                    let bound = inferred.support(&facts, at, &BTreeSet::from([column])).ok()?;
+                    bound.value.to_f64().filter(|value| value.is_finite()).map(|value| (column, value))
+                }).collect();
+                self.inferred_rows.insert(name.clone(), RankedBound { rows: bound, distinct, changing });
+            }
+        }
+        Ok(())
+    }
     /// The row and distinct-count values of one occurrence's relation, for
-    /// the estimate that ranks valuations; `None` where it has no row fact.
-    pub(crate) fn occurrence_facts(&self, hole: &Hole, read: &Read) -> Result<Option<OccurrenceFacts>> {
-        let Some(rel) = relation(hole, read, self.evidence, &self.derived)? else { return Ok(None); };
+    /// the estimate that ranks valuations, or the measures missing for it.
+    /// RK-PerRow: with `per_row`, the changing occurrence stands for one of
+    /// its rows where its extent is unknown (one row, one value per column),
+    /// and its final rows and rounds are not required: `recursive` holds the
+    /// final rows where known, else one, and NaN for unknown rounds.
+    pub(crate) fn occurrence_facts(&self, hole: &Hole, read: &Read, per_row: bool) -> Result<std::result::Result<OccurrenceFacts, Vec<&'static str>>> {
+        let rel = relation(hole, read, self.evidence, &self.derived)?;
+        let declared = binding(hole, read).map(|b| &self.evidence.relations[&b.dataset_relation]);
+        let usable = rel.is_some() || declared.is_none();
         let value = |fact: &CountFact| safe_upper(fact).map(|&n| n as f64);
-        let rows = if rel.facts.scope == RelationScope::RecursiveFinal { rel.facts.recursive.as_ref().map(|r| &r.final_rows) } else { rel.facts.rows.as_ref() };
-        let Some(rows) = rows.and_then(value) else { return Ok(None); };
+        let rec = rel.as_ref().map(|rel| rel.facts).or(declared).and_then(|r| r.recursive.as_ref());
+        let measured = rel.as_ref().and_then(|rel| match rel.facts.scope {
+            RelationScope::RecursiveFinal => rec.and_then(|r| value(&r.final_rows)),
+            _ => rel.facts.rows.as_ref().and_then(value),
+        });
+        let bound = self.inferred_rows.get(&read.logical_relation).filter(|_| usable && measured.is_none());
+        let rows = measured.or_else(|| bound.and_then(|b| b.rows.value.to_f64()).filter(|v| v.is_finite()));
+        let changing = hole.origin.changing() && read.version == Version::Delta;
+        let unit = per_row && changing;
+        let mut missing = Vec::new();
+        if rows.is_none() && !unit { missing.push("usable rows"); }
+        let recursive = if changing {
+            let final_rows = rec.and_then(|r| value(&r.final_rows)).or_else(|| bound.and(rows));
+            let rounds = rec.and_then(|r| value(&r.rounds));
+            if final_rows.is_none() && !unit { missing.push("recursive final rows"); }
+            if rounds.is_none() && !unit { missing.push("rounds"); }
+            if !usable { missing.push("delta subset/admission premise"); }
+            if unit { Some((final_rows.unwrap_or(1.0), rounds.unwrap_or(f64::NAN))) } else { final_rows.zip(rounds) }
+        } else { None };
+        if !missing.is_empty() { return Ok(Err(missing)); }
+        let known = rows.is_some();
+        let rows = rows.unwrap_or(1.0);
+        // A column of unmeasured distinct count holds at most its derived
+        // bound, else at most the rows.
+        let ceiling = |column: usize| bound.and_then(|b| b.distinct.get(&column)).map_or(rows, |distinct| distinct.min(rows));
+        let Some(rel) = rel else {
+            return Ok(Ok(OccurrenceFacts { rows, bounded: known, recursive, sets: Vec::new(),
+                distinct: read.columns.iter().map(|c| (c.source_column, ceiling(c.source_column))).collect(),
+                largest: read.columns.iter().map(|c| (c.source_column, rows)).collect(), values: BTreeMap::new() }));
+        };
         let distinct = rel.columns.iter()
-            .map(|(&column, name)| (column, rel.facts.columns[*name].distinct.as_ref().and_then(value).map_or(rows, |d| d.min(rows))))
+            .map(|(&column, name)| (column, rel.facts.columns[*name].distinct.as_ref().and_then(value).map_or_else(|| ceiling(column), |d| d.min(rows))))
+            .collect();
+        let largest = rel.columns.iter()
+            .map(|(&column, name)| (column, rel.facts.columns[*name].max_degree.as_ref().and_then(value).map_or(rows, |group| group.min(rows))))
             .collect();
         let sets = rel.facts.key_sets.iter().filter_map(|set| {
             let columns: BTreeSet<usize> = rel.columns.iter().filter(|(_, name)| set.columns.iter().any(|c| c == **name)).map(|(&c, _)| c).collect();
             if columns.len() != set.columns.len() { return None; }
             Some((columns, set.distinct.as_ref().and_then(value)?))
         }).collect();
-        let recursive = rel.facts.recursive.as_ref().and_then(|r| Some((value(&r.final_rows)?, value(&r.rounds)?)));
         let integer = |scalar: &ev::Scalar| match scalar { ev::Scalar::SignedInteger { value } => Some(*value), _ => None };
         let values = rel.columns.iter().map(|(&column, name)| {
             let facts = &rel.facts.columns[*name];
@@ -407,15 +487,36 @@ impl<'a> BoundModel<'a> {
                 })).collect(),
             })
         }).collect();
-        Ok(Some(OccurrenceFacts { rows, distinct, sets, recursive, values }))
+        Ok(Ok(OccurrenceFacts { rows, bounded: bound.is_some(), distinct, largest, sets, recursive, values }))
     }
     /// The value of a closed constant the evidence binds.
     pub(crate) fn constant(&self, name: &str) -> Option<i64> {
         match self.evidence.constants.get(name)?.value.as_ref()? { ev::Scalar::SignedInteger { value } => Some(*value), _ => None }
     }
     /// The maintenance of `demand` at the facts' values, for the estimate;
-    /// `None` where it has no recorded policy or bound.
-    pub(crate) fn maintenance_estimate(&self, hole: &Hole, read: &Read, delta: Option<&Read>, demand: &IndexDemand) -> Result<Option<f64>> {
+    /// `None` where it has no recorded policy or bound. `rows` is the
+    /// estimated extent of the read's relation, `bounded` whether it is a
+    /// derived bound rather than a measure.
+    pub(crate) fn maintenance_estimate(&self, hole: &Hole, read: &Read, delta: Option<&Read>, demand: &IndexDemand, rows: f64, bounded: bool, calls: f64) -> Result<Option<f64>> {
+        // DL-FilterView: an index of a view is rebuilt from the view at each
+        // publication of its base. Deriving the view is its own hole's work.
+        if recorded_policy(self.input, demand) == Some("view_of_base") {
+            return Ok(self.h.to_f64().map(|h| rows * h * if demand.version == IndexVersion::Full { calls } else { 1.0 }));
+        }
+        let bounded = bounded.then_some(rows);
+        if let Some(rows) = bounded {
+            // Price the estimated extent with the *recorded* maintenance
+            // policy. Never insert this prediction into a certificate.
+            let unit = match (recorded_policy(self.input, demand), demand.version) {
+                (Some("replace_each_run"), IndexVersion::Full) => self.h.to_f64().map(|h| calls * h),
+                (Some("replace_each_run"), IndexVersion::Delta) => self.h.to_f64(),
+                (Some("admitted_rows"), IndexVersion::Full) => {
+                    if self.inferred_rows[&read.logical_relation].changing { self.m.to_f64() } else { self.h.to_f64() }
+                }
+                _ => None,
+            };
+            return Ok(unit.map(|c| rows * c));
+        }
         let mut cost = LinearCost { constant: rational(&Q::zero()), terms: BTreeMap::new() };
         if !maintenance(self.input, hole, read, delta, demand, self.evidence, &self.derived, &self.h, &self.m, &mut cost, &mut BTreeSet::new())? {
             return Ok(None);
@@ -438,8 +539,12 @@ impl<'a> BoundModel<'a> {
 /// What the estimate reads of one occurrence's relation.
 pub(crate) struct OccurrenceFacts {
     pub(crate) rows: f64,
+    pub(crate) bounded: bool,
     /// Distinct values per source column, at most the rows.
     pub(crate) distinct: BTreeMap<usize, f64>,
+    /// The largest group of each source column, at most the rows; the rows
+    /// where no group fact exists.
+    pub(crate) largest: BTreeMap<usize, f64>,
     /// Distinct values of a set of source columns with a key-set fact.
     pub(crate) sets: Vec<(BTreeSet<usize>, f64)>,
     /// Final rows and rounds of a recursive relation.

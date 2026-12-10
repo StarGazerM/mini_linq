@@ -6,6 +6,10 @@ rust-version = "1.85.1"
 license = "MIT OR Apache-2.0"
 publish = false
 
+[features]
+# Completed-run calibration (cq-cost): symbols take part in degree statistics by their code.
+planner-calibration = ["cq-storage/planner-calibration"]
+
 [dependencies]
 bench-check = { path = "../../../../testkit/bench-check" }
 ahash = "0.8"

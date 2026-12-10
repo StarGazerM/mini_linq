@@ -51,7 +51,7 @@ fn case(edges: &[(i32,i32)], seeds: &[(i32,)]) -> Case {
     let mut evidence = request.collect(&root).unwrap();
     evidence.targets.insert("cpu".into(), ev::TargetEvidence {
         unit: ev::Unit::DeclaredRowWork, build_per_row_h: weight("policy.h", &evidence.dataset.hash), merge_per_row_m: weight("policy.m", &evidence.dataset.hash),
-        configuration_hash: unbound.identity.configuration_hash, index_per_group_g: None, scan_per_row_s: None,
+        configuration_hash: unbound.identity.configuration_hash, index_per_group_g: None, scan_per_row_s: None, partition: None,
     });
     let mut source: cq_datalog::source::Program = syn::parse_str(fixture::SOURCE).unwrap();
     source.declared_evidence = Some(DeclaredEvidence::from_json(&evidence.canonical_json().unwrap(), request.relations.iter().map(|input| RelationBinding {
@@ -82,7 +82,12 @@ fn a_completed_run_yields_the_degree_facts_of_its_relations_and_advice_from_them
     // The facts are added to the supplied evidence; nothing else of it changes.
     let mut without = result.evidence.clone();
     without.degrees.clear();
+    without.sequences.clear();
     assert_eq!(without, case.evidence);
+    // PS-Sequence: Edge holds one row for each of its three sources.
+    let edge = result.evidence.sequences.iter().find(|sequence| sequence.value.id == "sequence:Edge[0]").expect("Edge's sequence on its source");
+    assert_eq!(edge.value.source, ev::Source::Calibrated);
+    assert_eq!(edge.value.value, Some(ev::DegreeSequence { heavy: vec![1], light: 2, light_max: 1, light_rows: 2 }));
     // Reach = {0,1,2,3} and Edge maps 0, 1 and 2 on: three targets over
     // four reached sources.
     let facts = degrees(&result.evidence);

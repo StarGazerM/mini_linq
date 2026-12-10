@@ -4,6 +4,7 @@ use super::{AdmissionHint, AdmissionOwner, AdviceReport, Candidate, Decision, Fi
 use crate::export::{self, CheckedIr, Origin, PlannerInput, Result};
 use cq_datalog_incremental::{Known, OrderAtom, RulePlan};
 use cq_lang_datalog_round as round;
+use round::incremental::strata;
 use cq_syntax::symbol_name;
 use quote::{ToTokens, quote};
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,23 +34,38 @@ impl ToTokens for AdviceList {
         for plan in &self.0 { tokens.extend(quote!(plan(#plan);)); }
     }
 }
-fn selector(query: &round::cq::Query, position: usize) -> Result<OrderAtom> {
-    let Some(round::cq::BodyItem::Positive { atom }) = query.body.iter().nth(position) else {
+/// The selector of the occurrence at `position` of `query`. Advice names
+/// authored relations and clauses, and Incremental resolves it on the bodies
+/// with DL-Specialize erased: where the rule reads a view, `authored` is its
+/// erased body and the selector names the authored clause that became
+/// `position`.
+fn selector(query: &round::cq::Query, authored: Option<&round::cq::Query>, position: usize) -> Result<OrderAtom> {
+    let (body, position) = match authored {
+        Some(authored) => (authored, strata::source::views::clause_map(authored, query).iter().position(|&target| target == Some(position))
+            .ok_or_else(|| error("advice selector has no authored clause"))?),
+        None => (query, position),
+    };
+    let Some(round::cq::BodyItem::Positive { atom }) = body.body.iter().nth(position) else {
         return Err(error("advice selector has no original positive source occurrence"));
     };
     Ok(OrderAtom { relation: atom.relation.clone(), occurrence: Some(position), columns: None })
 }
+/// The program with DL-Specialize erased, where a rule reads a view.
+fn erased(program: &round::Program) -> Result<Option<strata::Program>> {
+    let specialized = &program.storage.incremental.strata;
+    Ok(if specialized.source.specialized() { Some(strata::views::erase(specialized)?) } else { None })
+}
 /// A valuation as authored selectors. An atom order names each reorderable
 /// occurrence once; otherwise every read of one is named in step order, a
 /// lookup or bind with the source variables it retains.
-fn selectors(query: &round::cq::Query, plan: &Candidate) -> Result<Vec<OrderAtom>> {
+fn selectors(query: &round::cq::Query, authored: Option<&round::cq::Query>, plan: &Candidate) -> Result<Vec<OrderAtom>> {
     if plan.is_atom_order() {
-        return plan.order.iter().map(|&position| selector(query, position)).collect();
+        return plan.order.iter().map(|&position| selector(query, authored, position)).collect();
     }
     let mut order = Vec::new();
     for read in plan.steps.iter().filter_map(|step| step.read.as_ref()) {
         if !plan.order.contains(&read.source_occurrence) { continue; }
-        let mut atom = selector(query, read.source_occurrence)?;
+        let mut atom = selector(query, authored, read.source_occurrence)?;
         if read.partial {
             let Some(round::cq::BodyItem::Positive { atom: source }) = query.body.iter().nth(read.source_occurrence) else {
                 return Err(error("advice selector has no original positive source occurrence"));
@@ -113,8 +129,9 @@ fn expected_admission(program: &round::Program, origin: &Origin) -> Result<Fixed
             // before a later positive read. Naming the complete positive level
             // is a checked ready boundary for every prefix permutation; I2
             // still drains the committed filter at its earliest actual binding.
+            // DL-ViewGuard: a zero-column view occurrence is a guard, not a read.
             let level = source.rules[variant_record.rule].body.iter()
-                .filter(|item| matches!(item, round::cq::BodyItem::Positive { .. })).count();
+                .filter(|item| matches!(item, round::cq::BodyItem::Positive { atom } if !source.guard(&atom.relation))).count();
             if level == 0 { return Err(error("InPlan owner has no positive ready level")); }
             AdmissionHint::At { level }
         }
@@ -181,7 +198,7 @@ pub fn datalog_plans(input: &PlannerInput, report: &AdviceReport) -> Result<Vec<
 
 /// The directive of one variant: a selected valuation with its admission
 /// constraint, or else the variant's own authored directives, if any.
-fn variant_plan(program: &round::Program, index: usize, replacement: Option<(&Candidate, Option<Known>)>) -> Result<Option<RulePlan>> {
+fn variant_plan(program: &round::Program, erased: Option<&strata::Program>, index: usize, replacement: Option<(&Candidate, Option<Known>)>) -> Result<Option<RulePlan>> {
     let source = &program.storage.incremental.strata.source;
     let variant = &program.storage.incremental.variants[index];
     if replacement.is_none() && !variant.authored && variant.known.is_none() { return Ok(None); }
@@ -190,6 +207,7 @@ fn variant_plan(program: &round::Program, index: usize, replacement: Option<(&Ca
         return Err(error("authored advice cannot replace an invariant-hoisted rule"));
     }
     let query = &source.rules[variant.rule];
+    let authored = erased.map(|erased| &erased.source.rules[variant.rule]);
     let mut order = Vec::new();
     if let Some((plan, _)) = replacement {
         // The valuation owns lookup and bind phases; intersection sites
@@ -197,23 +215,23 @@ fn variant_plan(program: &round::Program, index: usize, replacement: Option<(&Ca
         if !variant.smallest.is_empty() {
             return Err(error("cost advice cannot discard authored intersection decisions"));
         }
-        order = selectors(query, plan)?;
+        order = selectors(query, authored, plan)?;
     } else if !variant.steps.is_empty() {
         for step in &variant.steps {
-            let mut atom = selector(query, step.occurrence)?;
+            let mut atom = selector(query, authored, step.occurrence)?;
             atom.columns = step.columns.clone();
             order.push(atom);
         }
     } else if variant.authored {
         let allowed = prefix(query);
         for &position in &variant.order {
-            if allowed.contains(&position) { order.push(selector(query, position)?); }
+            if allowed.contains(&position) { order.push(selector(query, authored, position)?); }
         }
     }
-    let smallest = variant.smallest.iter().map(|site| site.iter().map(|&position| selector(query, position)).collect())
+    let smallest = variant.smallest.iter().map(|site| site.iter().map(|&position| selector(query, authored, position)).collect())
         .collect::<Result<Vec<Vec<_>>>>()?;
     Ok(Some(RulePlan {
-        rule: label, delta: variant.delta.map(|position| selector(query, position)).transpose()?,
+        rule: label, delta: variant.delta.map(|position| selector(query, authored, position)).transpose()?,
         order, smallest, known: replacement.map_or(variant.known, |(_, known)| known),
     }))
 }
@@ -253,10 +271,11 @@ fn plans_with<'a>(input: &PlannerInput, program: &round::Program, replace: impl 
     let holes = input.holes.iter().enumerate().filter_map(|(at, hole)| match hole.origin {
         Origin::Rule { variant, .. } => Some((variant, at)), _ => None,
     }).collect::<BTreeMap<_, _>>();
+    let erased = erased(program)?;
     let mut plans = Vec::new();
     for index in 0..program.storage.incremental.variants.len() {
         let hole = *holes.get(&index).ok_or_else(|| error("the checked input lost an Incremental variant"))?;
-        plans.extend(variant_plan(program, index, replace(hole)?)?);
+        plans.extend(variant_plan(program, erased.as_ref(), index, replace(hole)?)?);
     }
     Ok(plans)
 }
@@ -294,10 +313,12 @@ pub(crate) fn compile_plans_for(input: &PlannerInput, program: &round::Program, 
 /// A CQ hole has no Storage and is realized by its adopting target.
 pub(crate) fn provisioned(program: &round::Program, hole: &export::Hole, plan: &Candidate) -> Result<std::result::Result<(), String>> {
     let Origin::Rule { variant: target, .. } = &hole.origin else { return Ok(Ok(())) };
+    let erased = erased(program)?;
     let mut plans = Vec::new();
     for index in 0..program.storage.incremental.variants.len() {
-        let replacement = (index == *target).then(|| (plan, program.storage.incremental.variants[index].known));
-        match variant_plan(program, index, replacement) {
+        // The directive the report would emit: the valuation with its variant's fixed admission constraint.
+        let replacement = if index == *target { Some((plan, Some(known(expected_admission(program, &hole.origin)?.hint)))) } else { None };
+        match variant_plan(program, erased.as_ref(), index, replacement) {
             Ok(directive) => plans.extend(directive),
             Err(gap) if index == *target => return Ok(Err(gap.0)),
             Err(other) => return Err(other),
@@ -441,7 +462,7 @@ pub(crate) fn render(input: &PlannerInput, report: &AdviceReport, compiled: Opti
             let choice = report.holes.first().ok_or_else(|| error("CQ report lacks its hole"))?;
             if choice.decision == Decision::Changed {
                 let source: round::cq::Program = syn::parse_str(&input.source)?;
-                let selectors = selectors(&source.query, &choice.candidates[choice.selected].plan)?;
+                let selectors = selectors(&source.query, None, &choice.candidates[choice.selected].plan)?;
                 let selected = selectors.iter().map(|atom| {
                     let relation = &atom.relation;
                     let position = syn::Index::from(atom.occurrence.expect("positional selector"));

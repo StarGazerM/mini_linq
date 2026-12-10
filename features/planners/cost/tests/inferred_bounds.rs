@@ -173,6 +173,16 @@ fn bounds_hold_through_constants_repeated_variables_negation_and_mutual_recursio
 }
 
 #[test]
+fn unions_of_closed_heads_retain_the_support_of_each_alternative() {
+    let program = Program { inputs: vec![("E", 1)], derived: vec![("Kinds", 1), ("Copy", 1)], rules: vec![
+        rule(atom("Kinds", &[Const(1)]), &[atom("E", &[Var("x")])]),
+        rule(atom("Kinds", &[Const(2)]), &[atom("E", &[Var("x")])]),
+        rule(atom("Copy", &[Var("k")]), &[atom("Kinds", &[Var("k")])]),
+    ] };
+    program.exhaustive(1);
+}
+
+#[test]
 fn a_computed_head_value_is_unknown_and_unknown_propagates() {
     let parsed: dl::Program = syn::parse_str(r#"
         struct P;

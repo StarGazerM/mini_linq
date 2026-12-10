@@ -10,6 +10,7 @@ pub mod enumerate;
 pub mod estimate;
 pub mod inferred;
 pub(crate) mod rank;
+pub mod skew;
 pub mod variables;
 
 /// How a target executes a partial read that introduces a variable: a
@@ -172,6 +173,19 @@ pub enum Comparison { Equal, LeftDominates, RightDominates, Crossing, Unknown }
 pub mod advice;
 
 pub const REPORT_SCHEMA: &str = "mini-linq.static-advice.v1";
+/// RK-Margin: a declared policy, not a fact. A valuation replaces the
+/// compiler's schedule where its estimate is at least this many times
+/// less. Measured on DDisasm (two inputs, authored and shuffled bodies):
+/// adopting every lesser estimate was slower than 1.5x in all three cases,
+/// and 1.5x within noise of 2x.
+pub const MARGIN: f64 = 1.5;
+/// RK-Robust: a declared policy, not a fact. Where no estimate clears the
+/// margin, a valuation replaces the compiler's schedule if one root of it
+/// can expand to this many times fewer frames. Measured on DDisasm, on the
+/// changes of estimated gain under 1.5x whose rule time moved (38, two
+/// inputs): the four at 54x or more ran faster (53 to 0.7 ms at 383x), the
+/// one at 9.9x ran 23x slower, and below that the sign does not follow.
+pub const ROBUST: f64 = 30.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -204,6 +218,11 @@ pub struct CandidateRecord {
     /// certificate in `cost` bounds it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimate: Option<u64>,
+    /// RK-Unit: the frames one frame of the first read expands to at most,
+    /// from the largest group of each read's bound columns. Recorded; it
+    /// decides nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<u64>,
 }
 
 /// How a hole's space was searched.
@@ -220,15 +239,6 @@ impl Search {
     fn is_exact(&self) -> bool { *self == Self::Exact }
 }
 
-/// A declared review policy, not a cardinality fact or a measured speedup.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NoiseScreen {
-    pub candidate: usize,
-    pub minimum_ratio: Rational,
-    pub provenance: String,
-}
-
 /// What a hole's decision rests on.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -239,12 +249,18 @@ pub enum Basis {
     /// A read of a derived relation whose facts are estimates: the decision
     /// predicts, it does not prove.
     Predicted,
+    /// The estimate substituted a structural upper bound for a missing row count.
+    Bounded,
     /// PS-Decide: the degree facts of one run chose the hole's variable
     /// order. They observe that run and bound nothing.
     Measured,
     /// VP-Structural: no fact decided the hole; its clause order is
     /// SRDatalog's default.
     Structural,
+    /// RK-PerRow: the changing relation's extent or round count is unknown;
+    /// the valuations that read it first are ranked by estimated work per
+    /// changing row, without index maintenance.
+    PerRow,
 }
 impl Basis {
     fn is_certified(&self) -> bool { *self == Self::Certified }
@@ -267,10 +283,11 @@ pub struct HoleAdvice {
     pub reason: String,
     pub citations: BTreeSet<String>,
     pub admission: Option<FixedAdmission>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub noise_screen: Option<NoiseScreen>,
     #[serde(default, skip_serializing_if = "Basis::is_certified")]
     pub basis: Basis,
+    /// Unavailable ranking inputs, by normalized clause.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub missing_reads: BTreeMap<usize, String>,
     #[serde(default, skip_serializing_if = "Search::is_exact")]
     pub search: Search,
 }
@@ -303,6 +320,12 @@ pub struct AdviceReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<ProfileUse>,
     pub holes: Vec<HoleAdvice>,
+    /// Deduplicated relation/version and missing measures across the run.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub missing_relations: BTreeSet<String>,
+    /// Structural row ceilings available to ranking, not measured extents.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inferred_rows: BTreeMap<String, String>,
     pub index_union: BTreeMap<usize, BTreeSet<IndexDemand>>,
     pub whole_run: Option<LinearCost>,
     /// Complete authored directive replacement, including retained old advice.
@@ -394,14 +417,17 @@ pub fn listed(
     input.check()?;
     bounds::validate_context(input, evidence, target)?;
     let synthesized = profile.map(|profile| estimate::synthesize(input, evidence, profile)).transpose()?;
-    let model = match &synthesized {
+    let mut model = match &synthesized {
         Some(extended) => bounds::BoundModel::synthesized(input, &extended.evidence, target, extended.relations.clone())?,
         None => bounds::BoundModel::new(input, evidence, target)?,
     }.with_partial_reads(space.partial_reads);
     let none = BTreeSet::new();
-    input.holes.iter().map(|hole| {
-        let prepared = enumerate::prepare(input, hole, space)?;
-        let Some(mut estimator) = rank::Estimator::new(&model, hole, prepared.reads(), &none, &none)? else {
+    let prepared = input.holes.iter().map(|hole| enumerate::prepare(input, hole, space)).collect::<crate::export::Result<Vec<_>>>()?;
+    if matches!(input.checked_ir, crate::export::CheckedIr::Datalog { .. }) {
+        model.fill_rows(&prepared, &advice::recorded(input)?)?;
+    }
+    input.holes.iter().zip(&prepared).map(|(hole, prepared)| {
+        let Ok(mut estimator) = rank::Estimator::new(&model, hole, prepared.reads(), &none, &none)? else {
             return Ok(Listing { valuations: prepared.all().into_iter().map(|plan| Valued { plan, estimate: None, steps: Vec::new() }).collect(), searched: None });
         };
         let mut valuations = Vec::new();
@@ -432,7 +458,7 @@ fn analyze_inner(
         }
         None => None,
     };
-    let model = match &synthesized {
+    let mut model = match &synthesized {
         Some(extended) => bounds::BoundModel::synthesized(input, &extended.evidence, target, extended.relations.clone())?,
         None => bounds::BoundModel::new(input, evidence, target)?,
     }.with_partial_reads(space.partial_reads);
@@ -442,10 +468,14 @@ fn analyze_inner(
     let prepared = input.holes.iter().map(|hole| enumerate::prepare(input, hole, space)).collect::<crate::export::Result<Vec<_>>>()?;
     // PS-Decide: the variable order VP-Index decides for every hole whose
     // degree facts the evidence holds, with the VP-Cost of its recorded order.
-    let planned: Vec<Option<Measured>> = if evidence.degrees.is_empty() { vec![None; input.holes.len()] } else {
-        let planner = variables::Planner::new(input, evidence)?;
+    // RK-History: where the evidence holds none, the degree facts the
+    // profile's examples measured, carried to this dataset.
+    let measured = synthesized.as_ref().map_or(evidence, |extended| &extended.evidence);
+    let carried = evidence.degrees.is_empty() && !measured.degrees.is_empty();
+    let planned: Vec<Option<Measured>> = if measured.degrees.is_empty() { vec![None; input.holes.len()] } else {
+        let planner = variables::Planner::new(input, measured)?;
         planner.decide(target)?.into_iter().enumerate().map(|(hole, decided)| Ok(match decided {
-            Some(decided) => Some(Measured { recorded: planner.recorded(hole)?, decided }),
+            Some(decided) => Some(Measured { recorded: planner.recorded(hole)?, decided, carried }),
             None => None,
         })).collect::<crate::export::Result<_>>()?
     };
@@ -467,12 +497,15 @@ fn analyze_inner(
         crate::export::CheckedIr::Datalog { .. } => Some(advice::recorded(input)?),
         _ => None,
     };
+    if let Some(program) = &recorded { model.fill_rows(&prepared, program)?; }
     let (mut report, compiled) = loop {
         let (holes, shared) = plan_holes(input, evidence, &model, &prepared, &planned, &estimated, &excluded)?;
         let mut report = AdviceReport {
             schema: REPORT_SCHEMA.into(), input_hash: input.input_hash.clone(), identity: input.identity.clone(),
             evidence_hash: evidence_hash.clone(), dataset_hash: evidence.dataset.hash.clone(), target: target.into(),
             target_constants: evidence.targets[target].clone(), space, profile: profile.clone(),
+            inferred_rows: model.inferred_rows.iter().map(|(name, bound)| (name.clone(), bound.rows.value.to_string())).collect(),
+            missing_relations: holes.iter().flat_map(|hole| hole.missing_reads.values().cloned()).collect(),
             whole_run: sum_selected(&holes)?, holes, index_union: shared, advice: String::new(), validation: String::new(),
         };
         advice::record_admission_constraints(input, recorded.as_ref(), &mut report)?;
@@ -527,7 +560,11 @@ type IndexUnion = BTreeMap<usize, BTreeSet<IndexDemand>>;
 
 /// A hole's decided variable order and the VP-Cost of its recorded order.
 #[derive(Clone)]
-struct Measured { decided: variables::Decided, recorded: Option<f64> }
+struct Measured {
+    decided: variables::Decided, recorded: Option<f64>,
+    /// The degree facts are the profile's, carried from other datasets.
+    carried: bool,
+}
 
 /// Plan every hole in the greedy stratum order, each with the indexes the
 /// holes before it already demand; returns the advice and the index union.
@@ -546,12 +583,12 @@ fn plan_holes(
     let mut rank = Vec::with_capacity(input.holes.len());
     for (index, hole) in input.holes.iter().enumerate() {
         let standalone = match rank::Estimator::new(model, hole, prepared[index].reads(), &none, &excluded[index].indexes)? {
-            Some(mut estimator) => {
+            Ok(mut estimator) => {
                 let found = prepared[index].best(&mut estimator, excluded[index].partial.is_some());
                 estimator.take_failure()?;
                 found.map(|found| found.work)
             }
-            None => None,
+            Err(_) => None,
         };
         rank.push((index, stratum(hole), standalone));
     }
@@ -616,17 +653,23 @@ fn plan_hole(
     let predicted = incumbent.steps.iter().filter_map(|step| step.read.as_ref())
         .any(|read| estimated.contains(read.logical_relation.as_str()));
     let mut kept: Vec<(Candidate, Option<f64>)> = vec![(incumbent.clone(), None)];
+    let mut units: Vec<Option<f64>> = Vec::new();
     let mut selected = 0;
     let mut decision = Decision::Unknown;
-    let mut noise_screen = None;
     let mut search = Search::Exact;
     let mut reason;
-    if let Some(Measured { decided, recorded }) = planned {
+    let (mut estimator, missing_reads) = match rank::Estimator::new(model, hole, prepared.reads(), known, &excluded.indexes)? {
+        Ok(estimator) => { let unknown = estimator.unknown().clone(); (Some(estimator), unknown) }
+        Err(missing) => (None, missing),
+    };
+    let bounded = estimator.as_ref().is_some_and(rank::Estimator::bounded);
+    let per_row = estimator.as_ref().is_some_and(rank::Estimator::relative);
+    if let Some(Measured { decided, recorded, carried }) = planned {
         let order = &decided.order;
         // The estimates are recorded beside the valuations; they decide nothing.
-        let mut estimator = rank::Estimator::new(model, hole, prepared.reads(), known, &excluded.indexes)?;
         if let Some(estimator) = &mut estimator { kept[0].1 = estimator.total(&incumbent.steps)?; }
-        reason = format!("variable order [{}] planned from measured degree facts, VP-Cost {:.4}{}", order.order.join(", "), order.estimate,
+        let facts = if *carried { "degree facts carried from the profile's examples" } else { "measured degree facts" };
+        reason = format!("variable order [{}] planned from {facts}, VP-Cost {:.4}{}", order.order.join(", "), order.estimate,
             recorded.map_or(String::new(), |recorded| format!(" against {recorded:.4} for the recorded order")));
         if let Some(work) = decided.work {
             reason = format!("{reason}; {work:.0} bindings and {:.0} for new indexes, the least of {} orders", decided.added, decided.weighed);
@@ -648,7 +691,7 @@ fn plan_hole(
         if let Some(estimator) = &mut estimator { estimator.take_failure()?; }
     } else if !incumbent.unbounded.is_empty() {
         reason = format!("the incumbent has no finite model ({}); retain recorded structural order", incumbent.unbounded.join("; "));
-    } else if let Some(mut estimator) = rank::Estimator::new(model, hole, prepared.reads(), known, &excluded.indexes)? {
+    } else if let Some(mut estimator) = estimator {
         kept[0].1 = estimator.total(&incumbent.steps)?;
         let winner = prepared.best(&mut estimator, excluded.partial.is_some());
         estimator.take_failure()?;
@@ -659,41 +702,65 @@ fn plan_hole(
             kept.push((found.candidate, Some(found.work)));
             kept.len() - 1
         });
+        // RK-Margin: the search's winner replaces the compiler's schedule
+        // only where its estimate is at least [`MARGIN`] times less: the
+        // facts behind an estimate are off by factors (a carried row count
+        // 3.5x at the median on DDisasm), so a smaller gain is not one. The
+        // winner is kept beside the incumbent either way. An incumbent
+        // without an estimate yields to a winner with one.
         reason = match (kept[0].1, winner.and_then(|at| kept[at].1.map(|work| (at, work)))) {
-            (Some(current), Some((best, least))) if best != 0 && least * 1.05 <= current => {
+            (current, Some((best, least))) if best != 0 && current.is_none_or(|current| least * MARGIN <= current) => {
                 (selected, decision) = (best, Decision::Changed);
-                "least estimated whole-run work".into()
+                if per_row { "least estimated work per changing row; its extent or round count is unknown".into() }
+                else { "least estimated whole-run work".into() }
             }
-            (Some(current), Some((best, least))) if best != 0 && least < current => {
+            (Some(current), Some((best, least))) if best != 0 && enumerate::compare(least, current).is_lt() => {
                 decision = Decision::Retained;
-                noise_screen = Some(NoiseScreen {
-                    candidate: best,
-                    minimum_ratio: Rational { numerator: "21".into(), denominator: "20".into() },
-                    provenance: "declared planner-step2 acceptance-review policy: sub-1.05 estimate ratios are not advice; not measured performance".into(),
-                });
-                "suppressed sub-1.05 estimate ratio under declared review policy; retain incumbent".into()
+                format!("an estimated gain of {:.2}x is below the declared margin of {MARGIN}x; the compiler's schedule stands", current / least.max(f64::MIN_POSITIVE))
             }
             (Some(_), Some(_)) => { decision = Decision::Retained; "the incumbent has the least estimate".into() }
             _ => "no estimate for the incumbent or for every valuation; retain recorded structural order".into(),
         };
+        // RK-Robust: where no estimate clears the margin the estimates do
+        // not tell the valuations apart; what one root can expand to still
+        // does. The valuation of least worst case replaces the schedule
+        // where its root owns [`ROBUST`] times fewer frames at most and its
+        // estimate is within the margin of the schedule's.
+        if let (Decision::Retained, Some(current), Some(owned)) = (decision, kept[0].1, estimator.unit(&incumbent.steps)) {
+            // Atom orders alone: the worst case of a phased read is not what RK-Unit prices.
+            let found = prepared.rooted(&mut rank::Worst(&estimator))
+                .filter(|found| !enumerate::same(&found.candidate, incumbent));
+            if let Some((found, least)) = found.and_then(|found| estimator.unit(&found.candidate.steps).map(|least| (found, least))) {
+                let estimate = estimator.total(&found.candidate.steps)?;
+                if least * ROBUST <= owned && estimate.is_some_and(|estimate| estimate <= current * MARGIN) {
+                    reason = format!("one root expands to {:.0}x fewer frames at most, on an estimate within the margin", owned / least.max(1.0));
+                    let at = kept.iter().position(|(plan, _)| enumerate::same(plan, &found.candidate))
+                        .unwrap_or_else(|| { kept.push((found.candidate, estimate)); kept.len() - 1 });
+                    (selected, decision) = (at, Decision::Changed);
+                }
+            }
+        }
+        units = kept.iter().map(|(plan, _)| estimator.unit(&plan.steps)).collect();
     } else {
-        reason = "a read has no row fact, or the changing relation no final rows and rounds".into();
+        reason = if missing_reads.is_empty() { "no changing occurrence in the steady hole".into() } else { String::new() };
     }
-    // VP-Structural: a rule hole no fact decided takes SRDatalog's default clause order.
+    if !missing_reads.is_empty() {
+        if !reason.is_empty() { reason.push_str("; "); }
+        reason.push_str("missing estimate inputs: ");
+        reason.push_str(&missing_reads.iter().map(|(at, missing)| format!("clause {at} {missing}")).collect::<Vec<_>>().join("; "));
+    }
+    // VP-Structural: no fact decides the hole, so the planner advises
+    // nothing and the compiler's own schedule stands. A clause order
+    // chosen without an estimate replaced it before: on a shuffled DDisasm
+    // body that turned one rule version from 23 ms into 9.5 s.
     let mut structural = false;
-    if let (Decision::Unknown, crate::export::Origin::Rule { seed, .. }) = (decision, &hole.origin) {
+    if let (Decision::Unknown, crate::export::Origin::Rule { .. }) = (decision, &hole.origin) {
         if !excluded.indexes.is_empty() || excluded.partial.is_some() {
             reason = format!("{reason}; retain the recorded order");
-        } else if let Some(order) = variables::structural(prepared, *seed) {
+        } else {
             structural = true;
-            reason = format!("{reason}; the structural order: the changing occurrence, then most bound variables");
-            if enumerate::same(&order, incumbent) {
-                decision = Decision::Retained;
-                reason = format!("{reason}; the recorded order reads the same");
-            } else {
-                kept.push((order, None));
-                (selected, decision) = (kept.len() - 1, Decision::Changed);
-            }
+            decision = Decision::Retained;
+            reason = format!("{reason}; no estimate: the compiler's schedule stands");
         }
     }
     if let (Some(rejection), Decision::Changed) = (&excluded.rejected, decision) {
@@ -708,14 +775,24 @@ fn plan_hole(
         reason = format!("{reason}; {} index(es) production does not provision are excluded, e.g. {} {:?} {:?}",
             excluded.indexes.len(), gap.logical_relation, gap.version, gap.key);
     }
-    let candidates = kept.into_iter().map(|(plan, estimate)| Ok(CandidateRecord {
+    let candidates = kept.into_iter().enumerate().map(|(at, (plan, estimate))| Ok(CandidateRecord {
         cost: model.cost(hole, &plan, known)?, plan, estimate: estimate.map(|work| work.ceil() as u64),
+        unit: units.get(at).copied().flatten().map(|frames| frames.ceil() as u64),
     })).collect::<crate::export::Result<Vec<_>>>()?;
+    let mut citations = candidates[selected].cost.citations.clone();
+    if bounded && planned.is_none() && !structural {
+        for read in prepared.reads() {
+            if let Some(bound) = model.inferred_rows.get(&read.logical_relation) {
+                citations.extend(bound.rows.citations.iter().cloned());
+            }
+        }
+    }
     Ok(HoleAdvice {
         hole: hole.id, origin: hole.origin.clone(), planning_rank: 0, standalone_estimate: None, shared_before: BTreeSet::new(),
-        citations: candidates[selected].cost.citations.clone(), candidates, selected, decision, reason,
-        admission: None, noise_screen, search,
-        basis: if planned.is_some() { Basis::Measured } else if structural { Basis::Structural } else if predicted { Basis::Predicted } else { Basis::Certified },
+        citations, candidates, selected, decision, reason,
+        admission: None, search, missing_reads,
+        basis: if planned.is_some_and(|planned| planned.carried) { Basis::Predicted } else if planned.is_some() { Basis::Measured } else if structural { Basis::Structural } else if per_row { Basis::PerRow }
+            else if predicted { Basis::Predicted } else if bounded { Basis::Bounded } else { Basis::Certified },
     })
 }
 
