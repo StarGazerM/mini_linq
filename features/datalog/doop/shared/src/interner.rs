@@ -39,6 +39,15 @@ impl IStr {
     }
 }
 
+/// PS-After: degree statistics compare values for equality only, and the code
+/// of a symbol is injective.
+#[cfg(feature = "planner-calibration")]
+impl cq_storage::statistics::collection::CalibrationCell for IStr {
+    fn calibration_value(&self) -> cq_storage::statistics::collection::ScalarValue<'_> {
+        cq_storage::statistics::collection::ScalarValue::Symbol(u64::from(self.0))
+    }
+}
+
 /// IStr's Ord is code order, so its code is a total injective
 /// order-preserving ordinal: one-column key sets record dense membership
 /// (STR-AdaptiveMembership), whose bitmap is indexed by this code.
