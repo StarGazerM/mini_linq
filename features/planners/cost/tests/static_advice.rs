@@ -781,3 +781,42 @@ fn an_observation_without_a_bound_is_carried_by_the_loaded_rows() {
     let hole = reads(&report);
     assert!(hole.candidates[hole.selected].estimate.is_some() && hole.basis == cost::Basis::Predicted, "{}", hole.reason);
 }
+
+/// A written order that expands through a wide occurrence and then checks
+/// two ready occurrences in the written order is not a valuation the search
+/// generates: the search orders ready checks itself. It is still priced,
+/// step by step as recorded, and yields to the order that expands through
+/// the narrow occurrence.
+#[test]
+fn a_schedule_the_search_does_not_generate_is_priced_and_replaced() {
+    let files = Fixture::new();
+    let triples = (0..50).map(|at| format!("{at},{at},{at}\n")).collect::<String>();
+    let narrow = (0..50).map(|at| format!("{at},{}\n", at % 40)).collect::<String>();
+    let evidence = profiled(&files, &[("D", 3, triples), ("Z", 2, pairs(0..50, 0..40)), ("E", 2, narrow)]);
+    let json = evidence.canonical_json().unwrap();
+    let source = quote! {
+        struct Checks;
+        relation D(c0:i64,c1:i64,c2:i64) = (d);
+        relation Z(c0:i64,c1:i64) = (z);
+        relation E(c0:i64,c1:i64) = (e);
+        relation Out(c0:i64,c1:i64,c2:i64);
+        declared_evidence #json {
+            D = "D" full [c0="c0",c1="c1",c2="c2"];
+            Z = "Z" full [c0="c0",c1="c1"];
+            E = "E" full [c0="c0",c1="c1"];
+        }
+        output Out;
+        Seed: Out(*a,*b,*q) :- D(a,b,p), Z(b,q), Z(a,q), E(p,q);
+    }.to_string();
+    let input = export::compile_datalog(&source, config()).unwrap();
+    let report = cost::analyze(&input, &evidence, "cpu").unwrap();
+    let hole = &report.holes[0];
+    // The recorded schedule is the written one: forty rows of Z for every row of D.
+    assert_eq!(hole.candidates[0].plan.order, [0, 1, 2, 3]);
+    let (written, chosen) = (hole.candidates[0].estimate.expect("the recorded schedule has an estimate"), hole.candidates[hole.selected].estimate.unwrap());
+    assert_eq!(hole.decision, Decision::Changed, "{}", hole.reason);
+    assert!(cost::MARGIN * chosen as f64 <= written as f64, "{chosen} against {written}");
+    assert_eq!(advised_reads(&report)[..2], ["D", "E"]);
+    let parsed: AdviceList = syn::parse_str(&report.advice).unwrap();
+    cost::advice::check_datalog_advice(&input, &report, &parsed.0).unwrap();
+}

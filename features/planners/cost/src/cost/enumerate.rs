@@ -131,16 +131,13 @@ pub(crate) fn prepare(input: &PlannerInput, hole: &Hole, space: Space) -> export
             && reads(&candidate.steps) == reads(&incumbent.steps))
     };
     let generated = twin.is_some();
-    match twin {
-        Some(twin) => incumbent = Candidate { current: true, ..twin },
-        None => {
-            // A checked valuation with lookup or bind phases outside the generated
-            // moves is still costed by the same read certificates.
-            if incumbent.unbounded.is_empty() && incumbent.is_atom_order() {
-                incumbent.unbounded.push("checked incumbent has an introduction/atom skeleton outside the reorderable source prefix; retain its physical schedule".into());
-            }
-        }
-    }
+    // A checked valuation the moves do not generate is still costed by the
+    // same read certificates, step by step as recorded: one that orders its
+    // ready checks otherwise, crosses two occurrences while a connected one
+    // is pending, or reads in phases outside the declared space. Such a
+    // schedule is what a body written in another order compiles to, and the
+    // one a planned order most needs to be compared with.
+    if let Some(twin) = twin { incumbent = Candidate { current: true, ..twin }; }
     let recorded = match &hole.origin {
         Origin::NegativeKey { .. } => {
             // Auxiliary projections scan their recorded canonical provider and
