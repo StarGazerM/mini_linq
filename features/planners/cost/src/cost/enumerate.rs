@@ -1,5 +1,6 @@
-//! Exact valuation choices over the source's first positive prefix: each
-//! occurrence is expanded at once, looked up and expanded later, or bound one
+//! Exact valuation choices over the occurrences an order may name (every
+//! positive atom of a rule, DL-OrderCrossing; the first positive prefix of a
+//! plain query): each occurrence is expanded at once, looked up and expanded later, or bound one
 //! variable at a time and expanded later. An atom order is the valuation
 //! whose occurrences are all expanded at once.
 //! Binding semantics come from the checked proof reference, never Rust syntax.
@@ -311,8 +312,8 @@ impl Prepared {
         })
     }
     /// The reorderable occurrences, each with its clause and full read: what
-    /// a variable order plans. `None` where an occurrence outside the prefix
-    /// still introduces, which no variable order of the prefix reaches.
+    /// a variable order plans. `None` where an occurrence no order names
+    /// still introduces, which no variable order of the others reaches.
     pub(crate) fn occurrences(&self) -> Option<Vec<(usize, &Read)>> {
         let planned: BTreeSet<&String> = self.problem.specs.iter().filter(|spec| spec.prefix)
             .flat_map(|spec| spec.binding_order.iter()).collect();
@@ -358,7 +359,10 @@ fn source_prefix(input: &PlannerInput, hole: &Hole, source: &cq::Program) -> exp
         let original = input.recorded_source()?;
         let rule = original.rules.get(*source_rule)
             .ok_or_else(|| ExportError("hole has no original source rule".into()))?;
-        let result = prefix(&rule.body);
+        // DL-OrderCrossing: a rule's order names any positive atom; a check
+        // or binding follows what it reads, an atom the bindings it reads.
+        let result: BTreeSet<usize> = rule.body.iter().enumerate()
+            .filter_map(|(index, item)| matches!(item, cq::BodyItem::Positive { .. }).then_some(index)).collect();
         // The exported source_path already undoes this permutation. Check that
         // correspondence explicitly instead of assuming generated alias names.
         // DL-ViewGuard: fork discharges zero-column view atoms as guards
@@ -610,8 +614,8 @@ impl Problem {
         let choices: Vec<_> = self.specs.iter().enumerate()
             .filter(|(clause, spec)| eligible(*clause, spec)).map(|(clause, _)| clause).collect();
         let bound = state.binding_order.len();
-        // Only source-prefix atoms are choices. Outside the prefix retain
-        // the structural choice, rather than enumerating opaque crossings.
+        // Only the occurrences an order names are choices. The others keep
+        // the structural choice.
         for clause in choices.into_iter().take(if prefix_pending { usize::MAX } else { 1 }) {
             if context.last == Some(clause) { continue; }
             moves.push((Move::Place(clause), Context { last: None, fresh: bound, floor: None }));
