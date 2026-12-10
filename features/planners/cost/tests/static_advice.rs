@@ -86,10 +86,11 @@ fn static_choice_is_checked_before_storage_and_records_its_degree_citations() {
     assert_eq!(original, expected); assert_eq!(reordered, expected);
 }
 
-/// RK-Least: the least estimate decides, however small its margin; the
-/// written order is not preferred.
+/// RK-Margin: a valuation of less estimated work replaces the compiler's
+/// schedule only at the declared margin. A smaller gain is recorded beside
+/// the incumbent and not advised.
 #[test]
-fn a_valuation_of_less_estimated_work_is_advised_whatever_its_margin() {
+fn a_gain_below_the_declared_margin_is_recorded_and_not_advised() {
     let files = Fixture::new();
     std::fs::write(files.0.join("R.csv"), (0..101).map(|x| format!("{x},0\n")).collect::<String>()).unwrap();
     std::fs::write(files.0.join("S.csv"), (0..100).map(|z| format!("0,{z}\n")).collect::<String>()).unwrap();
@@ -97,10 +98,11 @@ fn a_valuation_of_less_estimated_work_is_advised_whatever_its_margin() {
     let input = program(&evidence);
     let report = cost::analyze(&input, &evidence, "cpu").unwrap();
     let hole = &report.holes[0];
-    let (written, chosen) = (hole.candidates[0].estimate.unwrap(), hole.candidates[hole.selected].estimate.unwrap());
-    assert!(chosen < written && 20 * written < 21 * chosen, "{chosen} against {written}");
-    assert_eq!((hole.decision, &hole.candidates[hole.selected].plan.order[..]), (Decision::Changed, &[1, 0][..]));
-    assert_eq!(syn::parse_str::<AdviceList>(&report.advice).unwrap().0.len(), 1);
+    let (written, found) = (hole.candidates[0].estimate.unwrap() as f64, hole.candidates[1].estimate.unwrap() as f64);
+    assert!(found < written && written < cost::MARGIN * found, "{found} against {written}");
+    assert_eq!((hole.decision, hole.selected, &hole.candidates[1].plan.order[..]), (Decision::Retained, 0, &[1, 0][..]));
+    assert!(hole.reason.contains("below the declared margin"), "{}", hole.reason);
+    assert!(syn::parse_str::<AdviceList>(&report.advice).unwrap().0.is_empty());
 }
 
 #[test]
@@ -259,7 +261,10 @@ fn changed_variants_pin_and_check_the_recorded_admit_owner() {
 
 #[test]
 fn automatic_inplan_owner_is_held_fixed_when_the_new_order_would_choose_admit() {
-    let files = Fixture::new(); let evidence = evidence(&files); let input = program(&evidence);
+    // Twenty of R's two hundred rows meet S: reading S first is well past the margin.
+    let files = Fixture::new();
+    std::fs::write(files.0.join("R.csv"), (0..200).map(|x| format!("{x},{}\n", x % 10)).collect::<String>()).unwrap();
+    let evidence = evidence(&files); let input = program(&evidence);
     let mut source: cq_lang_datalog_round::incremental::source::Program = syn::parse_str(&input.source).unwrap();
     source.declarations[2].columns.pop();
     source.rules[0] = syn::parse_quote!(Out(*x) :- R(x,y), S(y,z););
@@ -342,10 +347,10 @@ fn advised_reads(report: &cost::AdviceReport) -> Vec<String> {
 
 #[test]
 fn a_selective_lookup_is_advised_before_the_expansion_it_guards() {
-    // One of R's ten keys is in S, and S fans out by a hundred: the lookup
-    // prunes R before T multiplies it, and S expands last.
+    // One of R's ten keys is in S, and S fans out by four hundred: the
+    // lookup prunes R before T is joined, and S expands last.
     let files = Fixture::new();
-    let evidence = profiled(&files, &[("R", 2, pairs(0..10, 0..5)), ("S", 2, pairs(0..1, 0..100)), ("T", 2, pairs(0..50, 0..2))]);
+    let evidence = profiled(&files, &[("R", 2, pairs(0..10, 0..5)), ("S", 2, pairs(0..1, 0..400)), ("T", 2, pairs(0..50, 0..1))]);
     let json = evidence.canonical_json().unwrap();
     let source = quote! {
         struct Late;
@@ -381,10 +386,11 @@ fn a_selective_lookup_is_advised_before_the_expansion_it_guards() {
 }
 
 /// R(k, v) has two keys with five hundred values each; only k joins S, and
-/// S has two thousand keys. Reading k first drives the join from two keys
-/// through the one index on S both of its occurrences need anyway.
+/// S has twenty keys of a hundred rows, every second value its own. Reading
+/// k first drives the join from two keys through the one index on S both of
+/// its occurrences need anyway, and expands R's values once, last.
 fn skewed(files: &Fixture) -> DatasetEvidence {
-    profiled(files, &[("R", 2, pairs(0..2, 0..500)), ("S", 2, pairs(0..2000, 0..10))])
+    profiled(files, &[("R", 2, pairs(0..2, 0..500)), ("S", 2, (0..2000).map(|at| format!("{},{at}\n", at % 20)).collect())])
 }
 
 #[test]
@@ -405,18 +411,19 @@ fn a_key_first_valuation_is_advised_only_under_the_distinct_policy() {
     let input = export::compile_cq(&source, &syn::parse_str("order(R, S@1, S@2)").unwrap(), config()).unwrap();
     let flat = |report: &cost::AdviceReport| report.advice.split_whitespace().collect::<String>();
     // A target that visits rows gains nothing from reading k first: no bind
-    // is generated and the written atom order stays.
+    // is generated, and what is selected is an atom order.
     let rows = cost::analyze(&input, &evidence, "cpu").unwrap();
     assert!(rows.holes[0].candidates.iter().flat_map(|candidate| &candidate.plan.steps)
         .all(|step| !step.introduces || step.read.as_ref().is_none_or(|read| !read.partial)));
-    assert_eq!(rows.holes[0].decision, Decision::Retained, "{}", rows.holes[0].reason);
+    assert!(rows.holes[0].candidates[rows.holes[0].selected].plan.is_atom_order(), "{}", rows.holes[0].reason);
     // A target that enumerates distinct keys expands R's values last.
     let keyed = cost::Space { partial_reads: cost::PartialReads::Distinct, ..Default::default() };
     let distinct = cost::analyze_with(&input, &evidence, "cpu", keyed).unwrap();
     assert_eq!(distinct.holes[0].decision, Decision::Changed, "{}", distinct.holes[0].reason);
     assert!(flat(&distinct).contains("order(R@0(k),S@1,S@2,R@0)"), "{}", distinct.advice);
-    let upper = |report: &cost::AdviceReport| cost::bounds::upper(report.whole_run.as_ref().unwrap(), &evidence).unwrap().unwrap().exact().unwrap();
-    assert!(upper(&distinct) < upper(&rows));
+    // It is estimated below the best atom order.
+    let estimate = |report: &cost::AdviceReport| report.holes[0].candidates[report.holes[0].selected].estimate.unwrap();
+    assert!(estimate(&distinct) < estimate(&rows), "{} against {}", estimate(&distinct), estimate(&rows));
     // The declared space is part of the report and survives serialization.
     assert_eq!(distinct.space, keyed);
     let reread: cost::AdviceReport = serde_json::from_str(&serde_json::to_string(&distinct).unwrap()).unwrap();

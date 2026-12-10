@@ -173,6 +173,12 @@ pub enum Comparison { Equal, LeftDominates, RightDominates, Crossing, Unknown }
 pub mod advice;
 
 pub const REPORT_SCHEMA: &str = "mini-linq.static-advice.v1";
+/// RK-Margin: a declared policy, not a fact. A valuation replaces the
+/// compiler's schedule where its estimate is at least this many times
+/// less. Measured on DDisasm (two inputs, authored and shuffled bodies):
+/// adopting every lesser estimate was slower than 1.5x in all three cases,
+/// and 1.5x within noise of 2x.
+pub const MARGIN: f64 = 1.5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -680,14 +686,21 @@ fn plan_hole(
             kept.push((found.candidate, Some(found.work)));
             kept.len() - 1
         });
-        // RK-Least: the least estimate decides. The incumbent is one more
-        // valuation: it is kept where it is the winner, or where it lies
-        // outside the searched space and its estimate is strictly less.
+        // RK-Margin: the search's winner replaces the compiler's schedule
+        // only where its estimate is at least [`MARGIN`] times less: the
+        // facts behind an estimate are off by factors (a carried row count
+        // 3.5x at the median on DDisasm), so a smaller gain is not one. The
+        // winner is kept beside the incumbent either way. An incumbent
+        // without an estimate yields to a winner with one.
         reason = match (kept[0].1, winner.and_then(|at| kept[at].1.map(|work| (at, work)))) {
-            (current, Some((best, least))) if best != 0 && current.is_none_or(|current| enumerate::compare(least, current).is_le()) => {
+            (current, Some((best, least))) if best != 0 && current.is_none_or(|current| least * MARGIN <= current) => {
                 (selected, decision) = (best, Decision::Changed);
                 if per_row { "least estimated work per changing row; its extent or round count is unknown".into() }
                 else { "least estimated whole-run work".into() }
+            }
+            (Some(current), Some((best, least))) if best != 0 && enumerate::compare(least, current).is_lt() => {
+                decision = Decision::Retained;
+                format!("an estimated gain of {:.2}x is below the declared margin of {MARGIN}x; the compiler's schedule stands", current / least.max(f64::MIN_POSITIVE))
             }
             (Some(_), Some(_)) => { decision = Decision::Retained; "the incumbent has the least estimate".into() }
             _ => "no estimate for the incumbent or for every valuation; retain recorded structural order".into(),

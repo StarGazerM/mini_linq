@@ -339,14 +339,15 @@ fn the_order_ranked_first_is_near_the_optimal_order() {
 
 #[test]
 fn the_advised_orders_are_below_the_written_orders() {
-    // What is advised is the order ranked first: below the written orders
-    // overall and in every hole, and near the optimum.
+    // What is advised is the order ranked first where it clears the declared
+    // margin, else the written order: below the written orders overall and
+    // in every hole, and near the optimum.
     let (program, example, planned) = workload();
     let judged = judge(&program, &planned, &[&example], Space::default());
     let (incumbent, selected, optimal) = (total(&judged, |hole| hole.incumbent), total(&judged, |hole| hole.selected), total(&judged, |hole| hole.optimal));
     assert!(selected < incumbent, "{selected} against written {incumbent}");
     assert!(judged.iter().all(|hole| hole.selected <= hole.incumbent), "an advised order is above its written order");
-    assert!(selected as f64 <= 1.01 * optimal as f64, "{selected} against optimal {optimal}");
+    assert!(selected as f64 <= 1.05 * optimal as f64, "{selected} against optimal {optimal}");
 }
 
 #[test]
