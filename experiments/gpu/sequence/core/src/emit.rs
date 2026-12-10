@@ -2397,12 +2397,18 @@ impl Kernel<'_, '_> {
         } else {
             (TokenStream::new(), TokenStream::new())
         };
+        // A tile shorter than the strip fills only its first passes: the passes
+        // end at the first one without a row of the tile, so a block does not run
+        // that pass's lookups, scans and barriers with every lane dead. The test
+        // reads values every thread of the block holds alike.
         Ok(quote! {
             let mut __batch = __partition_begin;
             while __batch < __partition_end {
                 #gather_declare
                 let mut __item = 0usize;
-                while __item < #items #resuming_items {
+                while __item < #items #resuming_items
+                    && (__item == 0 || __batch + (__item as u64) * 256 < __partition_end)
+                {
                     let __position = __batch + (__item * 256 + __tid) as u64;
                     let mut __live = __position < __partition_end #resuming_lanes;
                     #prelude
@@ -5410,7 +5416,7 @@ pub(crate) fn translate_with_metadata(
                             if __tid==0 {
                                 let __slot=*__tile_slot;
                                 let (__first,__count)=if __slot!=u32::MAX {
-                                    ::cq_gpu_sequence_runtime::share::steal(__meta.add(#headers),__slot,__meta.add(#busy))
+                                    ::cq_gpu_sequence_runtime::share::steal(__meta.add(#headers),__slot,__meta.add(#busy),__meta.add(#hungry))
                                 } else { (0,0) };
                                 *__reservation=__count;
                                 if __count!=0 {
