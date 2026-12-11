@@ -8,11 +8,13 @@
 //! pool; its layout belongs to the emitting kernel.
 //!
 //! Every batch is claimed exactly once by a `fetch_add` on the claim word: the
-//! owner takes one batch at a time, an idle block half of what is left. An
-//! idle block counts itself busy and as a reader before claiming, copies the
-//! body, then stops reading. The owner frees the slot once its own claim fails
-//! and no reader remains, so a body is never overwritten while being copied.
-//! Publication starts once some block waits with nothing to steal (hungry);
+//! owner takes one batch at a time, an idle block its share of what is left
+//! (see [`steal`]). An idle block counts itself busy and as a reader before
+//! claiming, copies the body, then stops reading. The owner frees the slot once
+//! its own claim fails and no reader remains, so a body is never overwritten
+//! while being copied. An expansion is published only while some block waits
+//! with nothing to steal (hungry) and it has more than the launch record's
+//! `min_chunks` batches left;
 //! idle blocks probe the slots in parallel, one slot per thread. A block is
 //! idle for good when no slot has a batch left and no block is busy with a
 //! root tile or a claimed range: only busy blocks publish.
@@ -138,17 +140,20 @@ pub unsafe fn claimable(headers: *mut u32, slot: u32) -> bool {
     (word as u32) < (word >> 32) as u32
 }
 
-/// An idle block's claim of half the batches left in `slot` (at least one):
+/// An idle block's claim of batches left in `slot` (at least one):
 /// `(first, count)`, with `count == 0` when none is left. A successful claim
-/// leaves the caller busy and reading the slot. Taking half keeps the number
-/// of steals per expansion logarithmic, so each copy of the state pays for
-/// real work.
+/// leaves the caller busy and reading the slot. The claim divides what is left
+/// among this block and every block waiting with nothing to steal (`hungry`),
+/// and never exceeds half: with few waiting blocks the number of steals per
+/// expansion stays logarithmic, so each copy of the state pays for real work;
+/// with many, a stolen half would become the launch's tail.
 ///
 /// # Safety
-/// As for [`acquire`]; `busy` is the launch's busy word.
+/// As for [`acquire`]; `busy` and `hungry` are the launch's busy and hungry
+/// words.
 #[device]
 #[inline(always)]
-pub unsafe fn steal(headers: *mut u32, slot: u32, busy: *mut u32) -> (u32, u32) {
+pub unsafe fn steal(headers: *mut u32, slot: u32, busy: *mut u32, hungry: *mut u32) -> (u32, u32) {
     let busy = unsafe { DeviceAtomicU32::from_ptr(busy) };
     let claims = unsafe { claim_word(headers, slot) };
     let word = claims.load(AtomicOrdering::Relaxed);
@@ -159,7 +164,9 @@ pub unsafe fn steal(headers: *mut u32, slot: u32, busy: *mut u32) -> (u32, u32) 
     busy.fetch_add(1, AtomicOrdering::Relaxed);
     let readers = unsafe { readers(headers, slot) };
     readers.fetch_add(1, AtomicOrdering::Relaxed);
-    let take = ((end - next) / 2).max(1);
+    let waiting = unsafe { DeviceAtomicU32::from_ptr(hungry) }.load(AtomicOrdering::Relaxed);
+    let left = end - next;
+    let take = left.div_ceil(waiting.saturating_add(1)).min(left / 2).max(1);
     let old = claims.fetch_add(take as u64, AtomicOrdering::AcqRel);
     let (first, end) = (old as u32, (old >> 32) as u32);
     if first < end {

@@ -15,8 +15,10 @@ use cq_lang_sequence::ResourceAllocation;
 
 use super::{Chain, Compiler, Operation, error, output_slots};
 
-/// GPU-OutputSplit: units of more than 32 rows, at most 2^18 listed.
-const OUTPUT_LIST: SplitList = SplitList { tiny: 32, entries: 1 << 18 };
+/// GPU-OutputSplit: every nonempty unit, at most 2^18 listed. A unit written
+/// in place occupies one warp for its rows whatever their number, so listing
+/// small units too lets the split kernel fill every thread (DOOP -0.2..-0.8 %).
+const OUTPUT_LIST: SplitList = SplitList { tiny: 0, entries: 1 << 18 };
 /// GPU-LevelSplit: ranges of more than 32 children, at most 2^16 listed.
 const LEVEL_LIST: SplitList = SplitList { tiny: 32, entries: 1 << 16 };
 

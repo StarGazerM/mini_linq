@@ -226,10 +226,13 @@ pub enum Share {
 
 /// Pool slots for published expansions under `Spread`.
 pub const SHARE_SLOTS: usize = 256;
-/// An expansion with more child batches left than this is published. A copy
-/// of the expansion state and the claims cost about as much as a few batches,
-/// so only expansions with many batches left pay for them.
-pub const SHARE_MIN_CHUNKS: usize = 32;
+/// An expansion with more child batches left than this is published, and only
+/// while blocks wait with nothing to steal. A bound of 32 left ranges no block
+/// could hand out: in DOOP kernels whose batches cost tens of microseconds,
+/// those ranges (stolen halves included) ended most launches while the other
+/// blocks idled. Below 4, small cheap expansions pay the offer's barriers and
+/// copies for no shorter tail (Polonius).
+pub const SHARE_MIN_CHUNKS: usize = 4;
 
 // The arena frontier layout uses `FRONTIER_SLOTS` lengths followed by an
 // aligned u64 prefix in the resident pool. This is not the general stealing
