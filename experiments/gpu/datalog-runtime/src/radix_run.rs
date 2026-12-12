@@ -627,7 +627,6 @@ enum SnapshotTables<W: Word, O: OffsetWord> {
     Separate { runs: Buffer<RadixRunView<W, O>>, columns: Buffer<u64>, count: Buffer<u64> },
     /// [one count | contiguous RadixRunView array | optional PackedView array].
     /// All three device addresses have the same immutable publication lifetime.
-    #[cfg(feature = "packed-radix")]
     FullKey { words: Buffer<u64>, runs: usize },
 }
 
@@ -635,57 +634,58 @@ impl<W: Word, O: OffsetWord> SnapshotTables<W, O> {
     fn runs(&self) -> *const RadixRunView<W, O> {
         match self {
             Self::Separate { runs, .. } => runs.ptr(),
-            #[cfg(feature = "packed-radix")]
             Self::FullKey { words, .. } => words.ptr().wrapping_add(1).cast(),
         }
     }
     fn len(&self) -> usize {
         match self {
             Self::Separate { runs, .. } => runs.len(),
-            #[cfg(feature = "packed-radix")]
             Self::FullKey { runs, .. } => *runs,
         }
     }
     fn columns(&self) -> *const u64 {
         match self {
             Self::Separate { columns, .. } => columns.ptr(),
-            #[cfg(feature = "packed-radix")]
             Self::FullKey { .. } => std::ptr::null(),
         }
     }
     fn count(&self) -> *const u64 {
         match self {
             Self::Separate { count, .. } => count.ptr(),
-            #[cfg(feature = "packed-radix")]
             Self::FullKey { words, .. } => words.ptr(),
         }
     }
     fn bytes(&self) -> usize {
         match self {
             Self::Separate { runs, columns, count } => runs.allocated_bytes() + columns.allocated_bytes() + count.allocated_bytes(),
-            #[cfg(feature = "packed-radix")]
             Self::FullKey { words, .. } => words.allocated_bytes(),
         }
     }
-    #[cfg(feature = "packed-radix")]
     fn full_key<C: DeviceItemColumns>(state: &DeviceRadixRun<W, O, C>, items: u64) -> Result<Self> {
+        #[cfg(feature = "packed-radix")]
         let set = state.packed_set();
+        #[cfg(feature = "packed-radix")]
+        let has_packed = set.is_some();
+        #[cfg(not(feature = "packed-radix"))]
+        let has_packed = false;
         let n = state.run_count();
         u32::try_from(n).map_err(|_| "radix run count exceeds u32")?;
         // Both device-copy ABIs are padding-free C structs of 64-bit pointers,
         // u64s and a final pair of u32s, independent of W/O. Never stage padding.
         const {
             assert!(size_of::<RadixRunView<W, O>>() == 6 * 8 && align_of::<RadixRunView<W, O>>() == 8);
+            #[cfg(feature = "packed-radix")]
             assert!(size_of::<PackedView<W>>() == 10 * 8 && align_of::<PackedView<W>>() == 8);
         }
         let packed_at = 1 + n * 6;
-        let len = packed_at + if set.is_some() { n * 10 } else { 0 };
+        let len = packed_at + if has_packed { n * 10 } else { 0 };
         // Write the two typed arrays directly into one aligned staging prefix.
         // All words are initialized below before write_async copies the prefix.
         let words = unsafe { Buffer::<u64>::uninitialized(state.pool.clone(), len)? };
         let mut host = Vec::<u64>::with_capacity(len);
         host.push(items);
         let runs = host.as_mut_ptr().wrapping_add(1).cast::<RadixRunView<W, O>>();
+        #[cfg(feature = "packed-radix")]
         if let Some(set) = set {
             let packed = host.as_mut_ptr().wrapping_add(packed_at).cast::<PackedView<W>>();
             let device = words.ptr().wrapping_add(packed_at).cast::<PackedView<W>>();
@@ -704,7 +704,8 @@ impl<W: Word, O: OffsetWord> SnapshotTables<W, O> {
                 };
                 unsafe { packed.add(i).write(view); runs.add(i).write(radix); }
             }
-        } else {
+        }
+        if !has_packed {
             for (i, run) in state.runs.iter().enumerate() {
                 unsafe { runs.add(i).write(run.view()); }
             }
@@ -973,9 +974,6 @@ impl<W: Word, O: OffsetWord, C: DeviceItemColumns> DeviceRadixRun<W, O, C> {
                 count: Buffer::from_host_async(self.pool.clone(), &[items])?,
             })
         };
-        #[cfg(not(feature = "packed-radix"))]
-        let tables = separate()?;
-        #[cfg(feature = "packed-radix")]
         let tables = if self.full_key_set { SnapshotTables::full_key(self, items)? } else { separate()? };
         let snapshot = Arc::new(RadixSnapshot {
             id: NEXT_SNAPSHOT.fetch_add(1, Ordering::Relaxed),
@@ -1293,6 +1291,12 @@ impl<W: Word, O: OffsetWord, C: DeviceItemColumns> DeviceRadixRun<W, O, C> {
         )?;
         Ok(directory)
     }
+}
+
+/// Tiny immutable sets fit within one search tile. Building a dense radix
+/// directory needs a separate launch even when its backing dwarfs the keys.
+fn set_directory_bits(requested: u32, rows: usize) -> u32 {
+    if rows <= 256 { 0 } else { requested }
 }
 
 /// Formal rule DL-DeviceRuns: fresh is read-only unique-minus-committed;
@@ -1780,16 +1784,17 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
     ) -> Result<runs::SortedBatch<W>> {
         // An empty run is sorted and unique in every order: no permute or sort launches
         // (rounds that admit nothing still publish each extra admitted order).
-        if batch.is_empty() {
-            return Ok(batch.clone());
-        }
+        if batch.is_empty() { return Ok(batch.clone()); }
+        let sorted_bits = packing.ordered_suffix_bits(permutation)?;
+        if sorted_bits == packing.bits() { return Ok(batch.clone()); }
         let mut sorted: Option<runs::SortedBatch<W>> = None;
         for start in (0..batch.len()).step_by(portion) {
             let len = (batch.len() - start).min(portion);
             let rows = batch.shared_range(start, len)?;
             let permuted = packing.permute_device(&rows, len, permutation, threads)?;
-            // SAFETY: a bijection of distinct rows yields distinct rows.
-            let next = unsafe { self.sort_known_unique(&permuted, len)? };
+            // A bijection preserves uniqueness; stability preserves the suffix
+            // within each equal group of the prefix we sort.
+            let next = self.set_ops().sort_permuted_portion(&permuted, len, sorted_bits)?;
             drop(permuted);
             sorted = Some(match sorted {
                 None => next,
@@ -1806,9 +1811,13 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
         }
         let rows = batch.len();
         let keys = batch.shared_buffer()?;
-        let directory = self.directory(&keys, rows)?;
+        let radix_bits = set_directory_bits(self.params.radix_bits, rows);
+        let directory = if radix_bits == 0 {
+            // The descriptor selects whole-run binary search; no directory is read.
+            unsafe { Buffer::uninitialized(self.pool.clone(), 0)? }
+        } else { self.directory(&keys, rows)? };
         Ok(Segment { keys: Arc::new(keys), offsets: None, directory, items: (), key_count: rows,
-            item_count: rows, radix_bits: self.params.radix_bits })
+            item_count: rows, radix_bits })
     }
 
     /// Adopt a sorted unique delta, maintaining the ordinary radix ratio law.
@@ -1869,19 +1878,21 @@ impl<W: Word, O: OffsetWord> DeviceRadixRun<W, O, ()> {
         if let Some(delta) = cache_delta {
             // Take first: any failed submission invalidates the shadow index,
             // while leaving the still-published immutable runs untouched.
-            let index = match self.pair_cache.index.take() {
-                Some(index) => Some(index),
-                None => {
-                    let index = self.pair_cache.begin(&self.pool)?;
-                    if let Some(index) = &index {
-                        for run in &self.runs { index.insert(run.keys.ptr().cast(), run.key_count)?; }
-                    }
-                    index
+            let rebuild = if let Some(index) = self.pair_cache.index.take() {
+                let status = index.status();
+                if status == 0 {
+                    index.insert(delta.buffer().ptr().cast(), delta.len())?;
+                    self.pair_cache.index = Some(index);
+                    false
+                } else {
+                    crate::pair_bitmap::Index::outgrew_domain(status)
                 }
-            };
-            if let Some(index) = index {
-                index.insert(delta.buffer().ptr().cast(), delta.len())?;
-                self.pair_cache.index = Some(index);
+            } else { true };
+            if rebuild {
+                // These disjoint sorted runs include the delta exactly once.
+                let runs = self.runs[..keep].iter().chain(std::iter::once(&segment))
+                    .map(|r| (r.keys.ptr().cast_const().cast(), r.key_count));
+                self.pair_cache.index = self.pair_cache.build(&self.pool, runs)?;
             }
         }
         self.runs.truncate(keep);
@@ -2419,7 +2430,7 @@ mod set_scratch_tests {
             &launch,
             wide_input.ptr(),
             4097,
-            129,
+            0..129,
             3,
             false,
             256,
@@ -2453,7 +2464,7 @@ mod set_scratch_tests {
                 &launch,
                 wide_input.ptr(),
                 4097,
-                129,
+                0..129,
                 3,
                 false,
                 256,
@@ -2582,7 +2593,7 @@ impl RadixLayout<EncodedRow, (), PackedRow, u64, ()> {
                             &launch,
                             input.ptr(),
                             rows,
-                            key_bits,
+                            0..key_bits,
                             lanes as u32,
                             false,
                             params.block_threads,
@@ -2856,7 +2867,6 @@ impl<K, V, W: Word + 'static, O: OffsetWord, C: DeviceItemColumns> RadixLayout<K
     pub fn logical_count(&self) -> Result<usize> {
         let count = match &self.publication.snapshot.tables {
             SnapshotTables::Separate { count, .. } => count.to_host()?[0],
-            #[cfg(feature = "packed-radix")]
             SnapshotTables::FullKey { words, .. } => words.to_host_prefix(1)?[0],
         };
         Ok(usize::try_from(count)?)
@@ -3036,7 +3046,7 @@ impl<K, W: Word + 'static, O: OffsetWord> RadixLayout<K, (), W, O, ()> {
         let unchanged = snapshot.full_key_set && match snapshot.runs.as_slice() {
             [] => batch.is_empty(),
             [run] => run.keys.ptr() == batch.buffer().ptr()
-                && run.key_count == batch.len() && run.radix_bits == params.radix_bits,
+                && run.key_count == batch.len() && run.radix_bits == set_directory_bits(params.radix_bits, batch.len()),
             _ => false,
         };
         #[cfg(feature = "packed-radix")]
@@ -4546,15 +4556,100 @@ mod set_representation_tests {
             }
             assert!(state.pair_cache.index.is_some());
             unsafe { state.append_sorted(sorted(&[overflow])?)?; }
-            // Overflow is sticky on device; the next lookup must reject the
-            // committed overflow key even though the cache is incomplete.
-            assert!(state.pair_cache.index.is_some());
+            // No insertion barrier. Before the admission observes its count,
+            // only the device knows the bitmap is incomplete.
+            assert_eq!(state.pair_cache.index.as_ref().unwrap().status(), 0);
             assert!(state.uncommitted(sorted(&[overflow])?)?.is_empty());
+            assert_ne!(state.pair_cache.index.as_ref().unwrap().status(), 0);
             let probe = Buffer::from_host(pool.clone(), &[overflow])?;
             assert_eq!(snapshot.probe_keys(&pool, &probe, 1)?.to_host()?[0].count, 0);
             state.replace_sorted(sorted(&[1])?)?;
             assert_eq!(state.uncommitted(keys.clone())?.buffer().to_host()?, [0, 1 << 8 | 1]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn pair_cache_covers_observed_codes_in_both_fields() -> Result<()> {
+        use std::collections::BTreeSet;
+        let _guard = crate::pair_bitmap::TEST_LEASE.lock().unwrap();
+        let pool = Pool::new(0, 0, 0)?;
+        let packing = Packing::new(&[32, 32])?;
+        let pair = |a: u64, b: u64| a << 32 | b;
+        let h = (1 << 22) + 19;
+        let l = (1 << 22) + 71;
+        let known = BTreeSet::from([pair(0, l + 4), pair(h, l), pair(h + 1, 0)]);
+        let sorted = |xs: &[u64]| -> Result<runs::SortedBatch<u64>> {
+            unsafe { runs::SortedBatch::from_sorted(Buffer::from_host(pool.clone(), xs)?, xs.len()) }
+        };
+        let mut state = DeviceRadixRun::<u64, u32, ()>::new_set(pool.clone(), PARAMS, 64)?;
+        state.pair_cache.consider(|| 1 << 24, 1 << 19, &packing, None);
+        unsafe { state.append_sorted(sorted(&known.iter().copied().collect::<Vec<_>>())?)?; }
+        assert!(state.pair_cache.index.is_some());
+        let queries = [pair(0, l), pair(0, l + 4), pair(h, l), pair(h, l + 1), pair(h + 1, 0), pair(u32::MAX as u64, l)];
+        assert_eq!(state.uncommitted(sorted(&queries)?)?.buffer().to_host()?,
+            queries.into_iter().filter(|k| !known.contains(k)).collect::<Vec<_>>());
+        assert_eq!(state.pair_cache.index.as_ref().unwrap().status(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn pair_page_exhaustion_stops_updates_and_preserves_exact_membership() -> Result<()> {
+        let pool = Pool::new(0, 0, 0)?;
+        let sorted = |xs: &[u64]| -> Result<runs::SortedBatch<u64>> {
+            unsafe { runs::SortedBatch::from_sorted(Buffer::from_host(pool.clone(), xs)?, xs.len()) }
+        };
+        let mut state = DeviceRadixRun::<u64, u32, ()>::new_set(pool.clone(), PARAMS, 16)?;
+        state.pair_cache.index = Some(crate::pair_bitmap::Index::tiny(&pool)?);
+        // Three distinct minor codes need three pages. This index owns two;
+        // every code and rank fits, so the only possible failure is capacity.
+        let before = crate::pair_bitmap::UPDATE_BATCHES.get();
+        unsafe { state.append_sorted(sorted(&[0, 1, 2])?)?; }
+        let after = crate::pair_bitmap::UPDATE_BATCHES.get();
+        assert!(after > before);
+        let index = state.pair_cache.index.as_deref().unwrap();
+        assert_eq!(index.status(), 0);
+        // A grouped lookup must fall back immediately and report overflow with
+        // the epoch's *existing* count transfer, without shifting another ticket.
+        let data = (0..3072).map(|v| (v % 4) as u64).collect::<Vec<_>>();
+        let input = Buffer::from_host(pool.clone(), &data)?;
+        let mut group = crate::AdmissionCounts::new(pool.clone(), 2)?;
+        let reads = crate::readback_count();
+        let t = state.set_ops().pending_counted(input.ptr(), data.len(), &state.accepted_views(), Some(index), Some(&mut group))?;
+        let u = state.set_ops().pending_counted(input.ptr(), 2, &[], None, Some(&mut group))?;
+        let snapshot = group.observe()?;
+        assert_eq!(crate::readback_count(), reads + 1);
+        assert_ne!(index.status(), 0);
+        let (fresh, n) = t.resolve_in(&snapshot)?;
+        assert_eq!((fresh.buffer().to_host()?, n), (vec![3], 4));
+        let (fresh, n) = u.resolve_in(&snapshot)?;
+        assert_eq!((fresh.buffer().to_host()?, n), (vec![0, 1], 2));
+        unsafe { state.append_sorted(sorted(&[3, 5])?)?; }
+        assert!(state.pair_cache.index.is_none());
+        assert_eq!(crate::pair_bitmap::UPDATE_BATCHES.get(), after);
+        assert_eq!(state.uncommitted(sorted(&[0, 1, 2, 3, 4, 5, 6])?)?.buffer().to_host()?, [4, 6]);
+        Ok(())
+    }
+
+    #[test]
+    fn pair_directory_exceeding_card_budget_uses_runs() -> Result<()> {
+        let _guard = crate::pair_bitmap::TEST_LEASE.lock().unwrap();
+        let pool = Pool::new(0, 0, 0)?;
+        let packing = Packing::new(&[32, 32])?;
+        let sorted = |xs: &[u64]| -> Result<runs::SortedBatch<u64>> {
+            unsafe { runs::SortedBatch::from_sorted(Buffer::from_host(pool.clone(), xs)?, xs.len()) }
+        };
+        let mut state = DeviceRadixRun::<u64, u32, ()>::new_set(pool.clone(), PARAMS, 64)?;
+        let large = u32::MAX as u64 - 1;
+        // Even one directory band for this observed low code costs >15 GiB.
+        state.pair_cache.consider(|| 1 << 24, 1 << 19, &packing, None);
+        let before = crate::pair_bitmap::UPDATE_BATCHES.get();
+        unsafe { state.append_sorted(sorted(&[1, large])?)?; }
+        assert!(state.pair_cache.index.is_none());
+        assert!(!state.pair_cache.update_needed());
+        assert_eq!(crate::pair_bitmap::UPDATE_BATCHES.get(), before);
+        assert_eq!(state.uncommitted(sorted(&[0, 1, large, large + 1])?)?.buffer().to_host()?,
+            [0, large + 1]);
         Ok(())
     }
 
@@ -4568,12 +4663,10 @@ mod set_representation_tests {
         let bag = (0..3000u64).map(|i| ((i * 7) % 4) << 8 | (i * 3 + i / 5) % 8).collect::<Vec<_>>();
         let input = Buffer::from_host(pool.clone(), &bag)?;
         let distinct = bag.iter().copied().collect::<std::collections::BTreeSet<_>>();
-        // Plain runs; a complete pair index; an overflowed one (a key outside
-        // the tiny index's major domain), which must fall back to the runs.
-        for case in 0..3 {
+        // The indexed and ordinary paths must agree.
+        for indexed in [false, true] {
             let mut state = DeviceRadixRun::<u64, u32, ()>::new_set(pool.clone(), PARAMS, 16)?;
-            let mut committed = vec![0u64, 3, 1 << 8 | 1, 1 << 8 | 5];
-            if case == 2 { committed.push(8 << 8); }
+            let committed = vec![0u64, 3, 1 << 8, 1 << 8 | 3];
             let index = crate::pair_bitmap::Index::tiny(&pool)?;
             let run = sorted(&committed)?;
             index.insert(run.buffer().ptr().cast_const(), committed.len())?;
@@ -4582,7 +4675,7 @@ mod set_representation_tests {
             let mut group = crate::AdmissionCounts::new(pool.clone(), 1)?;
             let reads = crate::readback_count();
             let ticket = state.set_ops().pending_counted(input.ptr().cast_const(), bag.len(),
-                &state.accepted_views(), (case != 0).then_some(&*index), Some(&mut group))?;
+                &state.accepted_views(), indexed.then_some(&*index), Some(&mut group))?;
             let snapshot = group.observe()?;
             let (fresh, count) = ticket.resolve_in(&snapshot)?;
             assert_eq!(crate::readback_count(), reads + 1);
@@ -4834,6 +4927,16 @@ mod set_representation_tests {
     }
 
     #[test]
+    fn only_canonical_sorted_edb_is_adoptable() {
+        let mut sorted = vec![0u64, 0, 1, 1, 9];
+        assert!(runs::prepare_edb(&mut sorted));
+        assert_eq!(sorted, [0, 1, 9]);
+        let mut unsorted = vec![0u64, 0, 9, 1];
+        assert!(!runs::prepare_edb(&mut unsorted));
+        assert_eq!(unsorted, [0, 0, 9, 1]);
+    }
+
+    #[test]
     fn admitted_rows_reorder_by_portions() -> Result<()> {
         let pool = Pool::new(0, 0, 0)?;
         let packing = Packing::with_columns(&[crate::Column::U32, crate::Column::U32])?;
@@ -4853,6 +4956,24 @@ mod set_representation_tests {
                 pack(&swapped, &[(0, 5), (3, 2), (7, 6), (8, 4), (9, 1)])?
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn reorder_skips_unaligned_suffix_across_lane_boundary() -> Result<()> {
+        let pool = Pool::new(0, 0, 0)?;
+        let packing = Packing::new(&[29, 21, 25, 19])?;
+        let perm = [2, 0, 1, 3];
+        let target = packing.permute(&perm)?;
+        let mut rows: Vec<_> = (0..9011i128).map(|i| [i / 11, i % 11, (i * 151) % 31, (i * 79) % 127]).collect();
+        rows.sort();
+        let keys: Vec<_> = rows.iter().map(|row| packing.pack::<u128>(row)).collect::<Result<_>>()?;
+        let batch = unsafe { runs::SortedBatch::from_sorted(Buffer::from_host(pool.clone(), &keys)?, keys.len())? };
+        let state = DeviceRadixRun::<u128, u32, ()>::new_set(pool, PARAMS, packing.bits())?;
+        let reordered = unsafe { state.reorder_unique(&packing, &batch, &perm, 256)? };
+        let mut expected: Vec<_> = rows.iter().map(|&[a,b,c,d]| target.pack::<u128>(&[c,a,b,d])).collect::<Result<_>>()?;
+        expected.sort();
+        assert_eq!(reordered.buffer().to_host()?, expected);
         Ok(())
     }
 

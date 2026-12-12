@@ -52,13 +52,31 @@ mod shared_directory_kernels {
     }}
 }
 
+const SHARED_BLOCK_THREADS: usize = 256;
+const MAX_SHARED_BLOCKS: usize = 65535;
+
+fn grid_blocks(n: usize) -> usize {
+    n.div_ceil(SHARED_BLOCK_THREADS).clamp(1, MAX_SHARED_BLOCKS)
+}
+
 pub fn grid(n: usize) -> cuda_core::LaunchConfig1D {
-    cuda_core::LaunchConfig1D::new(n.div_ceil(256).clamp(1,65535) as u32, 256, 0)
+    cuda_core::LaunchConfig1D::new(grid_blocks(n) as u32, SHARED_BLOCK_THREADS as u32, 0)
 }
 
 /// Descriptor capacity of the split prefix launch pair; ranges beyond it stay
 /// inline in the root thread, so the bound affects balance, never results.
 pub const SPLIT_DESCRIPTORS: usize = 1 << 16;
+/// Low bits of a descriptor ticket are the first child rank; high bits are
+/// the descriptor index. A lane can overrun capacity only once before it
+/// stops reserving. Both bounds include those outstanding tickets.
+pub const SPLIT_RANK_BITS: u32 = 39;
+const _: () = assert!(SPLIT_DESCRIPTORS + MAX_SHARED_BLOCKS * SHARED_BLOCK_THREADS
+    < (1usize << (64 - SPLIT_RANK_BITS)));
+
+pub fn split_chunk_limit(root_len: usize) -> u64 {
+    let max_tickets = SPLIT_DESCRIPTORS + grid_blocks(root_len) * SHARED_BLOCK_THREADS;
+    ((1u64 << SPLIT_RANK_BITS) - 1) / max_tickets as u64
+}
 /// Grid of the children launch: its size is a device count, so cover the
 /// chip (142 SMs x 4 blocks) and stride; an empty launch exits at once.
 pub fn spread_grid() -> cuda_core::LaunchConfig1D {

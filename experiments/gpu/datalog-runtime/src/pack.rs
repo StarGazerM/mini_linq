@@ -436,6 +436,21 @@ impl Packing {
         Ok(())
     }
 
+    /// In source-sorted input, fixing the promoted fields leaves the other
+    /// fields lexicographically ordered by source index. The longest increasing
+    /// destination suffix therefore needs no LSD passes.
+    pub(crate) fn ordered_suffix_bits(&self, order: &[usize]) -> Result<u32> {
+        self.check_order(order)?;
+        let mut previous = self.len();
+        let mut bits = 0;
+        for &index in order.iter().rev() {
+            if index >= previous { break; }
+            bits += self.fields[index].bits;
+            previous = index;
+        }
+        Ok(bits)
+    }
+
     /// `order[destination_column]` selects its original source column.
     pub fn permute(&self, order: &[usize]) -> Result<Self> {
         self.check_order(order)?;

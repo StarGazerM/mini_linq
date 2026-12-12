@@ -128,8 +128,8 @@ pub(crate) fn lower(group: &RoundShared, heads: &std::collections::BTreeSet<usiz
     // DL-RoundShared split: the first range after the root is the measured
     // unbounded fan-out (one root thread otherwise walks it serially). Read
     // it as a sorted radix interval: the same leading-key multiset as its hash
-    // directory. A range longer than 8 rows becomes one descriptor whose
-    // children a second launch spreads over the whole grid; one 64-bit atomic
+    // directory. A range longer than 8 rows becomes one or more descriptors;
+    // a second launch spreads their children over the whole grid. One atomic
     // per descriptor yields its index and child offset together, so offsets
     // are monotone in index. Short ranges, and ranges past the fixed
     // descriptor capacity, stay inline exactly as in the unsplit kernel.
@@ -155,39 +155,36 @@ pub(crate) fn lower(group: &RoundShared, heads: &std::collections::BTreeSet<usiz
             let (low,high,fits) = encode_prefix(src1,values.as_ptr(),#nk1);
             if fits { let mut r = 0; while r < src1.keys.run_count {
                 let (mut row,end) = interval(run(src1.keys,r),low,high);
-                let mut inline = true;
-                let len = end - row;
-                let mask = (1u64 << 40) - 1;
-                if len > 8 && len <= mask {
-                    // One count and one starting child rank, in the same order.
-                    // Do not let an unheld range overflow either packed field.
+                let bits = ::gpu_datalog_runtime::shared_prefix::SPLIT_RANK_BITS;
+                let mask = (1u64 << bits) - 1;
+                while can_reserve && end - row > 8 {
                     let count = DeviceAtomicU64::from_ptr(dcount);
-                    let mut old = count.load(Relaxed);
-                    while old >> 40 < dcap && (old & mask) <= mask - len {
-                        match count.compare_exchange(old, old + (1u64 << 40) + len, Relaxed, Relaxed) {
-                            Ok(_) => {
-                                let idx = (old >> 40) as usize;
-                                let d = desc.add(idx * #words);
-                                *d = r; *d.add(1) = row as u32; *d.add(2) = (row >> 32) as u32;
-                                #(#put)*
-                                *dstart.add(idx) = old & mask;
-                                inline = false;
-                                break;
-                            }
-                            Err(observed) => old = observed,
-                        }
-                    }
+                    if count.load(Relaxed) >> bits >= dcap { can_reserve = false; break; }
+                    let len = (end - row).min(chunk_limit);
+                    let ticket = count.fetch_add((1u64 << bits) + len, Relaxed);
+                    let idx = ticket >> bits;
+                    if idx >= dcap { can_reserve = false; break; }
+                    let d = desc.add(idx as usize * #words);
+                    *d = r; *d.add(1) = row as u32; *d.add(2) = (row >> 32) as u32;
+                    #(#put)*
+                    let start = ticket & mask;
+                    *dstart.add(idx as usize) = start;
+                    // Late (unheld) tickets advance the counter too. Only the
+                    // final held slot owns the authoritative child-end sentinel.
+                    if idx + 1 == dcap { *dstart.add(dcap as usize) = start + len; }
+                    row += len;
                 }
-                if inline { while row < end { #load1 #tail row += 1; } }
+                while row < end { #load1 #tail row += 1; }
                 r += 1;
             }}
         }};
         let body_a = loops(&sp[..1],0,emit);
         let body_b = quote! {
             let packed = *dcount;
-            let held = packed >> 40;
+            let bits = ::gpu_datalog_runtime::shared_prefix::SPLIT_RANK_BITS;
+            let held = (packed >> bits).min(dcap);
             if held != 0 {
-                let n = packed & ((1u64 << 40) - 1);
+                let n = if held == dcap { *dstart.add(dcap as usize) } else { packed & ((1u64 << bits) - 1) };
                 let mut c = shared_tid() as u64;
                 while c < n {
                     let mut a = 0u64; let mut b = held;
@@ -206,8 +203,8 @@ pub(crate) fn lower(group: &RoundShared, heads: &std::collections::BTreeSet<usiz
         let (params_a,bounds_a,words_a) = reads(&sp,0);
         let (params_b,bounds_b,words_b) = reads(&sp[1..],1);
         kernels.extend(quote! {
-            #attr pub fn #split_a #bounds_a(#(#params_a,)* desc:*mut u32, dstart:*mut u64, dcount:*mut u64, dcap:u64, out:*mut u32, cap:u64, cursor:*mut u64) { unsafe { #body_a } }
-            #attr pub fn #split_b #bounds_b(#(#params_b,)* desc:*const u32, dstart:*const u64, dcount:*const u64, out:*mut u32, cap:u64, cursor:*mut u64) { unsafe { #body_b } }
+            #attr pub fn #split_a #bounds_a(#(#params_a,)* desc:*mut u32, dstart:*mut u64, dcount:*mut u64, dcap:u64, chunk_limit:u64, out:*mut u32, cap:u64, cursor:*mut u64) { unsafe { let mut can_reserve = true; #body_a } }
+            #attr pub fn #split_b #bounds_b(#(#params_b,)* desc:*const u32, dstart:*const u64, dcount:*const u64, dcap:u64, out:*mut u32, cap:u64, cursor:*mut u64) { unsafe { #body_b } }
         });
         (words, split_a, split_b, words_a, words_b, sp[1].host.clone())
     });
@@ -259,13 +256,14 @@ pub(crate) fn lower(group: &RoundShared, heads: &std::collections::BTreeSet<usiz
             let launch = quote! {{
                     let __split_view = #host1.view_on(&__cq_gpu_pool)?;
                     let __dcap = ::gpu_datalog_runtime::shared_prefix::SPLIT_DESCRIPTORS;
+                    let __chunk_limit = ::gpu_datalog_runtime::shared_prefix::split_chunk_limit(#root.len());
                     let __desc = ::gpu_datalog_runtime::Buffer::<u32>::uninitialized(__cq_gpu_pool.clone(), __dcap * #words)?;
-                    let __dstart = ::gpu_datalog_runtime::Buffer::<u64>::uninitialized(__cq_gpu_pool.clone(), __dcap)?;
+                    let __dstart = ::gpu_datalog_runtime::Buffer::<u64>::uninitialized(__cq_gpu_pool.clone(), __dcap + 1)?;
                     let __dcount = ::gpu_datalog_runtime::Buffer::<u64>::zeroed(__cq_gpu_pool.clone(), 1)?;
                     #instance.#split_a(__cq_gpu_pool.stream(), &#instance.#prepare_a #words_a (::gpu_datalog_runtime::shared_prefix::grid(#root.len()))?,
-                        #first, __split_view, #(#rest,)* __desc.ptr(), __dstart.ptr(), __dcount.ptr(), __dcap as u64, out, cap, cursor)?;
+                        #first, __split_view, #(#rest,)* __desc.ptr(), __dstart.ptr(), __dcount.ptr(), __dcap as u64, __chunk_limit, out, cap, cursor)?;
                     #instance.#split_b(__cq_gpu_pool.stream(), &#instance.#prepare_b #words_b (::gpu_datalog_runtime::shared_prefix::spread_grid())?,
-                        __split_view, #(#rest,)* __desc.ptr(), __dstart.ptr(), __dcount.ptr(), out, cap, cursor)?;
+                        __split_view, #(#rest,)* __desc.ptr(), __dstart.ptr(), __dcount.ptr(), __dcap as u64, out, cap, cursor)?;
                     Ok(())
             }};
             (launch.clone(), launch)

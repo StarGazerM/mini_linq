@@ -563,6 +563,33 @@ fn publication_code(
             #canonical.resolve_admission(#pending, &__cq_admit_snapshot, &#packing, #permutation)?
         };
     };
+    // The prior delta and every maintained delta order have the same rows.
+    // During recursion, replacing an already empty delta with an empty bag
+    // changes neither the full index nor any view. A nonempty old delta MUST
+    // still go through publication to clear it. Preserve diagnostic events.
+    let (prepare, resolve, publish) = if phase == round::schedule::STEP
+        && transaction.operations.iter().any(|op| op.kind == "delta_swap")
+    {
+        let delta = relation.delta_host.as_ref().expect("checked delta swap");
+        let bridge = small_cut.then(|| quote!(|| __cq_cut_fresh.is_some()));
+        let needed = quote! {
+            #size != 0 || !#delta.is_empty() #bridge
+                || ::gpu_datalog_runtime::profiling() || ::gpu_datalog_runtime::trace_kernels()
+        };
+        let prepare = quote! {
+            #start
+            let #pending = if #needed { Some(#submit) } else { None };
+            ::std::mem::drop(#candidates);
+        };
+        let resolve = quote! {
+            let #fresh = if let Some(#pending) = #pending {
+                #resolve
+                Some(#fresh)
+            } else { None };
+        };
+        let publish = quote!(if let Some(#fresh) = #fresh { #publish });
+        (prepare, resolve, publish)
+    } else { (prepare, resolve, publish) };
     Ok(AdmissionCode {
         serial: quote!({
             let mut __cq_admit_group = ::gpu_datalog_runtime::AdmissionCounts::new(__cq_gpu_pool.clone(), 1)?;
@@ -1374,7 +1401,16 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
         let columns = record.input.columns.iter().map(|column| &column.storage);
         let upload = format_ident!("__cq_gpu_upload");
         let fresh = local("fresh", index);
-        let admit = admission(program, context, index, &upload, &fresh);
+        let fallback = admission(program, context, index, &upload, &fresh);
+        let (check_order, admit) = if record.candidate_order == "canonical" {
+            (quote!(let ordered = ::gpu_datalog_runtime::prepare_edb(&mut words);), quote!(
+                let #fresh = if ordered {
+                    // SAFETY: prepare_edb established strict packed order, and this
+                    // is the initial admission against an empty canonical set.
+                    unsafe { ::gpu_datalog_runtime::SortedBatch::from_sorted(#upload, words.len())? }
+                } else { #fallback #fresh };
+            ))
+        } else { (quote!(), fallback) };
         let orders = admitted_orders(program, index, &fresh);
         let layouts = context
             .layouts
@@ -1396,9 +1432,10 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                     __cq_gpu_edb_phase("edb/input", #name);
                     let host = &(#expression);
                     __cq_gpu_edb_phase("edb/pack", #name);
-                    let words = ::cq_storage::rows::Rows::rows(host)
+                    let mut words = ::cq_storage::rows::Rows::rows(host)
                         .map(<(#(#columns,)*) as ::gpu_datalog_runtime::ScalarTuple>::pack_row::<#word>)
                         .collect::<::std::vec::Vec<_>>();
+                    #check_order
                     __cq_gpu_edb_phase("edb/upload", #name);
                     let #upload = ::gpu_datalog_runtime::Buffer::from_host_async(__cq_gpu_pool.clone(), &words)?;
                     __cq_gpu_edb_phase("edb/admit", #name);
@@ -1427,9 +1464,10 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                 let host = &(#expression);
                 let __cq_gpu_guards = (#(#tests,)*);
                 __cq_gpu_edb_phase("edb/pack", #name);
-                let words = ::cq_storage::rows::Rows::rows(host)
+                let mut words = ::cq_storage::rows::Rows::rows(host)
                     .map(<(#(#columns,)*) as ::gpu_datalog_runtime::ScalarTuple>::pack_row::<#word>)
                     .collect::<::std::vec::Vec<_>>();
+                #check_order
                 __cq_gpu_edb_phase("edb/upload", #name);
                 let #upload = ::gpu_datalog_runtime::Buffer::from_host_async(__cq_gpu_pool.clone(), &words)?;
                 __cq_gpu_edb_phase("edb/admit", #name);

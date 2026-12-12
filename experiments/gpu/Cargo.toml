@@ -22,6 +22,12 @@ serde_json = "1"
 # (join-lab/xarch/XarchHeadHost-data/event-deferral.patch).
 [patch."https://github.com/StarGazerM/rccl.git"]
 rccl-memory = { path = "vendor/rccl-memory" }
+# Same pinned RCCL revision, with device-side constant-digit scheduling.
+rccl-cub = { path = "vendor/rccl-cub" }
+
+[patch."https://github.com/StarGazerM/cuda-oxide.git"]
+cuda-core = { path = "vendor/cuda-core" }
+cuda-host = { path = "vendor/cuda-host" }
 
 [profile.release]
 lto = false

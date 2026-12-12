@@ -1,0 +1,183 @@
+[package]
+name = "rccl-cub"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+description = "Device-wide and cooperative CUDA primitives for RCCL"
+homepage = "https://github.com/StarGazerM/rccl"
+repository = "https://github.com/StarGazerM/rccl"
+documentation = "https://docs.rs/rccl-cub"
+readme = "README.md"
+include = ["src/**", "examples/**", "README.md", "LICENSE-*", "Cargo.toml"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = [
+    'cfg(cuda_arch_ge_80)',
+    'cfg(cuda_arch_ge_90)',
+    'cfg(cuda_arch_ge_100)',
+] }
+
+[features]
+cuda-oxide-example = []
+
+[dependencies]
+cuda-core = { git = "https://github.com/StarGazerM/cuda-oxide.git", rev = "57eacecc081fe1809a815ae4ca32643884dce15b" }
+cuda-device = { git = "https://github.com/StarGazerM/cuda-oxide.git", rev = "57eacecc081fe1809a815ae4ca32643884dce15b" }
+cuda-host = { git = "https://github.com/StarGazerM/cuda-oxide.git", rev = "57eacecc081fe1809a815ae4ca32643884dce15b" }
+rccl-memory = { path = "../rccl-memory" }
+
+[[example]]
+name = "warp_reduce"
+path = "examples/warp_reduce.rs"
+test = false
+required-features = ["cuda-oxide-example"]
+
+[[example]]
+name = "warp_reduce_catch2"
+path = "examples/warp_reduce_catch2.rs"
+test = false
+required-features = ["cuda-oxide-example"]
+
+[[example]]
+name = "warp_reduce_catch2_f32"
+path = "examples/warp_reduce_catch2_f32.rs"
+test = false
+required-features = ["cuda-oxide-example"]
+
+[[example]]
+name = "warp_reduce_benchmark"
+path = "examples/warp_reduce_benchmark.rs"
+test = false
+required-features = ["cuda-oxide-example"]
+
+[[example]]
+name = "device_ordering_probe"
+path = "examples/device_ordering_probe.rs"
+test = false
+required-features = ["cuda-oxide-example"]
+
+[[example]]
+name = "device_merge_sort_keys_probe"
+path = "examples/device_merge_sort_keys_probe.rs"
+test = false
+required-features = ["cuda-oxide-example"]
+
+[[example]]
+name = "device_merge_sort_keys_benchmark"
+path = "examples/device_merge_sort_keys_benchmark.rs"
+test = false
+required-features = ["cuda-oxide-example"]
+
+[[example]]
+name = "device_merge_sort_pairs_probe"
+path = "examples/device_merge_sort_pairs_probe.rs"
+test = false
+required-features = ["cuda-oxide-example"]
+
+[[example]]
+name = "device_merge_sort_pairs_benchmark"
+path = "examples/device_merge_sort_pairs_benchmark.rs"
+test = false
+required-features = ["cuda-oxide-example"]
+
+[[example]]
+name = "device_radix_sort_keys_probe"
+path = "examples/device_radix_sort_keys_probe.rs"
+test = false
+required-features = ["cuda-oxide-example"]
+
+[[example]]
+name = "device_radix_sort_pairs_probe"
+path = "examples/device_radix_sort_pairs_probe.rs"
+test = false
+required-features = ["cuda-oxide-example"]
+
+[[example]]
+name = "device_radix_sort_single_tile_probe"
+path = "examples/device_radix_sort_single_tile_probe.rs"
+test = false
+required-features = ["cuda-oxide-example"]
+
+[[example]]
+name = "device_radix_sort_single_tile_pairs_probe"
+path = "examples/device_radix_sort_single_tile_pairs_probe.rs"
+test = false
+required-features = ["cuda-oxide-example"]
+
+[[example]]
+name = "device_ordering_benchmark"
+path = "examples/device_ordering_benchmark.rs"
+test = false
+required-features = ["cuda-oxide-example"]
+
+[[example]]
+name = "device_histogram_counters_32"
+path = "examples/device_histogram_counters_32.rs"
+test = false
+required-features = ["cuda-oxide-example"]
+
+[[example]]
+name = "device_histogram_counters_64"
+path = "examples/device_histogram_counters_64.rs"
+test = false
+required-features = ["cuda-oxide-example"]
+
+[[example]]
+name = "device_histogram_probe"
+path = "examples/device_histogram_probe.rs"
+test = false
+required-features = ["cuda-oxide-example"]
+
+[[example]]
+name = "device_histogram_types_8"
+path = "examples/device_histogram_types_8.rs"
+test = false
+required-features = ["cuda-oxide-example"]
+
+[[example]]
+name = "device_histogram_types_16"
+path = "examples/device_histogram_types_16.rs"
+test = false
+required-features = ["cuda-oxide-example"]
+
+[[example]]
+name = "device_histogram_types_32"
+path = "examples/device_histogram_types_32.rs"
+test = false
+required-features = ["cuda-oxide-example"]
+
+[[example]]
+name = "device_histogram_types_64"
+path = "examples/device_histogram_types_64.rs"
+test = false
+required-features = ["cuda-oxide-example"]
+
+[[example]]
+name = "device_histogram_benchmark"
+path = "examples/device_histogram_benchmark.rs"
+test = false
+required-features = ["cuda-oxide-example"]
+
+[[example]]
+name = "device_reduce_sum_benchmark"
+path = "examples/device_reduce_sum_benchmark.rs"
+test = false
+required-features = ["cuda-oxide-example"]
+
+[[example]]
+name = "block_scan_benchmark"
+path = "examples/block_scan_benchmark.rs"
+test = false
+required-features = ["cuda-oxide-example"]
+
+[[example]]
+name = "block_scan_probe"
+path = "examples/block_scan_probe.rs"
+test = false
+required-features = ["cuda-oxide-example"]
+
+[[example]]
+name = "device_radix_sort_alternating_probe"
+path = "examples/device_radix_sort_alternating_probe.rs"
+test = false
+required-features = ["cuda-oxide-example"]

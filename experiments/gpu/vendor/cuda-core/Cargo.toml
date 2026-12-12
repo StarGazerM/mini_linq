@@ -1,0 +1,36 @@
+[package]
+name = "cuda-core"
+description = "Idiomatic CUDA API."
+version = "0.5.0"
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0"
+authors = ["Melih Elibol"]
+repository = "https://github.com/NVIDIA/cuda-rust"
+readme = "README.md"
+
+[dependencies]
+cuda-bindings = { git = "https://github.com/StarGazerM/cuda-oxide.git", rev = "57eacecc081fe1809a815ae4ca32643884dce15b" }
+cuda-core-derive = { git = "https://github.com/StarGazerM/cuda-oxide.git", rev = "57eacecc081fe1809a815ae4ca32643884dce15b" }
+anyhow = "1"
+half = { version = "2" }
+oxide-artifacts = { version = "0.2.1", features = ["object-read"] }
+
+[dev-dependencies]
+trybuild = "1"
+
+[features]
+# Nightly-only: DeviceCopy for the unstable f16 primitive.
+f16 = []
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+missing_safety_doc = "allow"
+type_complexity = "allow"
+too_many_arguments = "allow"
+needless_range_loop = "allow"
+large_enum_variant = "allow"
+single_range_in_vec_init = "allow"

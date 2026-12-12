@@ -359,10 +359,7 @@ fn stream_id(stream: &CudaStream) -> Result<u64, MemoryError> {
     if stream.cu_stream().is_null() {
         return Ok(u64::MAX);
     }
-    stream.context().bind_to_thread()?;
-    let mut id = 0u64;
-    unsafe { sys::cuStreamGetId(stream.cu_stream(), &mut id).result()? };
-    Ok(id)
+    Ok(stream.id()?)
 }
 
 fn record_ready(

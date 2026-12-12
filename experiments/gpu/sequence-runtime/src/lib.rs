@@ -1595,8 +1595,8 @@ impl<'pool> RangeBuilder<'pool> {
         let keys = temporary::<u32>(pool, 2 * rows)?;
         let values = temporary::<u32>(pool, 2 * rows)?;
         // `lanes` extrema words, then per lane four i32 tile counters (two
-        // words) and the 4 x 256 digit bins of its one-sweep passes.
-        const LANE_WORDS: usize = 2 + kernels::TIGHT_PASSES * 256;
+        // words), four 256-bucket histograms, and their constant-digit mask.
+        const LANE_WORDS: usize = 2 + kernels::TIGHT_PASSES * 256 + 1;
         let control_words = lanes + if single { 0 } else { lanes * LANE_WORDS };
         let control = temporary::<u64>(pool, control_words)?;
         unsafe {
@@ -1637,7 +1637,8 @@ impl<'pool> RangeBuilder<'pool> {
             module.tight_histogram(stream, &module.prepare_tight_histogram(LaunchConfig1D::new(resident, 128, 0))?,
                 keys_a, rows as u32, count, extrema(lane), bins)?;
             module.tight_exclusive_sum(stream,
-                &module.prepare_tight_exclusive_sum(LaunchConfig1D::new(kernels::TIGHT_PASSES as u32, 256, 0))?, bins)?;
+                &module.prepare_tight_exclusive_sum(LaunchConfig1D::new(kernels::TIGHT_PASSES as u32, 256, 0))?,
+                bins, rows as u32, count, extrema(lane))?;
             let lookback = lookback.as_ref().ok_or("radix lookback missing")?;
             let onesweep = module.prepare_tight_onesweep(LaunchConfig1D::new(tiles as u32, kernels::TIGHT_THREADS as u32, 0))?;
             for pass in 0..kernels::TIGHT_PASSES {

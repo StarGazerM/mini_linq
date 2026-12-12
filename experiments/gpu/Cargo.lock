@@ -1257,7 +1257,6 @@ dependencies = [
 [[package]]
 name = "cuda-core"
 version = "0.5.0"
-source = "git+https://github.com/StarGazerM/cuda-oxide.git?rev=57eacecc081fe1809a815ae4ca32643884dce15b#57eacecc081fe1809a815ae4ca32643884dce15b"
 dependencies = [
  "anyhow",
  "cuda-bindings",
@@ -1287,7 +1286,6 @@ dependencies = [
 [[package]]
 name = "cuda-host"
 version = "0.2.1"
-source = "git+https://github.com/StarGazerM/cuda-oxide.git?rev=57eacecc081fe1809a815ae4ca32643884dce15b#57eacecc081fe1809a815ae4ca32643884dce15b"
 dependencies = [
  "cuda-artifact-finalizer",
  "cuda-core",
@@ -1295,6 +1293,7 @@ dependencies = [
  "cuda-macros",
  "half",
  "libc",
+ "object",
  "oxide-artifacts",
  "ptx-parse",
  "reserved-oxide-symbols",
@@ -2123,7 +2122,6 @@ dependencies = [
 [[package]]
 name = "rccl-cub"
 version = "0.1.0"
-source = "git+https://github.com/StarGazerM/rccl.git?rev=317e8bf11936af91533e5da16370b9eac7bb81a2#317e8bf11936af91533e5da16370b9eac7bb81a2"
 dependencies = [
  "cuda-core",
  "cuda-device",

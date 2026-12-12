@@ -2,16 +2,21 @@
 //! committed runs remain authoritative; this index can always be discarded.
 use crate::{Buffer, Packing, Pool, Result};
 use cuda_core::{DeviceCopy, IntoResult, LaunchConfig1D};
-use std::sync::{Arc, OnceLock, atomic::{AtomicBool, Ordering}};
+use std::sync::{Arc, OnceLock, atomic::{AtomicBool, AtomicU32, Ordering}};
 
 // Only contend for this extra memory once a large *admission* actually occurs.
 const MIN_COMMITTED: usize = 1 << 24;
 const MIN_QUERY: usize = 1 << 19;
-const MAX_CODES: u32 = 1 << 22;
 const MAX_RANKS: u32 = 1 << 16;
 const LEAF: u32 = 2048;
 const MAX_BYTES: usize = 2 << 30;
+const EXHAUSTED: u32 = 1;
+const OUT_OF_RANGE: u32 = 2;
 static IN_USE: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+thread_local! { pub(crate) static UPDATE_BATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+pub(crate) static TEST_LEASE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 struct Lease;
 impl Drop for Lease {
     fn drop(&mut self) { IN_USE.store(false, Ordering::Release); }
@@ -34,7 +39,8 @@ unsafe impl DeviceCopy for View {}
 
 #[derive(Default)]
 pub(crate) struct Cache {
-    plan: OnceLock<Option<Shape>>,
+    // Most-significant and least-significant packed widths, in index order.
+    plan: OnceLock<Option<(u32, u32)>>,
     attempted: bool,
     pub(crate) index: Option<Box<Index>>,
 }
@@ -55,34 +61,64 @@ impl Cache {
                 _ => return None,
             };
             if a > 32 || b > 32 { return None; }
-            let domain = |bits: u32| (1u64 << bits).min(MAX_CODES as u64) as u32;
-            let major = domain(a);
-            Some(Shape { shift: b, major, minor: domain(b), ranks: major.min(MAX_RANKS), pages: 0 })
+            Some((a, b))
         });
     }
     pub(crate) fn update_needed(&self) -> bool {
         self.index.is_some() || !self.attempted && self.plan.get().is_some_and(Option::is_some)
     }
-    pub(crate) fn begin(&mut self, pool: &Arc<Pool>) -> Result<Option<Box<Index>>> {
+    pub(crate) fn build<I>(&mut self, pool: &Arc<Pool>, runs: I) -> Result<Option<Box<Index>>>
+    where I: Iterator<Item = (*const u64, usize)> + Clone {
         self.attempted = true;
-        let Some(s) = self.plan.get().copied().flatten() else { return Ok(None); };
+        let Some((high, shift)) = self.plan.get().copied().flatten() else { return Ok(None); };
+        if IN_USE.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return Ok(None);
+        }
+        let lease = Lease;
         pool.context().bind_to_thread()?;
         let (mut free, mut total) = (0, 0);
         unsafe { cuda_core::sys::cuMemGetInfo_v2(&mut free, &mut total).result()?; }
         // Leave at least 3/4 of currently free VRAM and 15/16 of the card for
         // relation data and scratch. A process-wide lease caps simultaneous caches.
         let budget = MAX_BYTES.min(total / 16).min(free / 4);
-        let directory_entries = s.ranks.div_ceil(LEAF) as usize * s.minor as usize;
-        let fixed = 4 * (s.major as usize + directory_entries + 3);
-        let available_pages = budget.saturating_sub(fixed) / (LEAF as usize / 8);
-        if available_pages < directory_entries.min(1 << 19)
-            || IN_USE.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err()
-        {
-            return Ok(None);
+        let module = unsafe { kernels::load(pool.context())? };
+        let bounds = Buffer::<u32>::zeroed(pool.clone(), 2)?;
+        for (keys, len) in runs.clone() {
+            if len == 0 { continue; }
+            let cfg = LaunchConfig1D::new(len.div_ceil(256).min(1024) as u32, 256, 0);
+            module.code_maxima(pool.stream(), &module.prepare_code_maxima(cfg)?, keys, len, shift, bounds.ptr())?;
         }
-        let pages = available_pages.min(directory_entries) as u32;
-        let index = Index::new(pool, Shape { pages, ..s }, Some(Lease))?;
-        Ok(Some(Box::new(index)))
+        let max = bounds.to_host()?;
+        let Some(s) = Shape::for_codes(high, shift, [max[0], max[1]], budget) else { return Ok(None); };
+        let index = Box::new(Index::new(pool, s, Some(lease), module)?);
+        for (keys, len) in runs {
+            index.insert(keys, len)?;
+        }
+        Ok(Some(index))
+    }
+}
+
+impl Shape {
+    fn for_codes(high: u32, shift: u32, max: [u32; 2], budget: usize) -> Option<Self> {
+        // Leave geometric room for a growing domain. If even that headroom
+        // would disqualify the cache, try just the measured extent.
+        let extent = |last: u32, bits: u32, grow: bool| {
+            let n = last as u64 + 1;
+            (n + if grow { n / 8 } else { 0 }).min(1u64 << bits).min(u32::MAX as u64) as u32
+        };
+        if max.contains(&u32::MAX) { return None; } // raw-code table alone would exceed MAX_BYTES
+        for grow in [true, false] {
+            let major = extent(max[0], high, grow);
+            let minor = extent(max[1], shift, grow);
+            let ranks = major.min(MAX_RANKS);
+            let entries = ranks.div_ceil(LEAF) as usize * minor as usize;
+            let fixed = 4 * (major as usize + entries + 3);
+            let pages = (budget.saturating_sub(fixed) / (LEAF as usize / 8)).min(entries);
+            if pages >= entries.min(1 << 19) {
+                return Some(Self { shift, major, minor, ranks, pages: pages as u32 });
+            }
+        }
+        None
     }
 }
 
@@ -92,22 +128,26 @@ pub(crate) struct Index {
     dir: Buffer<u32>,
     bits: Buffer<u32>,
     meta: Buffer<u32>,
+    // Updated only from a status word sampled along with an existing admission
+    // count. A pending count group can retain this word, never the device index.
+    pub(crate) observed: Arc<AtomicU32>,
     module: kernels::LoadedModule,
     _lease: Option<Lease>,
 }
 impl Index {
     #[cfg(test)]
     pub(crate) fn tiny(pool: &Arc<Pool>) -> Result<Box<Self>> {
-        Ok(Box::new(Self::new(pool, Shape { shift: 8, major: 8, minor: 8, ranks: 2, pages: 2 }, None)?))
+        Ok(Box::new(Self::new(pool, Shape { shift: 8, major: 8, minor: 8, ranks: 2, pages: 2 }, None, unsafe { kernels::load(pool.context())? })?))
     }
-    fn new(pool: &Arc<Pool>, s: Shape, lease: Option<Lease>) -> Result<Self> {
+    fn new(pool: &Arc<Pool>, s: Shape, lease: Option<Lease>, module: kernels::LoadedModule) -> Result<Self> {
         Ok(Self {
             shape: s,
             rank: Buffer::zeroed(pool.clone(), s.major as usize)?,
             dir: Buffer::zeroed(pool.clone(), s.ranks.div_ceil(LEAF) as usize * s.minor as usize)?,
             bits: Buffer::zeroed(pool.clone(), s.pages as usize * (LEAF / 32) as usize)?,
             meta: Buffer::zeroed(pool.clone(), 3)?,
-            module: unsafe { kernels::load(pool.context())? },
+            observed: Arc::new(AtomicU32::new(0)),
+            module,
             _lease: lease,
         })
     }
@@ -119,6 +159,8 @@ impl Index {
     }
     pub(crate) fn insert(&self, keys: *const u64, n: usize) -> Result<()> {
         for off in (0..n).step_by(u32::MAX as usize) {
+            #[cfg(test)]
+            UPDATE_BATCHES.set(UPDATE_BATCHES.get() + 1);
             let count = (n - off).min(u32::MAX as usize) as u32;
             let keys = keys.wrapping_add(off);
             let cfg = || LaunchConfig1D::new(count.div_ceil(256), 256, 0);
@@ -129,18 +171,20 @@ impl Index {
         }
         Ok(())
     }
-    /// On overflow a miss is not evidence of absence. The same lookup kernel
-    /// consults the authoritative committed generation, never the partial
-    /// cache alone. No completion flag or page cursor leaves the device.
+    pub(crate) fn status(&self) -> u32 { self.observed.load(Ordering::Relaxed) }
+    pub(crate) fn outgrew_domain(status: u32) -> bool { status == OUT_OF_RANGE }
+
+    /// Until the next count observation the host may not know of an overflow.
+    /// The stream-ordered device flag is authoritative: search the runs if set.
     /// A non-null `heads` word marks `keys` sorted with duplicates: only the
     /// first of each equal run is flagged, and their number is added to it.
     pub(crate) fn absent(&self, keys: *const u64, n: usize, flags: *mut u32,
-        runs: *const crate::runs::RunView<u64>, count_runs: u32, heads: *mut u64) -> Result<()> {
+        runs: *const crate::runs::RunView<u64>, count_runs: u32, heads: *mut u64, status: *mut u64) -> Result<()> {
         for off in (0..n).step_by(u32::MAX as usize) {
             let count = (n - off).min(u32::MAX as usize) as u32;
             let cfg = LaunchConfig1D::new(count.div_ceil(256), 256, 0);
             self.module.pair_absent(self.meta.pool().stream(), &self.module.prepare_pair_absent(cfg)?,
-                keys.wrapping_add(off), count, off as u64, heads, self.view(), runs, count_runs, flags.wrapping_add(off))?;
+                keys.wrapping_add(off), count, off as u64, heads, self.view(), runs, count_runs, flags.wrapping_add(off), status)?;
         }
         Ok(())
     }
@@ -155,8 +199,33 @@ pub mod kernels {
     fn tid() -> usize { (thread::blockIdx_x() * 256 + thread::threadIdx_x()) as usize }
 
     #[device]
-    unsafe fn overflow(t: View) {
-        unsafe { DeviceAtomicU32::from_ptr(t.meta.add(2)) }.store(1, Relaxed);
+    unsafe fn overflow(t: View, reason: u32) {
+        unsafe { DeviceAtomicU32::from_ptr(t.meta.add(2)) }.fetch_or(reason, Relaxed);
+    }
+
+    // Once per cache build, not once per query. Runs are sorted by major;
+    // only the minor maximum requires scanning them.
+    #[kernel] #[launch_bounds(256)] #[launch_contract(domain = 1, block = (256, 1, 1))]
+    pub fn code_maxima(keys: *const u64, n: usize, shift: u32, max: *mut u32) {
+        let mut i = tid();
+        let stride = (thread::gridDim_x() * 256) as usize;
+        let mask = (1u64 << shift) - 1;
+        unsafe {
+            if i == 0 {
+                DeviceAtomicU32::from_ptr(max).fetch_max((*keys.add(n - 1) >> shift) as u32, Relaxed);
+            }
+            let mut low = 0u32;
+            while i < n {
+                low = low.max((*keys.add(i) & mask) as u32);
+                i += stride;
+            }
+            let mut step = 16;
+            while step != 0 {
+                low = low.max(warp::shuffle_xor_u64(low as u64, step) as u32);
+                step /= 2;
+            }
+            if warp::lane_id() == 0 { DeviceAtomicU32::from_ptr(max.add(1)).fetch_max(low, Relaxed); }
+        }
     }
 
     #[device]
@@ -180,11 +249,11 @@ pub mod kernels {
             if *t.meta.add(2) != 0 { return; }
             let hi = *keys.add(i) >> t.s.shift;
             if i != 0 && *keys.add(i - 1) >> t.s.shift == hi { return; }
-            if hi >= t.s.major as u64 { overflow(t); return; }
+            if hi >= t.s.major as u64 { overflow(t, OUT_OF_RANGE); return; }
             let p = t.rank.add(hi as usize);
             if *p == 0 {
                 let rank = DeviceAtomicU32::from_ptr(t.meta).fetch_add(1, Relaxed);
-                if rank < t.s.ranks { *p = rank + 1; } else { overflow(t); }
+                if rank < t.s.ranks { *p = rank + 1; } else { overflow(t, EXHAUSTED); }
             }
         }
     }
@@ -194,13 +263,13 @@ pub mod kernels {
         if i >= n as usize { return; }
         unsafe {
             if *t.meta.add(2) != 0 { return; }
-            let Some((slot, _)) = location(*keys.add(i), t) else { overflow(t); return; };
+            let Some((slot, _)) = location(*keys.add(i), t) else { overflow(t, OUT_OF_RANGE); return; };
             let p = DeviceAtomicU32::from_ptr(t.dir.add(slot));
             // The winner allocates. No other thread waits for it: the next
             // stream-ordered kernel sees all completed page assignments.
             if p.load(Relaxed) == 0 && p.compare_exchange(0, u32::MAX, Relaxed, Relaxed).is_ok() {
                 let page = DeviceAtomicU32::from_ptr(t.meta.add(1)).fetch_add(1, Relaxed);
-                if page < t.s.pages { p.store(page + 1, Relaxed); } else { overflow(t); }
+                if page < t.s.pages { p.store(page + 1, Relaxed); } else { overflow(t, EXHAUSTED); }
             }
         }
     }
@@ -225,17 +294,19 @@ pub mod kernels {
     }
     #[kernel] #[launch_bounds(256)] #[launch_contract(domain = 1, block = (256, 1, 1))]
     pub fn pair_absent(keys: *const u64, n: u32, first: u64, heads: *mut u64, t: View,
-        runs: *const crate::runs::RunView<u64>, count: u32, flags: *mut u32) {
+        runs: *const crate::runs::RunView<u64>, count: u32, flags: *mut u32, status: *mut u64) {
         let i = tid();
         let mut head = false;
         if i < n as usize {
             unsafe {
+                let overflow = *t.meta.add(2);
+                if i == 0 && !status.is_null() { *status = overflow as u64; }
                 let key = *keys.add(i);
                 // Sorted occurrences: only the first of an equal run is a key.
                 head = heads.is_null() || first + i as u64 == 0 || *keys.add(i).wrapping_sub(1) != key;
                 // A repeated occurrence is never flagged; only a key is looked up.
                 let mut found = !head;
-                if head && *t.meta.add(2) == 0 {
+                if head && overflow == 0 {
                     if let Some((p, mask)) = word(key, t) { found = *p & mask != 0; }
                 } else if head {
                     for r in 0..count as usize {

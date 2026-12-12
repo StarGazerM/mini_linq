@@ -829,8 +829,8 @@ fn full_key_admission_is_read_only_across_runs_and_adopts_shared_batches() -> Re
             pool.clone(), packing.clone(), params, batch.clone(), state.active_bits(),
         )?;
         assert_eq!(gpu_datalog_runtime::readback_count(), before);
-        let directory_bytes = if radix_bits == 0 { 0 } else { ((1usize << radix_bits) + 1) * 8 };
-        assert_eq!(delta.allocated_bytes(), retained_bytes + directory_bytes
+        // A layout of at most 256 rows carries no directory, whatever `radix_bits` asks for.
+        assert_eq!(delta.allocated_bytes(), retained_bytes
             + std::mem::size_of::<gpu_datalog_runtime::radix_run::RadixRunView<u64, u64>>()
             + std::mem::size_of::<gpu_datalog_runtime::PackedField>() + 8);
         unsafe { state.append_sorted(batch)?; }

@@ -435,7 +435,11 @@ pub mod build {
     #[kernel(launch_context = launch_context)]
     #[launch_bounds(256)]
     #[launch_contract(domain = 1, coordinates = u32, block = (256, 1, 1))]
-    pub fn tight_exclusive_sum(bins: *mut u64) {
+    pub fn tight_exclusive_sum(bins: *mut u64, rows: u32, count: *const u32, extrema: *const u32) {
+        let rows = unsafe { live_rows(rows, count, core::ptr::null_mut()) } as usize;
+        let (_, bits) = unsafe { lane_width(extrema) };
+        let passes = bits.div_ceil(8);
+        if rows == 0 || thread::blockIdx_x() >= passes { return; }
         let shared_memory = rccl_memory::static_block_shared_memory!(
             __CQ_TIGHT_RADIX_EXCLUSIVE_SUM,
             2_336usize,
@@ -444,9 +448,11 @@ pub mod build {
         let bin_thread = thread::index_1d_u32(launch_context);
         unsafe {
             radix::radix_exclusive_sum_agent::<TIGHT_PASSES>(
-                cuda_device::DisjointSlice::from_raw_parts(bins, TIGHT_PASSES * 256),
+                cuda_device::DisjointSlice::from_raw_parts(bins, TIGHT_PASSES * 256 + 1),
                 bin_thread,
                 shared_memory,
+                rows,
+                passes * 8,
             );
         }
     }
@@ -490,7 +496,7 @@ pub mod build {
                 (
                     cuda_device::DisjointSlice::from_raw_parts(lookback, tiles * 256),
                     cuda_device::DisjointSlice::from_raw_parts(counters, TIGHT_PASSES),
-                    core::slice::from_raw_parts(bins, TIGHT_PASSES * 256),
+                    core::slice::from_raw_parts(bins, TIGHT_PASSES * 256 + 1),
                 ),
                 (
                     core::slice::from_raw_parts(keys_in, rows),
@@ -498,7 +504,7 @@ pub mod build {
                     cuda_device::DisjointSlice::from_raw_parts(keys_out, rows),
                     cuda_device::DisjointSlice::from_raw_parts(values_out, rows),
                 ),
-                (pass as usize * 256, pass as usize, pass * 8, 8),
+                (bits.div_ceil(8) as usize, pass as usize, 0, bits.div_ceil(8) * 8),
                 (
                     <u32 as RadixKey>::default_ordered,
                     move |key: u32| key.wrapping_sub(min),

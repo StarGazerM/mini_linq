@@ -1,0 +1,38 @@
+[package]
+name = "cuda-host"
+version = "0.2.1"
+edition = "2024"
+description = "Host-side utilities for CUDA kernel development"
+license = "Apache-2.0"
+repository = "https://github.com/NVIDIA/cuda-rust"
+
+[dependencies]
+cuda-device = { git = "https://github.com/StarGazerM/cuda-oxide.git", rev = "57eacecc081fe1809a815ae4ca32643884dce15b" }
+half = "2.7"
+# `host` is a cuda-macros default, but name it: cuda-host is precisely the
+# crate that needs the generated host surface, and it must keep it even if
+# another crate in the graph takes cuda-macros with default-features = false.
+cuda-macros = { git = "https://github.com/StarGazerM/cuda-oxide.git", rev = "57eacecc081fe1809a815ae4ca32643884dce15b", default-features = false, features = ["host"] }
+cuda-core = { git = "https://github.com/StarGazerM/cuda-oxide.git", rev = "57eacecc081fe1809a815ae4ca32643884dce15b" }
+cuda-artifact-finalizer = { git = "https://github.com/StarGazerM/cuda-oxide.git", rev = "57eacecc081fe1809a815ae4ca32643884dce15b" }
+ptx-parse = { git = "https://github.com/StarGazerM/cuda-oxide.git", rev = "57eacecc081fe1809a815ae4ca32643884dce15b" }
+sha2 = "0.10"
+oxide-artifacts = { version = "0.2.1", features = ["object-read"] }
+reserved-oxide-symbols = { git = "https://github.com/StarGazerM/cuda-oxide.git", rev = "57eacecc081fe1809a815ae4ca32643884dce15b" }
+thiserror = "2"
+cuda-async = { git = "https://github.com/StarGazerM/cuda-oxide.git", rev = "57eacecc081fe1809a815ae4ca32643884dce15b", optional = true }
+
+# Platform-correct flags and device identity for cache and mapped-image reads.
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+libc = "0.2"
+object = { version = "0.36", default-features = false, features = ["read", "std"] }
+
+[features]
+default = []
+async = ["dep:cuda-async", "cuda-macros/async"]
+
+[dev-dependencies]
+libloading = "0.8"
+# The crates.io release cuda-core re-exports bundle types from; tests
+# construct payloads with it so they use the same crate instance.
+oxide-artifacts = "0.2.1"
