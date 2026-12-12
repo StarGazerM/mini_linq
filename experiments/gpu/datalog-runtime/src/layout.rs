@@ -215,8 +215,9 @@ mod tests {
         }
         edges!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
         law(&[false, true]);
-        law(&[i32::MIN, -1, 0, i32::MAX].map(cq_load::Date::from_days));
-        law(&[i64::MIN, -1, 0, i64::MAX].map(|v| cq_load::Decimal::<2>::from_scaled(v).unwrap()));
+        use cq_load::{Date, Decimal};
+        law(&[Date::MIN, Date::from_days(-1).unwrap(), Date::from_days(0).unwrap(), Date::MAX]);
+        law(&[Decimal::<2>::MIN, Decimal::from_scaled(-1).unwrap(), Decimal::from_scaled(0).unwrap(), Decimal::MAX]);
     }
 
     #[test]
