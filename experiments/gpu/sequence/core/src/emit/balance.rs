@@ -62,11 +62,12 @@ pub(super) fn select(
         // GPU-ExpansionShare: one expansion over the original roots is
         // distributed by the root tiles alone, without a pool of polling
         // helpers. A select can concentrate expensive ranges in a few tiles,
-        // and a cooperative witness schedule keeps its pool.
+        // and a cooperative witness schedule keeps its pool. An `unshared;`
+        // terminal drops the pool of any other expanding dispatch: its blocks
+        // each expand their own root tile.
         if matches!(execution.share, Share::Expansions { .. })
-            && record.strips.len() == 2
-            && !select
             && !cooperative(chain)
+            && (compiler.unshared || (record.strips.len() == 2 && !select))
         {
             pool = false;
         }

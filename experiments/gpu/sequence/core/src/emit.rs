@@ -678,6 +678,11 @@ struct Compiler<'a> {
     /// GPU-OutputSplit / GPU-LevelSplit: the arena terminal's recorded
     /// `split;` argument (an authored rule list until the planner decides).
     output_split: bool,
+    /// GPU-ExpansionShare: the arena terminal's recorded `unshared;`
+    /// argument. The recorded expansion pool is dropped: each block expands
+    /// the descendants of its own root tile (an authored rule list until
+    /// degree evidence decides).
+    unshared: bool,
 }
 
 impl<'a> Compiler<'a> {
@@ -3761,7 +3766,7 @@ pub fn translate_with_origins(
     }
     translate_with_metadata(
         physical, structures, program, analysis, Terminal::Columns,
-        std::env::var_os("CQ_EXPANSION_COUNTERS").is_some(), computed_inputs, Some(device_captures), None, false, false,
+        std::env::var_os("CQ_EXPANSION_COUNTERS").is_some(), computed_inputs, Some(device_captures), None, false, false, false,
     )
 }
 
@@ -3824,7 +3829,7 @@ pub(crate) fn translate_observed(
     terminal: Terminal<'_>,
     expansion_counters: bool,
 ) -> syn::Result<syn::Expr> {
-    translate_with_metadata(physical, structures, program, analysis, terminal, expansion_counters, &BTreeSet::new(), None, None, false, false)
+    translate_with_metadata(physical, structures, program, analysis, terminal, expansion_counters, &BTreeSet::new(), None, None, false, false, false)
 }
 
 pub(crate) fn translate_with_metadata(
@@ -3839,6 +3844,7 @@ pub(crate) fn translate_with_metadata(
     rule: Option<&crate::DatalogRule>,
     factor_roots: bool,
     output_split: bool,
+    unshared: bool,
 ) -> syn::Result<syn::Expr> {
     let (arena, private) = match terminal {
         Terminal::Columns => (None, false),
@@ -3914,6 +3920,7 @@ pub(crate) fn translate_with_metadata(
             .collect(),
         factor_roots,
         output_split,
+        unshared,
     };
     let mut kernels = Vec::new();
     // The launch record of each dispatch with its selected balance.
@@ -7593,6 +7600,7 @@ mod tests {
             definitions: BTreeMap::new(),
             factor_roots: false,
             output_split: false,
+            unshared: false,
         };
         let slot = compiler.slot("b").unwrap();
         let layout = FlatRows { columns: vec!["b".into()], width: 1 };
@@ -7702,7 +7710,7 @@ mod tests {
         let analysis = crate::check_grading(&physical, &structures, &program, &Default::default()).unwrap();
         let rule = syn::parse_quote!("Join@0", encoded []);
         crate::translate_arena_mode(&physical, &structures, &program, analysis, &syn::parse_quote!(arena),
-            crate::ArenaMode::Batch, Some(&rule), false, false).unwrap();
+            crate::ArenaMode::Batch, Some(&rule), false, false, false).unwrap();
     }
 
     #[test]
@@ -8799,6 +8807,7 @@ mod tests {
             definitions: BTreeMap::new(),
             factor_roots: false,
             output_split: false,
+            unshared: false,
         };
         for length in [
             Len::Input("published_host".into()),
@@ -9096,6 +9105,7 @@ mod tests {
                 definitions: BTreeMap::new(),
                 factor_roots: false,
                 output_split: false,
+                unshared: false,
             };
             for monoid in [Monoid::Count, Monoid::Sum(syn::parse_quote!(a))] {
                 for tiled in [false, true] {

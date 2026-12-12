@@ -86,10 +86,17 @@ macro_rules! engine {
             // GPU-LevelSplit + GPU-OutputSplit: authored until the planner
             // decides which levels carry a split kernel (planner-redo DESIGN
             // §3.3); every other version keeps the fsplit schedule.
+            // GPU-ExpansionShare: the versions whose expansion pool pays for
+            // itself, authored until degree evidence decides. On kotlin, soot,
+            // scala and jython each runs longer with no pool (IFPT_Store@3
+            // 18 -> 219 ms of kernel time on kotlin); every other generated
+            // version runs shorter or the same without one
+            // (design-notes/explore/cutset, F4 and F6).
             print = ::cq_gpu_datalog::print_rounds(
                 frontier("VPT_Cast@0", "VPT_Cast@4", "AIPT_Store@2", "AIPT_Store@3",
                          "VPT_LoadArray@2" => 3, "VPT_LoadField@2", "VPT_LoadField@3" => 3),
-                split("VPT_AssignLocal@2", "VPT_LoadField@3") $($hooks)*
+                split("VPT_AssignLocal@2", "VPT_LoadField@3"),
+                share("IFPT_Store@2", "IFPT_Store@3", "VPT_Assign@0", "VPT_Assign@1", "VPT_LoadArray@3") $($hooks)*
             );
         });
     };

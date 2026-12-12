@@ -742,6 +742,11 @@ pub struct HoleHooks {
     /// GPU-LevelSplit / GPU-OutputSplit: versions whose generated terminal
     /// splits its first-level and terminal expansions over the grid (`split;`).
     pub split: BTreeSet<String>,
+    /// GPU-ExpansionShare: when present, the only versions whose generated
+    /// dispatch keeps its expansion pool; every other generated version is
+    /// printed `unshared;`. Absent, every version keeps the recorded share.
+    /// Frontier versions keep their descriptor pools and are not listed.
+    pub share: Option<BTreeSet<String>>,
 }
 
 /// A hand-written hole and the inputs it takes, in its parameter order, as
@@ -905,6 +910,7 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
     let mut owners = vec![0usize; program.holes.len()];
     let mut scans = BTreeMap::new();
     let mut split_holes = BTreeSet::new();
+    let mut unshared_holes = BTreeSet::new();
     let mut replaced = BTreeMap::new();
     let mut frontier = BTreeMap::new();
     for stratum in &context.strata {
@@ -939,6 +945,16 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                     return Err(syn::Error::new_spanned(rule, format!("rule version `{label}` cannot be both manual and split")));
                 }
                 split_holes.insert(rule.hole);
+            }
+            if let Some(share) = &hooks.share {
+                // A manual replacement has no generated dispatch to share.
+                let listed = share.contains(&label);
+                if listed && hooks.frontier.contains_key(&label) {
+                    return Err(syn::Error::new_spanned(rule, format!("rule version `{label}` cannot be both shared and frontier")));
+                }
+                if !listed && !hooks.frontier.contains_key(&label) {
+                    unshared_holes.insert(rule.hole);
+                }
             }
             if manual.is_some() && crate::bindings::head_argument(&program.holes[rule.hole]) {
                 return Err(syn::Error::new_spanned(rule, format!(
@@ -976,7 +992,7 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
         scans.insert(entry.hole, (&entry.scan.binding, ty));
         view_labels.insert(entry.hole, (format!("view:{}", relation_name(entry.view)), phase));
     }
-    if let Some(unknown) = hooks.manual.keys().chain(hooks.frontier.keys()).chain(&hooks.split).find(|key| {
+    if let Some(unknown) = hooks.manual.keys().chain(hooks.frontier.keys()).chain(&hooks.split).chain(hooks.share.iter().flatten()).find(|key| {
         !context.strata.iter().flat_map(|stratum| stratum.seeds.iter().chain(&stratum.steps))
             .any(|rule| &version_label(program, rule.variant, rule.head) == *key)
     }) {
@@ -1149,6 +1165,10 @@ pub fn compile_with(program: &Program, hooks: &HoleHooks) -> syn::Result<syn::Ex
                     let passes = proc_macro2::Literal::u32_unsuffixed(passes);
                     quote!(frontier(#passes); #arena)
                 };
+            }
+            if unshared_holes.contains(&index) {
+                let arena = &terminal.arguments;
+                terminal.arguments = quote!(unshared; #arena);
             }
             if split_holes.contains(&index) {
                 let arena = &terminal.arguments;

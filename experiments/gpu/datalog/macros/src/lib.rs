@@ -10,7 +10,7 @@ pub fn device_storage(input: TokenStream) -> TokenStream {
     .into()
 }
 
-/// `print_rounds(frontier("rule@delta", "rule@delta" => passes, ...), split("rule@delta", ...), manual("rule@delta" => path["read", ...], ...), observe("rule@delta" => path, ...), recursion(sweep))`.
+/// `print_rounds(frontier("rule@delta", "rule@delta" => passes, ...), split("rule@delta", ...), share("rule@delta", ...), manual("rule@delta" => path["read", ...], ...), observe("rule@delta" => path, ...), recursion(sweep))`.
 /// Each section is optional. `frontier` selects the generated GPU frontier plan
 /// (two passes unless `=> passes`, at least two) and cannot replace a manual
 /// version. Observers may accompany either. A manual hook lists the hole inputs
@@ -20,6 +20,10 @@ pub fn device_storage(input: TokenStream) -> TokenStream {
 /// `recursion(sweep)` evaluates every linear-recursion stratum by per-key sweep.
 /// `split` lists the versions whose generated terminal splits its first-level
 /// and terminal expansions over the grid (GPU-LevelSplit, GPU-OutputSplit).
+/// `share`, when present (it may be empty), lists the only versions whose
+/// generated dispatch keeps its expansion pool (GPU-ExpansionShare); every
+/// other generated version keeps none. Without it every version keeps the
+/// recorded share.
 #[proc_macro]
 pub fn print_rounds(input: TokenStream) -> TokenStream {
     cq_stage::pass::<cq_lang_datalog_round::Program, syn::Expr>(input.into(), |source, args| {
@@ -47,16 +51,21 @@ fn hooks(args: proc_macro2::TokenStream) -> syn::Result<cq_gpu_datalog_core::pri
                 }
                 continue;
             }
-            if name != "frontier" && name != "manual" && name != "observe" && name != "split" {
-                return Err(syn::Error::new_spanned(name, "expected frontier(...), split(...), manual(...), observe(...) or recursion(sweep)"));
+            if name != "frontier" && name != "manual" && name != "observe" && name != "split" && name != "share" {
+                return Err(syn::Error::new_spanned(name, "expected frontier(...), split(...), share(...), manual(...), observe(...) or recursion(sweep)"));
             }
             let content;
             syn::parenthesized!(content in input);
+            if name == "share" {
+                hooks.share.get_or_insert_with(Default::default);
+            }
             while !content.is_empty() {
                 let label: syn::LitStr = content.parse()?;
                 let key = label.value();
                 let duplicate = if name == "split" {
                     !hooks.split.insert(key)
+                } else if name == "share" {
+                    !hooks.share.as_mut().expect("the share section is recorded").insert(key)
                 } else if name == "frontier" {
                     let passes = if content.peek(syn::Token![=>]) {
                         content.parse::<syn::Token![=>]>()?;
@@ -142,6 +151,16 @@ mod tests {
     fn rejects_duplicate_frontier_labels_across_sections() {
         let error = hooks(r#"frontier("A@0"), frontier("A@0")"#.parse().unwrap()).err().unwrap();
         assert!(error.to_string().contains("duplicate frontier label `A@0`"));
+    }
+
+    #[test]
+    fn an_empty_share_section_shares_nothing_and_no_section_leaves_the_recorded_share() {
+        assert!(hooks(r#"split("A@0")"#.parse().unwrap()).unwrap().share.is_none());
+        assert!(hooks("share()".parse().unwrap()).unwrap().share.is_some_and(|share| share.is_empty()));
+        let parsed = hooks(r#"recursion(sweep), share("A@0", "B@seed")"#.parse().unwrap()).unwrap();
+        assert!(parsed.sweep && parsed.share.is_some_and(|share| share.len() == 2 && share.contains("B@seed")));
+        let error = hooks(r#"share("A@0"), share("A@0")"#.parse().unwrap()).err().unwrap();
+        assert!(error.to_string().contains("duplicate share label `A@0`"));
     }
 
     #[test]
